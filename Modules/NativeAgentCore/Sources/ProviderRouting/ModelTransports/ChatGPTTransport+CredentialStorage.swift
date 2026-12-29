@@ -251,7 +251,7 @@ extension ChatGPTTransport {
     }
 
     @discardableResult
-    static func writeCodexChildCopy(_ bytes: Data, of authPath: URL) throws -> String? {
+    static func writeCodexChildCopy(_ bytes: Data, of authPath: URL, sent: SentCredential? = nil) throws -> String? {
         guard let home = codexChildHome(mirroring: authPath) else { return nil }
         guard let blob = try JSONSerialization.jsonObject(with: bytes) as? [String: Any],
               let tokens = blob["tokens"] as? [String: Any] else {
@@ -271,24 +271,33 @@ extension ChatGPTTransport {
             JSONSerialization.data(withJSONObject: copy, options: [.prettyPrinted, .sortedKeys]),
             to: checkedCodexChildAuthPath(home: home)
         )
-        return childTokens["access_token"] as? String
+        return handedToken(tokens, sent: sent)
+    }
+
+    static func handedToken(_ tokens: [String: Any], sent: SentCredential?) -> String? {
+        guard let token = tokens["access_token"] as? String, !token.isEmpty else { return nil }
+        sent?.sending(token: token, owner: accountID(in: tokens))
+        return token
     }
 
     @discardableResult
-    static func syncCodexChildCopy(from authPath: URL) throws -> String? {
+    static func syncCodexChildCopy(from authPath: URL, sent: SentCredential? = nil) throws -> String? {
         guard let home = codexChildHome(mirroring: authPath) else { return nil }
         return try CredentialFileLock.withLock(authPath) { () -> String? in
             if FileManager.default.fileExists(atPath: authPath.path) {
-                return try writeCodexChildCopy(Data(contentsOf: authPath), of: authPath)
+                return try writeCodexChildCopy(Data(contentsOf: authPath), of: authPath, sent: sent)
             }
             try removeCodexChildCopy(home: home)
             return nil
         }
     }
 
-    static func removeCodexChildCopy(of authPath: URL) throws {
-        guard let home = codexChildHome(mirroring: authPath) else { return }
-        try CredentialFileLock.withLock(authPath) { try removeCodexChildCopy(home: home) }
+    static func removeAppCredentials(at authPath: URL) throws {
+        guard !isUserCodexPath(authPath) else { return }
+        try CredentialFileLock.withLock(authPath) {
+            if let home = codexChildHome(mirroring: authPath) { try removeCodexChildCopy(home: home) }
+            if FileManager.default.fileExists(atPath: authPath.path) { try FileManager.default.removeItem(at: authPath) }
+        }
     }
 
     private static func removeCodexChildCopy(home: URL) throws {

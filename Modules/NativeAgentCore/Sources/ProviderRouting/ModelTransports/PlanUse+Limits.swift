@@ -63,7 +63,9 @@ extension PlanUse.Reading {
                 return PlanUse.Reset(title: title(row["title"]), status: ["available", "redeeming", "redeemed"].contains(status) ? status : "status unknown",
                                      expiry: instant(row["expiresAt"]), neverExpires: row["expiresAt"] == .null)
             }
-            if count != nil || !credits.isEmpty || summary["credits"] == .array([]) {
+            if let count, count > 0, credits.isEmpty, summary["credits"] != .array([]) {
+                put("private.resetCount", .resets(count: count, credits: []))
+            } else if count != nil || !credits.isEmpty || summary["credits"] == .array([]) {
                 put("resets", .resets(count: count, credits: credits))
             }
         }

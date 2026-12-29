@@ -1,4 +1,4 @@
-@preconcurrency import AVFoundation
+@unsafe @preconcurrency import AVFoundation
 import Foundation
 // Blueprint: | `MicrophoneConverter.swift` | `MicrophoneConverter`: microphone audio in one fixed format, whichever device it comes from |
 

@@ -3,7 +3,7 @@ import NativeAgentShared
 
 struct RecallMemoryArgs: DoorArgs {
     static let queryField = DoorFieldDescriptor.string("query", "Search text; null in ID page mode.").nullable()
-    static let kField = DoorFieldDescriptor.int("k", "Search result count, default 8; null in ID page mode.").nullable()
+    static let kField = DoorFieldDescriptor.int("k", "Search places, 8 by default. Null for ID pages.").nullable()
     static let memoryIDField = DoorFieldDescriptor.thing("memory_id", MemoryEntry.self, "Exact id of a saved memory. Set query and k to null when paging.", subject: true).nullable()
     static let offsetField = DoorFieldDescriptor.int("offset", """
         Copy next_offset to continue the same memory_id (character offset). Default 0.

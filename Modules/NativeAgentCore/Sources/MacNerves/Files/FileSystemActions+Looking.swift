@@ -1,6 +1,7 @@
 import CoreGraphics
 import Darwin
 import Foundation
+import Synchronization
 import NativeAgentCore
 import NativeAgentShared
 import PersistenceCore
@@ -37,28 +38,45 @@ extension FileSystemActions {
         }
     }
 
+    package final class PictureRead: TurnPart, Sendable {
+        package static let unset: PictureRead? = nil
+        package let act: String
+        private let held = Mutex<String?>(nil)
+        package var version: String? { held.withLock { $0 } }
+
+        static func remember(_ version: String, in turn: Turn?) {
+            guard let turn, let read = turn[PictureRead.self], read.act == turn.act else { return }
+            read.held.withLock { $0 = version }
+        }
+
+        package init(act: String) { self.act = act }
+    }
+
     struct Admitted: Sendable {
         let url: URL
         let handle: FileHandle
         let bytes: Int64
-        private let mark: [Int64]
+        let version: String
 
         init?(_ url: URL, _ handle: FileHandle) {
             var info = stat()
             guard unsafe fstat(handle.fileDescriptor, &info) == 0 else { return nil }
             bytes = info.st_size
-            (self.url, self.handle, mark) = (url, handle, Self.mark(info))
+            (self.url, self.handle, version) = (url, handle, FileSystemActions.fileVersion(url, info))
         }
 
-        var stands: Bool { (try? VerifiedPath.entryMetadata(url)).map(Self.mark) == mark }
-
-        private static func mark(_ info: stat) -> [Int64] {
-            [Int64(info.st_dev), Int64(bitPattern: info.st_ino), info.st_size, Int64(info.st_mtimespec.tv_sec), Int64(info.st_mtimespec.tv_nsec),
-             Int64(info.st_ctimespec.tv_sec), Int64(info.st_ctimespec.tv_nsec)]
-        }
+        var stands: Bool { (try? FileSystemActions.currentVersion(url)) == version }
     }
 
-    static func seen(_ file: URL, _ look: Look?, hiding: Set<Int> = [], sink: LocalToolImage.Sink,
+    package static func currentVersion(_ path: URL) throws -> String? {
+        guard let info = try VerifiedPath.entryMetadata(path) else { return nil }
+        guard info.st_mode & S_IFMT == S_IFREG else {
+            throw FileReadFailure(message: "I couldn’t confirm a regular file here.", code: "unsupported_file_type")
+        }
+        return fileVersion(path, info)
+    }
+
+    static func seen(_ file: URL, _ look: Look?, hiding: Set<Int> = [], sink: LocalToolImage.Sink, sheetImage: String? = nil,
                      by draw: (Double?, CGRect, Int) async throws -> Sight) async throws -> [String: JSONValue] {
         let sight: Sight
         do { sight = try await draw(look?.at, look?.area ?? Sight.whole, sink.limit.side) }
@@ -68,7 +86,8 @@ extension FileSystemActions {
         guard let picture = LocalToolImage.picture(sight.image, points: .infinity, within: sink.limit) else {
             return ["look_error": .string("undrawn"), "look": .string(Sight.undrawn.message)]
         }
-        let shown = LocalToolImage.deliver(picture, name: file.lastPathComponent, sink: sink)
+        let shown = LocalToolImage.deliver(picture, name: sheetImage.map { Original.prefix + $0 } ?? file.lastPathComponent,
+                                           id: sheetImage ?? Turn.mintID(), sink: sink)
         guard var fields = shown.objectValue, fields["status"] == .string("ok") else {
             return ["look_error": .string("not_shown"), "look": .string(shown.objectValue?["error"]?.stringValue ?? LocalToolImage.roundFull)]
         }

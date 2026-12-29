@@ -1,6 +1,7 @@
 import AppKit
+import Dispatch
 import NativeAgentShared
-// Blueprint: | `HUDController+Places.swift` | The places' hold: the card, its places and their peek are one held thing, judged from live state each time something that can change it happens (a pointer move, any press or release, a panel resigning key, the app resigning active, a Space change, a popover, sheet or window closing, a field ending editing, the card or the peek moving, resizing or closing, a display change, the unfold finishing): held while the pointer is on them or on a window, popover or sheet of theirs, and judged afresh at once; otherwise one 0.3 s grace deadline is armed, which on firing closes the places unless the pointer came back, a press is in flight, a field in the peek is being edited, a popover or sheet of theirs or a destination in place on one of them is up, or the pointer is still moving on its way from one toward the other (then it is armed again); places opened with the pointer off the card (an accessibility press) are kept (`placesKept`): no judgment or grace closes them, a place chosen from them becomes the page and folds them; a press outside closes them at once, as does Escape in its turn (`HUDController+Folding.swift`); the controller keeps one stage per pane (`sheets(_:)`), gone with its window: while one holds a destination in place, or the page is folded, a hover cannot replace the page under it, and only a pane that closes ends them; they unfold out of the card and fold back into it on the glide, the peek leaving from the same frame; while Agents or Helpers glide open or shut inside them, or the card's own lines come and go, the card's window is held at one height owned here (`holdPlaces`): never lower than the surface now plus every moving fold's remaining growth, released only when no fold is moving, so the surface grows and shrinks from the card's edge and the window settles once; inside means inside the surface as drawn (`placesGlass`: the reported frame cut to the card and the unfold), never the room a held window keeps, and any change to that surface settles the clicks again in that frame (`placesReshaped`) |
+// Blueprint: | `HUDController+Places.swift` | The places' hold: the card, its places and their peek are one held thing, judged from live state each time something that can change it happens (a pointer move, any press or release, a panel resigning key, the app resigning active, a Space change, a popover, sheet or window closing, a field ending editing, the card or the peek moving, resizing or closing, a display change, the unfold finishing): held while the pointer is on them or on a window, popover or sheet of theirs, and judged afresh at once; a press, edit, popover, sheet or destination holds until release, otherwise one 0.3 s grace deadline closes the places unless held again or the pointer is still travelling between them; places opened with the pointer off the card (an accessibility press) are kept (`placesKept`): no judgment or grace closes them, a place chosen from them becomes the page and folds them; a press outside closes them at once, as does Escape in its turn (`HUDController+Folding.swift`); the controller keeps one stage per pane (`sheets(_:)`), gone with its window: while one holds a destination in place, or the page is folded, a hover cannot replace the page under it, and only a pane that closes ends them; they unfold out of the card and fold back into it on the glide, the peek leaving from the same frame; while Agents or Helpers glide open or shut inside them, or the card's own lines come and go, the card's window is held at one height owned here (`holdPlaces`): never lower than the surface now plus every moving fold's remaining growth, released only when no fold is moving, so the surface grows and shrinks from the card's edge and the window settles once; inside means inside the surface as drawn (`placesGlass`: the reported frame cut to the card and the unfold), never the room a held window keeps, and any change to that surface settles the clicks again in that frame (`placesReshaped`) |
 
 extension HUDController {
     func togglePlaces() {
@@ -72,8 +73,9 @@ extension HUDController {
         let point = NSEvent.mouseLocation
         if let pane = over(point) {
             lastInside = (point, pane)
-            if NSEvent.pressedMouseButtons == 0 { return endGrace() }
+            return endGrace()
         }
+        if engaged { return endGrace() }
         armGrace(at: point)
     }
 
@@ -89,6 +91,7 @@ extension HUDController {
         if pane == .chat { stage.changed = {
             HUDController.shared.judgeReading()
         } }
+        if pane == .page || pane == .presence { stage.changed = { HUDController.shared.judgePlaces() } }
         if case .own = pane { stage.changed = { HUDController.shared.judgeVisit() } }
         stages[pane] = stage
         return stage
@@ -116,10 +119,16 @@ extension HUDController {
     private var editingPeek: Bool { peek != nil && editingPage }
 
     func placesObservers() -> [NSObjectProtocol] {
-        let judge: @Sendable (Notification) -> Void = { _ in MainActor.assumeIsolated { HUDController.shared.judgePlaces() } }
+        let judge: @Sendable (Notification) -> Void = { _ in
+            MainActor.assumeIsolated {
+                guard HUDController.shared.placesOpen else { return }
+                DispatchQueue.main.async { HUDController.shared.judgePlaces() }
+            }
+        }
         let names: [Notification.Name] = [NSWindow.didResignKeyNotification, NSApplication.didResignActiveNotification,
                                           NSPopover.didCloseNotification, NSWindow.willCloseNotification,
-                                          NSWindow.didEndSheetNotification, NSText.didEndEditingNotification]
+                                          NSWindow.didEndSheetNotification, NSText.didEndEditingNotification,
+                                          NSControl.textDidEndEditingNotification]
         let center = NotificationCenter.default
         return names.map { center.addObserver(forName: $0, object: nil, queue: .main, using: judge) }
             + [NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.activeSpaceDidChangeNotification, object: nil,
@@ -127,7 +136,8 @@ extension HUDController {
     }
 
     func endGrace() {
-        grace?.timer.invalidate()
+        guard let timer = grace?.timer else { return }
+        timer.invalidate()
         grace = nil
     }
 
@@ -149,7 +159,8 @@ extension HUDController {
             lastInside = (point, pane)
             return
         }
-        if engaged || (point != from && travelling(point)) { return armGrace(at: point) }
+        guard !engaged else { return }
+        if point != from, travelling(point) { return armGrace(at: point) }
         closePlaces()
     }
 

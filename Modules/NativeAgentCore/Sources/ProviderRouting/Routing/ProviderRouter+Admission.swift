@@ -22,10 +22,7 @@ extension ProviderRouter {
             guard ["needs_key", "needs_oauth", "needs_credentials", "rejected"].contains(readiness.state) else { throw failure }
             throw ProviderFailure.Diagnostic(cause: .authExpired, detail: readiness.detail, repair: failure.repair)
         }
-        let models = try checkedCatalogModels(for: route.provider, preview: preview)
-        guard let model = Self.listed(route.model, provider: route.provider, in: models) else {
-            throw LLMError.modelUnavailable(provider: route.provider, model: route.model)
-        }
+        let model = try catalogRows(route.provider, preview: preview).require(route.model)
         guard let effort = route.reasoningEffort else {
             throw ProviderRoutingError.configurationFailed("The turn's admitted Think level is unavailable.")
         }
@@ -38,17 +35,9 @@ extension ProviderRouter {
     }
 
     package nonisolated func capable(_ route: ModelAdmission, preview: Bool = false) -> ModelAdmission {
-        let spelling = route.provider == "openrouter" ? route.model
-            : FirstPartyModelCatalog.listedSpelling(route.model, providerID: route.provider, dataRoot: dataRoot) ?? route.model
         guard let profile = ProviderRegistry.profiles.first(where: { $0.id == route.provider }),
-              let models = try? checkedCatalogModels(for: route.provider, preview: preview),
-              let model = Self.listed(spelling, provider: route.provider, in: models) else { return route }
+              let model = try? catalogRows(route.provider, preview: preview).require(route.model) else { return route }
         return Self.binding(route, to: model, profile: profile)
-    }
-
-    nonisolated static func listed(_ id: String, provider: String, in models: [ProviderModelInfo]) -> ProviderModelInfo? {
-        let modelID = provider == "deepseek" ? FirstPartyModelCatalog.deepSeekModelID(id) : id
-        return models.first { provider == "openrouter" ? $0.id == modelID : $0.id.caseInsensitiveCompare(modelID) == .orderedSame }
     }
 
     private nonisolated static func binding(_ route: ModelAdmission, to model: ProviderModelInfo,
@@ -89,9 +78,8 @@ extension ProviderRouter {
         }
     }
 
-    public func checkedRouteAdmission(for surface: String) async throws -> TurnRouteAdmission {
+    public func checkedRouteAdmission(for surface: String, serviceTierOverride: String?) async throws -> ModelAdmission {
         let admission = try await checkedRoutingSnapshot().routeAdmission(for: surface)
-        try requireAdmittedRoute(admission.modelAdmission)
-        return admission
+        return try requireAdmittedRoute(admission.checkedModelAdmission(serviceTierOverride: serviceTierOverride))
     }
 }

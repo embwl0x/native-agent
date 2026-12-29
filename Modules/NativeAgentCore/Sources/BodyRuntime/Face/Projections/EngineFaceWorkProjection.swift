@@ -110,7 +110,7 @@ enum EngineFaceWorkProjection {
         let records = board.items.map {
             "\($0.alias)  \($0.handle)  \($0.kind.rawValue)  \($0.status.rawValue)  \($0.origin.rawValue)  \($0.project)  —  \($0.title)"
         }.joined(separator: "\n")
-        let projection = board.deskState.map { DeskPage.render($0) } ?? ""
+        let projection = board.circulation.map { DeskPage.render($0) } ?? ""
         return DeskDiagnosticsFace(rows: [row("projection", "The agent's view", projection),
             row("records", "All items (debug — raw records with numbers)", records)],
             state: state(board.deskError ?? issue, loaded: true, owner: "Desk"))
@@ -129,8 +129,7 @@ enum EngineFaceWorkProjection {
                     throw failure("desk_item_missing", "I can’t find this on the Desk.")
                 }
                 work = board.onUser.contains(id) ? WorkOverviewRead.row(waiting: item)
-                    : WorkOverviewRead.row(for: item, evidence: DeskMovementPresentation.evidence(
-                        board.agentJobs.items, on: board.deskState)[item.handle], now: page.now)
+                    : WorkOverviewRead.row(for: item, evidence: board.movement.evidence[item.handle], now: page.now)
                 result.text = work.detail + (MobileDeskProjectionBounds.isClipped(work.detail) ? "\n\nThis reading copy is cut off." : "")
             case "execution":
                 if let issue = board.agentJobs.unavailableReason { throw failure("work_jobs_unavailable", issue) }

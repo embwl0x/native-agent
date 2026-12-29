@@ -25,9 +25,9 @@ struct PhoneRequestSheet: View {
 
     private var settingQuestion: String {
         switch settingTarget {
-        case .loading: "Loading iPhone setting…"
+        case .loading: "Loading \(PhoneDevice.name) setting…"
         case .named(let label): "Turn on \(label)?"
-        case .unavailable: "This iPhone setting is unavailable."
+        case .unavailable: "This \(PhoneDevice.name) setting is unavailable."
         }
     }
 
@@ -60,7 +60,7 @@ struct PhoneRequestSheet: View {
                         .fixedSize(horizontal: false, vertical: true)
                 } else {
                     if request.kind.isSettings {
-                        Text("This changes the setting on this iPhone. Any iOS permission prompt is still yours to answer.")
+                        Text("This changes the setting on this \(PhoneDevice.name). Any iOS permission prompt is still yours to answer.")
                             .font(.callout)
                             .foregroundStyle(AlivePalette.secondary)
                             .multilineTextAlignment(.center)

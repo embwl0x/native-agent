@@ -22,7 +22,8 @@ extension ToolDispatcher {
         let telling = source != nil ? MemoryDataProvenance.toldByPerson(dataRoot: dataRoot)
             : commit.telling.map { MemoryRoot.Telling(how: $0.how, by: $0.by, since: $0.since, quoted: quoted) }
         var meta = memoryCommitMetadata(turn: turn, input: input, commit: commit, source: source)
-        if let names = input.person {
+        let names = input.person ?? []
+        if names.count > 1 {
             guard commit.telling?.how == .verified, MemoryDataProvenance.through(turn: turn).isEmpty,
                   MemoryPersonNames.verified(names, in: MemoryTextClip.memoryDisplayText(text, kind: kind)) else {
                 throw ToolFailureError("Give separate exact names in text for one person I verified directly. Omit person for other sources.",
@@ -67,8 +68,9 @@ extension ToolDispatcher {
         let trust = MemoryDataProvenance.reading(dataRoot: dataRoot, [record.extras])
         let firstKnown = MemoryDataProvenance.firstKnown(record.extras, trust: trust)
         var payload = MemorySaved(memory: MemoryEntry(record, trust: trust))
-        if let names = input.person, payload.memory.person != names {
-            payload.save.personNote = "I saved the fact without adding these names. Check the original evidence with memory.recall."
+        if !names.isEmpty, payload.memory.person != names {
+            payload.save.personNote = names.count == 1 ? "One name links to nothing, so it stays in the text alone."
+                : "I saved the fact without adding these names. Check the original evidence with memory.recall."
         }
         payload.save.layer = record.layer ?? "semantic"
         payload.memory.kind = record.memoryKind ?? kind ?? MemoryKindStamp.defaultKind
@@ -335,12 +337,13 @@ extension ToolDispatcher {
         var entry = MemoryEntry(id: record.id, steered: record.extras, trust: trust)
         entry.kind = record.memoryKind
         entry.createdAt = record.createdAt
-        if record.text.count <= remaining {
-            entry.text = record.text
-            remaining -= record.text.count
+        let wording = record.wording
+        if wording.count <= remaining {
+            entry.text = wording
+            remaining -= wording.count
         } else {
             entry.truncated = true
-            entry.fullChars = record.text.count
+            entry.fullChars = wording.count
             entry.readMore = MemoryEntry.recall(record.id)
         }
         return entry

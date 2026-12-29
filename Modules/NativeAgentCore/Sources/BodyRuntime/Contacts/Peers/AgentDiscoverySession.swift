@@ -212,15 +212,14 @@ public actor AgentDiscoverySession {
         }
         var seen = before ?? []
         for app in MacAppIndex.installed(bundles) {
-            guard let id = app.bundleID, let info = app.info else { continue }
+            guard let id = app.bundleID, id != Bundle.main.bundleIdentifier, let info = app.info else { continue }
             if let sdef = info["OSAScriptingDefinition"] as? String,
                !FileManager.default.fileExists(atPath: app.url.appendingPathComponent("Contents/Resources/" + sdef).path) { continue }
             guard seen.insert(id + " " + app.version).inserted, before != nil else { continue }
             do { AbilityStore(dataRoot: dataRoot).signal("app.installed", try InstalledApp(app).fields()) }
             catch { nativeLog("AgentDiscoverySession: %@ arrived, but its record could not be written out: %@", app.name, error.localizedDescription) }
             Attention.post(Happening(.world, subject: "app:" + id, door: "mac:installed",
-                words: id == Bundle.main.bundleIdentifier ? app.name + " installed a new version: " + app.version + "."
-                    : app.name + " " + app.version + " arrived on this Mac" + (app.scriptable == true ? "; it can be scripted." : "."),
+                words: app.name + " " + app.version + " arrived on this Mac" + (app.scriptable == true ? "; it can be scripted." : "."),
                 once: "app.installed:" + id + ":" + app.version, signal: "app.installed"), dataRoot: dataRoot)
         }
         do { try saved.edit { $0 = seen } }

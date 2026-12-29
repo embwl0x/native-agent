@@ -157,12 +157,8 @@ public struct ChatGPTDotIPCTransport: Sendable {
         output.fileHandleForReading.readabilityHandler = { handle in
             let chunk = handle.availableData
             let lines = pending.withLock { buffer -> [Data] in
-                buffer.append(chunk)
-                var lines: [Data] = []
-                while let end = buffer.firstIndex(of: 0x0A) {
-                    lines.append(buffer[buffer.startIndex..<end])
-                    buffer.removeSubrange(buffer.startIndex...end)
-                }
+                var rows = LineChunk(chunk), lines: [Data] = []
+                while let line = rows.next(continuing: &buffer) { lines.append(line) }
                 return lines
             }
             Self.macListener.withLock { if $0.lifeline === lifeline { $0.lines += lines.count } }
@@ -210,7 +206,7 @@ public struct ChatGPTDotIPCTransport: Sendable {
 
     private static func socketInode() -> UInt64? {
         var info = stat()
-        return stat(socket.path, &info) == 0 ? UInt64(info.st_ino) : nil
+        return unsafe stat(socket.path, &info) == 0 ? UInt64(info.st_ino) : nil
     }
 
     private func settle(_ state: JSONValue, messages: [JSONValue]? = nil, generation: UUID) {

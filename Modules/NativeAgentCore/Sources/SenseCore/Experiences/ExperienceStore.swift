@@ -125,7 +125,9 @@ public actor ExperienceStore {
     let servedAsks = Mutex([ServedAsks.Key: ServedAsks]())
     var detailsForgottenAt = Date.distantPast
     var owedWrites: [OwedWrite]?
-    var owedUnreadable = false
+    var volatile: [OwedWrite] = []
+    var needsCompaction = false
+    var unreadableJournal: String?
     var drainingOwed = false
     private var observers: [UUID: (cares: @Sendable (Experience) -> Bool, continuation: AsyncStream<Void>.Continuation)] = [:]
     private var addressees: [UUID: (to: String, continuation: AsyncStream<Experience>.Continuation)] = [:]
@@ -209,6 +211,7 @@ public actor ExperienceStore {
             if existing.kind == .heard, existing.attribution == nil || proposed.attribution == nil {
                 proposed.attribution = existing.attribution
             }
+            if existing.kind == .heard, existing.heardAccess == nil { proposed.heardAccess = nil }
             if existing.kind == .heard, existing.cause.isEmpty || proposed.cause.isEmpty { proposed.cause = existing.cause }
             guard existing == proposed else { throw LawError.reused(new.id) }
             return nil

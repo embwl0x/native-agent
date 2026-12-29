@@ -16,6 +16,7 @@ public struct AgentConversationQueued: Codable, Sendable, Equatable {
     public var arguments: [String: JSONValue]?
     private var continuation: JSONValue?
     var steeredBy: [String]? { strings("steeredBy") }
+    var address: TurnEnvelope? { TurnEnvelope.fromPersistedMetadata(continuation?.objectValue?["address"]) }
     var ownWork: Bool? { continuation?.objectValue?["ownWork"]?.boolValue }
     var cause: String? { continuation?.objectValue?["turn"]?.stringValue }
     var wasQueuedInThisProcess: Bool { continuation?.objectValue?["process"] == .string(ExperienceStore.processID) }
@@ -39,11 +40,13 @@ public struct AgentConversationQueued: Codable, Sendable, Equatable {
         self.byPerson = byPerson
         self.arguments = arguments
         let sources = turn.steeringStamp(sources: PeerDataTaint.attestedPeerID(turn: turn).map { ["peer:" + $0] } ?? [])
+        let address = turn.envelope.map { TurnEnvelope(surface: $0.surface, deliveryRoute: $0.deliveryRoute).persistedMetadata() }
         self.continuation = .object([
             "steeredBy": .array(sources.map(JSONValue.string)),
             "fileAccessCeiling": .array(turn.fileAccessCeiling.modes.map(JSONValue.string)),
             "liveSteering": .bool(turn.peerSteering != nil),
             "process": .string(ExperienceStore.processID),
+            "address": address ?? .null,
             "ownWork": .bool(turn.ownWork),
             "turn": .string(turn.id)
         ])

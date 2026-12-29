@@ -143,7 +143,7 @@ struct DeskPieceShelf: Sendable {
             guard let newest = try studio.readMeta(MakeStudio.tableRef)?.versions.last else { return (0, BoardDocument()) }
             return (newest.n, try studio.board(MakeStudio.tableRef, newest))
         }
-        var refs = Set(items.flatMap(\.refs).compactMap { DeskPiece.makeRef($0) })
+        var refs = Set(items.lazy.flatMap(\.refs).compactMap { DeskPiece.makeRef($0) })
         if case .success(let board) = table {
             refs.formUnion(board.document.elements.compactMap { $0.string("piece").flatMap { DeskPiece.makeRef(address: $0) } })
         }
@@ -158,12 +158,26 @@ struct DeskPieceShelf: Sendable {
         }
     }
 
-    func standingTable(_ items: [DeskItem]?, dataRoot: URL, selectedItem: String?) -> JSONValue {
+    func standingTable(_ items: [DeskItem]?, dataRoot: URL, selectedItem: String?, sliceOnly: Bool) -> JSONValue {
         var facts: [String: JSONValue] = ["ref": .string(MakeStudio.tableRef), "version": .string("0")]
         guard loaded else { facts["reason"] = .string("Reading the table…"); return .object(facts) }
         do {
             let (version, document) = try table.get()
             facts["version"] = .string(String(version))
+            let slice: [String]? = selectedItem.flatMap { selectedItem in
+                let selected = Set(document.elements.filter { $0.string("item") == selectedItem }.map(\.id))
+                guard !selected.isEmpty else { return nil }
+                var included = selected
+                for arrow in document.elements where arrow.type == "arrow" {
+                    if let from = arrow.string("from"), let to = arrow.string("to") {
+                        if selected.contains(from) { included.insert(to) }
+                        if selected.contains(to) { included.insert(from) }
+                    }
+                }
+                let ids = document.elements.filter { included.contains($0.id) }.map(\.id)
+                return ids.count <= 64 && ids.allSatisfy(PartFace.Block.isTableSliceID) ? ids : nil
+            }
+            if sliceOnly && slice == nil { return .object(facts) }
             let studio = MakeStudio(dataRoot: dataRoot)
             let reading = ToolDispatcher.tableReading(document, items: items, dataRoot: dataRoot, metadata: { ref in
                 let meta = metadata[ref]
@@ -176,25 +190,15 @@ struct DeskPieceShelf: Sendable {
             let shown = NativeAgentEngine.named(reading.document, reading.signerNames)
             let cards = reading.cards.mapValues { NativeAgentEngine.named($0, reading.signerNames) }
             let faceReading = PartFace.Value(shown), faceCards = cards.mapValues(PartFace.Value.init)
+            if let ids = slice {
+                facts["slice"] = .object(["ids": .array(ids.map(JSONValue.string)), "reading": .string(PartFace.tableReading(
+                        document, version: version, reading: faceReading, cards: faceCards,
+                        sliceIDs: ids, signerNames: reading.signerNames).text)])
+            }
+            if sliceOnly { return .object(facts) }
             let overview = PartFace.tableReading(document, version: version, reading: faceReading,
                 cards: faceCards, signerNames: reading.signerNames)
             facts["reading"] = .string(overview.text)
-            if let selectedItem {
-                let selected = Set(document.elements.filter { $0.string("item") == selectedItem }.map(\.id))
-                var included = selected
-                for arrow in document.elements where arrow.type == "arrow" {
-                    if let from = arrow.string("from"), let to = arrow.string("to") {
-                        if selected.contains(from) { included.insert(to) }
-                        if selected.contains(to) { included.insert(from) }
-                    }
-                }
-                let ids = document.elements.filter { included.contains($0.id) }.map(\.id)
-                if !selected.isEmpty, ids.count <= 64, ids.allSatisfy(PartFace.Block.isTableSliceID) {
-                    facts["slice"] = .object(["ids": .array(ids.map(JSONValue.string)), "reading": .string(PartFace.tableReading(
-                        document, version: version, reading: faceReading, cards: faceCards,
-                        sliceIDs: ids, signerNames: reading.signerNames).text)])
-                }
-            }
             facts["elements"] = shown.objectValue?["elements"]
             facts["card_pairs"] = .array(cards.sorted { $0.key < $1.key }.map { .array([.string($0.key), $0.value]) })
             facts["source_boundary"] = overview.sourceBoundary.map(JSONValue.string)

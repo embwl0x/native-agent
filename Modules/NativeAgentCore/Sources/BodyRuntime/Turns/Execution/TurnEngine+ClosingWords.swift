@@ -10,13 +10,38 @@ import SenseCore
 extension TurnEngine {
     nonisolated static func judgingSay(_ result: JSONValue, call: PreparedToolCall, turn: Turn) async -> JSONValue {
         guard call.internalName == "app", case .object(var fields) = result, fields["said"] == nil else { return result }
-        let returned = call.dispatchInput["script"]?.trimmedString == nil ? nil
-            : fields["returned"]?.objectValue?["say"]?.nonemptyString
+        let value = call.dispatchInput["script"]?.trimmedString == nil ? nil : fields["returned"]?.objectValue?["say"]
+        let returned: String?
+        if let value, value.objectValue != nil {
+            do {
+                let edge = try AnswerEdge(value.decodedExactly(as: AnswerEdge.Form.self))
+                guard edge.labels.allSatisfy({ TurnTraceRedactor.redactText($0) == $0 }) else {
+                    return refusedSay("a label reads as a secret", fields)
+                }
+                returned = edge.words
+            } catch {
+                let reason = (error as? JSONValue.ShapeError)?.description ?? error.localizedDescription
+                return refusedSay("check the whole-number conditions: " + TurnTraceRedactor.redactText(reason), fields)
+            }
+        } else if let value, value != .null, value.stringValue == nil {
+            return refusedSay("return say as words or a whole-number calculation", fields)
+        } else {
+            returned = value?.nonemptyString
+        }
         guard let words = returned ?? ToolNameAliases.sayWords("app", input: call.dispatchInput) else { return result }
         let because = await unsaid(words, after: fields, call: call.dispatchInput, returned: returned != nil, turn: turn)
         var said: [String: JSONValue] = ["stands": .bool(because == nil)]
         said[because == nil ? "words" : "because"] = .string(because ?? words.trimmingCharacters(in: .whitespacesAndNewlines))
+        if because == nil, returned != nil, fields["returned"]?.objectValue?["readOn"] == .bool(true) {
+            said["readOn"] = .bool(true)
+        }
         fields["said"] = .object(said)
+        return .object(fields)
+    }
+
+    private nonisolated static func refusedSay(_ reason: String, _ result: [String: JSONValue]) -> JSONValue {
+        var fields = result
+        fields["said"] = .object(["stands": .bool(false), "because": .string(reason)])
         return .object(fields)
     }
 

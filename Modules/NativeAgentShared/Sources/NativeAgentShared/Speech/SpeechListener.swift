@@ -1,4 +1,4 @@
-@preconcurrency import AVFoundation
+@unsafe @preconcurrency import AVFoundation
 import CoreMedia
 import Foundation
 import Speech

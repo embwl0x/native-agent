@@ -61,7 +61,7 @@ final class PhoneBodyReadings: NSObject, PHPhotoLibraryChangeObserver {
             case .notDetermined: "not determined"
             @unknown default: "unrecognized iOS status"
             }
-            if status != .authorized { missing.append("allow Media & Apple Music in iPhone Settings") }
+            if status != .authorized { missing.append("allow Media & Apple Music in \(PhoneDevice.name) Settings") }
             detail = "Apple Music only; other apps' playback is not visible. Missing song metadata is not proof of silence."
         } else if source == .photos {
             required = "Photos read access (Limited Access is enough)"
@@ -74,7 +74,7 @@ final class PhoneBodyReadings: NSObject, PHPhotoLibraryChangeObserver {
             case .notDetermined: "not determined"
             @unknown default: "unrecognized iOS status"
             }
-            if status != .authorized && status != .limited { missing.append("allow Limited Access or Full Access to Photos in iPhone Settings") }
+            if status != .authorized && status != .limited { missing.append("allow Limited Access or Full Access to Photos in \(PhoneDevice.name) Settings") }
             detail = "Count of visible photos dated today, including synced/imported; Limited Access is a partial count, even when zero."
         } else if source == .headphones {
             detail = "This app's audio output route only; Bluetooth may be a speaker or car. Other route does not prove no headphones connected."

@@ -9,7 +9,6 @@ public struct CognitiveCapsulePresentationCommit: Sendable, Equatable {
     public let expected: CognitiveCapsulePresentationState
     public let next: CognitiveCapsulePresentationState
     public let feelingFrameShown: Bool
-    let soundRutShown: Bool
     package internal(set) var reminder: CognitiveSubstrate.Reminder?
 
     public init(
@@ -17,15 +16,13 @@ public struct CognitiveCapsulePresentationCommit: Sendable, Equatable {
         fixedAt: Date,
         expected: CognitiveCapsulePresentationState,
         next: CognitiveCapsulePresentationState,
-        feelingFrameShown: Bool,
-        soundRutShown: Bool
+        feelingFrameShown: Bool
     ) {
         self.mindEpoch = mindEpoch
         self.fixedAt = fixedAt
         self.expected = expected
         self.next = next
         self.feelingFrameShown = feelingFrameShown
-        self.soundRutShown = soundRutShown
     }
 }
 

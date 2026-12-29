@@ -220,7 +220,7 @@ struct MakePointed: Equatable {
         MakePieceWords.shared.said[reference] = nil
         Task {
             do {
-                _ = try await appModel.checkedFaceAct(.refresh(.panel("make")))
+                try await appModel.checkedFaceAct(.refresh(.panel("make"))).checkedAcknowledgement()
                 asked += 1
                 refusedOn = nil
             } catch { MakePieceWords.shared.said[reference] = error.localizedDescription }
@@ -315,7 +315,7 @@ private enum MakePieceSave {
         -> (words: String?, version: String) {
         let reply = try await appModel.client.act(.deskCommand(.init(command: "save_piece", handle: reference, arguments: [
             "version": .string(version), "content": .string(content)], operation: edit)))
-        guard case .object(let fields) = try FaceWindowReply.value(reply), case .string(let laid)? = fields["version"] else {
+        guard case .object(let fields) = try reply.checkedCommit().value, case .string(let laid)? = fields["version"] else {
             throw WireFailure(code: "piece_save_unconfirmed", message: "I can't confirm the change was saved.", cause: nil, effects: .unknown)
         }
         return (fields["words"]?.stringValue, laid)

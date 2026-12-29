@@ -2,7 +2,7 @@ import Foundation
 import NativeAgentShared
 import PersistenceCore
 import SenseCore
-// Blueprint: | `ConversationPanes+Line.swift` | The line a view rests as (`line`): the words and tone its face gives, or its first figure; the end of the turn whose record it reads and a subject that is gone, both done; and a read that failed or went stale saying so in place of any value. Attention or failed is news until the user has read it or sent it back (`heard`): read, it is news again once the view has been read calm; sent back, that tone is never news again in that showing until the user opens it. A line that turns done ends a view the agent shows for its work: in its conversation at once, in the card once it is read, on the desktop unless the user took it out |
+// Blueprint: | `ConversationPanes+Line.swift` | The line a view rests as (`line`): the words and tone its face gives, or its first figure; the end of the turn whose record it reads and a subject that is gone, both done; and a needed read that failed or went stale saying so in place of any value. Attention or failed is news until the user has read it or sent it back (`heard`): read, it is news again once the view has been read calm; sent back, that tone is never news again in that showing until the user opens it. A line that turns done ends a view the agent shows for its work: in its conversation at once, in the card once it is read, on the desktop unless the user took it out |
 
 extension ConversationPanes {
     struct Heard: Codable, Sendable, Equatable {
@@ -15,7 +15,9 @@ extension ConversationPanes {
         if pane.subject != nil, pane.results[Subject.name]?.gone == true {
             return ViewLine(words: "It is no longer there", tone: .done, news: false)
         }
+        let answer = pane.stood?.answer
         for (name, read) in pane.reads.sorted(by: { $0.key < $1.key }) {
+            if let answer, !answer.unknown.contains(name), answer.facts[name] == nil { continue }
             guard let outcome = pane.results[name], outcome.error != nil || outcome.stale(every: read.every, at: now) else { continue }
             guard let good = outcome.good else { return ViewLine(unavailable: "No answer yet") }
             let day = Calendar.current.isDate(good, inSameDayAs: now)
@@ -25,18 +27,22 @@ extension ConversationPanes {
         let result = [face.line, face.leadingFigure, drawn?.line].compactMap { $0 }.first { !$0.isEmpty } ?? ""
         let words = PartFace.plain(result)
         let tone = face.tone ?? drawn?.tone ?? .plain
+        if let answer {
+            if answer.stands { return ViewLine(words: words, tone: .done, news: false) }
+            if tone == .done { return ViewLine(words: words, tone: .live, news: false) }
+        }
         switch tone {
         case .attention, .failed, .done:
             return ViewLine(words: words, tone: tone, news: tone != .done && pane.heard?.tone != tone)
         case .plain, .quiet, .live:
-            return ViewLine(words: words, tone: recordEnded(pane) ? .done : tone, news: false)
+            return ViewLine(words: words, tone: answer == nil && recordEnded(pane) ? .done : tone, news: false)
         }
     }
 
     static func lineWords(_ pane: Pane, _ face: PartFace) -> String {
         let line = line(pane, face, at: Date())
         let preview = line.words.split(whereSeparator: \.isNewline).first.map(String.init) ?? ""
-        let words = Shape.clip(preview, ViewLine.limit)
+        let words = TextClipping.ellipsized(preview, ViewLine.limit)
         return "Its line now" + (words.isEmpty ? " says nothing (give the face a line)" : ": \u{201C}\(words)\u{201D}") + ", tone \(line.tone.rawValue)."
     }
 

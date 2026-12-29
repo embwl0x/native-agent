@@ -44,7 +44,7 @@ package enum AgentPeerDiscovery {
 
     static func runningPrograms() -> [String] {
         var pids = [pid_t](repeating: 0, count: Int(max(0, proc_listallpids(nil, 0))) + 64)
-        let count = Int(proc_listallpids(&pids, Int32(pids.count * MemoryLayout<pid_t>.stride)))
+        let count = unsafe Int(proc_listallpids(&pids, Int32(pids.count * MemoryLayout<pid_t>.stride)))
         return pids.prefix(max(0, count)).compactMap { pid in
             var buffer = [UInt8](repeating: 0, count: 4 * Int(MAXPATHLEN))
             let length = unsafe proc_pidpath(pid, &buffer, UInt32(buffer.count))
@@ -57,7 +57,7 @@ package enum AgentPeerDiscovery {
     package typealias Bundle = MacAppIndex.App
 
     static func bundles() async throws -> [Bundle] {
-        try await MacAppIndex.shared.apps()
+        try MacAppIndex.shared.apps()
     }
 
     static func running(_ app: URL, _ info: NSDictionary?, in programs: [String]) -> [String] {
@@ -100,7 +100,7 @@ package enum AgentPeerDiscovery {
                 + running
             candidate.version = apps.lazy.compactMap { $0.1?["CFBundleShortVersionString"] as? String }.first ?? paths.first
                 .flatMap { (try? fm.attributesOfItem(atPath: $0))?[.modificationDate] as? Date }
-                .map { "program changed " + NativeTimestampFormat.plainZulu($0) }
+                .map { "program changed " + NativeTimestampFormat.local($0) }
             results.append(candidate)
         }
         return results
@@ -171,17 +171,13 @@ package enum AgentPeerDiscovery {
 
     private static func signatureStamp(_ path: String) -> SnapshotTailOpLog.FileStamp? {
         var info = stat()
-        guard stat(path, &info) == 0, info.st_mode & S_IFMT == S_IFREG else { return nil }
+        guard unsafe stat(path, &info) == 0, info.st_mode & S_IFMT == S_IFREG else { return nil }
         return SnapshotTailOpLog.FileStamp(info)
     }
 
     static func acpPrograms(_ bundles: [Bundle], launch: Launch?, dataRoot: URL) async -> [AgentDiscoveryCandidate] {
         guard case .success(let environment) = AgentHostCommandLines.loginEnvironment else { return [] }
         let fm = FileManager.default
-        @Sendable func program(_ path: String) -> Bool {
-            var info = stat()
-            return stat(path, &info) == 0 && info.st_mode & S_IFMT == S_IFREG && access(path, X_OK) == 0
-        }
         var programs: [String: URL] = [:]
         let folders = (environment["PATH"] ?? "").components(separatedBy: ":").filter { $0.hasPrefix("/") }
         for folder in folders {
@@ -200,41 +196,6 @@ package enum AgentPeerDiscovery {
                     if program(link.resolvingSymlinksInPath().path) { programs[link.resolvingSymlinksInPath().path] = link }
                 }
             }
-        }
-        let methods = ["session/new", "session/prompt"].map { Data($0.utf8) }
-        @Sendable func says(_ text: some StringProtocol) -> Bool {
-            text.range(of: #"(?<![A-Za-z])acp(?![A-Za-z])|agent client protocol"#, options: [.regularExpression, .caseInsensitive]) != nil
-        }
-        @Sendable func scan(_ path: String) -> (carries: Bool, head: Data)? {
-            guard !Task.isCancelled, let stamp = signatureStamp(path) else { return nil }
-            if let saved = programSignatures.withLock({ $0[path] }), saved.stamp == stamp {
-                return (saved.carries, saved.head)
-            }
-            var missing = methods, window = Data(), head: Data?
-            guard readRegular(path, limit: AgentACPExecutable.maximumBytes, { chunk in
-                if head == nil { head = chunk.prefix(65_536) }
-                window = window.suffix(16) + chunk
-                missing.removeAll { window.range(of: $0) != nil }
-                return !missing.isEmpty
-            }) else { return nil }
-            guard !Task.isCancelled, signatureStamp(path) == stamp else { return nil }
-            let retainedHead = head.flatMap { $0.starts(with: Data("#!".utf8)) ? $0 : nil } ?? Data()
-            let carries = missing.isEmpty
-            programSignatures.withLock { $0[path] = ProgramSignature(stamp: stamp, carries: carries, head: retainedHead) }
-            return (carries, retainedHead)
-        }
-        @Sendable func signature(_ path: String, beside: Bool) -> String? {
-            guard let read = scan(path) else { return nil }
-            if read.carries { return "carries ACP's session/new and session/prompt" }
-            guard read.head.starts(with: Data("#!".utf8)) else { return nil }
-            if says(String(decoding: read.head, as: UTF8.self)) { return "its launcher names acp" }
-            guard beside else { return nil }
-            let folder = URL(fileURLWithPath: path).deletingLastPathComponent()
-            let carried = ((try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? []).contains {
-                let file = folder.appendingPathComponent($0).path
-                return file != path && !program(file) && scan(file)?.carries == true
-            }
-            return carried ? "the files beside it carry ACP's session/new and session/prompt" : nil
         }
         let rows = AgentHostDirectory.rows
         return await withTaskGroup(of: AgentDiscoveryCandidate?.self) { group in
@@ -319,6 +280,46 @@ package enum AgentPeerDiscovery {
             group.cancelAll()
             return found
         }
+    }
+
+    private static func program(_ path: String) -> Bool {
+        var info = stat()
+        return unsafe stat(path, &info) == 0 && info.st_mode & S_IFMT == S_IFREG && access(path, X_OK) == 0
+    }
+    private static let methods = ["session/new", "session/prompt"].map { Data($0.utf8) }
+    private static func says(_ text: some StringProtocol) -> Bool {
+        text.range(of: #"(?<![A-Za-z])acp(?![A-Za-z])|agent client protocol"#, options: [.regularExpression, .caseInsensitive]) != nil
+    }
+    private static func scan(_ path: String) -> (carries: Bool, head: Data)? {
+        guard !Task.isCancelled, let stamp = signatureStamp(path) else { return nil }
+        if let saved = programSignatures.withLock({ $0[path] }), saved.stamp == stamp {
+            return (saved.carries, saved.head)
+        }
+        var missing = methods, window = Data(), head: Data?
+        guard readRegular(path, limit: AgentACPExecutable.maximumBytes, { chunk in
+            if head == nil { head = chunk.prefix(65_536) }
+            window = window.suffix(16) + chunk
+            missing.removeAll { window.range(of: $0) != nil }
+            return !missing.isEmpty
+        }) else { return nil }
+        guard !Task.isCancelled, signatureStamp(path) == stamp else { return nil }
+        let retainedHead = head.flatMap { $0.starts(with: Data("#!".utf8)) ? $0 : nil } ?? Data()
+        let carries = missing.isEmpty
+        programSignatures.withLock { $0[path] = ProgramSignature(stamp: stamp, carries: carries, head: retainedHead) }
+        return (carries, retainedHead)
+    }
+    private static func signature(_ path: String, beside: Bool) -> String? {
+        guard let read = scan(path) else { return nil }
+        if read.carries { return "carries ACP's session/new and session/prompt" }
+        guard read.head.starts(with: Data("#!".utf8)) else { return nil }
+        if says(String(decoding: read.head, as: UTF8.self)) { return "its launcher names acp" }
+        guard beside else { return nil }
+        let folder = URL(fileURLWithPath: path).deletingLastPathComponent()
+        let carried = ((try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? []).contains {
+            let file = folder.appendingPathComponent($0).path
+            return file != path && !program(file) && scan(file)?.carries == true
+        }
+        return carried ? "the files beside it carry ACP's session/new and session/prompt" : nil
     }
 
     static func acpEntry(_ help: String) -> [String]? {

@@ -24,6 +24,7 @@ struct NextLife: Codable, Equatable, Sendable {
     var checkedBranches: [String: Date]?
     var uncheckedBranches: [String: Date]?
     var carrying: Bool?
+    var carriedSelections: Set<String>?
     var stagedBytes: Int64?
     var localBytes: Int64?
 

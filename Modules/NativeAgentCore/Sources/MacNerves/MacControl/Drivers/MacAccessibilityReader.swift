@@ -104,7 +104,7 @@ public enum MacAccessibilityReader {
                 throw NativeReadFailure(detail: "Accessibility AXAttributedStringForTextMarkerRange returned a non-text value.")
             }
             var parts: [AXUIElement] = []
-            string.enumerateAttribute(NSAttributedString.Key("AXAttachment"),
+            unsafe string.enumerateAttribute(NSAttributedString.Key("AXAttachment"),
                 in: NSRange(location: 0, length: string.length)) { value, _, _ in
                 guard let value, CFGetTypeID(value as CFTypeRef) == AXUIElementGetTypeID() else { return }
                 parts.append(value as! AXUIElement)
@@ -141,8 +141,7 @@ public enum MacAccessibilityReader {
         return await SystemMacAXElementSource().captureContinuation(pid: pid, taskReference: taskReference, context: context)
     }
     public static let notTrustedNote =
-        "NativeAgent does not have Accessibility permission yet. Grant it in "
-        + "System Settings → Privacy & Security → Accessibility (toggle NativeAgent on), "
+        "Turn on NativeAgent in System Settings → Privacy & Security → \(MacFourVerbsReply.accessibilityGrantName), "
         + "then retry. Only you can grant this — the app cannot toggle it."
     public static func truncate(_ raw: String, to limit: Int) -> String {
         let cap = max(1, limit)

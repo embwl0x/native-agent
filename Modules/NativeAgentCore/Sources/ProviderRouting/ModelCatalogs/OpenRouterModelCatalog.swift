@@ -1,4 +1,5 @@
 import Foundation
+import NativeAgentCore
 import PersistenceCore
 import NativeAgentShared
 
@@ -30,11 +31,27 @@ extension ProviderModelInfo {
 }
 
 public enum OpenRouterModelCatalog {
-    public enum CachedModelAvailability: Equatable, Sendable {
-        case available
+    enum Lookup {
+        case available(ProviderModelInfo)
         case unavailable
-        case unknown
+        case unknown(String)
+
+        func require(_ model: String) throws -> ProviderModelInfo {
+            switch self {
+            case .available(let row): return row
+            case .unavailable: throw LLMError.modelUnavailable(provider: "openrouter", model: model)
+            case .unknown(let note): throw ProviderFailure.unverifiedCatalog(note)
+            }
+        }
     }
+
+    static func lookup(_ model: String, rows: [ProviderModelInfo], complete: Bool?, failure: String? = nil) -> Lookup {
+        if let row = rows.first(where: { $0.id == model }) { return .available(row) }
+        if complete == true, !rows.isEmpty { return .unavailable }
+        let why = failure ?? (rows.isEmpty ? "OpenRouter has no current model list." : "OpenRouter’s model list is incomplete.")
+        return .unknown("\(why) Refresh its models in Providers to check \(model).")
+    }
+
     public static let endpoint = URL(string: "https://openrouter.ai/api/v1/models?output_modalities=text")
 
     static let cache = ModelCatalogCache(
@@ -52,23 +69,6 @@ public enum OpenRouterModelCatalog {
         refresh: Bool = false
     ) async -> ModelCatalogRead {
         await cache.modelsWithFreshness(dataRoot: dataRoot, session: session, refresh: refresh)
-    }
-
-    public static func cachedAvailability(
-        of modelID: String,
-        dataRoot: URL = PersistenceCore.defaultDataRoot()
-    ) -> CachedModelAvailability {
-        let decoded: DecodedModelCatalog?
-        do { decoded = try cache.currentCache(dataRoot: dataRoot) }
-        catch { return .unknown }
-        guard let cached = decoded,
-              !cached.models.isEmpty else {
-            return .unknown
-        }
-        let wanted = modelID.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !wanted.isEmpty else { return .unavailable }
-        if cached.models.contains(where: { $0.id == wanted }) { return .available }
-        return cached.isComplete == true ? .unavailable : .unknown
     }
 
     private static func parseModelsResponse(_ root: [String: Any]?) throws -> ModelCatalogFetch {
@@ -247,11 +247,7 @@ public enum OpenRouterModelCatalog {
             decode: decodeCache)
     }
 
-    private static func decodeCache(_ obj: [String: JSONValue]) -> DecodedModelCatalog? {
-        guard case .array(let rows)? = obj["models"] else {
-            return nil
-        }
-        let isComplete = obj["complete"]?.boolValue
+    private static func decodeCache(_ rows: [JSONValue]) -> DecodedModelCatalog? {
         let models = rows.compactMap { value -> ProviderModelInfo? in
             guard case .object(let row) = value,
                   let id = row["id"]?.trimmedString,
@@ -287,10 +283,7 @@ public enum OpenRouterModelCatalog {
             )
         }
         guard models.count == rows.count else { return nil }
-        let fetchedAt = obj["updated_at"]?.stringValue.flatMap { NativeTimestampFormat.parsePlainISO8601($0) }
-        let usable = models.filter { $0.context_length > 0 }
-        return DecodedModelCatalog(models: sortModels(usable), isComplete: usable.count == models.count ? isComplete : false, fetchedAt: fetchedAt,
-                                   credentialBinding: obj["credential_binding"]?.stringValue)
+        return DecodedModelCatalog(models: sortModels(models.filter { $0.context_length > 0 }))
     }
 
     private static func positiveInt(_ value: Any?) -> Int? {

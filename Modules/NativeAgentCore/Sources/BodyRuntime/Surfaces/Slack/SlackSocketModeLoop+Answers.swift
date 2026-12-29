@@ -59,7 +59,8 @@ extension SlackSocketModeLoop {
 
     private func prepareClaimedInbound(_ record: SlackInboundDeliveryRecord, inbound: SlackInboundMessage) async throws -> InboundPreparation {
         var record = record
-        if try await deliveryJournal.claimBotEvent(eventId: inbound.eventId) {
+        if !record.takesInput, record.phase == .claimed { return .finished(false) }
+        if !inbound.isAnswer, try await deliveryJournal.claimBotEvent(eventId: inbound.eventId) {
             do { try await botEventIntake(inbound.channelId, inbound.text, inbound.userId, inbound.eventId) }
             catch is CancellationError { throw CancellationError() }
             catch { await recordError(context: "bot_event_intake", error: error, inbound: inbound) }
@@ -85,18 +86,28 @@ extension SlackSocketModeLoop {
                 throw SlackInboundJournalError.malformed
             }
             if let response = try await TurnRunner.savedReply(dataRoot: dataRoot, sessionId: session, runId: run) {
+                if response.isSilentCompletion {
+                    return .finished(try await settleSilentInbound(inbound, sessionId: session, runId: run))
+                }
                 record = try await deliveryJournal.prepare(
                     eventId: inbound.eventId,
-                    reply: Self.preparedReply(text: Self.replyText(response), attachments: response.attachments ?? [])
+                    reply: Self.preparedReply(response)
                 )
             } else {
                 guard !ChatCancelFlag.inFlightTurns(dataRoot: dataRoot).contains(where: {
                     $0.sessionId == session && $0.runId == run
                 }) else { return .finished(false) }
-                await settle { [record] in
+                if inbound.isAnswer, try TurnRunner.hasReplyCheckpoint(dataRoot: dataRoot, sessionId: session, runId: run) {
+                    return .finished(false)
+                }
+                await settle {
                     do {
                         try await TurnRunner.settleReplyCheckpoint(dataRoot: dataRoot,
                             sessionId: session, runId: run, verdict: "let_go", route: "slack")
+                        if inbound.isAnswer {
+                            _ = try await deliveryJournal.interruptGeneration(eventId: inbound.eventId, detail: "No saved answer.")
+                            return
+                        }
                         let detail = "Generation interrupted without a saved answer. Check any tool effects before explicitly running /retry."
                         _ = try await deliveryJournal.interruptGeneration(eventId: inbound.eventId, detail: detail)
                         await recordError(context: "generation_interrupted", error: SlackSocketModeError.api(detail), inbound: inbound)
@@ -138,7 +149,6 @@ extension SlackSocketModeLoop {
         else if inbound.isOthers { arrived["agent"] = .string("slack:shared") }
         AbilityStore(dataRoot: dataRoot).signal("message.arrived:slack", arrived)
         let reply: SlackSocketModeReply
-        var failedBeforeAnswer = false
         do {
             reply = try await TurnTraceContext.$turnId.withValue(turn.id) {
                 try await attachmentAwareReply(hydration, original: inbound, sessionId: sessionId, turn: turn)
@@ -151,25 +161,27 @@ extension SlackSocketModeLoop {
             let detail = error is SlackSessionStorageError
                 ? "Slack conversation storage needs repair before this message can be answered. Existing conversation bindings were preserved."
                 : ProviderRecoveryPolicy.userMessage(error) ?? "Couldn't finish the reply."
-            var words = ""
+            var partial: ChatResponse?
             var ending = error is CancellationError && ChatCancelFlag.hasStopIntent(stop) ? "Stopped." : detail
             do {
                 if let saved = try await TurnRunner.savedReply(dataRoot: dataRoot, sessionId: sessionId,
                     runId: runId), saved.terminalState == .failed || saved.terminalState == .stopped {
-                    words = saved.output
+                    partial = saved
                     if saved.terminalState == .stopped { ending = "Stopped." }
                 }
             } catch { await recordError(context: "saved_partial_read", error: error, inbound: inbound) }
-            failedBeforeAnswer = words.isEmpty
-            reply = SlackSocketModeReply(text: (hydration.notice.map { $0 + "\n\n" } ?? "")
-                + [words, ending].filter { !$0.isEmpty }.joined(separator: "\n\n"))
+            reply = .prepared(Self.preparedReply(output: partial?.output ?? "", ending: ending,
+                                                 attachments: partial?.attachments ?? [], notice: hydration.notice))
         }
-        if let readBy = reply.readBy {
+        let prepared: SlackPreparedReply
+        switch reply {
+        case .silent: return try await settleSilentInbound(inbound, sessionId: sessionId, runId: runId)
+        case .prepared(let value): prepared = value
+        case .readBy(let readBy):
             _ = try await deliveryJournal.markSteered(eventId: inbound.eventId, turnID: readBy)
             await recordReceipt(inbound: inbound)
             return true
         }
-        let prepared = Self.preparedReply(text: reply.text, attachments: reply.attachments)
         guard !prepared.text.isEmpty || !prepared.uploads.isEmpty else {
             if try await settleSilentInbound(inbound, sessionId: sessionId, runId: runId) { return true }
             await recordError(context: "empty_reply", error: SlackSocketModeError.api("chat returned empty reply"), inbound: inbound)
@@ -177,8 +189,7 @@ extension SlackSocketModeLoop {
         }
         record = try await deliveryJournal.prepare(
             eventId: inbound.eventId,
-            reply: prepared,
-            failedBeforeAnswer: failedBeforeAnswer
+            reply: prepared
         )
         return try await deliverPreparedInbound(record, inbound: inbound)
     }
@@ -195,7 +206,7 @@ extension SlackSocketModeLoop {
         let driver = SlackReplyDriver(
             reply: prepared, channel: inbound.channelId, threadTs: inbound.replyThreadTs, dataRoot: dataRoot, token: config.botToken,
             said: record.confirmedTextCount,
-            previewTs: record.failedBeforeAnswer == true ? nil : record.previewMessageTs,
+            previewTs: prepared.failedBeforeAnswer == true ? nil : record.previewMessageTs,
             previewUnknown: record.previewCreationUnknown == true && record.previewMessageTs == nil,
             messageID: record.assistantRunId.flatMap(UUID.init(uuidString:))?.uuidString,
             stamp: { Self.deliveryMetadata(eventId: inbound.eventId, fingerprint: $0) },
@@ -325,10 +336,10 @@ extension SlackSocketModeLoop {
     func settleUnconfirmedReply(_ record: SlackInboundDeliveryRecord, detail: String) async -> Bool {
         do {
             _ = try await deliveryJournal.markOutcomeUnknown(eventId: record.inbound.eventId, detail: detail)
-            _ = try await deliveryJournal.settleUnconfirmed(eventId: record.inbound.eventId)
+            let settled = try await deliveryJournal.settleUnconfirmed(eventId: record.inbound.eventId)
             await recordError(context: "reply_sent_unconfirmed", error: SlackSocketModeError.api(detail), inbound: record.inbound)
             await settleRecordedDelivery(sessionId: record.assistantSessionId, runId: record.assistantRunId,
-                verdict: "sent_unconfirmed", inbound: record.inbound)
+                verdict: Self.replyVerdict(settled), inbound: record.inbound)
             return true
         } catch {
             await recordError(context: "inbound_delivery_journal", error: error, inbound: record.inbound)

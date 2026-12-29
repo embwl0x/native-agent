@@ -17,13 +17,18 @@ extension ZoneHand {
 
     func layWhatIsOwed(_ road: Road, generation: Int) async throws -> Bool {
         let api = try sync.owner
-        var unread: Set<String> = []
+        var unread: Set<String> = [], indexed = false
         do {
-            if isIndexDirty {
-                isIndexDirty = false
-                do { try await layIndex(api, road) } catch { isIndexDirty = true; throw error }
-            }
-            while isCurrent(generation), let session = nextOwed() {
+            while isCurrent(generation), self.road === road {
+                let awaited = waiting.keys.first { dirty.contains($0) }
+                    ?? live.values.first { $0.hasEnded && dirty.contains($0.session) }?.session
+                if awaited == nil, isIndexDirty, !indexed {
+                    indexed = true
+                    isIndexDirty = false
+                    do { try await layIndex(api, road) } catch { isIndexDirty = true; throw error }
+                    continue
+                }
+                guard let session = awaited ?? order.first(where: { dirty.contains($0) }) ?? dirty.first else { break }
                 dirty.remove(session)
                 do { try await lay(session, api, road) }
                 catch let error as Unreadable {
@@ -34,7 +39,15 @@ extension ZoneHand {
                     throw error
                 }
             }
-            try await clearOldLetters(road)
+            guard self.road === road else { return false }
+            if cleanupDue {
+                cleanupDue = false
+                if unread.isEmpty {
+                    do { try clearUnusedUploads(road) }
+                    catch { await note("conversation file cleanup", error) }
+                }
+                do { try await clearOldLetters(road) } catch { cleanupDue = true; throw error }
+            }
             await sync.bridge.recordSendResult(operation: "conversation")
         } catch ZoneFailure.missing {
             try await layAgain(road)
@@ -45,34 +58,33 @@ extension ZoneHand {
         return !unread.isEmpty
     }
 
-    private func nextOwed() -> String? {
-        waiting.keys.first { dirty.contains($0) } ?? live.values.first { $0.hasEnded && dirty.contains($0.session) }?.session
-            ?? order.first { dirty.contains($0) } ?? dirty.first
-    }
-
     @MainActor private static func index(_ api: NativeAgentEngine) async throws -> ([ChatSession], ChatSessionNavigation) {
         let sessions = try await api.transcripts.list()
         return (sessions, api.transcripts.navigation(for: sessions))
     }
 
     private func layIndex(_ api: NativeAgentEngine, _ road: Road) async throws {
+        defer { wake("newest") }
         let (sessions, navigation) = try await Self.index(api)
         order = [navigation.anchor?.sessionId].compactMap { $0 }
-            + sessions.sorted { ($0.updatedAt ?? $0.createdAt) > ($1.updatedAt ?? $1.createdAt) }.map(\.id)
+            + sessions.recentFirst().map(\.id)
         let known = try road.store.laid(in: nil)
         var things: [(ZoneThing, ZoneStore.Laid)] = []
+        var names: Set<String> = [], ids: [String] = []
         func add(_ name: String, _ kind: ZoneThing.Kind, _ session: String?, _ body: String) {
+            names.insert(name)
             let digest = SHA256Hex.of(utf8: body)
             guard known[name]?.digest != digest else { return }
             things.append((ZoneThing(name: name, kind: kind, pen: .agent, session: session, body: body).sealed(with: road.secret),
                            .init(name: name, digest: digest)))
         }
         for session in sessions {
+            ids.append(session.id)
             add(ZoneName.conversation(session.id), .conversation, session.id, try ZoneThing.text(ZoneConversation(session: session)))
         }
         add(ZoneName.order, .order, nil,
             try ZoneThing.text(ZoneOrder(rows: navigation.rows.map(\.session.id), pinned: navigation.pinnedSessionIDs, anchor: navigation.anchor)))
-        let present = Set(sessions.map(\.id)), names = Set(sessions.map { ZoneName.conversation($0.id) } + [ZoneName.order])
+        let present = Set(ids)
         try await save(things, over: known, in: nil, road)
         var leaving = Set(known.keys).subtracting(names)
         for gone in try road.store.laidSessions() where !present.contains(gone) && known[ZoneName.conversation(gone)] != nil {
@@ -83,13 +95,12 @@ extension ZoneHand {
             if !held.isEmpty { leaving.remove(ZoneName.conversation(gone)) }
         }
         try await save([], removing: Array(leaving), over: known, in: nil, road)
-        let revisions = try await api.transcripts.phoneTranscriptRevisions(for: sessions.map(\.id))
-        let owed = try road.store.laidSessions(only: ZoneStore.Laid.owed)
-        let growing = Set(try road.store.laidSessions(only: ZoneStore.Laid.growing) + owed)
-        dirty.formUnion(owed.filter { !present.contains($0) })
-        for session in sessions {
-            let laid = try road.store.note("laid." + session.id)
-            if laid == nil || laid != revisions[session.id].map(mark) || growing.contains(session.id) { dirty.insert(session.id) }
+        let revisions = try await api.transcripts.phoneTranscriptRevisions(for: ids)
+        let unfinished = try road.store.unfinishedSessions()
+        let growing = Set(unfinished.map(\.session))
+        for row in unfinished where row.owed && !present.contains(row.session) { dirty.insert(row.session) }
+        for (id, laid) in zip(ids, try road.store.laidMarks(for: ids)) {
+            if laid == nil || laid != revisions[id].map(mark) || growing.contains(id) { dirty.insert(id) }
         }
     }
 
@@ -147,6 +158,19 @@ extension ZoneHand {
         let read = try road.store.laid(in: session)
         var ledger = read
         let places = places(names, ledger)
+        var priorityNames: Set<String> = []
+        for answer in live.values where answer.session == session && present.contains(answer.name) && answer.source == "ios" {
+            let question = ZoneName.message(answer.run, in: session)
+            priorityNames.insert(answer.name)
+            priorityNames.insert(question)
+            if present.contains(question), var asked = ledger[question], asked.extra?.times.finished == nil {
+                var extra = asked.extra ?? ZoneMessage()
+                extra.times.finished = answer.times.finished ?? Date()
+                asked.extra = extra
+                asked.digest = ZoneStore.Laid.owed
+                ledger[question] = asked
+            }
+        }
         var met: Set<String> = []
         var owed = rows.filter { row in
             guard met.insert(row.name).inserted else { return false }
@@ -165,8 +189,10 @@ extension ZoneHand {
         settled.formUnion(present)
         await settleGrowing(present.union(removing))
         try await save(try heldMessages(ledger, kept.subtracting(present), session, road), over: read, in: session, road)
-        while !owed.isEmpty {
-            let batch = owed.suffix(Self.rowsPerPage)
+        var first = owed.filter { priorityNames.contains($0.name) }[...]
+        if !first.isEmpty { owed = owed.filter { !priorityNames.contains($0.name) }[...] }
+        while !owed.isEmpty || !first.isEmpty {
+            let batch = first.isEmpty ? owed.suffix(Self.rowsPerPage) : first.suffix(Self.rowsPerPage)
             let records: [(row: ChatMessageRecord, read: [PhoneSources.Source: String]?)]
             do {
                 let rows = batch.map { $0.at }
@@ -185,16 +211,20 @@ extension ZoneHand {
                 var body = ledger[name]?.extra ?? ZoneMessage()
                 body.sent = nil
                 body.growing = nil
-                let row = Self.smaller(try PhoneRow.bounded(record.row, of: name, in: wholeWords))
+                var row = try PhoneRow.bounded(record.row, of: name, in: wholeWords)
+                let manifest = await Self.manifest(body.files, row.metadata?.attachments ?? [], keeping: body.ending?.file,
+                                                   of: name, in: wholeWords, laid: read)
+                for (operation, error) in manifest.failures { await note(operation, error) }
+                if row.metadata?.attachments != nil {
+                    row.metadata?.attachments = manifest.shown
+                    try PhoneRow.fitPreviews(&row)
+                }
                 body.row = row
                 body.place = place
                 body.follows = position.follows
-                let attachments = row.metadata?.attachments ?? []
-                body.files = await Self.manifest(body.files, attachments, keeping: body.ending?.file)
-                for (index, file) in (body.files ?? []).enumerated() {
-                    guard let path = attachments.first(where: { $0.id == file.attachment })?.path.flatMap(Self.going)?.path else { continue }
-                    files.append((ZoneName.file(index, of: name), path))
-                }
+                body.files = manifest.files
+                if !manifest.waiting.isEmpty { owedSmaller.append((name, manifest.waiting)) }
+                for (index, upload) in manifest.uploads { files.append((ZoneName.file(index, of: name), upload.path)) }
                 if let answer = live.values.first(where: { $0.name == name }) {
                     body.times = answer.times
                     body.times.finished = answer.times.finished ?? Date()
@@ -210,7 +240,6 @@ extension ZoneHand {
                 things.append((try ZoneThing(name: name, kind: .message, pen: .agent, session: session, body, at: at)
                     .sealed(with: road.secret), laid))
                 leaving += try vacated(body.files, of: name, road)
-                owedSmaller.append((name, attachments))
             }
             try await save(things, removing: leaving, over: read, in: session, road)
             for file in files { try owe(file.name, at: file.path, road) }
@@ -218,12 +247,12 @@ extension ZoneHand {
             try road.store.noteDrawn(zip(batch, records).map { row, record in
                 (row.name, record.read.flatMap { PhoneSources.Drawn(own: row.own, read: $0).text })
             })
-            owed = owed.dropLast(batch.count)
+            if first.isEmpty { owed = owed.dropLast(batch.count) } else { first.removeLast(batch.count) }
         }
         guard api.transcripts.stands(reading) else { return false }
         try await save([], removing: removing, over: read, in: session, road)
         forgetEnded(in: session, named: settled)
-        try road.store.setNote("laid." + session, mark)
+        if try road.store.note("laid." + session) != mark { try road.store.setNote("laid." + session, mark) }
         return true
     }
 
@@ -282,6 +311,9 @@ extension ZoneHand {
             try await road.transport.saveZone(batch.map(\.0), removing: out, in: road.zone, rings: batch.contains { isAwaitedAnswer($0.1, in: session) })
             guard self.road === road else { throw ZoneFailure.missing }
             try road.store.noteSaved(batch.map(\.1), over: read, removed: out, in: session)
+            if !out.isEmpty || batch.contains(where: { $0.1.extra?.files?.contains(where: \.isVacant) == true }) {
+                wake("files")
+            }
             rest = rest.dropFirst(count)
             leaving = leaving.dropFirst(out.count)
         }

@@ -98,19 +98,6 @@ public enum PeerDataTaintDispatcher {
         }
     }
 
-    static func labelled(_ result: JSONValue, agent: String, dataRoot: URL) -> JSONValue {
-        guard case .object(var fields) = result,
-              let reply = ["reply", "agent_reply_text", "agent_reply_text_head", "completion_text_head"].lazy.compactMap({ key -> String? in
-                  guard case .string(let reply)? = fields[key], !reply.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
-                  return reply
-              }).first else { return result }
-        fields["agent"] = .string(agent)
-        let speakers = ContactThread.Line(text: reply, stamp: .init(source: agent.isEmpty ? nil : agent, steeredBy: [], contact: true)).speakers
-        let trust = PeerTrust.read(speakers, dataRoot: dataRoot)
-        fields["untrusted_remote_data"] = .bool(!speakers.allSatisfy { trust.ownerTrusts(trust.principal($0)) })
-        return .object(fields)
-    }
-
     static func containsPeerText(_ value: JSONValue) -> Bool {
         switch value {
         case .object(let fields):

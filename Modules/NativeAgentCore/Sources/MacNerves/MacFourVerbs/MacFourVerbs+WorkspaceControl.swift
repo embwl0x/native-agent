@@ -6,7 +6,7 @@ import Foundation
 import PersistenceCore
 import NativeAgentShared
 
-// Blueprint: | `MacFourVerbs+WorkspaceControl.swift` | `MacFourVerbs`: One verb vocabulary and exact frame/handle admission with canonical effects; a plain text after is judged inside the act on the window it was admitted for (a handle's own look's window), on the first window the act brings, held by identity and waited for until the after's deadline, when the app had none, unread if that window is gone or no longer selected, and a met one shows the view that matched; a sight verdict settles its operation record before any expectation judges the reply |
+// Blueprint: | `MacFourVerbs+WorkspaceControl.swift` | Handle admission and act expectations on the bound window, with the final sighting and its coverage |
 
 extension MacFourVerbs {
     public static let selectionVerbs = MacActVerb.allCases.map(\.rawValue) + ["press"]
@@ -147,7 +147,6 @@ extension MacFourVerbs {
             if case .object? = output["answer"] { detail["answer"] = output["answer"] }
             let note = Self.string(output["status_note"])
             let mismatch = output["status"] == .string("acted_mismatch")
-            let verified = result.ok && output["verified"] == .bool(true)
             if !result.ok { detail["error"] = .string(result.error ?? "selection_refused") }
             let screen: String?
             let observed: Sighted?
@@ -176,6 +175,7 @@ extension MacFourVerbs {
             } else {
                 screen = output["how_to_read"]?.nonblankString.map { "raw view · accessibility · " + $0 }
             }
+            context.actAfter?.lastRender = screen
             let said: String
             if result.ok {
                 said = (context.sentInput?.words ?? "The selected input was sent") + "." + (mismatch ? note.map { " " + $0 } ?? "" : "")
@@ -467,16 +467,17 @@ extension MacFourVerbs {
         let first = look.text.split(separator: "\n", maxSplits: 1).first.map(String.init) ?? look.text
         var detail = reply.detail
         detail["execution"] = .string("executed")
+        supplementalSource?.clearActPicture()
+        var said = reply.text
+        if let earlier = after.lastRender, !earlier.isEmpty, let range = said.range(of: "\n" + earlier, options: .backwards) {
+            said.removeSubrange(range)
+        }
+        if let last = held.last { said += "\n" + last.render }
+        detail["frame_id"] = held.last.map { .string($0.frameId) } ?? .null
+        detail["partial"] = held.last?.detail["partial"]
+        detail["coverage"] = held.last?.detail["coverage"]
         switch look.detail["outcome"] {
         case .string("matched")?:
-            supplementalSource?.clearActPicture()
-            var said = reply.text
-            if let matched = held.last {
-                detail["frame_id"] = .string(matched.frameId)
-                if let earlier = after.lastRender, let range = said.range(of: earlier, options: .backwards) {
-                    said.replaceSubrange(range, with: matched.render)
-                } else { said += "\n" + matched.render }
-            }
             let sentence = first + (opening == nil ? "" : " The app had no window before.")
             if let save = Self.saveReceipts(detail).first, save["written"] != .bool(true) {
                 return MacFourVerbsReply(ok: true, text: said, detail: detail)
@@ -485,14 +486,14 @@ extension MacFourVerbs {
             detail.merge(MacActClosedLoop.ActClassification(status: "acted", readoutOnly: true).receipt) { _, new in new }
             for key in ["unverified_steps", "first_unverified_step", "next_call", "repeat_visibly_verified"] { detail[key] = nil }
             return MacFourVerbsReply(ok: true, text: said, detail: detail).coming(ActCame(.done, sentence))
-        case .string("timeout")?:
+        case .string("timeout")? where held.last?.windowTextComplete == true:
             detail.merge(MacActClosedLoop.ActClassification(status: "acted_mismatch", reason: "after_predicate_mismatch").receipt) { _, new in new }
             detail["error"] = .string("after_predicate_mismatch")
-            supplementalSource?.clearActPicture()
-            return MacFourVerbsReply(ok: false, text: reply.text, detail: detail).coming(ActCame(.notDone, first))
+            return MacFourVerbsReply(ok: false, text: said, detail: detail).coming(ActCame(.notDone, first))
         default:
-            if held.last == nil { detail["frame_id"] = .null }
-            return MacFourVerbsReply(ok: true, text: reply.text, detail: detail).coming(ActCame(.unknown, "The after was not checked: \(first)"))
+            detail.merge(MacActClosedLoop.ActClassification(status: "outcome_unknown", readoutOnly: true).receipt) { _, new in new }
+            let note = held.last == nil ? "The after was not checked: \(first)" : first
+            return MacFourVerbsReply(ok: true, text: said, detail: detail).coming(ActCame(.unknown, note))
         }
     }
 }

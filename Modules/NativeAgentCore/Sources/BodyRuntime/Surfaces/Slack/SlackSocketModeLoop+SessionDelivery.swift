@@ -20,30 +20,31 @@ extension SlackSocketModeLoop {
                   existing.phase == .generating else { return nil }
             inbound = existing.inbound
         } else {
-            inbound = SlackInboundMessage(eventId: "answer:" + context.runID, teamId: config.teamId ?? "",
-                channelId: channel, userId: route.requesterUserId ?? "", eventType: "answer", text: "",
-                ts: "", threadTs: route.threadId, channelType: nil,
-                isDirectMessage: channel.hasPrefix("D"), files: [], opensReplyThread: false)
+            inbound = .answer(context.runID, team: config.teamId ?? "", channel: channel,
+                user: route.requesterUserId, thread: route.threadId)
         }
         try requireReplyAuthorization(for: inbound)
         guard await deliveryJournal.acquireHandler(eventId: inbound.eventId) else { return nil }
         do {
-        if existing == nil {
-            _ = try await deliveryJournal.claim(inbound)
-            _ = try await deliveryJournal.beginGeneration(eventId: inbound.eventId, runId: context.runID,
-                sessionId: context.sessionID)
-        }
-        let preview = replyPreview(for: inbound, sessionId: context.sessionID)
-        return .init(progress: noticeSink(for: inbound, preview: preview), finish: { _ in
-            await preview.finish()
-            await deliveryJournal.releaseHandler(eventId: inbound.eventId)
-            do {
-                if let response = try await TurnRunner.savedReply(dataRoot: dataRoot,
-                    sessionId: context.sessionID, runId: context.runID) {
-                    _ = try await recoverReply(response, originRunId: context.runID)
+            if existing == nil {
+                let record = try await deliveryJournal.reserveReply(inbound, reply: nil, runId: context.runID,
+                    sessionId: context.sessionID, priorVerdict: nil)
+                guard record.phase == .generating else {
+                    await deliveryJournal.releaseHandler(eventId: inbound.eventId)
+                    return nil
                 }
-            } catch { await recordError(context: "session_reply", error: error, inbound: inbound) }
-        })
+            }
+            let preview = replyPreview(for: inbound, sessionId: context.sessionID)
+            return .init(progress: noticeSink(for: inbound, preview: preview), finish: { _ in
+                await preview.finish()
+                await deliveryJournal.releaseHandler(eventId: inbound.eventId)
+                do {
+                    if let response = try await TurnRunner.savedReply(dataRoot: dataRoot,
+                        sessionId: context.sessionID, runId: context.runID) {
+                        _ = try await recoverReply(response, originRunId: context.runID)
+                    }
+                } catch { await recordError(context: "session_reply", error: error, inbound: inbound) }
+            })
         } catch {
             await deliveryJournal.releaseHandler(eventId: inbound.eventId)
             throw error

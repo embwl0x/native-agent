@@ -21,6 +21,7 @@ struct MadePiece: View {
     let standing: Bool
     let top: CGFloat
     @Environment(AppModel.self) private var appModel
+    @Environment(\.faceDrawing) private var drawing
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.quietCaptureSession) private var capture
     @State private var area = CGRect.zero
@@ -393,7 +394,7 @@ struct MadePiece: View {
         let rendition = display.preview?.revision.map { version.isReel ? InHand.Rendition.reel($0) : .file($0) }
         let key = WorkPaneState.Mark.piece(version.handle, rendition)
         let spot = work.spots[key], change = appModel.change(of: version.reference)
-        let making = spot != nil && change?.markedVersion == version.handle && change?.spot == spot && change?.end == nil
+        let making = drawing.shown && spot != nil && change?.markedVersion == version.handle && change?.spot == spot && change?.end == nil
         let source = work.madeOrigin.flatMap { origin in
             origin.made?.ref == version.reference && origin.made?.version == Int(version.version) ? origin : nil
         }

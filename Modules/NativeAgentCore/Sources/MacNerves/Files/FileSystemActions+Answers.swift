@@ -37,6 +37,7 @@ package struct FolderListing: DoorAnswer {
     package let entries: [FileEntry]
     package let path: String
     package let count: Int
+    package let sheet: String?
     package let totalMatching: Int
     package let totalVisible: Int
     package let observedAt: String?
@@ -147,6 +148,7 @@ package struct FileReading: DoorAnswer {
     package var query: String?
     package var match: String?
     package var matched: Int?
+    package var created: JSONValue?
     package var searched: Int?
     package var matchingLines: Int?
     package var unread: [JSONValue]?

@@ -40,6 +40,19 @@ struct TelegramUpdateClaim: Sendable, Codable, Equatable {
 
     var isOpen: Bool { begun != true && [.pending, .processing, .awaitingSpeechPermission].contains(phase) }
 
+    func replyVerdict(run: String) -> String? {
+        guard quarantineReason == nil, phase != .quarantined, phase != .stopped else { return nil }
+        if let verdict = settledAssistantRuns[run] {
+            return ["completed", "sent_unconfirmed", "failed_before_answer"].contains(verdict) ? verdict : nil
+        }
+        guard assistantRunId == run, let delivery = assistantDelivery else { return nil }
+        switch delivery.status {
+        case .delivered: return failedBeforeAnswer ? "failed_before_answer" : "completed"
+        case .unconfirmed: return phase == .sentUnconfirmed ? "sent_unconfirmed" : nil
+        case .pending, .preview, .uncertainPreview: return nil
+        }
+    }
+
     var isSettled: Bool {
         guard phase == .completed || phase == .failedBeforeAnswer else { return false }
         return noRecoverableAnswer

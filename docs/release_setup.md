@@ -9,7 +9,8 @@ needs. For the phone archive, see [App Store submission](app_store_submission.md
 `Package.resolved` into their generated workspaces. Install XcodeGen before generating either
 project. The build scripts use the resolved versions and skip package updates. [Local
 installation](../CONTRIBUTING.md) `script/build_and_run.sh` assembles the signed bundle. Local
-builds compile incrementally, so keep the checkout's `DerivedData` between edits. The installer
+builds compile incrementally, so keep the checkout's `DerivedData` between edits. A build that stops on an
+error or is ended leaves nothing behind: the next one starts from the last state that built whole. The installer
 builds optimized Release; a direct build defaults to Debug. `script/release.sh`, which makes the
 DMG, keeps its own `DerivedData/ReleaseBundle`.
 
@@ -39,7 +40,7 @@ The generated project and Mac Info plists stay out of Git.
 
 ## Public source and prerequisites
 
-`script/make_public_export.sh` exports tracked source into a scrubbed, single-commit checkout. Pass
+In the private checkout only, `script/make_public_export.sh` exports tracked source into a scrubbed, single-commit checkout. Pass
 it a destination directory, for example
 `./script/make_public_export.sh /tmp/nativeagent-public-export`. Review that source and publish the
 reviewed commit only with authorization. The publisher checks the public-source marker, clean
@@ -67,8 +68,13 @@ The GitHub wrapper defaults to `NATIVEAGENT_PUBLIC_DEVICE_SYNC=cloudkit`, Mac bu
 `io.github.embwl0x.nativeagent.mac`, CloudKit container `iCloud.io.github.embwl0x.nativeagent`, and
 mobile source key `mobile_app`. Supply `NATIVEAGENT_RELEASE_ENTITLEMENTS`,
 `NATIVEAGENT_PROVISIONING_PROFILE`, and a production schema export via
-`NATIVEAGENT_PRODUCTION_CLOUDKIT_SCHEMA`. The preflight checks `NAChatMessage`, `NANotification`,
-`NAPairingDevice`, and `NAStatus`. Use the same container in the signed phone app.
+`NATIVEAGENT_PRODUCTION_CLOUDKIT_SCHEMA`. The operator must supply a fresh production
+`cktool` export from the intended container. Both this preflight and the iOS preflight
+compare each transport record and its application fields and types with
+[`NativeAgent.ckdb`](../distribution/cloudkit/NativeAgent.ckdb). Extra fields are allowed.
+The comparison excludes system fields, Users, grants and indexes. It cannot establish
+freshness, deployment or device compatibility. Inspect the signed entitlements and
+verify pairing and a message round trip on the actual builds.
 
 `NATIVEAGENT_PUBLIC_DEVICE_SYNC=none` selects a standalone Mac build.
 [Pairing](ios-device-pairing.md) · [Phone alerts](apns-push.md)
@@ -93,10 +99,9 @@ requires that readable descriptor before assembly.
 
 ## The update patch
 
-A new user downloads the whole DMG with the model inside. An install of the previous version
-downloads a Sparkle patch instead: the files that changed, published beside the DMG as
-`NativeAgent<version>-<previous>.delta`. An unchanged model is not in it. Sparkle downloads the
-whole DMG for an older install, or when the patch does not apply.
+A new user downloads the whole DMG with the model inside. Sparkle can offer a smaller
+`NativeAgent<version>-<previous>.delta` to an installation of the previous version.
+When no patch applies, Sparkle downloads the whole DMG.
 
 Keep the DMG of each published release outside the appcast output directory. Pass its path as
 `NATIVEAGENT_SPARKLE_PREVIOUS_DMG`; `script/release_github.sh` checks that it is byte for byte the
@@ -108,24 +113,56 @@ smaller than the whole DMG is left out and the release goes on.
 
 ## Preflight, publication, and verification
 
-From the reviewed public source, use `./script/release_github.sh --preflight` for the wrapper's
-prerequisite checks. When authorized to publish, use `./script/release_github.sh`. The wrapper's
-`--artifact-only` spelling still selects publication.
+### Verify a download
 
-`script/release.sh --publish-appcast` assembles, verifies, signs, notarizes, and staples the app and
-packages the DMG. The GitHub wrapper selects an unsigned DMG wrapper containing the signed app. Its
-artifact receipt and attestation bind the final DMG's identity. The receipt filename ends in
-`.test-receipt.json` and records the artifact gate with `ios_result: "not_run"`.
+Find the matching `v<version>` tag in the [official Mac releases](https://github.com/embwl0x/native-agent/releases)
+and choose its `NativeAgent-<version>.dmg`. Run `shasum -a 256` followed by the path to
+the downloaded file. Compare the full result with the asset's published SHA-256 digest
+when available. If it differs, stop. If macOS blocks the app, keep the warning in place
+and [report the problem](../SUPPORT.md).
 
-`script/publish_github_release.sh` verifies the draft assets before making the release public. With
-`--beside-latest` it goes public while Latest and the update feed stay on the release before it, for an iPhone
-app still in review; a plain run then makes it Latest. The
-asset set is the DMG, the update patch, `appcast.xml`, the artifact receipt, and the release
-attestation. `script/generate_appcast.sh` checks the live, unauthenticated feed and payload against
-the artifacts. `dist/.pending-publish/` holds the artifacts until live verification succeeds.
+### Maintainer checks
 
-For a signed local rehearsal, `./script/release.sh --dry-run` stops before notarization and DMG
-creation. For an existing release DMG, use
-`./script/verify_release_artifact.sh --dmg <path> --require-notarized --require-sparkle-key`. After
-release assembly, install and check the intended changed behavior in the actual app as prescribed by
-[AGENTS.md](../AGENTS.md#how-we-work).
+From the matching release checkout, run
+`./script/verify_release_artifact.sh --dmg <path> --require-notarized --require-sparkle-key`.
+The verifier compares both app versions with the checkout's `VERSION`. The GitHub wrapper
+leaves the DMG unsigned, so the container warning is expected. The app inside must pass
+signature, notarization ticket and Gatekeeper checks. The Sparkle check establishes key
+format only. It cannot identify the publisher.
+
+Use `./script/release.sh --dry-run` for local assembly without notarization or DMG creation.
+From reviewed public source, `./script/release_github.sh --preflight` checks prerequisites
+including GitHub access. **Running the wrapper without that flag publishes by default.**
+Only run it with authorization. The wrapper invokes `script/release.sh --publish-appcast`
+and sets the update URL to GitHub's `releases/latest/download/appcast.xml`.
+
+### Tag, Latest and live feed
+
+The wrapper sets `NATIVEAGENT_APPCAST_PUBLISH_CMD` to `script/publish_github_release.sh`
+unless the caller supplied a command. The publisher checks the annotated tag and draft
+asset sizes and digests. The assets include the DMG, signed `appcast.xml`, any referenced
+deltas, the artifact receipt (`.test-receipt.json`, iOS result `not_run`) and the release
+attestation. The receipt keeps its historical gate label for existing readers.
+
+To make a tag public while the previous version stays Latest, use a holding command
+as the publish hook. With authorization for that step, it calls the **publisher** with
+`--beside-latest`. Confirm the public tag and assets and check which release is Latest.
+Keep the hook open with the original environment, source revision and exact files.
+Only with separate authorization to change Latest should it call the publisher without
+arguments on those same bytes. Confirm Latest before returning success. The wrapper
+itself takes no `--beside-latest` option.
+
+A successful hook return immediately starts unauthenticated verification of the Latest
+feed and the advertised DMG against local bytes. Returning during the hold can therefore
+check the previous feed. Only live proof allows promotion into `dist/`.
+
+If publication or verification fails, **check the tag and asset digests first**.
+The release may already be public. Check Latest separately and compare the live feed
+and DMG with the retained files. Preserve the run directory under
+`dist/.pending-publish/<version>/<revision>/`, including its `appcast/` subdirectory.
+Do not rebuild, upload by hand or promote unverified files. A publisher retry requires
+the same artifact environment and identical assets, including the timestamped receipts.
+A retry that changes public state still needs authorization.
+
+After release assembly, install and check the intended behavior in the actual app
+as prescribed by [AGENTS.md](../AGENTS.md#how-we-work).

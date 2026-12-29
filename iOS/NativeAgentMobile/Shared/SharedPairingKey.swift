@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import Security
 // Blueprint: | `SharedPairingKey.swift` | Where the pairing key lives in the Keychain: one item in the app group, read and written nowhere else, so the share extension signs with the key the app paired with; the item an earlier version kept to the app alone is moved in whole, its confirmation with it, and a failure stays a failure |
@@ -36,7 +37,9 @@ enum SharedPairingKey {
 
     static func read() -> Data? {
         let here = look()
-        return here.status == errSecSuccess && here.key?.count == 32 ? here.key : nil
+        guard here.status == errSecSuccess, let key = here.key, key.count == 32,
+              here.confirmation == nil || here.confirmation == Data(SHA256.hash(data: key)) else { return nil }
+        return key
     }
 
     static func held() -> (status: OSStatus, key: Data?, confirmation: Data?) {

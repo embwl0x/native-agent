@@ -48,6 +48,7 @@ public actor BotRunnerScheduler {
     private var missedPath: URL { disk.root.appendingPathComponent("missed-runs.json") }
 
     public struct BotSchedule: Sendable {
+        let definitions: [BotDefinition]
         public let dates: [UUID: Date]
         public let missed: [UUID: BotMissedRun]
         public let unattended: Bool
@@ -64,7 +65,7 @@ public actor BotRunnerScheduler {
             return (bot.id, time.next)
         }
         let missed = try disk.locked { try disk.read([String: BotMissedRun].self, at: missedPath) ?? [:] }
-        return BotSchedule(dates: Dictionary(dates, uniquingKeysWith: { first, _ in first }),
+        return BotSchedule(definitions: bots, dates: Dictionary(dates, uniquingKeysWith: { first, _ in first }),
                            missed: Dictionary(missed.compactMap { key, value in UUID(uuidString: key).map { ($0, value) } },
                                               uniquingKeysWith: { first, _ in first }),
                            unattended: unattended)
@@ -174,7 +175,7 @@ public actor BotRunnerScheduler {
         guard ended || current.automaticHold == nil, current.deleted != true, current.briefAgentWhen != nil else { return }
         let owner = "bot:" + id.uuidString
         let name = TurnSecretRedactor.redactDisplayText(String(bot.name.prefix(60)))
-        let words = "Private helper \(name) missed its \(NativeTimestampFormat.plainZulu(due)) check (\(gap.reason.words))."
+        let words = "Private helper \(name) missed its \(NativeTimestampFormat.local(due)) check (\(gap.reason.words))."
         try await Attention.postChecked(Happening(.returned, subject: owner, door: owner, words: words,
             once: "helper-missed:" + run.uuidString, whose: []), dataRoot: dataRoot)
     }

@@ -151,11 +151,12 @@ extension MindStream {
             }
         }
         if EngineSleep.revision, case .object(let read) = night, read["attend"] == .bool(true) {
-            await think(Attended(node: nil, drive: nil, happenings: [], readings: nil, mode: "night", night: .object(read)))
+            await think(Attended(happenings: [], readings: nil, mode: "night", night: .object(read)))
         }
         await settle {
             await owner.woke("the night settled")
             if cancelled, let attended { await self.giveBack(attended) }
+            else if let claim = attended?.claim { await owner.spend(claim) }
             await self.releaseNight()
         }
     }

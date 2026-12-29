@@ -31,13 +31,24 @@ public enum PairedPhoneAuthority {
 
     public static func read(at url: URL) throws -> [Phone] { try saved(at: url).read() }
 
+    public static func deliveryIDs(at url: URL) throws -> [String] {
+        let bytes: Data
+        do { bytes = try Data(contentsOf: url) }
+        catch CocoaError.fileReadNoSuchFile { return [] }
+        let phones = try JSONDecoder().decode([Phone].self, from: bytes)
+        try validate(phones)
+        return phones.filter { $0.status == .paired }.map(\.id).sorted()
+    }
+
     package static func saved(at url: URL) -> Kept<[Phone]> {
-        .at(url, empty: [], form: .json { phones in
-            guard Set(phones.map(\.id)).count == phones.count,
-                  phones.allSatisfy({ $0.publicKey.count == 32 && $0.id == DeviceApprovalSignature.deviceID(publicKey: $0.publicKey) }) else {
-                throw unavailable
-            }
-        })
+        .at(url, empty: [], form: .json(check: validate))
+    }
+
+    private static func validate(_ phones: [Phone]) throws {
+        guard Set(phones.map(\.id)).count == phones.count,
+              phones.allSatisfy({ $0.publicKey.count == 32 && $0.id == DeviceApprovalSignature.deviceID(publicKey: $0.publicKey) }) else {
+            throw unavailable
+        }
     }
 
     private static var unavailable: NSError {

@@ -4,7 +4,7 @@ import NativeAgentCore
 import PersistenceCore
 import SenseCore
 
-// Blueprint: | `TelegramPollBackoff.swift` | `TelegramExponentialBackoff`, `TelegramErrorLog`: bounded locked rotation |
+// Blueprint: | `TelegramPollBackoff.swift` | `TelegramExponentialBackoff`, `TelegramErrorLog`: poll and menu backoff respect Telegram’s delay. The error log rotates under lock. |
 
 
 public actor TelegramExponentialBackoff {
@@ -26,9 +26,10 @@ public actor TelegramExponentialBackoff {
     }
 
     @discardableResult
-    public func recordFailure() -> TimeInterval {
+    public func recordFailure(_ error: any Error) -> TimeInterval {
         consecutiveFailures += 1
-        let delay = policy.delay(forConsecutiveFailures: consecutiveFailures) { Double.random(in: $0) }
+        let local = policy.delay(forConsecutiveFailures: consecutiveFailures) { Double.random(in: $0) }
+        let delay = max(local, (error as? TelegramAPIFailure)?.retryAfter ?? 0)
         nextAttemptAt = Date().addingTimeInterval(delay)
         return delay
     }

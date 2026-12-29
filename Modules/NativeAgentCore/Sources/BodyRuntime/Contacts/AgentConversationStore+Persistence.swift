@@ -123,12 +123,15 @@ extension AgentConversationStore {
             try db.execute(sql: "UPDATE conversation SET row = ? WHERE id = ? AND NOT gone", arguments: [try encoder.encode(bare), row.id])
         }
         let now = row.exchanges ?? [], then = old?.exchanges ?? []
+        var mayRemove = then.count > now.count
         for (place, exchange) in now.enumerated() where !then.indices.contains(place) || then[place] != exchange {
+            if then.indices.contains(place), then[place].id != exchange.id { mayRemove = true }
             try db.execute(sql: """
                 INSERT INTO exchange(conversation, id, place, row) VALUES (?, ?, ?, ?)
                 ON CONFLICT(conversation, id) DO UPDATE SET place = excluded.place, row = excluded.row
                 """, arguments: [row.id, exchange.id, place, try encoder.encode(exchange)])
         }
+        guard mayRemove else { return }
         let ids = Set(now.map(\.id))
         for exchange in then where !ids.contains(exchange.id) {
             try db.execute(sql: "DELETE FROM exchange WHERE conversation = ? AND id = ?", arguments: [row.id, exchange.id])
@@ -233,7 +236,7 @@ extension AgentConversationStore {
         for row in changed + committed.filter({ !ids.contains($0.id) }) {
             let old = before[row.id]
             guard row.exchanges != old?.exchanges || row.queued != old?.queued || row.settledObligations != old?.settledObligations
-                || row.phase != old?.phase || row.stop != old?.stop || !ids.contains(row.id) else { continue }
+                || row.live?.firstActivityAt != old?.live?.firstActivityAt || row.phase != old?.phase || row.stop != old?.stop || !ids.contains(row.id) else { continue }
             sessions.insert(row.scopeSessionID)
             for exchange in row.exchanges ?? [] { sessions.insert(exchange.scopeSessionID ?? row.scopeSessionID) }
             for item in row.queued ?? [] { sessions.insert(item.scopeSessionID ?? row.scopeSessionID) }

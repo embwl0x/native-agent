@@ -3,7 +3,7 @@ import Foundation
 import NativeAgentShared
 import Observation
 import UIKit
-// Blueprint: | `VoiceLine.swift` | The phone's one voice line: every press comes through here, a hold says one thing and letting go sends it, a tap keeps the line open, a press while it listens ends it, sliding away cancels, and whatever interrupts it keeps what was said as the unsent message |
+// Blueprint: | `VoiceLine.swift` | The phone's one voice line: every press comes through here, a hold says one thing and letting go sends it, a tap keeps the line open, a press while it listens ends it, a tap while I answer turns it off and a hold then asks the next thing, sliding away cancels, and whatever interrupts it keeps what was said as the unsent message |
 
 @MainActor @Observable
 final class VoiceLine {
@@ -36,27 +36,45 @@ final class VoiceLine {
 
     @ObservationIgnored let audio = VoiceLineAudio.shared
     @ObservationIgnored var client: PairedMacClient?
+    @ObservationIgnored weak var transcript: MobileTranscriptHandle?
     @ObservationIgnored var take: VoiceTake?
     var finishing: [VoiceTake] = []
     @ObservationIgnored var carrying: Task<Void, Never>?
     var carried = 0
     @ObservationIgnored var conversation: String?
     @ObservationIgnored var saying: Task<Void, Never>?
-    @ObservationIgnored var returnsTo: (place: String, pairing: String, outside: Bool)?
+    var paused: Paused?
+    var permission: Task<Void, Never>?
     @ObservationIgnored var pauses: [NotificationCenter.ObservationToken] = []
     @ObservationIgnored var following: [Task<Void, Never>] = []
     @ObservationIgnored var activity: VoiceActivity?
     @ObservationIgnored var lastTake: UUID?
     @ObservationIgnored var heardAt: ContinuousClock.Instant?
     @ObservationIgnored var silencedIn: Duration?
-    @ObservationIgnored var background = UIBackgroundTaskIdentifier.invalid
+    @ObservationIgnored var background: BackgroundTime?
     @ObservationIgnored var backgroundIsSpent = false
-    @ObservationIgnored var isInterrupted = false
     @ObservationIgnored var cannotSpeak = false
     @ObservationIgnored var toldVoice: String?
-    @ObservationIgnored private var touch: (at: ContinuousClock.Instant, take: VoiceTake?)?
+    @ObservationIgnored private var touch: (at: ContinuousClock.Instant, take: VoiceTake?, off: Bool)?
+    @ObservationIgnored private var hold: Task<Void, Never>?
 
     var agentName: String { iCloudSyncEngine.shared.agentDisplayName }
+
+    var operation: PhoneVoiceAttributes.Operation? {
+        switch phase {
+        case .closed: return paused != nil || output.isSpeaking ? .stopVoice : nil
+        case .answering: return .stopVoice
+        case .held: return .finish
+        case .open:
+            guard let question, question.sounded else { return .finish }
+            if case .ended = question.progress { return .finish }
+            return .stopVoice
+        }
+    }
+
+    var holdingAnswer: Bool { touch?.off == true && hold != nil }
+
+    func owns(_ take: VoiceTake) -> Bool { phase != .closed && lastTake == take.first }
 
     private init() {
         Haptics.isRecording = { [weak self] in self?.phase != .closed }
@@ -78,11 +96,16 @@ final class VoiceLine {
         }
         playback.onDone = { [weak self] in
             guard let self else { return }
+            speaker.endReading()
             if output.isSpeaking { output.stop() } else { settleAnswers() }
         }
-        playback.onCut = { [weak self] cut, position in
+        playback.onCut = { [weak self] cut in
             guard let place = self?.output.place ?? self?.question?.place else { return }
-            ChatStore.shared.stoppedReading(cut, at: position, in: place)
+            ChatStore.shared.stoppedReading(cut, in: place)
+        }
+        playback.onProgress = { [weak self] cut in
+            guard let place = self?.output.place ?? self?.question?.place else { return }
+            ChatStore.shared.stoppedReading(cut, in: place, pending: false)
         }
         playback.onFinished = { [weak self] answer in
             guard let place = self?.output.place ?? self?.question?.place else { return }
@@ -99,55 +122,121 @@ final class VoiceLine {
     func press(from box: ChatBox) {
         guard touch == nil else { return }
         isSlidAway = false
-        touch = (at: .now, take: take ?? listen(as: .held, from: box))
+        let at = ContinuousClock.now
+        touch = (at, nil, false)
+        switch operation {
+        case nil: touch?.take = listen(as: .held, from: box)
+        case .finish: touch?.take = take
+        case .stopVoice:
+            if paused != nil { return turnOff() }
+            touch = (at, take, true)
+            speaker.dismiss()
+            playback.hold()
+            hold = Task {
+                do { try await Task.sleep(for: Self.shortestSpeech) } catch { return }
+                guard touch?.at == at else { return }
+                guard UIApplication.shared.applicationState == .active else { return release(away: true) }
+                hold = nil
+                if let take, touch?.take === take {
+                    phase = .held
+                } else if take == nil {
+                    touch?.take = listen(as: .held, from: box)
+                    if touch?.take == nil {
+                        touch?.off = false
+                        resumeAfterPress()
+                    }
+                }
+            }
+        }
     }
 
     func release(away: Bool) {
-        guard let (pressedAt, pressed) = touch else { return }
-        touch = nil
-        isSlidAway = false
+        guard let (at, pressed, off) = touch else { return }
+        let pending = holdingAnswer
+        endTouch()
+        if pending {
+            if !away { turnOff() } else { resumeAfterPress() }
+            return
+        }
         guard let pressed, pressed === take else { return }
         switch phase {
         case .open: if !away { finish() }
         case .held:
             if away { return cancel() }
-            let isTooShort = pressedAt.duration(to: .now) < Self.shortestSpeech
-            if isTooShort || pressed.asksPermission { keepOpen() } else { finish() }
+            if !off, at.duration(to: .now) < Self.shortestSpeech { keepOpen() } else { finish() }
         case .closed, .answering: break
         }
     }
 
+    private func endTouch() {
+        hold?.cancel()
+        hold = nil
+        touch = nil
+        isSlidAway = false
+    }
+
+    private func resumeAfterPress() {
+        if let take {
+            resolveWords(take)
+            if take.passage.isEmpty && !take.isHearing { playback.resume() }
+        } else if output.isSpeaking || finishing.isEmpty { playback.resume() }
+        settleAnswers()
+    }
+
     func touchWasTaken() {
+        guard let at = touch?.at else { return }
         Task {
+            guard touch?.at == at else { return }
+            if holdingAnswer { return release(away: true) }
             let pressed = touch?.take
-            touch = nil
-            isSlidAway = false
-            guard let pressed, pressed === take, phase == .held else { return }
-            if pressed.asksPermission { keepOpen() } else { leave("The press was interrupted before these words were sent.") }
+            endTouch()
+            if let pressed, pressed === take, phase == .held {
+                leave("The press was interrupted before these words were sent.")
+            }
         }
     }
 
+    @discardableResult
+    func sayOneMessage(from box: ChatBox, replyingTo reply: InHand? = nil) -> Bool {
+        guard operation == nil, touch == nil, permission == nil, !ChatSample.isOn else { return false }
+        if let reply, let held = box.draft.inHand, held != reply { return false }
+        return listen(as: .held, from: box, replyingTo: reply) != nil || permission != nil || notice != nil
+    }
+
     func tap(from box: ChatBox? = nil) {
-        if take != nil { finish() } else { listen(as: .open, from: box) }
+        switch operation {
+        case .finish: finish()
+        case .stopVoice: turnOff()
+        case nil: listen(as: .open, from: box)
+        }
+    }
+
+    private func turnOff() {
+        notice = nil
+        interruptedPlace = nil
+        leave("You turned voice off before these words were sent.", cutIn: true)
     }
 
     func pressFromOutside(_ step: VoicePress.Step) async -> VoicePress.Answer {
         let inFront: Bool
         switch step {
         case .press:
-            if take != nil {
-                finish()
+            if operation != nil {
+                tap()
                 return .heard
             }
             inFront = UIApplication.shared.applicationState == .active
         case .foreground(let previous):
-            guard take == nil, lastTake == previous else { return .refused("Another press took the microphone.") }
+            guard operation == nil, lastTake == previous else { return .refused("Another press took the microphone.") }
             inFront = true
         }
         guard inFront || VoicePermission.isGiven && ChatStore.shared.currentPairing != nil else {
             return .needsApp(after: lastTake)
         }
-        guard let take = listen(as: .open, fromOutside: true) else { return .refused(notice?.words) }
+        guard let take = listen(as: .open, fromOutside: true) else {
+            await permission?.value
+            return .refused(notice?.words)
+        }
         let started = await take.microphone?.value
         if !inFront, take.needsForeground, lastTake == take.first { return .needsApp(after: take.first) }
         if let refusal = take.refusal { return .refused(refusal) }
@@ -158,7 +247,7 @@ final class VoiceLine {
     private func keepOpen() {
         guard let take else { return }
         phase = .open
-        _ = showActivity(for: take, required: false)
+        offerActivity(for: take)
         resolveWords(take)
         readyToListen(take)
     }
@@ -166,11 +255,13 @@ final class VoiceLine {
     func finish() {
         guard let take else { return }
         speaker.dismiss()
+        playback.hold()
         take.wasHeld = phase == .held
         phase = .answering
         holdBackground()
         UIImpactFeedbackGenerator(style: .soft).impactOccurred()
         close(take, as: .sent)
+        if speaksAnswers { offerActivity(for: take) }
     }
 
     private func cancel() {
@@ -178,24 +269,23 @@ final class VoiceLine {
         phase = .answering
         words = ""
         close(take, as: .discarded)
-        if finishing.count == 1 { playback.resume() }
     }
 
-    func leave(_ reason: String) {
-        output.stop()
-        guard phase != .closed else { return }
-        isInterrupted = true
-        clearAnswer()
-        phase = .answering
+    func leave(_ reason: String, cutIn: Bool = false, pause: Paused? = nil) {
+        guard operation != nil else { return }
+        hold?.cancel()
+        hold = nil
+        if let at = touch?.at { touch = (at, nil, false) }
+        if output.isSpeaking { return output.stop(cutIn: cutIn) }
+        paused = pause
         if let take {
             holdBackground()
             close(take, as: .kept(reason))
         }
-        settleAnswers()
+        closeLine(cutIn: cutIn)
     }
 
     func leavePlace() {
-        returnsTo = nil
         interruptedPlace = nil
         let reason = "The conversation changed before these words were sent."
         for take in finishing where take.ending == .sent { take.ending = .kept(reason) }

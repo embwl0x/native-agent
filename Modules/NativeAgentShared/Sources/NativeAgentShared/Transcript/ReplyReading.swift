@@ -9,15 +9,17 @@ public struct ReplyReading: Codable, Sendable, Equatable {
     public struct Place: Sendable, Equatable {
         public var through: String?
         public var first: String?
-        public var waiting: String?
+    }
+
+    public func waiting<Rows: Collection>(in rows: Rows, live: String?) -> Rows.Element? where Rows.Element: TranscriptRow {
+        rows.first { row in
+            row.role == "assistant" && row.id != live && row.metadata?.partial != true && replies[row.id] == .waiting
+        }
     }
 
     public func place<Rows: Collection>(in rows: Rows, after bookmark: String? = nil, live: String? = nil,
                                         gapAfter: String? = nil) -> Place where Rows.Element: TranscriptRow {
         var place = Place(through: bookmark)
-        place.waiting = rows.first { row in
-            row.role == "assistant" && row.id != live && row.metadata?.partial != true && replies[row.id] == .waiting
-        }?.id
         var started = bookmark == nil
         for row in rows {
             if !started {

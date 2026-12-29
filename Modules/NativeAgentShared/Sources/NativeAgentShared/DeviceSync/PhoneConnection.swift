@@ -12,6 +12,8 @@ public enum NAPairingConfirmation {
         "\(deviceID.prefix(4)) \(deviceID.dropFirst(4).prefix(4))"
     }
 
+    public static let status = "pairingStatus"
+    public static let purpose = "Pair this \(PhoneDevice.name) to answer requests"
     public static let start = "Open Pair with Mac on your iPhone or iPad using the same Apple Account. Tap Connect if it isn’t already asking."
     public static let noAnswer = "If there’s no reply, keep both devices online and choose NativeAgent → \(SoftwareUpdateSettingsFace.checkTitle) on your Mac."
     public static let setup = start + " " + noAnswer

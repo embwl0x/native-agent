@@ -32,7 +32,6 @@ enum HUDMotion {
 
     static let flush: CGFloat = 0.5
     static let settleRest: Double = 0.25
-    static let springLimit: TimeInterval = 1.5
     static let presenceRest: Double = 0.005
     static let presenceDrift: Double = 0.1
 
@@ -122,7 +121,7 @@ enum HUDMotion {
         endFolding(panel)
         stopSettling(panel)
         let lift = panel.lift, whole = away ? panel.paneFrame : target, orb = away ? target : panel.paneFrame
-        if orb.width < whole.width { lift.corner = UnitPoint(x: orb.midX < whole.midX ? 0 : 1, y: orb.midY < whole.midY ? 1 : 0) }
+        lift.aim(at: orb, in: whole)
         lift.held = whole.insetBy(dx: HUDPanel.margin, dy: HUDPanel.margin).size
         lift.away = away
         lift.folded = false
@@ -160,8 +159,14 @@ enum HUDMotion {
 
     static func settle(_ panel: HUDPanel, to target: NSRect, curve: HUDFrameAnimator.Curve, stage: NSRect? = nil) {
         let key = ObjectIdentifier(panel)
+        if destination(panel) == target { return }
         if folds[key] != nil {
             folds[key]?.to = target
+            if panel.lift.away {
+                panel.lift.aim(at: target, in: panel.paneFrame)
+                panel.touchRect = nil
+                HUDTouch.shared.sense()
+            }
             return
         }
         let finish: @MainActor () -> Void = { [weak panel] in
@@ -235,9 +240,6 @@ final class HUDFrameAnimator: NSObject {
         case handOver
         case easeOut(TimeInterval)
     }
-
-    private static let response = NativeAgentMotion.settleSpringResponse
-    private static let damping = NativeAgentMotion.settleSpringDamping
 
     private weak var panel: HUDPanel?
     private var from: NSRect
@@ -335,12 +337,9 @@ final class HUDFrameAnimator: NSObject {
             progress = NativeAgentMotion.hudGlide.value(target: 1.0, initialVelocity: launch, time: t)
             done = abs(1 - progress) * distance < HUDMotion.settleRest || t >= NativeAgentMotion.hudGlide.settlingDuration
         case .spring:
-            let omega = 2 * Double.pi / Self.response
-            let decay = Self.damping * omega
-            let damped = omega * (1 - Self.damping * Self.damping).squareRoot()
-            let envelope = exp(-decay * t)
-            progress = 1 - envelope * (cos(damped * t) + decay / damped * sin(damped * t))
-            done = envelope * (1 + decay / damped) * distance < HUDMotion.settleRest || t > HUDMotion.springLimit
+            let spring = NativeAgentMotion.hudSnap
+            progress = spring.value(target: 1.0, time: t)
+            done = t >= spring.settlingDuration
         }
         let frame = done ? to : HUDMotion.mix(from, to, CGFloat(progress))
         if staged { panel.stagePane(frame.intersection(stage)) } else if !done { panel.setFrame(frame, display: true) }
@@ -393,8 +392,8 @@ final class HUDPresenceAnimator: NSObject {
         let t = link.targetTimestamp - start
         let fade = NativeAgentMotion.standardDuration
         let progress: Double = reduced ? UnitCurve.easeOut.value(at: min(t / fade, 1)) : spring.value(target: 1.0, time: t)
-        let still = abs(1 - progress) < HUDMotion.presenceRest && abs(spring.velocity(target: 1.0, time: t)) < HUDMotion.presenceDrift
-        let done = reduced ? t >= fade : still || t >= spring.settlingDuration
+        let done = reduced ? t >= fade : t >= spring.settlingDuration ||
+            abs(1 - progress) < HUDMotion.presenceRest && abs(spring.velocity(target: 1.0, time: t)) < HUDMotion.presenceDrift
         guard !done else {
             cancel()
             return completion()

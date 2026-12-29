@@ -32,7 +32,7 @@ extension ExperienceStore {
                 coalesce(row ->> '$.payload.status', row ->> '$.status',
                     CASE json_type(row, '$.outcome') WHEN 'text' THEN row ->> '$.outcome' END, row ->> '$.decision')
                 """)
-            case .did: said("coalesce(row ->> '$.payload.receipt.did', row ->> '$.payload.receipt.resultReceipt.did')")
+            case .did: said("coalesce(row ->> '$.payload.receipt.did', row ->> '$.payload.receipt.resultReceipt.did', row ->> '$.actAccount.did')")
             case .purpose, .model: said("row ->> '$.payload.\(rawValue)'")
             }
         }
@@ -84,11 +84,39 @@ extension ExperienceStore {
         public var facets: [Facet: String] = [:]
         public var subjectPrefix: String?
         public var about: String?
+        package var namedSubjects: [SubjectNames] = []
         public var since: Date?
         public var until: Date?
         public var by: Facet?
 
         public init(id: String? = nil) { self.id = id }
+    }
+
+    package struct SubjectNames: Sendable {
+        let names: String
+        let prefix: String?
+        let single: Bool
+
+        init(exact: String) {
+            names = exact
+            prefix = nil
+            single = true
+        }
+
+        package init(_ names: Set<String>, prefix: String? = nil) throws {
+            self.names = try JSONValue.array(names.sorted().map(JSONValue.string)).serialize(pretty: false)
+            self.prefix = prefix
+            single = false
+        }
+
+        func matches(_ field: String, arguments: inout StatementArguments) -> String {
+            arguments += [names]
+            if single { return "\(field) = ?" }
+            let exact = "\(field) IN (SELECT value FROM json_each(?))"
+            guard let prefix else { return exact }
+            arguments += [prefix, prefix]
+            return "(\(exact) OR substr(\(field), 1, length(?)) = ?)"
+        }
     }
 
     static func conditions(_ query: ExperienceQuery) -> (matching: String, arguments: StatementArguments) {
@@ -129,16 +157,18 @@ extension ExperienceStore {
                 clauses.append("substr(\(field), 1, length(?)) = ?")
                 arguments += [prefix, prefix]
             }
-            if let about = query.about {
+            for names in query.namedSubjects + (query.about.map { [SubjectNames(exact: $0)] } ?? []) {
+                let subject = names.matches(field, arguments: &arguments)
+                let born = names.matches("e.value ->> '$.id'", arguments: &arguments)
+                let later = names.matches("e.value ->> '$.id'", arguments: &arguments)
                 clauses.append("""
-                    (\(field) = ? OR EXISTS (
+                    (\(subject) OR EXISTS (
                         SELECT 1 FROM json_each(CASE WHEN json_valid(born) THEN born END, '$.claims') c,
-                            json_each(c.value, '$.evidence') e WHERE e.value ->> '$.id' = ?
+                            json_each(c.value, '$.evidence') e WHERE \(born)
                     ) OR EXISTS (
                         SELECT 1 FROM event, json_each(CASE WHEN json_valid(event.event) THEN event.event END, '$.claim._0.evidence') e
-                        WHERE event.experience_id = experience.id AND e.value ->> '$.id' = ?))
+                        WHERE event.experience_id = experience.id AND \(later)))
                     """)
-                arguments += [about, about, about]
             }
         }
         if let since = query.since { clauses.append("experience.at >= ?"); arguments += [NativeTimestampFormat.fractionalZulu(since)] }
@@ -181,9 +211,26 @@ extension ExperienceStore.DetailQuery {
             """
     }
 
+    private static let failedCommandExit = """
+        (CASE WHEN kind = 'tool.dispatch' AND \(ExperienceStore.detailJSONValid) THEN
+            CASE WHEN row ->> '$.payload.status' = 'ok'
+                AND row ->> '$.payload.receipt.action' IN ('shell.run','shell.bash')
+                AND row ->> '$.payload.receipt.preview' IS NOT 1
+                AND row ->> '$.payload.receipt.resultReceipt.execution' IS NOT 'not_run'
+                AND row ->> '$.payload.receipt.resultReceipt.result.execution' IS NOT 'not_run' THEN
+                CASE WHEN json_type(row, '$.payload.receipt.resultReceipt.exit_code') = 'integer'
+                    THEN nullif(row ->> '$.payload.receipt.resultReceipt.exit_code', 0)
+                WHEN json_type(row, '$.payload.receipt.resultReceipt.result.exit_code') = 'integer'
+                    THEN nullif(row ->> '$.payload.receipt.resultReceipt.result.exit_code', 0) END
+            END END)
+        """
+
     func expression(_ facet: ExperienceStore.Facet, arguments: inout StatementArguments) throws -> String {
         guard facet == .status, let liveCalls else { return facet.ofDetail }
-        return "(CASE WHEN \(try unknownEnd(liveCalls, arguments: &arguments)) THEN 'unknown' ELSE \(facet.ofDetail) END)"
+        return """
+            (CASE WHEN \(try unknownEnd(liveCalls, arguments: &arguments)) THEN 'unknown'
+                WHEN \(Self.failedCommandExit) IS NOT NULL THEN 'failed' ELSE \(facet.ofDetail) END)
+            """
     }
 
     func columns(arguments: inout StatementArguments) throws -> String {
@@ -191,6 +238,8 @@ extension ExperienceStore.DetailQuery {
         return """
             seq, source, at, subject, kind, CASE WHEN \(try unknownEnd(liveCalls, arguments: &arguments))
                 THEN json_set(row, '$.payload.status', 'unknown', '$.payload.receipt.status', 'unknown')
+                WHEN \(Self.failedCommandExit) IS NOT NULL THEN json_set(row,
+                    '$.payload.status', 'failed', '$.payload.dispatch_status', 'ok', '$.payload.command_exit', \(Self.failedCommandExit))
                 WHEN typeof(row) <> 'blob' THEN row WHEN \(ExperienceStore.detailJSONValid) THEN json(row) END AS row, once
             """
     }

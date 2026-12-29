@@ -36,9 +36,7 @@ enum QuietGoals {
     }
 
     static func shown(at now: Date, dataRoot: URL) async throws -> [Shown] {
-        let goals = try await MemoryStore.resolvedStorage(dataRoot: dataRoot).listMemories(persona: nil, status: "active").filter { row in
-            MemoryKindStamp.kind(of: row.metadata) == "goal" && row.isHeld(at: now)
-        }
+        let goals = try await MemoryStore.resolvedStorage(dataRoot: dataRoot).heldGoals(at: now)
         let allowed = Set(DreamMemoryReading.eligible(goals.map(MindCore.MemoryRecord.init(stored:)), dataRoot: dataRoot).map(\.id))
         let quiet = goals.compactMap { row -> (row: StoredMemory, touched: Date)? in
             guard allowed.contains(row.id),

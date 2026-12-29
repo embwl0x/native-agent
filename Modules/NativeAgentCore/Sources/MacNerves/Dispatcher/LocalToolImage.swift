@@ -138,7 +138,7 @@ public enum LocalToolImage {
 
     private static func render(_ image: CGImage, size: (width: Int, height: Int), mark: Mark?) -> Picture? {
         guard let space = CGColorSpace(name: CGColorSpace.sRGB),
-              let context = CGContext(data: nil, width: size.width, height: size.height, bitsPerComponent: 8, bytesPerRow: 0,
+              let context = unsafe CGContext(data: nil, width: size.width, height: size.height, bitsPerComponent: 8, bytesPerRow: 0,
                                       space: space, bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) else { return nil }
         context.interpolationQuality = .high
         let rect = CGRect(x: 0, y: 0, width: size.width, height: size.height)

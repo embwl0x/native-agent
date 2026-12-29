@@ -58,6 +58,7 @@ extension AgentJob {
         let digest = report.map { $0.whole ?? SHA256Hex.of(utf8: $0.text) }
         let decision = Judgment(ending: once, choice: choice, session: session, at: Date(), evidence: evidence, steering: steering, report: digest, basis: basis)
         judgments = (judgments ?? []) + [decision]
+        if state == .delivered { say(.detail, ended) }
     }
 
     func permitsJudgment(_ turn: Turn) -> Bool {

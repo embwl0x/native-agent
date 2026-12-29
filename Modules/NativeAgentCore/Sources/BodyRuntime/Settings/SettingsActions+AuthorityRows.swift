@@ -9,6 +9,18 @@ import AVFoundation
 
 extension SettingsActions {
     static func appendAuthorityRows(into rows: inout [QuietSetting]) {
+        appendChatRows(into: &rows)
+        rows += providerRows
+        appendPostureRows(into: &rows)
+        appendMacControlRows(into: &rows)
+        appendFeatureRows(into: &rows)
+    }
+
+    private static func presetForPolicy(_ policy: TrustPolicy) -> MobileTrustAction.Preset? {
+        MobileTrustAction.Preset.matching(policy: policy, accessMode: TrustAccessModeCapabilityCatalog.agentAccessMode(from: policy))
+    }
+
+    private static func appendChatRows(into rows: inout [QuietSetting]) {
         rows.append(defaultsBool(
             id: "chat.mood_tint", page: "chat", label: "Warmth in the glass",
             key: MoodTintPreference.key, defaultOn: true,
@@ -71,23 +83,19 @@ extension SettingsActions {
                 }
             }
         ))
+    }
 
-        rows += providerRows
-
+    private static func appendPostureRows(into rows: inout [QuietSetting]) {
         rows.append(posture(
             id: "trust.permission_level", label: "Permission level",
-            note: "strict is Safe; balanced is Work mode when the outside-workspace policy is deny, "
-                + "or Builder when it is ask; full_mac_os or an outside-workspace policy of allow is Full Mac. "
-                + "Read-only as an axis of its own — the "
-                + "level moves with the whole preset, so trust.preset is what changes it, and "
-                + "only while this Mac is already in Full Mac.",
+            note: "Read only. Change trust.preset.",
             read: { appModel in .string(appModel.trustPolicy?.permissionLevel ?? "") }
         ))
         rows.append(posture(
             id: "trust.agent_access_mode", label: "Agent access",
             read: { appModel in
                 guard let policy = appModel.trustPolicy else { return .string("") }
-                return .string(appModel.agentAccessMode(from: policy))
+                return .string(TrustAccessModeCapabilityCatalog.agentAccessMode(from: policy))
             }
         ))
         let presetRank: @Sendable (JSONValue) -> Int? = { value in
@@ -106,12 +114,11 @@ extension SettingsActions {
             },
             read: { appModel in
                 guard let policy = appModel.trustPolicy else { return .string("") }
-                let preset = MobileTrustAction.Preset.matching(policy: policy, accessMode: appModel.agentAccessMode(from: policy))
-                return .string(preset?.rawValue ?? "")
+                return .string(presetForPolicy(policy)?.rawValue ?? "")
             },
             write: { appModel, value, context in
-                let owns = try await TrustCenter(dataRoot: appModel.dataRootOverride ?? PersistenceCore.defaultDataRoot())
-                    .agentOwnsLevers(turn: context.turn)
+                let root = appModel.dataRootOverride ?? PersistenceCore.defaultDataRoot()
+                let owns = try await TrustCenter(dataRoot: root).agentOwnsLevers(turn: context.turn)
                 let unrestricted = personDecided(setting: "trust.preset", value: value, turn: context.turn) || owns
                 let presets = unrestricted ? MobileTrustAction.Preset.allCases : MobileTrustAction.Preset.quietWritable
                 let choices = presets.map(\.rawValue)
@@ -119,75 +126,62 @@ extension SettingsActions {
                 guard let preset = presets.first(where: { $0.rawValue == wanted }) else {
                     throw QuietSettingError.badValue("Trust preset takes one of: \(choices.joined(separator: ", ")).")
                 }
-                if unrestricted {
-                    let saved = try await preset.save(dataRoot: appModel.dataRootOverride ?? PersistenceCore.defaultDataRoot(),
-                                                      fullMacConfirmed: true)
-                    appModel.chatFileAccess = preset.plan.agentAccessMode
-                    appModel.applySavedTrustPolicy(saved, status: "Trust preset saved: \(preset.title)")
-                    return
-                }
-                let lock = await raiseLock(setting: "trust.preset", label: "Trust preset", value: value,
-                    dataRoot: appModel.dataRootOverride ?? PersistenceCore.defaultDataRoot(), turn: context.turn) { locked in
+                let lock = unrestricted ? nil : await raiseLock(setting: "trust.preset", label: "Trust preset", value: value,
+                    dataRoot: root, turn: context.turn) { locked in
                     let policy = try TrustPolicy(policyObject: locked)
-                    let current = MobileTrustAction.Preset.matching(policy: policy,
-                        accessMode: TrustAccessModeCapabilityCatalog.agentAccessMode(from: policy))
+                    let current = presetForPolicy(policy)
                     return (presetRank(value) ?? Int.max) > (current.flatMap { presetRank(.string($0.rawValue)) } ?? -1)
                         || presetWidensMac(preset, held: policy.macControlPolicy)
                 }
-                switch await appModel.applyTrustPreset(preset, guardedByLockedPolicy: lock) {
-                case .applied:
-                    return
-                case .confirmationRequired:
-                    throw QuietSettingError.unavailable(fullMacRefusal)
-                case .failed(let detail):
-                    throw QuietSettingError.unavailable("The Trust preset was not applied: \(detail)")
+                if let restore = context.detail.restoring,
+                   restore != preset.policyPatch || context.detail.expectedAccess != appModel.chatFileAccess {
+                    throw QuietSettingError.unavailable("The preset no longer restores that policy.")
+                }
+                let saved = try await preset.save(dataRoot: root, fullMacConfirmed: unrestricted,
+                    expecting: context.detail.expecting, guardedByLockedPolicy: lock)
+                let previous = presetForPolicy(saved.previous)
+                let oldAccess = appModel.chatFileAccess
+                let access = preset.plan.agentAccessMode
+                context.detail.record(saved, reversible: previous?.policyPatch == saved.before && previous?.plan.agentAccessMode == oldAccess,
+                    access: (oldAccess, access)) {
+                    .string(presetForPolicy($0)?.rawValue ?? "")
+                }
+                appModel.chatFileAccess = access
+                appModel.applySavedTrustPolicy(saved.policy, status: "Trust preset saved: \(preset.title)")
+                if preset.plan.refreshAllAfterApply && (saved.before != saved.after || oldAccess != access) {
+                    await appModel.refreshAfterTrustChange()
                 }
             }
         ))
-        rows.append(postureEdit(
-            id: "trust.unattended_work", label: "Let the agent work unattended", kind: .boolean,
-            read: { appModel in .bool(appModel.trustPolicy?.enableAutonomy ?? false) },
-            write: { appModel, value, context in
-                let enabled = try boolValue(value, "Let the agent work unattended")
-                let saved = try await TrustPolicyToolWriter.applyTrustPolicyPatch(
-                    body: ["enableAutonomy": enabled],
-                    dataRoot: appModel.dataRootOverride ?? PersistenceCore.defaultDataRoot(),
-                    guardedByLockedPolicy: await raiseLock(setting: "trust.unattended_work", label: "Let the agent work unattended", value: value,
-                        dataRoot: appModel.dataRootOverride ?? PersistenceCore.defaultDataRoot(),
-                        turn: context.turn) { locked in enabled && locked["enableAutonomy"] != .bool(true) }
-                )
-                appModel.applySavedTrustPolicy(saved, status: "Unattended work saved")
-            }
-        ).onTab("features"))
-        rows.append(postureEdit(
-            id: "trust.developer_mode", label: "Developer mode", kind: .boolean,
-            note: "Carries the destructive-action, shell and system-control gates with it, "
-                + "which is what the Trust page's own save does.",
-            read: { appModel in .bool(appModel.trustPolicy?.developerMode ?? false) },
-            write: { appModel, value, context in
-                let enabled = try boolValue(value, "Developer mode")
-                let saved: TrustPolicy
-                do {
-                    saved = try await TrustPolicyToolWriter.applyTrustPolicyPatch(
-                        body: ["developerMode": enabled],
-                        dataRoot: appModel.dataRootOverride ?? PersistenceCore.defaultDataRoot(),
-                        guardedByLockedPolicy: await raiseLock(setting: "trust.developer_mode", label: "Developer mode", value: value,
-                            dataRoot: appModel.dataRootOverride ?? PersistenceCore.defaultDataRoot(),
-                            turn: context.turn) { locked in enabled && locked["developerMode"] != .bool(true) }
-                    )
-                } catch let error as QuietSettingError {
-                    throw error
-                } catch {
-                    throw QuietSettingError.unavailable(
-                        "Developer mode was not saved: \(error.localizedDescription)")
+        rows.append(policySwitch(id: "trust.unattended_work", label: "Let the agent work unattended",
+            field: "enableAutonomy", status: "Unattended work saved", read: { $0.enableAutonomy }).onTab("features"))
+        rows.append(policySwitch(id: "trust.developer_mode", label: "Developer mode", field: "developerMode",
+            status: "Developer mode saved",
+            note: "Carries the destructive-action, shell and system-control gates with it, which is what the Trust page's own save does.",
+            read: { $0.developerMode }))
+    }
+
+    private static func policySwitch(id: String, label: String, field: String, status: String, note: String = "",
+                                     read: @escaping @Sendable (TrustPolicy) -> Bool) -> QuietSetting {
+        postureEdit(id: id, label: label, kind: .boolean, note: note,
+            read: { .bool($0.trustPolicy.map(read) ?? false) },
+            write: { host, value, context in
+                let enabled = try boolValue(value, label)
+                let root = host.dataRootOverride ?? PersistenceCore.defaultDataRoot()
+                let guardRaise = await raiseLock(setting: id, label: label, value: value, dataRoot: root, turn: context.turn) {
+                    enabled && $0[field] != .bool(true)
                 }
-                guard saved.developerMode == enabled else {
-                    throw QuietSettingError.unavailable(
-                        "Developer mode was not saved: the written policy reads back unchanged.")
+                let write = try await TrustCenter(dataRoot: root).writeSetting([field: .bool(enabled)],
+                    expecting: context.detail.expecting, guardedByLockedPolicy: guardRaise)
+                guard read(write.policy) == enabled else {
+                    throw QuietSettingError.unavailable("\(label) was not saved: the written policy reads back unchanged.")
                 }
-                appModel.applySavedTrustPolicy(saved, status: "Developer mode saved")
-            }
-        ))
+                context.detail.record(write, reversible: write.before[field] == .bool(read(write.previous))) { .bool(read($0)) }
+                host.applySavedTrustPolicy(write.policy, status: status)
+            })
+    }
+
+    private static func appendMacControlRows(into rows: inout [QuietSetting]) {
         rows.append(postureEdit(
             id: "trust.mac_control", label: "Mac control", kind: .boolean,
             note: "The master switch over the Mac control policy. Off, none of the per-verb "
@@ -195,7 +189,7 @@ extension SettingsActions {
             read: { appModel in .bool(appModel.trustPolicy?.macControlPolicy?.enabled ?? false) },
             write: { appModel, value, context in
                 let enabled = try boolValue(value, "Mac control")
-                try await saveMacControl(appModel, field: .enabled, enabled: enabled, "Mac control",
+                try await saveMacControl(appModel, field: .enabled, enabled: enabled, "Mac control", context: context, get: { $0.enabled },
                     guardedByLockedPolicy: await raiseLock(setting: "trust.mac_control", label: "Mac control", value: value,
                         dataRoot: appModel.dataRootOverride ?? PersistenceCore.defaultDataRoot(), turn: context.turn) {
                         locked in enabled
@@ -231,6 +225,9 @@ extension SettingsActions {
             id: "trust.outside_workspace_files", label: "Files outside the workspace",
             read: { appModel in .string(appModel.trustPolicy?.filePolicy?.outsideWorkspaceDefault ?? "") }
         ))
+    }
+
+    private static func appendFeatureRows(into rows: inout [QuietSetting]) {
         for (id, label, field, keyPath, note) in [
             ("cloud_voice", "Use the cloud voice for reading aloud", "tts_openai", \TrustMultimodalPolicy.tts_openai,
              "Off uses the Mac voice. On needs OpenAI API for Chat and its own key."),

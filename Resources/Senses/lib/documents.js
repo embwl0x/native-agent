@@ -1,3 +1,4 @@
+// Blueprint: | `documents.js` | Document format entry points and table projection |
 var SenseDocuments = (() => {
     const K = NativeKit;
     function title(material) { return material.path.split("/").pop(); }

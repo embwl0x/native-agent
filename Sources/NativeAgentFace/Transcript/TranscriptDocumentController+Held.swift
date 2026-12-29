@@ -13,16 +13,34 @@ extension TranscriptDocumentController {
     }
 
     func submitReader() {
-        guard !quiet, let picture = appModel?.picture, !sessionID.isEmpty, print == nil, clip.bounds.height > 0, textView.frame.width > 0,
+        guard !quiet, let picture = appModel?.picture, !sessionID.isEmpty, print == nil, heldChanges == nil, clip.bounds.height > 0, textView.frame.width > 0,
               textView.window.map(stands) != false else { return }
+        let held = picture.conversation(sessionID)
+        self.held = held
+        if let reading = held.reading {
+            heldChanges = Task { [weak self] in
+                await reading.value
+                guard !Task.isCancelled, let self else { return }
+                heldChanges = nil
+                submitReader()
+            }
+            return
+        }
         let font = TranscriptLook.Mac.font(TranscriptLook.Mac.captionSize, scale: scale)
         let line = max(1, font.ascender - font.descender + font.leading)
         guard let count = Int(exactly: ceil(clip.bounds.height / line)) else {
             model.pressIssue = "The transcript viewport has an invalid height. Resize the window."
             return
         }
-        let held = picture.conversation(sessionID), place = pendingPlace, drawn = geometry
-        self.held = held
+        if keepsPlace, let handle, handle.places[sessionID] == nil, let saved = held.takePlace() {
+            switch model.history.destination {
+            case nil, .unread:
+                handle.places[sessionID] = saved
+                pendingPlace = saved
+            default: break
+            }
+        }
+        let place = pendingPlace, drawn = geometry
         lastGeometry = drawn
         let print = HeldPrint(held, presentation: presentation, openingParagraphs: max(1, count) + (place.map {
             held.lines(from: $0.openingMessageID, through: $0.message)
@@ -39,6 +57,7 @@ extension TranscriptDocumentController {
               kept.conversation == sessionID, kept.place != held.place else { return }
         (held.place, handle.places[sessionID]) = (kept.place, kept.place)
         guard let place = kept.place else { return standAtNewest(on: nil) }
+        chooseDestination()
         pendingPlace = place
         following = false
         if !held.holds(place.openingMessageID) { held.reach(.message(place.openingMessageID)) }
@@ -102,22 +121,10 @@ extension TranscriptDocumentController {
     }
 
     func openAtUnread() {
-        guard seeksUnread, !pendingOpen, let appModel, let held else { return }
+        guard case .unread = model.history.destination, !holdsConversation, answer == nil, !pendingOpen, let appModel, let held else { return }
         if let first = held.readingPlace(in: appModel)?.first {
-            seeksUnread = false
             reveal(TranscriptReveal(session: sessionID, message: first, depth: 0))
-        } else if held.isCurrent, HeldConversation.readingsKnown(in: appModel) { seeksUnread = false }
-    }
-
-    private func endGone(_ row: Int) {
-        if unreadRow == row {
-            unreadRow = nil
-            showScroller()
-        }
-        guard row == 0, !startActions.isEmpty else { return }
-        startActions.removeAll()
-        model.waitingForCompleteDocument = asksForHistory
-        showToast("The beginning of this conversation couldn’t be read.")
+        } else if held.isCurrent, HeldConversation.readingsKnown(in: appModel) { model.history.destination = nil }
     }
 
     var isDrawnWhole: Bool {
@@ -134,17 +141,5 @@ extension TranscriptDocumentController {
     func reachAll() {
         guard isDrawnWhole, !completeDocument, print != nil, model.pressIssue == nil else { return }
         held?.reachAll()
-    }
-
-    func reachHistory() {
-        guard let asked = pendingReveal, !pendingOpen || completeDocument, print != nil, let held, !knowsMessage(asked.message) else { return }
-        guard held.live?.id != asked.message else { return }
-        guard !held.holds(asked.message) else {
-            if isDrawnWhole { revealMissing() }
-            return
-        }
-        guard held.gone != .message(asked.message) else { return revealMissing() }
-        model.waitingForCompleteDocument = true
-        held.reach(.message(asked.message))
     }
 }

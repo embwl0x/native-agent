@@ -68,7 +68,7 @@ extension OwnLineDoor {
     }
 
     static func place(_ job: AgentJob, attempt: AgentJob.Attempt, dataRoot: URL) async throws -> Place? {
-        let path = dataRoot.appendingPathComponent("chat/messages/\(job.id).jsonl")
+        let path = DataRootPaths.liveTranscript(job.id, in: dataRoot)
         let rows = try await DurableFiles.withFileLock(path) { try await StandingTranscripts.saved(at: path) }.rows
         let cards = InlineInteractionCoordinator.interactionsByRow(in: try rows.filter(\.isCard).map { .object(try $0.opened()) }).map(\.interaction)
         func latest(_ card: InlineInteraction) -> InlineInteraction {

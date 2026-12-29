@@ -25,7 +25,7 @@ import SwiftUI
         let holders = listeners.allObjects.filter { $0.hears(in: window) }.compactMap(\.holder)
         if holders.contains(where: { $0.putBack() }) || holders.contains(where: { $0.closes() }) { return .taken }
         if (window.firstResponder as? NSTextView)?.hasMarkedText() == true { return .typed }
-        if users.allObjects.contains(where: { $0.window === window && ($0 as? any FaceEscapeUser)?.closesList() == true }) { return .taken }
+        if users.allObjects.contains(where: { unsafe $0.window === window && ($0 as? any FaceEscapeUser)?.closesList() == true }) { return .taken }
         return holders.contains { $0.letGo() } ? .taken : .free
     }
 
@@ -68,11 +68,11 @@ public struct FaceEscape: NSViewRepresentable {
 
         public override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
-            if window == nil { FaceEscapes.remove(self) } else { FaceEscapes.add(self) }
+            if unsafe window == nil { FaceEscapes.remove(self) } else { FaceEscapes.add(self) }
         }
 
         fileprivate func hears(in window: NSWindow) -> Bool {
-            self.window === window && !isHiddenOrHasHiddenAncestor && listens(window)
+            unsafe self.window === window && !isHiddenOrHasHiddenAncestor && listens(window)
         }
     }
 }

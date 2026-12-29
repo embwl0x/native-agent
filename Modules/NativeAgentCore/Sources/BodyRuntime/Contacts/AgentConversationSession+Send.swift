@@ -221,7 +221,7 @@ extension AgentConversationSession {
         let recent = try store.withWords(earlier, agent: row.agent).map { exchange -> JSONValue in
             .object(["sent": exchange.prompt.map(JSONValue.string) ?? .null, "reply": exchange.reply.map(JSONValue.string) ?? .null])
         }
-        var input: [String: JSONValue] = ["text": args["text"] ?? .null, "agent": .string("peer:" + peer.id), "name": .string(peer.name),
+        let input: [String: JSONValue] = ["text": args["text"] ?? .null, "agent": .string("peer:" + peer.id), "name": .string(peer.name),
                                           "thread": .string(row.id), "exchange": .string(row.operationID), "recent": .array(recent)]
         var call: [String: JSONValue] = ["action": .string("authored." + ability), "args": .object(input)]
         for key in ["session_id", "__session_id"] { call[key] = args[key] }

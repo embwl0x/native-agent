@@ -232,108 +232,11 @@ extension ToolDispatcher {
             }
             let replyCanProveRoundTrip: Bool
             if let interface = a2aInterface {
-                let result: AgentA2AWire.Result
-                if request.isStreaming {
-                    let receipt = response.receipt
-                    envelope["interrupted"] = .bool(response.interrupted || receipt?.interrupted != false)
-                    guard let receipt,
-                        let value = receipt.result else { throw AgentCommunicationError.invalid(.answerMissing,
-                        "No answer arrived. The work may still be running; do not resend automatically.") }
-                    result = value
-                    if receipt.interrupted { envelope["detail"] = .string("""
-                        The connection ended before an outcome arrived. Read this task again; do not resend the message.
-                        """) }
-                    else if response.interrupted { envelope["detail"] = .string("""
-                        The connection was interrupted after the reported outcome arrived. Do not resend the message.
-                        """) }
-                } else {
-                    guard let payload = response.json else { throw AgentCommunicationError.invalid(.answerMissing, "No answer arrived. Do not resend automatically.") }
-                    result = try AgentA2AWire.normalizeResponse(payload, interface: interface,
-                        expectedRequestID: request.requestID, expectedTaskID: sending ? nil : task)
-                }
-                if let conversation, let returned = result.contextID, conversation != returned {
-                    throw AgentCommunicationError.invalid(.conversationMismatch, "conversation identity mismatch")
-                }
-                envelope["status"] = .string(result.state)
-                envelope["reply"] = .string(result.text)
-                envelope["completed"] = .bool(result.completed)
-                envelope["terminal"] = .bool(result.terminal)
-                envelope["needs_input"] = .bool(result.needsInput)
-                envelope["needs_authentication"] = .bool(result.needsAuthentication)
-                if result.needsInput { envelope["detail"] = .string("The other agent needs an answer before continuing.") }
-                if result.needsAuthentication { envelope["detail"] = .string("The other agent needs access before continuing.") }
-                if let value = result.taskID { envelope["task_id"] = .string(value) }
-                if sending, let id = result.taskID, ["submitted", "working", "input-required", "completed", "failed", "canceled"].contains(result.state) {
-                    envelope["recipient_evidence"] = MessageFacts.evidence("a2a_recipient_task", id)
-                }
-                if let value = result.contextID { envelope["conversation_id"] = .string(value) }
-                if let value = result.messageID { envelope["message_id"] = .string(value) }
-                let deliveryOutcome = result.deliveryOutcome
-                replyCanProveRoundTrip = if case .failed? = deliveryOutcome { false } else { true }
-                if case .delivered? = deliveryOutcome {
-                    if result.parts.contains(where: { $0.objectValue?["text"]?.nonblankString != nil }) {
-                        envelope["reply_evidence_id"] = result.messageID.map(JSONValue.string)
-                    } else if let artifact = result.artifacts.first(where: { artifact in
-                        guard case .array(let parts)? = artifact.objectValue?["parts"] else { return false }
-                        return parts.contains { $0.objectValue?["text"]?.nonblankString != nil }
-                    }) {
-                        envelope["reply_evidence_id"] = artifact.objectValue?["artifactId"]
-                    }
-                }
-                envelope["parts"] = .array(result.parts)
-                envelope["artifacts"] = .array(result.artifacts)
-                if let failure = result.failure { Self.peerFailure(failure, into: &envelope) }
-                envelope["untrusted_remote_data"] = .bool(PeerDataTaintDispatcher.containsPeerText(.object([
-                    "reply": .string(result.text), "parts": .array(result.parts),
-                    "artifacts": .array(result.artifacts)
-                ])))
+                replyCanProveRoundTrip = try Self.applyA2AReply(response, interface: interface, request: request,
+                    exchange: exchange, envelope: &envelope)
             } else {
                 replyCanProveRoundTrip = true
-                guard let payload = response.json, case .object(let row) = payload, case .string(let status)? = row["status"] else {
-                    throw AgentCommunicationError.invalid(.answerUnreadable, "peer reply shape")
-                }
-                if !sending {
-                    guard row["request_id"] == .string(message!), row["session_id"] == .string(conversation!) else {
-                        throw AgentCommunicationError.invalid(.receiptMismatch, "receipt identity mismatch")
-                    }
-                } else {
-                    guard row["requestId"] == envelope["message_id"] else {
-                        throw AgentCommunicationError.invalid(.messageMismatch, "message identity mismatch")
-                    }
-                    if let conversation, row["sessionId"] != .string(conversation) {
-                        throw AgentCommunicationError.invalid(.conversationMismatch, "conversation identity mismatch")
-                    }
-                }
-                envelope["status"] = row["ack"] == .string("enqueued") ? .string("enqueued") : .string(status)
-                if sending, row["ack"] == .string("enqueued"), row["sessionId"]?.nonblankString != nil,
-                   let task = row["task_id"]?.nonblankString {
-                    envelope["recipient_evidence"] = MessageFacts.evidence("native_recipient_transcript", task)
-                }
-                if let value = row["requestId"] { envelope["message_id"] = value }
-                if let value = row["sessionId"] { envelope["conversation_id"] = value }
-                if let value = row["runId"] ?? row["run_id"] { envelope["run_id"] = value }
-                envelope["remote_evidence"] = payload
-                for key in ["reply", "detail", "work", "provider_failure"] {
-                    if let value = row[key] { envelope[key] = value }
-                }
-                let gaveDetail = if case .string(let given)? = row["detail"] {
-                    !given.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty } else { false }
-                let failed = ChatToolOutcome.ExactResultClass(rawValue: row["execution_result_class"]?.stringValue ?? "")?.isFailure == true
-                if row["execution_result_class"] == .string("succeeded"), row["execution_terminal"] == .bool(true),
-                   row["retrieval_result_class"] != .string("failed"), row["reply"]?.nonblankString != nil,
-                   let id = envelope["run_id"]?.nonblankString {
-                    envelope["reply_evidence_id"] = .string(id)
-                }
-                var promoted = false
-                if !gaveDetail, failed,
-                   case .object(let failure) = ChatToolOutcome.normalizedFailure(.object(["status": .string("failed"), "result": payload])),
-                   case .string(let why)? = failure["message"] {
-                    envelope["detail"] = .string(why)
-                    promoted = true
-                }
-                for key in ["retrieval_result_class", "execution_result_class"] { envelope[key] = row[key] }
-                if !sending { envelope["terminal"] = row["execution_terminal"] }
-                envelope["untrusted_remote_data"] = .bool(promoted || PeerDataTaintDispatcher.containsPeerText(payload))
+                try Self.applyNativeReply(response.json, exchange: exchange, envelope: &envelope)
             }
             if sending {
                 if a2aInterface != nil { envelope["sent"] = .bool(true) }
@@ -369,6 +272,124 @@ extension ToolDispatcher {
             }
             return peerFinished(exchange, envelope)
         }
+    }
+
+    private static func applyA2AReply(_ response: AgentPeerHTTP.Response, interface: AgentA2AWire.Interface,
+        request: AgentA2AWire.Request, exchange: PeerExchange, envelope: inout [String: JSONValue]) throws -> Bool {
+        let sending = exchange.sending, task = exchange.task, conversation = exchange.conversation
+        let result: AgentA2AWire.Result
+        if request.isStreaming {
+            let receipt = response.receipt
+            envelope["interrupted"] = .bool(response.interrupted || receipt?.interrupted != false)
+            guard let receipt,
+                let value = receipt.result else { throw AgentCommunicationError.invalid(.answerMissing,
+                "No answer arrived. The work may still be running; do not resend automatically.") }
+            result = value
+            if receipt.interrupted { envelope["detail"] = .string("""
+                The connection ended before an outcome arrived. Read this task again; do not resend the message.
+                """) }
+            else if response.interrupted { envelope["detail"] = .string("""
+                The connection was interrupted after the reported outcome arrived. Do not resend the message.
+                """) }
+        } else {
+            guard let payload = response.json else { throw AgentCommunicationError.invalid(.answerMissing, "No answer arrived. Do not resend automatically.") }
+            result = try AgentA2AWire.normalizeResponse(payload, interface: interface,
+                expectedRequestID: request.requestID, expectedTaskID: sending ? nil : task)
+        }
+        if let conversation, let returned = result.contextID, conversation != returned {
+            throw AgentCommunicationError.invalid(.conversationMismatch, "conversation identity mismatch")
+        }
+        envelope["status"] = .string(result.state)
+        if result.kind == "message" || result.completed {
+            envelope["reply"] = .string(result.text)
+        } else if !result.text.isEmpty && envelope["detail"] == nil {
+            envelope["detail"] = .string(result.text)
+        }
+        envelope["completed"] = .bool(result.completed)
+        envelope["terminal"] = .bool(result.terminal)
+        envelope["needs_input"] = .bool(result.needsInput)
+        envelope["needs_authentication"] = .bool(result.needsAuthentication)
+        if result.needsInput { envelope["detail"] = .string("The other agent needs an answer before continuing.") }
+        if result.needsAuthentication { envelope["detail"] = .string("The other agent needs access before continuing.") }
+        if let value = result.taskID { envelope["task_id"] = .string(value) }
+        if sending, let id = result.taskID, ["submitted", "working", "input-required", "completed", "failed", "canceled"].contains(result.state) {
+            envelope["recipient_evidence"] = MessageFacts.evidence("a2a_recipient_task", id)
+        }
+        if let value = result.contextID { envelope["conversation_id"] = .string(value) }
+        if let value = result.messageID { envelope["message_id"] = .string(value) }
+        let deliveryOutcome = result.deliveryOutcome
+        let replyCanProveRoundTrip = if case .failed? = deliveryOutcome { false } else { true }
+        if case .delivered? = deliveryOutcome {
+            if result.parts.contains(where: { $0.objectValue?["text"]?.nonblankString != nil }) {
+                envelope["reply_evidence_id"] = result.messageID.map(JSONValue.string)
+            } else if let artifact = result.artifacts.first(where: { artifact in
+                guard case .array(let parts)? = artifact.objectValue?["parts"] else { return false }
+                return parts.contains { $0.objectValue?["text"]?.nonblankString != nil }
+            }) {
+                envelope["reply_evidence_id"] = artifact.objectValue?["artifactId"]
+            }
+        }
+        envelope["parts"] = .array(result.parts)
+        envelope["artifacts"] = .array(result.artifacts)
+        if let failure = result.failure { Self.peerFailure(failure, into: &envelope) }
+        envelope["untrusted_remote_data"] = .bool(PeerDataTaintDispatcher.containsPeerText(.object([
+            "reply": .string(result.text), "parts": .array(result.parts),
+            "artifacts": .array(result.artifacts)
+        ])))
+        return replyCanProveRoundTrip
+    }
+
+    private static func applyNativeReply(_ json: JSONValue?, exchange: PeerExchange, envelope: inout [String: JSONValue]) throws {
+        let sending = exchange.sending, message = exchange.message, conversation = exchange.conversation
+        guard let payload = json, case .object(let row) = payload, case .string(let status)? = row["status"] else {
+            throw AgentCommunicationError.invalid(.answerUnreadable, "peer reply shape")
+        }
+        if !sending {
+            guard row["request_id"] == .string(message!), row["session_id"] == .string(conversation!) else {
+                throw AgentCommunicationError.invalid(.receiptMismatch, "receipt identity mismatch")
+            }
+        } else {
+            guard row["requestId"] == envelope["message_id"] else {
+                throw AgentCommunicationError.invalid(.messageMismatch, "message identity mismatch")
+            }
+            if let conversation, row["sessionId"] != .string(conversation) {
+                throw AgentCommunicationError.invalid(.conversationMismatch, "conversation identity mismatch")
+            }
+        }
+        envelope["status"] = row["ack"] == .string("enqueued") ? .string("enqueued") : .string(status)
+        if sending, row["ack"] == .string("enqueued"), row["sessionId"]?.nonblankString != nil,
+           let task = row["task_id"]?.nonblankString {
+            envelope["recipient_evidence"] = MessageFacts.evidence("native_recipient_transcript", task)
+        }
+        if let value = row["requestId"] { envelope["message_id"] = value }
+        if let value = row["sessionId"] { envelope["conversation_id"] = value }
+        if let value = row["runId"] ?? row["run_id"] { envelope["run_id"] = value }
+        var evidence = row
+        if status == "pending" || status == "enqueued" || row["execution_terminal"] == .bool(false) {
+            evidence["reply"] = nil
+        }
+        envelope["remote_evidence"] = .object(evidence)
+        for key in ["reply", "detail", "work", "provider_failure"] {
+            if let value = evidence[key] { envelope[key] = value }
+        }
+        let gaveDetail = if case .string(let given)? = row["detail"] {
+            !given.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty } else { false }
+        let failed = ChatToolOutcome.ExactResultClass(rawValue: row["execution_result_class"]?.stringValue ?? "")?.isFailure == true
+        if row["execution_result_class"] == .string("succeeded"), row["execution_terminal"] == .bool(true),
+           row["retrieval_result_class"] != .string("failed"), row["reply"]?.nonblankString != nil,
+           let id = envelope["run_id"]?.nonblankString {
+            envelope["reply_evidence_id"] = .string(id)
+        }
+        var promoted = false
+        if !gaveDetail, failed,
+           case .object(let failure) = ChatToolOutcome.normalizedFailure(.object(["status": .string("failed"), "result": payload])),
+           case .string(let why)? = failure["message"] {
+            envelope["detail"] = .string(why)
+            promoted = true
+        }
+        for key in ["retrieval_result_class", "execution_result_class"] { envelope[key] = row[key] }
+        if !sending { envelope["terminal"] = row["execution_terminal"] }
+        envelope["untrusted_remote_data"] = .bool(promoted || PeerDataTaintDispatcher.containsPeerText(payload))
     }
 
     static func peerRedact(_ value: JSONValue, token: String?) -> JSONValue {

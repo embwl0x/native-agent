@@ -51,10 +51,7 @@ public actor MacChatTurnTranscriptProofReader {
         ) else {
             throw MacChatTurnTranscriptProofReaderError.invalidEvidence
         }
-        return dataRoot
-            .appendingPathComponent("chat", isDirectory: true)
-            .appendingPathComponent("messages", isDirectory: true)
-            .appendingPathComponent("\(safeSessionId).jsonl")
+        return DataRootPaths.liveTranscript(safeSessionId, in: dataRoot)
     }
 
     private nonisolated static func readLocked(

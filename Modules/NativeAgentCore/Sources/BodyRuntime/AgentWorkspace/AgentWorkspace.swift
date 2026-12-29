@@ -83,6 +83,8 @@ package enum AgentWorkspace {
         case location(AgentWorkspaceLocation, JSONValue?)
     }
 
+    static let homeArguments = ["text", "conversation", "expects_reply"]
+
     private static func workspaceArguments(_ input: [String: JSONValue]) throws -> (String?, String?, String?, String?) {
         if let fields = input["fields"], fields != .null {
             throw AgentWorkspaceFailure(message: "Use app {action, args} for named fields. Nothing was run.")
@@ -136,7 +138,7 @@ package enum AgentWorkspace {
             if let target = await resolveScreenTarget(raw, workspace: workspace, dataRoot: dataRoot, scope: scope, key: key, navigation: navigation) { return target }
         }
         let call = raw.trimmingCharacters(in: .whitespacesAndNewlines).replacingOccurrences(of: " {}", with: "")
-        if AgentScreen.families.contains(where: { $0.tools.contains { $0 == call || (($0.hasSuffix("_") || $0.hasSuffix(".")) && call.hasPrefix($0)) } }),
+        if AgentScreen.families.contains(where: { $0.contains(call) }),
            let schema = try await AgentWorkspaceEnvironment.optionalSchema(call, catalog: catalog) {
             guard AgentWorkspaceEnvironment.readTools.contains(call), try ToolSignature.argumentNames(schema.parametersJSON).required.isEmpty else {
                 throw AgentWorkspaceFailure(message: "\(call) is an action, not an item name: use app find to read its arguments. "
@@ -275,7 +277,8 @@ package enum AgentWorkspace {
         if case .arrivals = source {
             await navigation.refreshArrivals(workspace: workspace, key: key, scope: scope, dataRoot: dataRoot, retryUnavailable: true)
             let projection = await navigation.arrivalProjection(workspace: workspace, dataRoot: dataRoot, key: key)
-            return await showWorkspaceProjection(projection, at: location, key: key, outcome: .string("ok"),
+            let outcome = projection.content.objectValue?["status"] ?? .string("ok")
+            return await showWorkspaceProjection(projection, at: location, key: key, outcome: outcome,
                 workspace: workspace, dataRoot: dataRoot, scope: scope, navigation: navigation)
         }
         let environment: WorkspacePage?

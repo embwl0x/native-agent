@@ -52,9 +52,12 @@ public enum AgentConversationDelivery: String, Sendable {
     case sending, waiting, delivered, answered, failed, notDelivered
 
     public static func of(_ row: AgentConversationRecord, standing: AgentMessageStanding?) -> Self {
+        if standing?.answer == .came { return .answered }
         if row.phase == "sending" { return .sending }
+        if AgentConversationSession.mayHaveReached(row.sendEvidence) {
+            return standing?.heard == true ? .delivered : .waiting
+        }
         if row.sendFailed { return .failed }
-        if row.phase == "ready", standing?.answer == .came { return .answered }
         if standing?.heard == true { return .delivered }
         if row.sendStatus != "held", case .object(let receipt)? = row.receipt, receipt["sent"] == .bool(false) { return .notDelivered }
         return .waiting

@@ -1,7 +1,7 @@
 import Foundation
 import NativeAgentShared
 
-// Blueprint: | `PhoneSenseHistory.swift` | Bounded phone evidence preserves each source and the first movement after known Mac input. |
+// Blueprint: | `PhoneSenseHistory.swift` | Bounded phone evidence preserves each device and source and the first movement after known Mac input. |
 public enum PhoneSenseHistory {
     public static let freshFor: TimeInterval = 15 * 60
     public struct Changed: NotificationCenter.AsyncMessage {
@@ -14,14 +14,27 @@ public enum PhoneSenseHistory {
         package private(set) var setups: [PhoneSenseEvent.Source: PhoneSenseEvent] = [:]
         package private(set) var readings: [PhoneSenseEvent.Source: PhoneSenseEvent] = [:]
 
-        package init(_ events: [PhoneSenseEvent]) {
-            for event in events {
+        package let device: String?
+
+        package init(_ events: [PhoneSenseEvent], device: String? = nil) {
+            if let device { self.device = device }
+            else {
+                let devices = Set(events.compactMap(\.device))
+                self.device = devices.count == 1 ? devices.first : nil
+            }
+            guard let selected = self.device, !selected.isEmpty else { return }
+            for event in events where event.device == selected {
                 let source = event.source
                 let previous = event.isSetup ? setups[source] : readings[source]
                 if let previous, previous.timestamp >= event.timestamp { continue }
                 if event.isSetup { setups[source] = event }
                 else { readings[source] = event }
             }
+        }
+
+        package static func byDevice(_ events: [PhoneSenseEvent]) -> [Latest] {
+            let devices = Set(events.compactMap(\.device)).sorted()
+            return devices.isEmpty ? [Latest([])] : devices.map { Latest(events, device: $0) }
         }
 
         package var orderedSetups: [PhoneSenseEvent] { PhoneSenseEvent.Source.allCases.compactMap { setups[$0] } }
@@ -38,8 +51,8 @@ public enum PhoneSenseHistory {
         })
     }
     public static func read(_ root: URL) throws -> [PhoneSenseEvent] { try saved(root).read() }
-    public static func freshLocation(_ root: URL, now: Date = Date()) throws -> JSONValue? {
-        let latest = Latest(try read(root))
+    public static func freshLocation(_ root: URL, device: String? = nil, now: Date = Date()) throws -> JSONValue? {
+        let latest = Latest(try read(root), device: device)
         guard latest.setups[.location]?.permitsLocationFix == true,
               let fix = latest.readings[.location],
               fix.value == "known", (0...freshFor).contains(now.timeIntervalSince(fix.timestamp)) else { return nil }
@@ -51,7 +64,7 @@ public enum PhoneSenseHistory {
     }
     public static func observationLine(_ event: PhoneSenseEvent, now: Date = Date()) -> String {
         let fresh = (0...freshFor).contains(now.timeIntervalSince(event.timestamp))
-        return "phone \(event.source.title) \(event.value)"
+        return "phone \(event.source.title) \(event.reportedValue)"
             + (event.confidence.map { " (\($0) confidence)" } ?? "")
             + (event.activityBeganAt.map { "; activity began \(local($0))" } ?? "")
             + (event.activityUnderwayAt.map { "; already under way at \(local($0)), beginning unknown" } ?? "")
@@ -61,17 +74,18 @@ public enum PhoneSenseHistory {
             + (event.source == .battery && Int(event.value) != nil ? ", percent" : "")
             + (fresh ? "" : ", current unknown") + ")"
     }
-    public static func inHand(_ root: URL, now: Date = Date()) -> String {
+    public static func inHand(_ root: URL, device: String? = nil, now: Date = Date()) -> String {
         let opening = "The user sent this from the phone."
         do {
-            let latest = Latest(try read(root))
+            guard let device, !device.isEmpty else { return "\(opening) Sending device unknown." }
+            let latest = Latest(try read(root), device: device)
             func on(_ source: PhoneSenseEvent.Source) -> Bool { latest.setups[source]?.setup?.enabled != false }
             var readings = PhoneSenseEvent.Source.allCases.compactMap { source -> String? in
                 guard source != .location, on(source), let reading = latest.readings[source],
                       (0...freshFor).contains(now.timeIntervalSince(reading.timestamp)) else { return nil }
                 return observationLine(reading, now: now)
             }
-            if on(.places), let place = try PhonePlaceHistory.read(root).max(by: { $0.timestamp < $1.timestamp }),
+            if on(.places), let place = try PhonePlaceHistory.read(root).filter({ $0.device == device }).max(by: { $0.timestamp < $1.timestamp }),
                (0...freshFor).contains(now.timeIntervalSince(place.timestamp)) {
                 let crossing = place.transition == .left ? "left" : "at"
                 readings.append("phone \(crossing) \(String(reflecting: place.name)) at \(local(place.timestamp))")
@@ -89,7 +103,14 @@ public enum PhoneSenseHistory {
     }
 
     public static func setupLines(_ root: URL, now: Date = Date()) throws -> [String] {
-        let latest = Latest(try read(root))
+        let phones = Latest.byDevice(try read(root))
+        return phones.flatMap { latest -> [String] in
+            let label = phones.count > 1 ? latest.device.map { "Phone " + NAPairingConfirmation.code(for: $0) } : nil
+            return [label].compactMap { $0 } + setupLines(root, latest: latest, now: now)
+        }
+    }
+
+    private static func setupLines(_ root: URL, latest: Latest, now: Date) -> [String] {
         let checkedAt = setupCheckedAt(root, setups: latest.orderedSetups)
         return PhoneSenseEvent.Source.allCases.flatMap { source -> [String] in
             var lines = [latest.setups[source].map {
@@ -101,7 +122,7 @@ public enum PhoneSenseHistory {
                 permission denied.
                 """]
             if let reading = latest.readings[source] {
-                lines.append("phone \(source.title) \(reading.value)" + (reading.confidence.map { " (\($0) confidence)" } ?? "")
+                lines.append("phone \(source.title) \(reading.reportedValue)" + (reading.confidence.map { " (\($0) confidence)" } ?? "")
                     + (reading.summary.map { "; \($0)" } ?? "") + " at \(reading.timestamp.formatted(.iso8601))"
                     + ((0...freshFor).contains(now.timeIntervalSince(reading.timestamp)) ? "" : "; current unknown"))
             } else if source != .places { lines.append(
@@ -109,22 +130,32 @@ public enum PhoneSenseHistory {
             return lines
         }
     }
-    package static func record(_ event: PhoneSenseEvent, dataRoot: URL, retainingDeparture: ([PhoneSenseEvent]) -> PhoneSenseEvent?) throws {
-        let isNew = try saved(dataRoot).edit { events -> Bool in
-            guard !events.contains(where: { $0.id == event.id }) else { return false }
-            let known = events + [event]
-            let latest = Latest(known)
-            var kept = PhoneSenseEvent.Source.allCases.flatMap { source in
-                [latest.readings[source], latest.setups[source]].compactMap { $0 }
+    package static func record(_ fresh: [PhoneSenseEvent], dataRoot: URL, retainingDeparture: ([PhoneSenseEvent]) -> PhoneSenseEvent?) throws {
+        let added = try saved(dataRoot).edit { events -> [PhoneSenseEvent] in
+            guard let device = fresh.first?.device else { return [] }
+            var seen = Set(events.filter { $0.device == device }.map(\.id))
+            let incoming = fresh.filter { $0.device == device && seen.insert($0.id).inserted }
+            guard !incoming.isEmpty else { return [] }
+            let known = events + incoming
+            var kept: [PhoneSenseEvent] = [], older: [PhoneSenseEvent] = []
+            for group in Dictionary(grouping: known, by: \.device).values {
+                guard let phone = group.first?.device else { older += group; continue }
+                let latest = Latest(group, device: phone)
+                var ids = Set((latest.orderedSetups + Array(latest.readings.values)).map(\.id))
+                if let departure = retainingDeparture(group) { ids.insert(departure.id) }
+                for reading in group {
+                    if ids.contains(reading.id) { kept.append(reading) } else { older.append(reading) }
+                }
             }
-            if let departure = retainingDeparture(known), !kept.contains(where: { $0.id == departure.id }) { kept.append(departure) }
-            let ids = Set(kept.map(\.id))
-            let next = Array(known.filter { !ids.contains($0.id) }.sorted { $0.timestamp < $1.timestamp }.suffix(64 - kept.count)) + kept
-            guard next.contains(where: { $0.id == event.id }) else { return false }
-            events = next
-            return true
+            let next = (kept.sorted { $0.timestamp > $1.timestamp } + older.sorted { $0.timestamp > $1.timestamp }).prefix(64)
+            let ids = Set(next.filter { $0.device == device }.map(\.id))
+            let added = incoming.filter { ids.contains($0.id) }
+            if !added.isEmpty { events = Array(next.reversed()) }
+            return added
         }
-        guard isNew else { return }
-        NotificationCenter.default.post(Changed(dataRoot: dataRoot, source: event.source.rawValue, timestamp: event.timestamp), subject: dataRoot as NSURL)
+        for event in added {
+            let at = event.source == .motion ? event.movementBeganAt : event.timestamp
+            NotificationCenter.default.post(Changed(dataRoot: dataRoot, source: event.source.rawValue, timestamp: at), subject: dataRoot as NSURL)
+        }
     }
 }

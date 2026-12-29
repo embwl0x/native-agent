@@ -90,12 +90,12 @@ extension MemoryStore {
         return out
     }
 
-    public func isTombstoned(content: String, metadata: JSONValue? = nil) async throws -> Bool {
+    public func repeatsTombstone(content: String, metadata: JSONValue? = nil) async throws -> Bool {
         let content = MemoryTextClip.memoryDisplayText(content, kind: MemoryRecallScoring.kind(of: metadata))
         guard !content.isEmpty else { return false }
         try await ensureCanonicalAttachment()
         guard let storage else { throw MemoryV2Error.storageUnavailable }
-        return try await storage.isTombstoned(content: content)
+        return try await storage.repeatsTombstone(content: content)
     }
 
     public func store(
@@ -150,7 +150,7 @@ extension MemoryStore {
         if let reason = MemoryCandidateQuality.rejectionReason(text: content) {
             throw MemoryV2Error.rejectedCandidate(reason)
         }
-        if try await storage.isTombstoned(content: content) {
+        if try await storage.repeatsTombstone(content: content) {
             throw MemoryV2Error.forgottenContent("Content matches a forgotten or rejected memory.")
         }
         let now = NativeTimestampFormat.plainZulu(Date())

@@ -28,21 +28,27 @@ package actor ProviderToolResultRecoveryStore {
         let handle: String
         let toolName: String
         let content: Data
-        var paths: [ResultReading.Path]?
-        let characters: Int
+        let parsed: JSONValue?
+        let paths: [ResultReading.Path]?
         let conversations: Set<String>
         let omittedBytes: Int
         let originalBytes: Int
         let resultClass: ChatToolOutcome.ExactResultClass
-        let pageByteOffsets: [Int]
         let sectionBudget: Int
-        let version: JSONValue?
-        let whose: JSONValue?
         let source: JSONValue?
+        var whole: JSONValue? { omittedBytes == 0 ? parsed : nil }
+        var version: JSONValue? { parsed?.objectValue?["version"] }
+        var whose: JSONValue? { parsed == nil ? .array([.string(WhoseWords.unnamed)]) : parsed?.objectValue?[WhoseWords.key] }
+        var layout: Layout?
+        var search: ToolResultSections.Search?
+    }
+
+    struct Layout: Sendable {
+        let characters: Int
+        let pageByteOffsets: [Int]
         let sectionProjection: [ToolResultSections.Search.Section]
         let textPreviews: [JSONValue]
         let sectionStarts: [Int]
-        var search: ToolResultSections.Search?
     }
 
     var entries: [(url: URL, stamp: SnapshotTailOpLog.FileStamp, entry: Entry)] = []
@@ -112,15 +118,10 @@ package actor ProviderToolResultRecoveryStore {
         entries.removeAll { $0.url == url }
     }
 
-    func makeEntry(handle: String, content: String, parsed: JSONValue?, toolName: String,
-                           originalResultClass: ChatToolOutcome.ExactResultClass, sectionBudget: Int,
-                           conversations: Set<String>, omittedBytes: Int, originalBytes: Int) throws -> Entry {
-        let fields = parsed?.objectValue ?? [:]
-
+    func pageLayout(_ entry: Entry) throws -> Layout {
+        let content = String(decoding: entry.content, as: UTF8.self)
         var pageByteOffsets = [0]
-        var byteOffset = 0
-        var pageStartByte = 0
-        var pageSerializedBytes = 0
+        var byteOffset = 0, pageStartByte = 0, pageSerializedBytes = 0
         for scalar in content.unicodeScalars {
             let scalarBytes = scalar.utf8.count
             let writtenBytes = scalar.jsonTextBytes
@@ -134,13 +135,15 @@ package actor ProviderToolResultRecoveryStore {
             byteOffset += scalarBytes
             pageSerializedBytes += writtenBytes
         }
-        if pageByteOffsets.count == 1 || pageByteOffsets.last != byteOffset {
-            pageByteOffsets.append(byteOffset)
-        }
+        pageByteOffsets.append(byteOffset)
 
-        let projection = try ToolResultSections.projection(content: content, value: parsed, budget: sectionBudget)
-        let version = fields["version"]
-        var continues: JSONValue?
+        let projection = try ToolResultSections.projection(content: content, value: entry.parsed, budget: entry.sectionBudget)
+        return Layout(characters: content.count, pageByteOffsets: pageByteOffsets, sectionProjection: projection.sections,
+                      textPreviews: projection.textPreviews, sectionStarts: projection.pageStarts)
+    }
+
+    func continuation(_ parsed: JSONValue?, toolName: String) -> JSONValue? {
+        let fields = parsed?.objectValue ?? [:]
         if let answer = [fields["result"]?.objectValue, fields].compactMap({ $0 }).first(where: { $0["has_more"] == .bool(true) }) {
             let origin = (fields["action"]?.stringValue ?? ToolNameAliases.appAction(toolName))?
                 .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -155,7 +158,7 @@ package actor ProviderToolResultRecoveryStore {
                       AppActionBinding.declaredBinding(id)?.readOnly(args: input["args"]?.objectValue ?? [:]) == true else { return nil }
                 return .object(["tool": .string("app"), "input": .object(input)])
             }.first
-            continues = .object([
+            return .object([
                 "detail": .string("""
                     These pages hold only the part of its source this answer returned; the source continues past it, and paging never reaches \
                     the rest. \(call == nil ? "Read on through the action that produced it." : "Read on with next_call.")
@@ -163,24 +166,7 @@ package actor ProviderToolResultRecoveryStore {
                 "next_call": call ?? .null,
             ])
         }
-        return Entry(
-            handle: handle,
-            toolName: toolName,
-            content: Data(content.utf8),
-            characters: content.count,
-            conversations: conversations,
-            omittedBytes: omittedBytes,
-            originalBytes: originalBytes,
-            resultClass: originalResultClass,
-            pageByteOffsets: pageByteOffsets,
-            sectionBudget: sectionBudget,
-            version: version,
-            whose: parsed == nil ? .array([.string(WhoseWords.unnamed)]) : fields[WhoseWords.key],
-            source: continues,
-            sectionProjection: projection.sections,
-            textPreviews: projection.textPreviews,
-            sectionStarts: projection.pageStarts
-        )
+        return nil
     }
 
     package static let usualSectionPages = Int.max
@@ -257,11 +243,11 @@ package actor ProviderToolResultRecoveryStore {
 
     func loadEntry(handle: String, url: URL) throws -> Entry {
         let saved = try loadResult(at: url)
-        var entry = try makeEntry(handle: handle, content: saved.content, parsed: try? JSONValue.parse(Data(saved.content.utf8)),
-            toolName: saved.tool, originalResultClass: saved.resultClass, sectionBudget: saved.sectionBudget,
-            conversations: saved.conversations, omittedBytes: saved.omittedBytes, originalBytes: saved.originalBytes)
-        entry.paths = saved.paths
-        return entry
+        let data = Data(saved.content.utf8)
+        let parsed = try? JSONValue.parse(data)
+        return Entry(handle: handle, toolName: saved.tool, content: data, parsed: parsed, paths: saved.paths,
+                     conversations: saved.conversations, omittedBytes: saved.omittedBytes, originalBytes: saved.originalBytes,
+                     resultClass: saved.resultClass, sectionBudget: saved.sectionBudget, source: continuation(parsed, toolName: saved.tool))
     }
 
     func validHandle(_ handle: String) -> Bool {

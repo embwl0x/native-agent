@@ -27,13 +27,16 @@ extension AgentScreen {
         var form: Int? = Seen.form
         var problem: String? = nil
         private enum CodingKeys: String, CodingKey { case at, marks, form }
+        static func own(_ handle: String) -> String { "own:" + handle }
+        static func told(_ name: String) -> String { "told:" + name }
     }
 
     static func glanceChanges(workspace: WorkspaceOperation, _ world: AgentWorld, dataRoot: URL, person: String, now: Date,
-                              since seen: Seen?, excluding scope: String?) throws -> [Change] {
+                              since seen: Seen?, excluding scope: String?) throws -> (changes: [Change], marks: [String: Mark]) {
         var marks = try worldMarks(workspace: workspace, world, dataRoot: dataRoot, person: person, now: now, includeDesk: false)
         try preserveUnreadMarks(&marks, seen: seen, world: world, workspace: workspace, dataRoot: dataRoot, includeDesk: false)
-        return changes(since: seen, now: marks, excluding: scope, includeClosures: false)
+        let untold = marks.filter { seen?.marks[Seen.told($0.key)]?.fp != $0.value.fp }
+        return (changes(since: seen, now: untold, excluding: scope, includeClosures: false), marks)
     }
 
     static func worldMarks(workspace: WorkspaceOperation, _ world: AgentWorld, dataRoot: URL, person: String, now: Date,
@@ -231,25 +234,25 @@ extension AgentScreen {
 
     package static func sawOwnDeskChange(_ handle: String, dataRoot: URL) async {
         guard let seen = lastSeen(dataRoot), seen.problem == nil, seen.form == Seen.form,
-              let item = try? await DeskStore(dataRoot: dataRoot).liveState().items.first(where: { $0.handle == handle }),
-              item.parent == nil, !OwnerAttentionPolicy.waitsOnOwner(item) else { return }
-        let name = "desk." + item.alias
-        markSeen(dataRoot, marks: [name: Mark(fp: item.spokenStatus, line: "", at: seen.at)], only: [name],
-                 now: Date(timeIntervalSince1970: seen.at))
+              let item = try? await DeskStore(dataRoot: dataRoot).liveState().items.first(where: { $0.handle == handle }) else { return }
+        var marks = [Seen.own(handle): Mark(fp: item.updatedAt, line: "", at: seen.at)]
+        if item.parent == nil, !OwnerAttentionPolicy.waitsOnOwner(item) {
+            marks["desk." + item.alias] = Mark(fp: item.spokenStatus, line: "", at: seen.at)
+        }
+        markSeen(dataRoot, marks: marks, only: Set(marks.keys), looked: false)
     }
 
-    static func markSeen(_ dataRoot: URL, marks: [String: Mark], only names: Set<String>? = nil, now: Date = Date()) {
+    static func markSeen(_ dataRoot: URL, marks: [String: Mark], only names: Set<String>? = nil, looked: Bool = true, now: Date = Date()) {
         do {
             try savedSeen(dataRoot).edit { seen in
                 let previous = seen
-                let workOnly = names?.isEmpty == false && names?.allSatisfy { $0.hasPrefix("work:") } == true
-                if workOnly, let previous, previous.form != Seen.form { return }
+                if !looked, let previous, previous.form != Seen.form { return }
                 if let names, previous == nil || previous?.form == Seen.form {
                     var saved = previous ?? Seen(at: now.timeIntervalSince1970, marks: [:])
                     for name in names where (saved.marks[name]?.at ?? -.infinity) <= (marks[name]?.at ?? now.timeIntervalSince1970) {
                         saved.marks[name] = marks[name]
                     }
-                    if !workOnly { saved.at = max(saved.at, now.timeIntervalSince1970) }
+                    if looked { saved.at = max(saved.at, now.timeIntervalSince1970) }
                     seen = saved
                 } else { seen = Seen(at: now.timeIntervalSince1970, marks: marks) }
             }

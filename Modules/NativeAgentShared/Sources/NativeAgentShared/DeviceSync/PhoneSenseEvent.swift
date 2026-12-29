@@ -97,6 +97,7 @@ public struct PhoneSenseEvent: Codable, Sendable, Equatable, Identifiable {
         }
     }
     public let id: String
+    public var device: String?
     public let source: Source
     public let value: String
     public let timestamp: Date
@@ -111,7 +112,7 @@ public struct PhoneSenseEvent: Codable, Sendable, Equatable, Identifiable {
 
     private enum LocationFormat: String, Codable, Sendable { case typed }
     private enum CodingKeys: String, CodingKey {
-        case id, source, value, timestamp, localNight, setup, confidence, activityStartedAt, locationFix, locationFormat
+        case id, device, source, value, timestamp, localNight, setup, confidence, activityStartedAt, locationFix, locationFormat
         case storedUnderwayAt = "activityUnderwayAt"
         case storedSummary = "summary"
     }
@@ -122,6 +123,15 @@ public struct PhoneSenseEvent: Codable, Sendable, Equatable, Identifiable {
         storedUnderwayAt ?? activityStartedAt.flatMap { abs(timestamp.timeIntervalSince($0) - Self.motionWindow) < 1 ? $0 : nil }
     }
     public var activityBeganAt: Date? { activityUnderwayAt == nil ? activityStartedAt : nil }
+
+    public var movementBeganAt: Date? {
+        guard isMovement, let began = activityBeganAt, began <= timestamp, timestamp.timeIntervalSince(began) < Self.motionWindow else { return nil }
+        return began
+    }
+
+    public var reportedValue: String {
+        source == .motion ? value.replacingOccurrences(of: "driving", with: "in a vehicle") : value
+    }
 
     public var summary: String? { locationFix?.summary ?? storedSummary }
     public var permitsLocationFix: Bool {
@@ -138,6 +148,7 @@ public struct PhoneSenseEvent: Codable, Sendable, Equatable, Identifiable {
     public init(from decoder: any Decoder) throws {
         let fields = try decoder.container(keyedBy: CodingKeys.self)
         id = try fields.decode(String.self, forKey: .id)
+        device = try fields.decodeIfPresent(String.self, forKey: .device)
         source = try fields.decode(Source.self, forKey: .source)
         value = try fields.decode(String.self, forKey: .value)
         timestamp = try fields.decode(Date.self, forKey: .timestamp)

@@ -1,6 +1,7 @@
 import SenseCore
 import Foundation
 import NativeAgentCore
+import NativeAgentShared
 import PersistenceCore
 import DeskCore
 import MacNerves
@@ -389,7 +390,101 @@ extension Parts {
         }
         let parsed = try await parsedSave(savedCode(input, base: base, id: id), repair: repair)
         let source = parsed.source, analysis = parsed.analysis
-        let suppliedDescription = (Self.string(input, "description") ?? Self.string(was, "description") ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let description = try Self.saveDescription(repair, timing: &timing)
+        let (part, params, schema) = try saveHeader(repair, base: base)
+        try checkAnswers(part, repair: repair)
+        let (permissions, reached) = try Self.checkReach(part, analysis: analysis, repair: repair)
+        let calls = analysis.calls
+        let called = calls.literal.filter { $0.inferred && !$0.primitive }.map(\.id)
+        let retainedActions = try await declaredActions(was, program: base?.program)
+        let declared: [String]
+        if let given = input["actions"] {
+            declared = try Self.declaredStrings(given, name: "actions").map { spelled in
+                guard let action = Self.dependencyID(spelled) else {
+                    throw PartError.saveRefusal("""
+                        actions entry \"\(spelled)\" is not an app action id. Use a current action id; app's own \
+                        read/find/log/step/decide/expect/expect_fail verbs need no declaration.
+                        """)
+                }
+                return action
+            }
+        } else {
+            declared = retainedActions
+        }
+        var actions: [String] = []
+        for id in declared + called + reached where !actions.contains(id) { actions.append(id) }
+        let shapes = try await checkedCallShapes(calls, id: id, actions: actions, selfSchema: schema, invocation: invocation) { args, instruction in
+            let merged = Set(JSONValue.stringArray(args["actions"]) + retainedActions).sorted()
+            return repair.failure("undeclared_dependency", instruction, patch: ["actions": .array(merged.map(JSONValue.string))], dependency: true)
+        }
+        let fixtures = try Self.saveFixtures(input, base: base, answers: part["answers"], repair: repair)
+        if let problem = try AppActions.unreadWords(in: analysis, dataRoot: root, turn: invocation.execution.turn) { throw repair.failure("answer_field_unknown", problem) }
+        let name = Self.string(input, "name") ?? existing.flatMap { Self.string($0, "name") } ?? Self.referenceID(named)
+        let origin = saveOrigin()
+        var manifest: [String: JSONValue] = [
+            "id": .string(id), "name": .string(name), "description": .string(description), "language": .string("javascript"),
+            "inputSchema": schema, "actions": .array(actions.map(JSONValue.string)), "declaredActions": .array(declared.map(JSONValue.string)),
+            "origin": origin, "converts": try OwnedProgramStore.conversionSources(input["converts"] ?? was["converts"]),
+        ]
+        if let params { manifest["params"] = params }
+        if let triggers = input["triggers"] ?? was["triggers"] { manifest["triggers"] = triggers }
+        if was["overrides"] == .string("built_in") { manifest["overrides"] = .string("built_in") }
+        manifest.merge(part) { _, value in value }
+        if keptSelf == nil, let base {
+            let authoredKeys = AbilityStore.partKeys.union(["id", "name", "description", "language", "inputSchema", "actions", "declaredActions",
+                "origin", "converts", "params", "triggers", "overrides"])
+            var before = was.filter { authoredKeys.contains($0.key) }
+            before.merge(try AbilityStore.partHeader(was.filter { AbilityStore.partKeys.contains($0.key) })) { _, value in value }
+            before["converts"] = try OwnedProgramStore.conversionSources(was["converts"])
+            before["declaredActions"] = .array(retainedActions.map(JSONValue.string))
+            before["inputSchema"] = base.program.schema
+            if source == base.program.source, fixtures == base.fixtures, before == manifest {
+                try AbilityStore.withLock {
+                    let live = try row(id)
+                    let selected = try live.flatMap(latest)
+                    guard OwnedProgramStore.selection(live.map(JSONValue.object)) == OwnedProgramStore.selection(existing.map(JSONValue.object)),
+                          selected == base else {
+                        throw PartError.saveRefusal("\(id) changed while its content was compared; read its current version.")
+                    }
+                }
+                timing.validateMS = timing.milliseconds(since: timing.started)
+                return timing.timed(["status": .string("ok"), "id": .string(id), "name": .string(name), "effects": .string("none"),
+                    "version": .string(base.digest), "ability_status": existing?["status"] ?? .null,
+                    "detail": .string("\(name) already has this authored content; its versions and trial were left as they are.")])
+            }
+        }
+        if let why = Self.string(input, "why") { manifest["why"] = .string(why.trimmingCharacters(in: .whitespacesAndNewlines)) }
+        let entry = try analysis.partEntry(header: part)
+        let candidate = try OwnedProgramStore.Candidate(
+            program: OwnedProgram(kind: .part, id: id, version: "candidate", source: source,
+                                  entry: entry, schema: schema,
+                                  dependencies: actions, permissions: permissions, resident: part["resident"] == .bool(true), analysis: analysis),
+            manifest: .object(manifest), fixtures: fixtures, dependencyShapes: shapes,
+            prior: OwnedProgramStore.selection(existing.map(JSONValue.object)))
+        let person = invocation.execution.turn?.personAct != nil
+        let keepNow = SavePolicy.keepsImmediately(fixtures: fixtures, suppliedOrigin: given, origin: origin, name: name,
+            person: person, fullMac: fullMac)
+        let staysOff = keptSelf != nil && existing?["status"] == .string("disabled")
+        let signals = keepNow && !person && !staysOff ? JSONValue.stringArray(manifest["wake"]) : []
+        do {
+            let (receipt, watches) = try await PartWakeCoordinator.withFileWatches(signals, dataRoot: root, declaration: .part(id),
+                isDeclared: { $0["status"] == .string("kept") && $0["ability_status"] == .string("active") }) {
+                try await stageSaveCandidate(candidate, id: id, name: name, manifest: manifest, actions: actions, calls: calls,
+                    opening: opening, keptSelf: keptSelf, keepNow: keepNow, fullMac: fullMac, invocation: invocation, timing: timing)
+            }
+            let on = receipt["status"] == .string("kept") && receipt["ability_status"] == .string("active")
+            let saved = await PartWakeCoordinator.fileWatchReceipt(watches, in: on
+                ? Self.scheduleReceipt(id, JSONValue.stringArray(manifest["wake"]), in: receipt, dataRoot: root) : receipt)
+            guard base != nil, given == nil, Self.originKind(origin) == "hers",
+                  let createdAt = existing?["createdAt"]?.stringValue.flatMap(NativeTimestampFormat.parseISO8601) else { return saved }
+            return await relive(candidate.program, receipt: saved, createdAt: createdAt, turn: invocation.execution.turn)
+        } catch let failure as SenseFailure where failure.code == "file_watch_unavailable" {
+            throw SaveRefusal(failure: failure)
+        }
+    }
+
+    private static func saveDescription(_ repair: SaveRepair, timing: inout SaveTiming) throws -> String {
+        let suppliedDescription = (Self.string(repair.input, "description") ?? Self.string(repair.retained, "description") ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         guard !suppliedDescription.isEmpty else { throw PartError.saveRefusal("description is required: one line saying when and why this ability helps.") }
         var description = String(suppliedDescription.prefix { !$0.isNewline }).trimmingCharacters(in: .whitespaces)
         if description.count > Self.descriptionLimit {
@@ -403,6 +498,11 @@ extension Parts {
         if description != suppliedDescription {
             timing.descriptionNote = "description kept to its first \(description.count) characters"
         }
+        return description
+    }
+
+    private func saveHeader(_ repair: SaveRepair, base: OwnedProgramStore.Candidate?) throws -> ([String: JSONValue], JSONValue?, JSONValue) {
+        let input = repair.input, was = repair.retained
         var params = was["params"]
         let emptySchema: JSONValue = .object(["type": .string("object"), "properties": .object([:])])
         var schema = base?.program.schema ?? emptySchema
@@ -425,6 +525,11 @@ extension Parts {
             }
             params = nil; schema = answered
         }
+        return (part, params, schema)
+    }
+
+    private func checkAnswers(_ part: [String: JSONValue], repair: SaveRepair) throws {
+        let id = repair.id, input = repair.input, was = repair.retained
         for (verb, entry) in (part["answers"]?.objectValue ?? [:]).sorted(by: { $0.key < $1.key }) {
             if entry == AbilityStore.hand {
                 guard try Hand.bodyAction(verb) != nil else {
@@ -461,6 +566,9 @@ extension Parts {
                     patch: ["answers": .object(merged)])
             }
         }
+    }
+
+    private static func checkReach(_ part: [String: JSONValue], analysis: OwnedProgram.Analysis, repair: SaveRepair) throws -> ([String], [String]) {
         let permissions = try Self.declaredStrings(Self.fields(part["reach"] ?? .null)["capabilities"], name: "reach.capabilities")
         let grants = try PartReachGrant.parse(permissions)
         let reached = AbilityStore.reachActions(permissions)
@@ -519,28 +627,10 @@ extension Parts {
                     + "or use screen.watch with a matching bound watch.", patch: ["reach": repair.reach(adding: [grant])])
             }
         }
-        let called = calls.literal.filter { $0.inferred && !$0.primitive }.map(\.id)
-        let retainedActions = try await declaredActions(was, program: base?.program)
-        let declared: [String]
-        if let given = input["actions"] {
-            declared = try Self.declaredStrings(given, name: "actions").map { spelled in
-                guard let action = Self.dependencyID(spelled) else {
-                    throw PartError.saveRefusal("""
-                        actions entry \"\(spelled)\" is not an app action id. Use a current action id; app's own \
-                        read/find/log/step/decide/expect/expect_fail verbs need no declaration.
-                        """)
-                }
-                return action
-            }
-        } else {
-            declared = retainedActions
-        }
-        var actions: [String] = []
-        for id in declared + called + reached where !actions.contains(id) { actions.append(id) }
-        let shapes = try await checkedCallShapes(calls, id: id, actions: actions, selfSchema: schema, invocation: invocation) { args, instruction in
-            let merged = Set(JSONValue.stringArray(args["actions"]) + retainedActions).sorted()
-            return repair.failure("undeclared_dependency", instruction, patch: ["actions": .array(merged.map(JSONValue.string))], dependency: true)
-        }
+        return (permissions, reached)
+    }
+
+    private static func saveFixtures(_ input: [String: JSONValue], base: OwnedProgramStore.Candidate?, answers: JSONValue?, repair: SaveRepair) throws -> JSONValue {
         let suppliedFixtures = input["fixtures"]
         let fixtures = suppliedFixtures ?? base?.fixtures ?? .array([])
         if let suppliedFixtures, case .array(let given) = suppliedFixtures, given.contains(where: { Self.fields($0)["tape"] != nil }) {
@@ -549,66 +639,7 @@ extension Parts {
         guard case .array(let cases) = fixtures, cases.count <= 16, try fixtures.serializedData(pretty: false).count <= 256 * 1024 else {
             throw PartError.saveRefusal("fixtures is a list of at most 16 {input, expected} cases in 256 KiB; omit it to capture during ability.validate.")
         }
-        if let problem = try Self.returnsProblem(part["answers"], cases: cases) { throw repair.failure("returns_mismatch", problem) }
-        if let problem = try AppActions.unreadWords(in: analysis, dataRoot: root, turn: invocation.execution.turn) { throw repair.failure("answer_field_unknown", problem) }
-        let name = Self.string(input, "name") ?? existing.flatMap { Self.string($0, "name") } ?? Self.referenceID(named)
-        let origin = saveOrigin()
-        var manifest: [String: JSONValue] = [
-            "id": .string(id), "name": .string(name), "description": .string(description), "language": .string("javascript"),
-            "inputSchema": schema, "actions": .array(actions.map(JSONValue.string)), "declaredActions": .array(declared.map(JSONValue.string)),
-            "origin": origin, "converts": try OwnedProgramStore.conversionSources(input["converts"] ?? was["converts"]),
-        ]
-        if let params { manifest["params"] = params }
-        if let triggers = input["triggers"] ?? was["triggers"] { manifest["triggers"] = triggers }
-        if was["overrides"] == .string("built_in") { manifest["overrides"] = .string("built_in") }
-        manifest.merge(part) { _, value in value }
-        if keptSelf == nil, let base {
-            let authoredKeys = AbilityStore.partKeys.union(["id", "name", "description", "language", "inputSchema", "actions", "declaredActions",
-                "origin", "converts", "params", "triggers", "overrides"])
-            var before = was.filter { authoredKeys.contains($0.key) }
-            before.merge(try AbilityStore.partHeader(was.filter { AbilityStore.partKeys.contains($0.key) })) { _, value in value }
-            before["converts"] = try OwnedProgramStore.conversionSources(was["converts"])
-            before["declaredActions"] = .array(retainedActions.map(JSONValue.string))
-            before["inputSchema"] = base.program.schema
-            if source == base.program.source, fixtures == base.fixtures, before == manifest {
-                try AbilityStore.withLock {
-                    let live = try row(id)
-                    let selected = try live.flatMap(latest)
-                    guard OwnedProgramStore.selection(live.map(JSONValue.object)) == OwnedProgramStore.selection(existing.map(JSONValue.object)),
-                          selected == base else {
-                        throw PartError.saveRefusal("\(id) changed while its content was compared; read its current version.")
-                    }
-                }
-                timing.validateMS = timing.milliseconds(since: timing.started)
-                return timing.timed(["status": .string("ok"), "id": .string(id), "name": .string(name), "effects": .string("none"),
-                    "version": .string(base.digest), "ability_status": existing?["status"] ?? .null,
-                    "detail": .string("\(name) already has this authored content; its versions and trial were left as they are.")])
-            }
-        }
-        if let why = Self.string(input, "why") { manifest["why"] = .string(why.trimmingCharacters(in: .whitespacesAndNewlines)) }
-        let entry = try analysis.partEntry(header: part)
-        let candidate = try OwnedProgramStore.Candidate(
-            program: OwnedProgram(kind: .part, id: id, version: "candidate", source: source,
-                                  entry: entry, schema: schema,
-                                  dependencies: actions, permissions: permissions, resident: part["resident"] == .bool(true), analysis: analysis),
-            manifest: .object(manifest), fixtures: fixtures, dependencyShapes: shapes,
-            prior: OwnedProgramStore.selection(existing.map(JSONValue.object)))
-        let person = invocation.execution.turn?.personAct != nil
-        let keepNow = SavePolicy.keepsImmediately(fixtures: fixtures, suppliedOrigin: given, origin: origin, name: name,
-            person: person, fullMac: fullMac)
-        let staysOff = keptSelf != nil && existing?["status"] == .string("disabled")
-        let signals = keepNow && !person && !staysOff ? JSONValue.stringArray(manifest["wake"]) : []
-        do {
-            let (receipt, watches) = try await PartWakeCoordinator.withFileWatches(signals, dataRoot: root, declaration: .part(id),
-                isDeclared: { $0["status"] == .string("kept") && $0["ability_status"] == .string("active") }) {
-                try await stageSaveCandidate(candidate, id: id, name: name, manifest: manifest, actions: actions, calls: calls,
-                    opening: opening, keptSelf: keptSelf, keepNow: keepNow, fullMac: fullMac, invocation: invocation, timing: timing)
-            }
-            let on = receipt["status"] == .string("kept") && receipt["ability_status"] == .string("active")
-            return await PartWakeCoordinator.fileWatchReceipt(watches, in: on
-                ? Self.scheduleReceipt(id, JSONValue.stringArray(manifest["wake"]), in: receipt, dataRoot: root) : receipt)
-        } catch let failure as SenseFailure where failure.code == "file_watch_unavailable" {
-            throw SaveRefusal(failure: failure)
-        }
+        if let problem = try Self.returnsProblem(answers, cases: cases) { throw repair.failure("returns_mismatch", problem) }
+        return fixtures
     }
 }

@@ -14,7 +14,7 @@ extension ApprovalChatCards {
         if let owed = try await ForPerson.at(dataRoot).matter(id)?.owes[Door.conversation("").key],
            let door = Door(address: owed.to), case .conversation(let mirror) = door { sessions.insert(mirror) }
         for session in sessions where NativeAgentChatSessionID.normalizedPathComponent(session) == session {
-            let path = dataRoot.appendingPathComponent("chat/messages/\(session).jsonl")
+            let path = DataRootPaths.liveTranscript(session, in: dataRoot)
             guard FileManager.default.fileExists(atPath: path.path) else { continue }
             let changed = try await DurableFiles.withFileLock(path) { () async throws -> Bool in
                 let saved = try await StandingTranscripts.saved(at: path)

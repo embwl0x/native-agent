@@ -154,7 +154,7 @@ public final class CoreMLEmbeddingProvider: EmbeddingProvider, @unchecked Sendab
 
     private static func modelArtifactDigest(modelURL: URL) throws -> String {
         var isDirectory: ObjCBool = false
-        _ = FileManager.default.fileExists(atPath: modelURL.path, isDirectory: &isDirectory)
+        _ = unsafe FileManager.default.fileExists(atPath: modelURL.path, isDirectory: &isDirectory)
         return try isDirectory.boolValue
             ? MemoryEmbeddingEpoch.sha256(directory: modelURL)
             : MemoryEmbeddingEpoch.sha256(file: modelURL)
@@ -249,7 +249,7 @@ public final class CoreMLEmbeddingProvider: EmbeddingProvider, @unchecked Sendab
     private static func systemBuildVersion() -> String? {
         let url = URL(fileURLWithPath: "/System/Library/CoreServices/SystemVersion.plist")
         guard let data = try? Data(contentsOf: url),
-              let plist = try? PropertyListSerialization.propertyList(from: data, format: nil),
+              let plist = try? unsafe PropertyListSerialization.propertyList(from: data, format: nil),
               let dictionary = plist as? [String: Any]
         else { return nil }
         return dictionary["ProductBuildVersion"] as? String
@@ -290,7 +290,7 @@ public final class CoreMLEmbeddingProvider: EmbeddingProvider, @unchecked Sendab
 
     private static func withCompileCacheLock<T>(cacheRoot: URL, body: () throws -> T) throws -> T {
         let lockPath = cacheRoot.appendingPathComponent(".compile.lock").path
-        let descriptor = open(lockPath, O_CREAT | O_RDWR, S_IRUSR | S_IWUSR)
+        let descriptor = unsafe open(lockPath, O_CREAT | O_RDWR, S_IRUSR | S_IWUSR)
         guard descriptor >= 0 else {
             throw CocoaError(.fileWriteUnknown)
         }
@@ -425,7 +425,7 @@ public final class CoreMLEmbeddingProvider: EmbeddingProvider, @unchecked Sendab
         guard !inputs.isEmpty else { return [] }
         let outputs: MLBatchProvider
         do {
-            outputs = try await mlModel.predictions(
+            outputs = try mlModel.predictions(
                 from: MLArrayBatchProvider(array: inputs), options: MLPredictionOptions()
             )
         } catch {
@@ -487,11 +487,11 @@ public final class CoreMLEmbeddingProvider: EmbeddingProvider, @unchecked Sendab
             case .double: elementSize = MemoryLayout<Double>.stride
             default: throw EmbeddingError.modelNotLoaded(reason: "expected a floating-point embedding output")
             }
-            guard bytes.count / elementSize / dim >= tokens, let base = unsafe bytes.baseAddress else {
+            guard bytes.count / elementSize / dim >= tokens, let base = bytes.baseAddress else {
                 throw EmbeddingError.modelNotLoaded(reason: "embedding output buffer is too short for its shape")
             }
             func pool(_ elements: UnsafeBufferPointer<Float>) throws -> [Float] {
-                if pooled { return try l2norm(Array(elements.prefix(dim))) }
+                if pooled { return try unsafe l2norm(Array(elements.prefix(dim))) }
                 var sum = [Float](repeating: 0, count: dim)
                 var count: Float = 0
                 sum.withUnsafeMutableBufferPointer { result in

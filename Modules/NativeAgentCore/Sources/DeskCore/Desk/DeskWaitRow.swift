@@ -1,4 +1,5 @@
 import Foundation
+import NativeAgentCore
 import NativeAgentShared
 import PersistenceCore
 import SenseCore
@@ -10,7 +11,7 @@ package struct DeskWaitRow: Sendable, Equatable {
 
         package var form: String {
             switch self {
-            case .message: "{row:{kind:\"message\",who:\"user\", a contact, or a person's mail address or phone number,about:<door, conversation, or the id of my message it answers, optional>}}"
+            case .message: "{row:{kind:\"message\",who:\"user\", contact, email or phone,about:<door, conversation, sent id, or for user reply:id or about:words, optional>}}"
             case .act: "{row:{kind:\"act\",about:<my own action id, like agent.send>}}"
             case .answer: "{row:{kind:\"answer\",about:<card id>}} (the user's answer; a contact's is a message)"
             case .result: "{row:{kind:\"result\",about:<job or helper id>, or who:<contact>}}"
@@ -28,12 +29,71 @@ package struct DeskWaitRow: Sendable, Equatable {
 
     package static let user = "user"
     package static let agent = "agent"
+    package static let answering = "answering"
+
+    package enum Binding: String { case about, reply, conversation, card }
+
+    package static func userBinding(_ text: String) -> (kind: Binding, value: String)? {
+        guard text.count <= 4096, !text.contains("\u{0}"), let colon = text.firstIndex(of: ":"),
+              let kind = Binding(rawValue: String(text[..<colon])) else { return nil }
+        let value = String(text[text.index(after: colon)...])
+        guard !value.isEmpty, value == value.trimmingCharacters(in: .whitespacesAndNewlines),
+              kind == .about || !value.contains(where: \.isWhitespace) else { return nil }
+        if kind == .about, !value.contains(where: { $0.isLetter || $0.isNumber }) { return nil }
+        return (kind, value)
+    }
+
+    package var userMessage: Bool { kind == .message && who == Self.user }
+
+    package var binding: (kind: Binding, value: String)? {
+        userMessage ? about.flatMap(Self.userBinding) : nil
+    }
+
+    package var subject: String? {
+        guard kind == .message, person == nil, let value = about.flatMap(Self.userBinding), value.kind == .about else { return nil }
+        return value.value
+    }
+    package var hearsWords: Bool { kind == .message && person == nil && letter == nil && send == nil }
+    package var speakerName: String?
+    package var userWords: String? { userWait("your") ?? contactWait }
+
+    private var contactWait: String? {
+        let name: String
+        if let speakerName { name = speakerName }
+        else if let who, who.hasPrefix("peer:") || who.hasPrefix("bot:") { name = String(who.drop(while: { $0 != ":" }).dropFirst()) }
+        else { return nil }
+        if kind == .result { return name + "’s report" }
+        guard kind == .message else { return nil }
+        if let send { return name + "’s answer to my message " + String(send.prefix(8)) }
+        if let subject { return "a message from " + name + " about " + subject }
+        return "the next message from " + name + (about.map { " in " + $0 } ?? "")
+    }
+
+    private func userWait(_ whose: String) -> String? {
+        if kind == .answer { return whose + (about.map { " answer to card " + $0 } ?? " next card answer") }
+        guard userMessage else { return nil }
+        if let binding {
+            switch binding.kind {
+            case .about: return whose + " message about " + binding.value
+            case .reply:
+                if binding.value.hasPrefix("answer:") { return whose + " answer to my question " + String(binding.value.dropFirst(7).prefix(8)) }
+                return whose + " answer to my message " + binding.value
+            case .conversation: return whose + " message in " + binding.value
+            case .card: return whose + " answer to card " + binding.value
+            }
+        }
+        return whose + " next message" + (about.map { " on " + $0 } ?? "")
+    }
 
     private static let sendPrefix = "send:"
 
     package let kind: Kind
     package let who: String?
     package let about: String?
+
+    package static func == (left: Self, right: Self) -> Bool {
+        left.kind == right.kind && left.who == right.who && left.about == right.about
+    }
 
     package init?(kind: Kind, who: String? = nil, about: String? = nil) {
         guard Self.misfit(kind, who: who, about: about) == nil else { return nil }
@@ -54,7 +114,7 @@ package struct DeskWaitRow: Sendable, Equatable {
     package var person: String? { kind == .message ? who.flatMap(Happening.Letter.address) : nil }
 
     package var letter: String? {
-        guard kind == .message, send == nil, let about else { return nil }
+        guard kind == .message, send == nil, subject == nil, let about else { return nil }
         if about.contains("@") { return person != nil || who == nil ? Happening.Letter.named(about.hasPrefix("mail:") ? String(about.dropFirst(5)) : about) : nil }
         return person == nil ? nil : UUID(uuidString: about)?.uuidString
     }
@@ -115,11 +175,12 @@ package struct DeskWaitRow: Sendable, Equatable {
     }
 
     package var words: String {
+        if let words = userWait("the user's") ?? contactWait { return words }
         if let send { return "the answer to my message " + String(send.prefix(8)) }
         if letter != nil { return "the reply to my letter" + (person.map { " from " + $0 } ?? "") }
         return switch kind {
         case .message:
-            (who == Self.user ? "the user's next message" : who.map { "the next message from " + $0 } ?? "the next message")
+            (who.map { "the next message from " + $0 } ?? "the next message")
                 + (about.map { " in " + $0 } ?? "")
         case .act: "my next " + (about ?? "act")
         case .answer: about.map { "the answer to card " + $0 } ?? "the user's next answer to a card"
@@ -129,6 +190,7 @@ package struct DeskWaitRow: Sendable, Equatable {
     }
 
     package var rows: Set<Experience.Kind> {
+        if userMessage { return [.heard] }
         if send != nil { return [.message] }
         if person != nil || letter != nil { return [.happening] }
         return switch kind {
@@ -150,10 +212,25 @@ package struct DeskWaitRow: Sendable, Equatable {
         if let send { return row.id == send && row.owes["answer"]?.phase.isSettled == true }
         switch kind {
         case .message:
-            if row.kind == .heard { return spoke(row) && heardIn(row, named) }
+            if row.kind == .heard, row.face == nil { return false }
+            if userMessage {
+                guard isUser(row.attribution?.speaker), row.face?.from == "person" else { return false }
+                switch binding?.kind {
+                case .about: return true
+                case .reply:
+                    if let reply = row.attribution?.relay.replyTo, named.contains(reply) { return true }
+                    return !named.isDisjoint(with: row.cause) || row.evidence.contains { $0.source == Self.answering && named.contains($0.id) }
+                case .conversation, nil: return heardIn(row, named)
+                case .card: return false
+                }
+            }
+            if row.kind == .heard { return spoke(row) && (subject != nil || heardIn(row, named)) }
             if person != nil || letter != nil { return row.happening.flatMap(letter(in:)) != nil }
-            guard let news = row.happening, news.kind == .returned, news.subject.hasPrefix("conversation:"), who != Self.user else { return false }
-            return cameFrom(news) && (about == nil || named.contains { news.subject == "conversation:" + $0 })
+            guard let news = row.happening, news.kind == .returned else { return false }
+            if let who, who.hasPrefix("bot:"), news.subject.caseInsensitiveCompare(who) == .orderedSame,
+               news.once.hasPrefix("helper-brief:") { return (subject != nil || about == nil) && cameFrom(news) }
+            guard news.subject.hasPrefix("conversation:") else { return false }
+            return cameFrom(news) && (subject != nil || about == nil || named.contains { news.subject == "conversation:" + $0 })
         case .act:
             guard row.outcome?.status == "ok" else { return false }
             return row.outcome.map { named.contains($0.domain) } == true || row.claims.contains { $0.evidence.contains { named.contains($0.id) } }
@@ -167,20 +244,30 @@ package struct DeskWaitRow: Sendable, Equatable {
         }
     }
 
+    private func isUser(_ speaker: MessageAttribution.Speaker?) -> Bool {
+        switch speaker {
+        case .owner?: true
+        case .person?: about == MyQueue.Door.slack.rawValue
+        default: false
+        }
+    }
+
     private func spoke(_ row: Experience) -> Bool {
         guard let who else { return true }
-        guard let speaker = row.attribution?.speaker else { return who == Self.user && row.face?.from == "person" }
+        guard let speaker = row.attribution?.speaker else { return false }
         switch speaker {
-        case .owner, .person: return who == Self.user
+        case .owner, .person: return false
         case .peer(let id): return who == "peer:" + id
-        case .helper(let id): return who == "bot:" + id
+        case .helper(let id): return who.caseInsensitiveCompare("bot:" + id) == .orderedSame
         case .myself, .body, .unknown: return false
         }
     }
 
     private func heardIn(_ row: Experience, _ named: Set<String>) -> Bool {
         about == nil || named.contains { name in
-            row.owes["answer"]?.to == "conversation:" + name || row.evidence.contains(.init(source: "door", id: name))
+            row.attribution?.relay.conversationID == name || row.owes["answer"]?.to == "conversation:" + name
+                || row.evidence.contains(.init(source: "conversation", id: name))
+                || binding?.kind != .conversation && row.evidence.contains(.init(source: "door", id: name))
         }
     }
 
@@ -194,7 +281,12 @@ package struct DeskWaitRow: Sendable, Equatable {
 extension MyQueue.When {
     package var row: DeskWaitRow? {
         switch self {
-        case .userWrites(let door): DeskWaitRow(kind: .message, who: DeskWaitRow.user, about: door?.rawValue)
+        case .userWrites(let about):
+            if let binding = about.flatMap(DeskWaitRow.userBinding), binding.kind == .card {
+                DeskWaitRow(kind: .answer, about: binding.value)
+            } else {
+                DeskWaitRow(kind: .message, who: DeskWaitRow.user, about: about)
+            }
         case .userHere: DeskWaitRow(kind: .arrival, about: "here")
         case .userAway: DeskWaitRow(kind: .arrival, about: "away")
         case .afterCard(let card): DeskWaitRow(kind: .answer, about: card)

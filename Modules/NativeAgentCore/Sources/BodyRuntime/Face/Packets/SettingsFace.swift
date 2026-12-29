@@ -265,7 +265,7 @@ extension NativeAgentEngine {
             } else if setting.id == ReplyInfluence.associations.key {
                 detail = "I bring in passing memories, dreams and what happened since we talked."
             } else if setting.id == ReplyInfluence.feelings.key {
-                detail = "My present feelings and echoes of how I sounded."
+                detail = "My present feelings and how we sound together."
             }
             return .init(id: setting.id, title: setting.label, detail: detail, value: control == nil ? try Self.text(value) : nil,
                          open: Self.owners[setting.id], actions: find, control: control)

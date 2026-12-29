@@ -6,8 +6,6 @@ import SenseCore
 // Blueprint: | `ConversationSubject.swift` | What a conversation is about now, said by the after-turn judgment and kept as its title unless someone named it |
 
 enum ConversationSubject {
-    static let followsKey = "titleFollows"
-
     struct Asked: Sendable {
         let session: String
         let title: String
@@ -36,15 +34,15 @@ enum ConversationSubject {
         do {
             try await ChatSessionIndexFile.mutate(at: DataRootPaths.chatSessionIndex(in: dataRoot)) { rows in
                 guard let index = rows.firstIndex(where: { $0["id"] == .string(asked.session) }),
-                      rows[index]["title"] == .string(asked.title), rows[index][followsKey] != .bool(false) else { return }
+                      rows[index]["title"] == .string(asked.title), rows[index][ChatSession.titleFollowsKey] != .bool(false) else { return }
                 rows[index]["title"] = .string(title)
-                rows[index][followsKey] = .bool(true)
+                rows[index][ChatSession.titleFollowsKey] = .bool(true)
             }
         } catch { nativeLog("The title of conversation %@ was not saved: %@", asked.session, error.localizedDescription) }
     }
 
     private static func follows(_ row: [String: JSONValue], title: String, dataRoot: URL) throws -> Bool {
-        if case .bool(let follows)? = row[followsKey] { return follows }
+        if case .bool(let follows)? = row[ChatSession.titleFollowsKey] { return follows }
         let session = try NativeAgentShared.ChatSession(row: row)
         if ChatShellConversationRow.isMachineTitle(title, session: session) { return true }
         let opening = try ChatShellOpeningLine.read(sessionID: session.id, expectsMessages: false, dataRoot: dataRoot).line

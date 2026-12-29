@@ -1,3 +1,4 @@
+// Blueprint: | `docx.js` | Word document reader |
 // Tables print once; rows and cells remain addressed things for focused reads.
 var read = (() => {
     const K = NativeKit, X = SenseXML, addTable = SenseDocuments.addTable;

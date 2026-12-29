@@ -138,17 +138,23 @@ struct SlackSessionStore: Sendable {
         }
     }
 
+    private enum Title: String {
+        case direct = "Slack DM ", thread = "Slack Thread ", group = "Slack MPIM ", channel = "Slack "
+    }
+
+    static func isGeneratedTitle(_ title: String, sourceKey: String?) -> Bool {
+        let key = (sourceKey ?? "").split(separator: ":")
+        guard key.count >= 3, key[0] == "conversation" || key[0] == "thread" else { return false }
+        let channel = String(key[2])
+        if channel.hasPrefix("D"), title.hasPrefix(Title.direct.rawValue), title.count > Title.direct.rawValue.count { return true }
+        if key[0] == "thread" { return title == Title.thread.rawValue + channel }
+        return title == Title.channel.rawValue + channel || title == Title.group.rawValue + channel
+    }
+
     private func ensureSessionRow(id: String, inbound: SlackInboundMessage) async throws {
-        let title: String
-        if inbound.isDirectMessage {
-            title = "Slack DM \(inbound.userId)"
-        } else if inbound.replyThreadTs != nil {
-            title = "Slack Thread \(inbound.channelId)"
-        } else if inbound.channelType == "mpim" {
-            title = "Slack MPIM \(inbound.channelId)"
-        } else {
-            title = "Slack \(inbound.channelId)"
-        }
+        let kind: Title = inbound.isDirectMessage ? .direct : inbound.replyThreadTs != nil ? .thread
+            : inbound.channelType == "mpim" ? .group : .channel
+        let title = kind.rawValue + (inbound.isDirectMessage ? inbound.userId : inbound.channelId)
         try await ChatSessionIndexFile.ensureSession(
             id: id,
             title: title,

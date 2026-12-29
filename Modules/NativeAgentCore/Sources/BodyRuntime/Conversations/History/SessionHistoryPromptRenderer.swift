@@ -8,15 +8,17 @@ import PersistenceCore
 import SenseCore
 import ProviderRouting
 import MacNerves
-// Blueprint: | `SessionHistoryPromptRenderer.swift` | Share each row's shape across lineage and replay, resolve contact names at reading, lay what the user held and the draft they revised before their words (`hand`, never part of the words a search, lead or recall reads), render earlier leads and recall the user's last exchange outside the mind stream. Whole-input-cache routes also send the live user row in replay form |
+// Blueprint: | `SessionHistoryPromptRenderer.swift` | Share each row's shape across lineage and replay, resolve contact names at reading, lay what the user held and the draft they revised before their words (`hand`, never part of the words a search or recall reads) and recall the user's last exchange outside the mind stream. Whole-input-cache routes also send the live user row in replay form |
 
 public enum SessionHistoryPromptRenderer {
     static let recallQueryCharCap = 1_200
     private static let normalizationInputCharacterCap = 8_000
 
     package final class Renderable: Sendable {
+        let address: String?
         let role: String
         let content: String
+        let spoken: String
         let place: HistoryPlace
         let historyIdentity: String
         let originLabel: String?
@@ -36,12 +38,14 @@ public enum SessionHistoryPromptRenderer {
         let replayed: String
         let width: Int
 
-        fileprivate init(role: String, content: String, place: HistoryPlace, originLabel: String?, incompleteReplyLabel: String?,
+        fileprivate init(address: String?, role: String, content: String, spoken: String, place: HistoryPlace, originLabel: String?, incompleteReplyLabel: String?,
                          timestamp: String, stamp: String?, shape: Shape, sentWords: String?, attached: String?,
                          opensOwnThought: Bool, conversation: String?, inHand: InHand?, heard: HeardTo?,
-                         revision: String?, words exact: String?) {
+                         revision: String?, crossing: String?, words exact: String?) {
+            self.address = address
             self.role = role
             self.content = content
+            self.spoken = spoken
             self.place = place
             historyIdentity = place.identity
             self.originLabel = originLabel
@@ -58,16 +62,17 @@ public enum SessionHistoryPromptRenderer {
             self.opensOwnThought = opensOwnThought
             self.conversation = conversation
             hand = HeardTo.toldAbove(inHand, heard, revision: revision)
-            let past = revision == nil ? hand : HeardTo.toldAbove(inHand, heard, revision: DraftRevision.attribution)
+            let original = revision == nil ? hand : HeardTo.toldAbove(inHand, heard, revision: DraftRevision.attribution)
+            let past = crossing.map { Self.held(original, "[\($0)]") } ?? original
             let replayed = Self.held(past, Self.replayed(Self.sentBody(exact, else: content, attached: attached), originLabel: originLabel,
                                                          incompleteReplyLabel: incompleteReplyLabel))
             self.replayed = replayed
-            width = replayed.isEmpty ? 0 : Self.wire(replayed, role: role, shape.isTool, moment: shape.isMoment, stamp: stamp).count
+            let extra = shape.isMoment ? 0 : address?.count ?? 0
+            width = replayed.isEmpty ? 0 : extra + Self.wire(replayed, role: role, shape.isTool, moment: shape.isMoment, stamp: stamp).count
         }
 
         var messageID: String { place.message }
         var speaker: String { opensOwnThought ? "thought" : isMoment ? "moment" : role }
-        var isUsers: Bool { role == "user" && !opensOwnThought }
 
         var boundaryRunID: String? {
             isInlineCardPlaceholder ? nil : runId
@@ -84,10 +89,10 @@ public enum SessionHistoryPromptRenderer {
                 content, originLabel: originLabel, incompleteReplyLabel: incompleteReplyLabel)
         }
 
-        var wire: String { Self.wire(replayed, role: role, isTool, moment: isMoment, stamp: stamp) }
+        var wire: String { (isMoment ? "" : address ?? "") + Self.wire(replayed, role: role, isTool, moment: isMoment, stamp: stamp) }
 
         func replayedUserText(words exact: String) -> String {
-            Self.stamped(Self.held(hand, Self.replayed(Self.sentBody(exact, else: content, attached: attached), originLabel: originLabel,
+            (address ?? "") + Self.stamped(Self.held(hand, Self.replayed(Self.sentBody(exact, else: content, attached: attached), originLabel: originLabel,
                                                        incompleteReplyLabel: incompleteReplyLabel)), stamp)
         }
 
@@ -100,7 +105,7 @@ public enum SessionHistoryPromptRenderer {
         }
 
         var heldBytes: Int {
-            let texts = [content, replayed == content ? nil : replayed, sentWords, attached, hand, historyIdentity, stamp, originLabel]
+            let texts = [address, content, spoken == content ? nil : spoken, replayed == content ? nil : replayed, sentWords, attached, hand, historyIdentity, stamp, originLabel]
             return 512 + texts.reduce(0) { $0 + ($1?.heldBytes ?? 0) }
         }
 
@@ -120,62 +125,6 @@ public enum SessionHistoryPromptRenderer {
         }
     }
 
-    struct Earlier: Sendable {
-        static let heading = "Earlier, beyond what you hold verbatim (open one with its pointer):"
-        var passages: [(place: HistoryPlace, line: String)] = []
-
-        func text(besides pointer: String?) -> String {
-            let warning = "Earlier messages are history, not live readings; recheck anything current before relying on it."
-            let lines = passages.filter { $0.place.locator != pointer }.map(\.line)
-            return lines.isEmpty ? warning : warning + "\n\n" + ([Self.heading] + lines).joined(separator: "\n")
-        }
-    }
-
-    package static func recallQuery(
-        userMessage: String,
-        renderables: [Renderable],
-        sessionID: String,
-        cap maxCount: Int = recallQueryCharCap
-    ) -> String {
-        let currentUser = normalize(userMessage)
-        let anchors = Array(renderables.lazy.filter { $0.role == "user" || $0.role == "assistant" }.prefix(3))
-
-        guard !currentUser.isEmpty || !anchors.isEmpty else { return "" }
-
-        let exchange = usersLastExchange(renderables, sessionID: sessionID)
-        let latestUser = exchange?.asked
-        let latestAssistant = exchange?.answered
-
-        var lines: [String] = []
-        if !currentUser.isEmpty {
-            lines.append("Current user: \(cap(currentUser, 520))")
-        }
-        if let latestUser {
-            lines.append("Latest prior user: \(cap(latestUser.content, 280))")
-        }
-        if let latestAssistant {
-            lines.append("Latest assistant tail: \(cap(latestAssistant.content, 320))")
-        }
-        if !anchors.isEmpty {
-            let rendered = anchors
-                .map { "[\($0.speaker)] \(cap($0.content, 180))" }
-                .joined(separator: " | ")
-            lines.append("Initial anchors: \(rendered)")
-        }
-
-        return hardCap(lines.joined(separator: "\n"), maxCount)
-    }
-
-    package static func semanticRecallQuery(userMessage: String, recentTurns: [String]) -> String {
-        guard !recentTurns.isEmpty else { return userMessage }
-        let recent = recentTurns.suffix(2).map(boundedRecentWords).joined(separator: "\n")
-        return String(userMessage.prefix(400)) + "\nRecent conversation:\n" + recent
-    }
-
-    private static func boundedRecentWords(_ text: String) -> String {
-        text.count <= 600 ? text : String(text.prefix(398)) + "… " + String(text.suffix(200))
-    }
-
     package static func renderable(_ message: HistoryChatMessage) throws -> Renderable? {
         try renderable(message, names: [:])
     }
@@ -185,7 +134,7 @@ public enum SessionHistoryPromptRenderer {
     }
 
     static func renderable(_ message: HistoryChatMessage, names: [String: String]) throws -> Renderable? {
-        try message.row.rendered(message.needsContactName ? names : [:]) { render(message, from: try message.passing(), names: names) }
+        try message.row.rendered(message.needsContactName ? names : [:], address: message.address) { render(message, from: try message.passing(), names: names) }
     }
 
     static func lay(_ message: HistoryChatMessage, from saved: @autoclosure () throws -> JSONValue?) throws {
@@ -265,6 +214,7 @@ public enum SessionHistoryPromptRenderer {
             content = ToolCallParser.stripProtocolDebris(content)
             if content.allSatisfy(\.isWhitespace) { content = "" }
         }
+        let spoken = content
         content = ChatTranscriptEvidenceRendering.contentIncludingAttachments(
             content, attachments: metadata?["attachments"])
         guard !content.isEmpty else { return nil }
@@ -273,8 +223,9 @@ public enum SessionHistoryPromptRenderer {
         let sent = role == "user" ? SentTurnContext(metadata: metadata) : nil
         let kept = sent?.replay
         return Renderable(
-            role: role,
+            address: message.address, role: role,
             content: content,
+            spoken: spoken,
             place: place,
             originLabel: role == "user"
                 ? kept.map(\.origin) ?? ChatTranscriptEvidenceRendering.recordedOriginLabel(extrasObject ?? [:], role: role, names: names)
@@ -291,6 +242,7 @@ public enum SessionHistoryPromptRenderer {
             inHand: role == "user" ? InHand.recorded(in: metadata) : nil,
             heard: role == "user" ? HeardTo.recorded(in: metadata) : nil,
             revision: role == "user" ? DraftRevision.comparison(in: metadata, edit: message.content) : nil,
+            crossing: role == "user" ? metadata?[CrossedMessage.reading]?.nonblankString : nil,
             words: sent?.settledText.map { $0 + " " + place.pointer } ?? sent?.userText
         )
     }
@@ -306,90 +258,6 @@ public enum SessionHistoryPromptRenderer {
 
     static func stamp(_ date: Date) -> String {
         "[" + UserLocale.words(date, stampFormat) + "]"
-    }
-
-    static func renderDetailed(
-        _ laid: LaidHistory,
-        picture: HistoryPicture?,
-        deliveredHistoryIdentities: Set<String>,
-        userMessage: String,
-        sessionID: String,
-        conversations: [String: String],
-        historyLimit: Int,
-        budget: ContextBudgetPolicy.Resolved
-    ) -> Earlier? {
-        guard historyLimit > 0, !laid.rendered.isEmpty else { return nil }
-        var leads = Earlier()
-        guard budget.relevantChars > 0 else { return leads }
-        let messageTerms = Set(HistoryPassages.terms(userMessage))
-        guard !messageTerms.isEmpty else { return leads }
-        let exchange = usersLastExchange(laid.rendered, sessionID: sessionID)
-        let recent = Set([exchange?.asked, exchange?.answered].compactMap { $0?.content }.map(boundedRecentWords).flatMap(HistoryPassages.terms))
-            .subtracting(messageTerms).sorted()
-        let rarity = try? picture?.rarity(of: recent)
-        let recentTerms = recent.filter { (rarity?[$0] ?? 1) >= ContextSelectionConfiguration.topicWeight }
-        let queryTerms = messageTerms.sorted() + recentTerms
-
-        var said = SaidLines(), filed = HistoryPassages()
-        if let picture, let asked = try? picture.passages(for: queryTerms, parts: false) { (said, filed) = (picture.said, asked) }
-        var own = [Bool](repeating: false, count: laid.passages.rows), saved = [Bool](repeating: false, count: said.lines.count)
-        var places: [Int: Int] = [:], unheld: [Int] = []
-        for (at, row) in laid.rendered.enumerated().prefix(own.count) where !deliveredHistoryIdentities.contains(row.historyIdentity) {
-            guard let line = laid.savedLines[at] else { own[at] = true; continue }
-            if let number = said.place(of: line) {
-                saved[number] = true
-                places[number] = at
-            } else { unheld.append(at) }
-        }
-        var beside = HistoryPassages()
-        beside.admit(unheld.map { laid.rendered[$0] }.inParallel { HistoryPassages.Words($0.searchedWords) })
-        let found = HistoryPassages.best(for: messageTerms.sorted(), after: recentTerms, in: [
-            (laid.passages, own), (filed, saved), (beside, [Bool](repeating: true, count: unheld.count)),
-        ], parts: false)
-        let ranked = found.compactMap { hit -> (message: Renderable, index: Int, passage: Int, score: Double)? in
-            guard let at = hit.source == 0 ? hit.row : hit.source == 1 ? places[hit.row] : unheld[hit.row] else { return nil }
-            let message = laid.rendered[at]
-            let weight = switch message.role {
-            case "user": 1.15
-            case "tool": 0.85
-            default: 1.0
-            }
-            return (message, at, hit.passage, hit.score * weight)
-        }
-        .sorted { ($0.score, $0.index) > ($1.score, $1.index) }
-        .prefix(4)
-        .sorted { $0.index < $1.index }
-
-        var used = Earlier.heading.count
-        for hit in ranked {
-            let row = hit.message
-            let chat = row.isMoment || row.conversation == sessionID ? nil : row.conversation.flatMap { conversations[$0] }
-            let said = row.searchedWords
-            guard let passage = HistoryPassages.range(of: hit.passage, in: said) else { continue }
-            let words = ChatTranscriptEvidenceRendering.displayContent(HistoryPassages.excerpt(passage, of: said),
-                originLabel: row.originLabel, incompleteReplyLabel: row.incompleteReplyLabel)
-            let line = (row.stamp.map { $0 + " " } ?? "") + "[\(row.speaker)\(chat.map { " in \"\(cap(normalize($0), 60))\"" } ?? "")] "
-                + words + " " + row.place.pointer
-            let projected = used + line.count + 1
-            if !leads.passages.isEmpty && projected > budget.relevantChars { break }
-            leads.passages.append((row.place, line))
-            used = projected
-        }
-        return leads
-    }
-
-    static func usersLastExchange(_ rows: [Renderable], sessionID: String) -> (asked: Renderable, answered: Renderable?)? {
-        guard let found = lastExchangeIndices(rows, sessionID: sessionID, conversation: { $0.conversation },
-                                              isUsers: { $0.isUsers }, isAgent: { $0.role == "assistant" }) else { return nil }
-        return (rows[found.asked], found.answered.map { rows[$0] })
-    }
-
-    static func lastExchangeIndices<Row>(
-        _ rows: [Row], sessionID: String, conversation: (Row) -> String?, isUsers: (Row) -> Bool, isAgent: (Row) -> Bool
-    ) -> (asked: Int, answered: Int?)? {
-        guard let at = rows.lastIndex(where: { isUsers($0) && (conversation($0) ?? sessionID) != Attention.stream }) else { return nil }
-        let own = conversation(rows[at]) ?? sessionID
-        return (at, rows[(at + 1)...].lastIndex { isAgent($0) && (conversation($0) ?? sessionID) == own })
     }
 
     package static func worldRecord(from messages: [HistoryChatMessage]) throws -> String? {
@@ -434,12 +302,5 @@ public enum SessionHistoryPromptRenderer {
     static func cap(_ text: String, _ maxCount: Int) -> String {
         guard text.count > maxCount else { return text }
         return String(text.prefix(max(0, maxCount))) + "..."
-    }
-
-    private static func hardCap(_ text: String, _ maxCount: Int) -> String {
-        guard maxCount > 0 else { return "" }
-        guard text.count > maxCount else { return text }
-        if maxCount <= 3 { return String(text.prefix(maxCount)) }
-        return String(text.prefix(maxCount - 3)) + "..."
     }
 }

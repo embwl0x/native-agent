@@ -29,7 +29,7 @@ extension AgentWorkspaceNavigation {
                     guard let id = row["id"]?.stringValue, humanIDs.contains(id) else { return nil }
                     guard let current = ChatSessionIndexFile.transcriptGeneration(in: row) else {
                         throw ToolFailureError("Conversation revision is unavailable for " + id, effects: .none,
-                            owner: dataRoot.appendingPathComponent("chat/sessions.json").path,
+                            owner: DataRootPaths.chatSessionIndex(in: dataRoot).path,
                             instruction: "Refresh the conversation index from its transcript owner; do not invent a revision or preview stamp.",
                                 recovery: .repair)
                     }
@@ -38,8 +38,7 @@ extension AgentWorkspaceNavigation {
                     return .init(source: "human:" + id, revision: generation, title: title,
                         kind: .activity,
                         location: .record(tool: "chat_conversations", input: ["conversation_session_id": .string(id)], title: title),
-                        preview: AgentWorkspaceArrivals.preview(HumanConversationIndex.shownPreview(row),
-                            source: "Conversation index preview", alreadyTruncated: true),
+                        preview: AgentWorkspaceArrivals.conversationPreview(HumanConversationIndex.shownPreview(row)),
                         status: "conversation_changed")
                 }
                 state.accept(candidates, owner: "human")
@@ -57,13 +56,11 @@ extension AgentWorkspaceNavigation {
                     return AgentWorkspaceArrivals.Candidate(source: "bots:" + entry.botId.uuidString,
                         revision: entry.id.uuidString + ":" + entry.runtimeStatus.rawValue,
                         title: "Helper result — " + String(entry.headline.prefix(100)),
-                        kind: entry.runtimeStatus == .completed ? .finished
-                            : [.waitingForApproval, .waitingOnPerson].contains(entry.runtimeStatus) ? .decision : .failure,
+                        kind: .helper(entry.runtimeStatus),
                         location: .record(tool: "shelf_entry", input: ["id": .string(entry.id.uuidString), "bot_id": .string(entry.botId.uuidString)],
                             title: "Helper result"),
                         eventID: AgentWorkspaceArrivals.helperEvent(bot: entry.botId.uuidString, entry: entry.id.uuidString),
-                        preview: AgentWorkspaceArrivals.preview(entry.runtimeStatus == .completed ? entry.actualReply : entry.statusDetail ?? entry.actualReply,
-                            source: "Saved helper result", whose: WhoseWords.line("private helper " + (entry.agentBrief?.name ?? ""))), status: entry.runtimeStatus.rawValue)
+                        from: entry.agentBrief?.name, status: entry.runtimeStatus.rawValue)
                 }
                 state.accept(candidates, owner: "bots")
             } catch { state.unavailable.insert("bots") }
@@ -80,14 +77,15 @@ extension AgentWorkspaceNavigation {
                 .init(label: "Open in context", action: .openArrival(notice.id)),
                 .init(label: "Clear this notice", action: .dismissArrival(notice.id))])
         }
-        return .init(title: "Arrivals", content: .object([
-            "meaning": .string("""
-                Observed owner changes since this resident conversation began. Opening is not resolving. Clear removes only the notice, never the work or its \
-                approval.
-                """),
-            "pending": .int(Int64(items.count)), "more_at_sources": .bool(state?.overflow ?? false),
-            "unavailable_sources": .array((state?.unavailable ?? []).sorted().map(JSONValue.string))
-        ]), items: items, actions: [
+        let sources = ["agents": "agent conversations", "bots": "helper results", "human": "watched chats"]
+        var gaps = (state?.unavailable ?? []).sorted().map { JSONValue.string("Could not read " + (sources[$0] ?? $0) + ".") }
+        if state?.overflow == true { gaps.append(.string("Earlier notices were omitted from this resident view.")) }
+        var content: [String: JSONValue] = ["pending": .int(Int64(items.count))]
+        if !gaps.isEmpty {
+            content["status"] = .string("partial")
+            content["gaps"] = .array(gaps)
+        }
+        return .init(title: "Arrivals", content: .object(content), items: items, actions: [
             .init(label: "Refresh arrivals", action: .open(.arrivals))
         ])
     }

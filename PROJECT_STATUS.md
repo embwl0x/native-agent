@@ -1,41 +1,26 @@
 # NativeAgent Project Status
 
-What the checkout implements, which owners to trace, and where behavior depends on
-a live service or surface.
-
 ## What the checkout does
 
-`NativeAgentEngine` runs in the Mac app. `TurnAdmission` connects chat ingress
-to `TurnRunner`. The same `Turn` reaches provider
-requests, `AppToolExecutor` and settlement. `Attention` commits happenings to
-`ExperienceStore` for `NativeCognitionRuntime`. Scheduled work reaches the
-body through `OneClock` and authored behavior runs through `OwnedProgramRunner`.
-The [Architecture Blueprint](docs/ARCHITECTURE_BLUEPRINT.md#high-level-flow)
-follows those connections through the Face.
+The resident agent runs inside the Mac app. The Mac window runs separately.
+The iPhone can show saved readings while the Mac is unavailable. New requests wait for the Mac to receive and execute them. See [phone transport](docs/mobile_companion.md#transport-architecture).
 
-| Area | Current source |
+| Area | What is available |
 |---|---|
-| Work and helpers | `DeskStore` holds Desk work. Find helper admission and execution in the [Architecture Blueprint](docs/ARCHITECTURE_BLUEPRINT.md#high-level-flow). See [Desk](docs/DESK.md) and [Session conversations](docs/session-conversations.md). |
-| Growth | `AbilityStore` holds installed executable parts. See the [part contract](docs/skill_manifest_spec.md#the-one-form). |
-| Web search | `WebSearchRoutes` asks the configured SearXNG service; without one, Chrome reads the results document. On a Mac with neither, `no_search_route` points to the Mac browser controls. See [One Door](docs/ONE_DOOR.md#extending-the-agents-reach). |
-| Mac presentation | `MainWindowContent` mounts the window shell. See [Where things are](docs/WHERE_THINGS_ARE.md) and [Face Link](Modules/NativeAgentCore/FACE_LINK.md). |
-| iPhone | The companion's `ContentView` presents the phone's places. `iCloudBridge` sends signed requests to the Mac. See [Mobile companion](docs/mobile_companion.md#transport-architecture). |
-| Release inputs | The Mac release reads [`VERSION`](VERSION). The iPhone marketing version is defined in [its project manifest](iOS/NativeAgentMobile/project.yml). See [Release setup](docs/release_setup.md) for signing and distribution. |
+| Work | [Desk](docs/DESK.md) holds durable work. [Helpers](docs/session-conversations.md#helpers) have their own sessions. |
+| Growth | Installed [parts](docs/skill_manifest_spec.md#the-one-form) run within their declared reach and current authority. |
+| Web search | A configured SearXNG service takes the query. Otherwise the agent can use Chrome. With neither route, `no_search_route` points to Mac browser controls. See [route selection](docs/ARCHITECTURE_BLUEPRINT.md#change-an-action). |
+| Models | A saved choice still needs [route admission](docs/INTERNAL_WORKINGS.md#provider-routing). Check the connected account and the model's offered capabilities. |
+| Release | Mac reads [VERSION](VERSION), iPhone the [project manifest](iOS/NativeAgentMobile/project.yml). See [release setup](docs/release_setup.md). |
 
 ## What to verify in use
 
-- For new phone work, the Mac must be available to receive and execute the
-  request. The phone can display snapshots it already has. See
-  [Mobile companion](docs/mobile_companion.md).
-- For a change in the world, read the effect evidence on the receipt from
-  its owner. See [Authority and receipts](docs/ONE_DOOR.md#authority-and-receipts)
-  for the door and [Senses](docs/SENSES.md) for Mac evidence.
-- For an unavailable permission or a pending approval, follow the
-  [authority and card contract](docs/ONE_DOOR.md#authority-and-receipts).
-  `AppActionEnvironment` handles a returned permission remedy.
-  `InlineInteractionCoordinator` files inline permission cards.
-  `NativeAgentChatApprovalFiler` files ordinary pending approvals in
-  `ApprovalInbox`.
+- For phone work compare the saved snapshot with the Mac's signed response to the new request.
+- For a change in the world read [effect evidence](docs/ONE_DOOR.md#authority-and-receipts)
+  from the owner. See [Senses](docs/SENSES.md) for Mac evidence.
+- For a permission remedy check the inline card. For a pending approval check the
+  [decision and execution receipts](docs/approval-schema.md) separately.
 
+Trace a change with the [Blueprint](docs/ARCHITECTURE_BLUEPRINT.md#worked-routes).
 Use the [documentation guide](docs/README.md) for other owner contracts and
 [AGENTS.md](AGENTS.md) for checkout verification.

@@ -36,6 +36,14 @@ extension SettingsActions {
     }
 
     static func appendPlatformRows(into rows: inout [QuietSetting]) {
+        appendDiagnosticsAndDeliveryRows(into: &rows)
+        appendMemoryRows(into: &rows)
+        appendAppearanceRows(into: &rows)
+        appendInnerLifeRows(into: &rows)
+        appendServiceRows(into: &rows)
+    }
+
+    private static func appendDiagnosticsAndDeliveryRows(into rows: inout [QuietSetting]) {
         rows += [
             autoDoctorSetting("enabled", label: "Automatic Doctor checks", kind: .boolean,
                 note: "Run automatic diagnostics on the Doctor schedule.",
@@ -96,6 +104,9 @@ extension SettingsActions {
                 }
             ).ownedByMind())
         }
+    }
+
+    private static func appendMemoryRows(into rows: inout [QuietSetting]) {
         rows += personalityRows
         rows.append(QuietSetting(
             id: "memories.knowledge_graph", page: "settings", label: "Knowledge graph",
@@ -132,7 +143,9 @@ extension SettingsActions {
         ).ownedByMind())
         rows.append(personalityName)
         rows.append(personalityUserName)
+    }
 
+    private static func appendAppearanceRows(into rows: inout [QuietSetting]) {
         rows.append(defaultsBool(
             id: "settings.dark_mode", page: "settings",
             label: "Dark appearance", key: "nativeagent.darkMode", defaultOn: true
@@ -179,6 +192,9 @@ extension SettingsActions {
             label: "Keyboard shortcut to summon me", key: "globalHotkeyEnabled", defaultOn: true,
             apply: { appModel, enabled, context in appModel.setGlobalHotkeyEnabled(enabled) }
         ))
+    }
+
+    private static func appendInnerLifeRows(into rows: inout [QuietSetting]) {
         rows.append(liveBool(
             id: "settings.inner_life", page: "settings",
             label: "An inner life", key: "cognitiveSubstrateEnabled", defaultOn: true,
@@ -251,7 +267,9 @@ extension SettingsActions {
             }
         ).watchingDefaults("contextFlowMode").ownedByMind())
         rows.append(OwnWork.setting)
+    }
 
+    private static func appendServiceRows(into rows: inout [QuietSetting]) {
         rows.append(QuietSetting(
             id: "research.search_url", page: "settings", label: "Search service",
             kind: .text,

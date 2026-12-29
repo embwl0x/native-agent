@@ -5,39 +5,43 @@ import PersistenceCore
 // Blueprint: | `AgentScreenRooms+Core.swift` | `AgentScreen`: `familyRoom`, `coreAction`, `coreProjection` |
 
 extension AgentScreen {
-    struct Family { let name: String; let about: String; let tools: [String] }
+    struct Family {
+        let name: String
+        let about: String
+        let tool: String
+
+        func contains(_ name: String) -> Bool {
+            name == tool || ((tool.hasSuffix("_") || tool.hasSuffix(".")) && name.hasPrefix(tool))
+        }
+    }
 
     static let families: [Family] = [
-        .init(name: "contacts", about: "people in Contacts", tools: ["contacts_"]),
-        .init(name: "notes", about: "Apple Notes", tools: ["notes."]),
-        .init(name: "music", about: "Music: playing, library, playlists", tools: ["music."]),
-        .init(name: "clipboard", about: "the Mac clipboard", tools: ["clipboard_"]),
-        .init(name: "images", about: "make a picture", tools: ["image_generate"]),
+        .init(name: "contacts", about: "people in Contacts", tool: "contacts_"),
+        .init(name: "notes", about: "Apple Notes", tool: "notes."),
+        .init(name: "music", about: "Music: playing, library, playlists", tool: "music."),
+        .init(name: "clipboard", about: "the Mac clipboard", tool: "clipboard_"),
+        .init(name: "images", about: "make a picture", tool: "image_generate"),
     ]
 
     static func familyRoom(workspace: WorkspaceOperation, _ raw: String, catalog: AgentWorkspace.Catalog) async throws -> String? {
         let name = AppDoorNames.resolve(raw)
         guard let family = families.first(where: { $0.name == name }) else { return nil }
-        func member(_ tool: String) -> Bool {
-            family.tools.contains { $0 == tool || (($0.hasSuffix("_") || $0.hasSuffix(".")) && tool.hasPrefix($0)) }
-        }
-        let schemas = try await catalog().filter { member($0.name) }
-        let port = workspace.ports.tools
-        let visible = port.modelVisibleCatalogToolNames(Set(schemas.map(\.name)))
-        let tools = schemas.filter { visible.contains($0.name) || port.appAction($0.name) != nil }.sorted { $0.name < $1.name }
+        let tools = try await catalog().compactMap { schema -> (schema: LLMToolSchema, action: String)? in
+            guard family.contains(schema.name), let action = workspace.ports.tools.appAction(schema.name) else { return nil }
+            return (schema, action)
+        }.sorted { $0.schema.name < $1.schema.name }
         let shown = tools.prefix(8)
         var rows: [String] = [], verbs: [(String, String)] = []
-        for schema in shown {
-            let args = try ToolSignature.argumentNames(schema.parametersJSON)
+        for (schema, action) in shown {
+            let schemaValue = try JSONValue.parse(schema.parametersJSON)
+            let args = try ToolSignature.argumentNames(schema: schemaValue.foundationObject)
             rows.append(clip(sentence(schema.description), 90))
             let needs = args.required.isEmpty ? "needs nothing" : "needs " + args.required.joined(separator: ", ")
             let also = args.optional.isEmpty ? "" : " · also " + args.optional.prefix(4).joined(separator: ", ")
                 + (args.optional.count > 4 ? " +\(args.optional.count - 4)" : "")
-            let action = port.appAction(schema.name)
-            rows.append("    " + clip((action.map { "app " + $0 } ?? schema.name) + " · " + needs + also, 100))
-            let schemaValue = try JSONValue.parse(schema.parametersJSON)
+            rows.append("    " + clip("app " + action + " · " + needs + also, 100))
             let example = try ToolSignature.example(schemaValue, name: "args").serialize(pretty: false)
-            verbs.append((action.map { "app {\"action\":\"\($0)\",\"args\":\(example)}" } ?? schema.name + " " + example, "one call"))
+            verbs.append(("app {\"action\":\"\(action)\",\"args\":\(example)}", "one call"))
         }
         if tools.count > shown.count {
             rows.append("+\(tools.count - shown.count) more · app {\"find\":\"\(family.name)\"}")

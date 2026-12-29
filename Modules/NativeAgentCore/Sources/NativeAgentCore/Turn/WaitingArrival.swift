@@ -16,7 +16,7 @@ public enum WaitingArrival: Sendable {
 
     package static func publish(boundary: Bool, blocking arrival: WaitingArrival?, in session: String) {
         sessions.withLock {
-            if boundary { $0.updateValue(arrival, forKey: session) } else { $0.removeValue(forKey: session) }
+            if boundary { _ = $0.updateValue(arrival, forKey: session) } else { _ = $0.removeValue(forKey: session) }
         }
     }
 

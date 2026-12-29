@@ -8,13 +8,13 @@ import ProviderRouting
 extension AgentJobs {
     private enum Seen: Sendable {
         case ending(SendEnding)
-        case result(called: String?, take: @Sendable (JobStart) -> JobRun)
-        case open(String)
+        case result(called: String?, at: Date?, take: @Sendable (JobStart) -> JobRun)
+        case open(String, SendEnding? = nil)
 
-        var called: String? {
+        var called: (turn: String, at: Date?)? {
             switch self {
-            case .ending(let ending): ending.called
-            case .result(let called, _): called
+            case .ending(let ending): ending.called.map { ($0, ending.calledAt) }
+            case .result(let called, let at, _): called.map { ($0, at) }
             case .open: nil
             }
         }
@@ -44,18 +44,27 @@ extension AgentJobs {
         do {
             if job.send != nil {
                 let ending = try await observe(job, watching: false, dataRoot: dataRoot)
-                if case .unknown(_, let lost) = ending.outcome { seen = .open((lost ?? .unreadable).words) } else { seen = .ending(ending) }
+                if case .unknown(_, let lost) = ending.outcome { seen = .open((lost ?? .unreadable).words, ending) } else { seen = .ending(ending) }
             } else { seen = try await managed(job, peer: peer, dataRoot: dataRoot) }
         } catch is CancellationError { throw CancellationError() }
         catch { seen = .open(error.localizedDescription) }
-        if case .open(let why) = seen { return (try store.job(job.id), "Read again just now, and its ending is still unknown: \(why)") }
+        if case .open(_, let ending?) = seen, case .unknown(_, let lost) = ending.outcome, let called = ending.called {
+            _ = try store.update(job.id) {
+                guard $0.attempt?.id == job.attempt?.id else { return }
+                $0.sawCodexTurn(called, thread: nil, at: ending.calledAt)
+                $0.attempt?.sight?.why = lost ?? .unreadable
+            }
+        }
+        if case .open(let why, _) = seen { return (try store.job(job.id), "Read again just now, and its ending is still unknown: \(why)") }
         let told = turn.personAct == nil && job.done?.command == nil && turn.verifiedSessionID != nil && turn.verifiedSessionID == job.commission.session
         let opening = try await retake(job, attempt: nil, dataRoot: dataRoot, when: { $0.canLookAgain }, clearing: {
-            if let turn = seen.called { $0.sawCodexTurn(turn, thread: $0.session) }
+            $0.attempt?.background?.over()
+            $0.attempt?.sight = nil
+            if let called = seen.called { $0.sawCodexTurn(called.turn, thread: $0.session, at: called.at) }
         }) { opened in
             switch seen {
             case .ending(let ending): await endSend(opened.id, root: dataRoot, ending, told: told)
-            case .result(_, let take):
+            case .result(_, _, let take):
                 do {
                     guard let peer else { throw LostSight(why: .gone) }
                     let run = try await take(Self.start(opened, peer: peer, dataRoot: dataRoot))
@@ -68,6 +77,7 @@ extension AgentJobs {
             case .open: return
             }
         }
+        if case .flying = opening { return (try store.job(job.id), "The watch is following this attempt. Its result will come back here.") }
         guard case .flew = opening else { return (try store.job(job.id), "This job changed while it was being read. This is how it stands now.") }
         if job.done?.command == nil { await AgentJobFlights.shared.landing(job.id, dataRoot: dataRoot) }
         turn.openedJob(job.id)
@@ -83,26 +93,29 @@ extension AgentJobs {
         if A2AJobDoor().serves(peer) {
             let task = attempt.called ?? session
             let (result, link) = try await A2AJobDoor.read(task, contact: peer)
-            return result.terminal ? .result(called: nil, take: { A2AJobDoor.follow($0, task: task, first: result, link: link) })
+            return result.terminal ? .result(called: nil, at: nil, take: { A2AJobDoor.follow($0, task: task, first: result, link: link) })
                 : .open("its task is \(result.state)")
         }
         switch JobDoors.flags(peer) {
         case .claude:
             let sources = ClaudeSessions.Sources(home: InstallPaths.current.home, root: dataRoot, turn: Turn(root: dataRoot, session: job.commission.session))
             switch try await sources.earlier(attempt, session: session) {
-            case .finished(let text, let model): return .result(called: nil, take: { JobDoors.imported($0, report: text, model: model) })
+            case .finished(let text, let model): return .result(called: nil, at: nil, take: { JobDoors.imported($0, report: text, model: model) })
             case .interrupted: return .ending(SendEnding(.stopped("its turn was interrupted")))
             case .open(let why, _): return .open(why)
             }
         case .codex:
-            switch try await CodexSessions.again(job, thread: session, attempt: attempt, root: dataRoot) {
-            case .ended(let found):
-                return switch found.outcome {
-                case .finished: .result(called: found.called, take: { JobDoors.imported($0, report: found.answer, model: nil) })
-                case .unknown(let why, _): .open(why)
-                default: .ending(found)
+            let found = try await CodexSessions.reading(job, thread: session, client: attempt.id, watching: false, root: dataRoot)
+            return switch found.outcome {
+            case .finished: .result(called: found.called, at: found.calledAt, take: { start in
+                if let recovered = found.recovered {
+                    do { try recovered.work.record(job.id, attempt: recovered.attempt, store: AgentJobStore(dataRoot: dataRoot)) }
+                    catch { ModuleLog.app("[agent jobs] Background results of %@ could not be kept: %@", job.id, error.localizedDescription) }
                 }
-            case .running: return .open("its Codex turn is still running")
+                return JobDoors.imported(start, report: found.answer, model: found.model)
+            })
+            case .unknown(let why, _): .open(why, found)
+            default: .ending(found)
             }
         default: throw LostSight(why: .unreadable)
         }

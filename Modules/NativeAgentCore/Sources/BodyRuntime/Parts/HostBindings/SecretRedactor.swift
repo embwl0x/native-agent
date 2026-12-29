@@ -25,7 +25,7 @@ struct SecretRedactor: Sendable {
                 case "\n": "\\n"
                 case "\r": "\\r"
                 case "\t": "\\t"
-                case _ where scalar.value < 0x20: String(format: "\\u%04x", scalar.value)
+                case _ where scalar.value < 0x20: unsafe String(format: "\\u%04x", scalar.value)
                 default: String(scalar)
                 }
             }.joined()

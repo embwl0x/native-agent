@@ -57,10 +57,10 @@ extension AgentScreen {
         for peer in Set(jobs.flatMap { $0.steeredBy ?? [] }) { workspace.turn?.peerSteering?.mark(dataRoot: dataRoot, peer: peer) }
         let replies = page.deliveries.map { "to " + clip($0.agentName ?? $0.agent, 32) + " · " + $0.deliveryOutcome }
         let count = page.jobsUnavailable == nil ? "\(jobs.count) of \(page.jobsTotal ?? 0) jobs · \(page.jobsOpen ?? 0) open" : "Jobs unavailable"
-        let heading = "REPLIES · \(replies.count) of \(page.deliveriesTotal) · \(page.openCount) owed"
+        let heading = "REPLIES · \(page.openCount) owed" + (page.deliveryUnknownCount > 0 ? " · \(page.deliveryUnknownCount) unconfirmed" : "")
         let missing = [page.jobsUnavailable].compactMap { $0 } + gaps(page.sourceAvailability, audience: audience)
         return screen(["DELEGATIONS", count], [lines, [heading] + replies, section("GAPS", missing)],
-            verbs: [("job.N", "question, result and check"), ("agent.jobs", "more jobs and reply IDs")])
+            verbs: [("job.N", "question, result and check"), ("agent.jobs", "more jobs; detail:\"compact\" adds judged jobs and settled replies")])
     }
 
     private static func jobRoom(workspace: WorkspaceOperation, id: String, name: String, dataRoot: URL, audience: WorkAudience) throws -> String {

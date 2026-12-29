@@ -11,6 +11,14 @@ package enum DataRootPaths {
         chatDirectory(in: dataRoot).appendingPathComponent("sessions.json")
     }
 
+    package static func transcriptSource(_ session: String) -> String {
+        "chat/messages/\(session).jsonl"
+    }
+
+    package static func liveTranscript(_ session: String, in dataRoot: URL) -> URL {
+        dataRoot.appendingPathComponent(transcriptSource(session))
+    }
+
     package static func chatViews(of session: String, in dataRoot: URL) -> URL? {
         NativeAgentChatSessionID.normalizedPathComponent(session).map {
             chatDirectory(in: dataRoot).appendingPathComponent("views", isDirectory: true).appendingPathComponent($0, isDirectory: true)

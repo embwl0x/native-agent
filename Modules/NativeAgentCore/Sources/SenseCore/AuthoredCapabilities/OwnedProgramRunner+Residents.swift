@@ -329,7 +329,7 @@ extension OwnedProgramRunner {
             }
         }
 
-        func send(first: Bool, input: Data?, dataRoot: URL, actions: ActionTasks) throws {
+        func send(first: Bool, input: Data?, dataRoot: URL, actions: ActionTasks, comparing: Bool) throws {
             var message: [String: JSONValue] = [
                 "id": .int(1), "type": .string(first ? "bind" : "step"), "binding": .string(binding),
             ]
@@ -339,14 +339,16 @@ extension OwnedProgramRunner {
             }
             if program.isPart {
                 message["home"] = .string(FileManager.default.homeDirectoryForCurrentUser.path)
-                message["workspace"] = .string(try NativeAgentWorkspaceRoot.prepare(dataRoot: dataRoot).path)
+                let workspace = comparing ? NativeAgentWorkspaceRoot.resolve(dataRoot: dataRoot)
+                    : try NativeAgentWorkspaceRoot.prepare(dataRoot: dataRoot)
+                message["workspace"] = .string(workspace.path)
                 message["dataRoot"] = .string(dataRoot.path)
                 message["measurementSystem"] = .string(Locale.autoupdatingCurrent.measurementSystem == .us
                     ? "us"
                     : Locale.autoupdatingCurrent.measurementSystem == .metric ? "metric" : "other")
                 message["locale"] = .string(UserLocale.current.identifier(.bcp47))
             }
-            process.begin(id: 1, seconds: program.seconds, onFailure: { actions.cancel() })
+            process.begin(id: 1, seconds: comparing ? 0.15 : program.seconds, onFailure: { actions.cancel() })
             try process.send(.object(message), flags: input == nil ? 0 : 2, payload: input ?? Data())
         }
 

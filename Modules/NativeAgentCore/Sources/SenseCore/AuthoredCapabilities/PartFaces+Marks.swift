@@ -3,6 +3,14 @@ import NativeAgentShared
 // Blueprint: | `PartFaces+Marks.swift` | What a page's calls carry to a renderer from the body's catalog: every call a snapshot holds (its face's, levers' and key levers' row actions, controls, cells, children, form submits, reads and asks) loses any `plain`, `looks` or `grants` it arrived with, and a row action's, control's or submit's call is marked again only by the body's catalog answer (`Authority`): `plain` when it carries no authority, `looks` when it only reads, which is what lets a row's own press run it (`FaceRowAct.deed`), `grants` when what it sets is something the agent may do, see or keep, which is what keeps its control on the saved reading (`FacePageSession.drawn`); with no answer installed a control is marked `grants` and nothing else is; a drawing's handles take their controls' marked calls |
 
 extension PartFaces {
+    public struct Mark: Sendable {
+        public let carries: Bool
+        public let looks: Bool
+        public let grants: Bool
+        public init(carries: Bool, looks: Bool, grants: Bool) { self.carries = carries; self.looks = looks; self.grants = grants }
+    }
+    public typealias Authority = @Sendable (PartFace.Call) -> Mark
+
     nonisolated static func marked(_ snapshot: PartFaceSnapshot, _ authority: Authority?) -> PartFaceSnapshot {
         var marked = PartFaceSnapshot(part: snapshot.part, version: snapshot.version, sourceEpoch: snapshot.sourceEpoch, status: snapshot.status,
             face: snapshot.face.map { Self.marked($0, authority) }, error: snapshot.error, owed: snapshot.owed,

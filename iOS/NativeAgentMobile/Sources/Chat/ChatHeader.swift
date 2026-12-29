@@ -12,6 +12,8 @@ struct ChatHeader: View {
 
     var body: some View {
         let display = PhoneTurnActivity.shared.display(for: bridgeClient)
+        let session = store.shownConversation ?? ""
+        let operation = ChatSample.isOn ? nil : display.operation
         let isWorking = display.working || ChatSample.isStreaming
         HStack(alignment: .top, spacing: NativeAgentSpacing.sm) {
             if !PhoneRoom.shared.showsDrawerColumn {
@@ -29,6 +31,9 @@ struct ChatHeader: View {
             }
         }
         .aliveTabHeaderInsets()
+        .onChange(of: operation, initial: true) { _, operation in
+            transcript.shownOperation = operation.map { (session, $0) }
+        }
         .task(id: display.expires) { await PhoneTurnActivity.shared.refreshDisplay(at: display.expires) }
         .sheet(isPresented: $showsChoices, onDismiss: { transcript.controller?.visibilityChanged() }) {
             NavigationStack {
@@ -66,18 +71,13 @@ private struct ChatActionsMenu: View {
             }
             .disabled(store.isSwitchingSession)
 
-            if store.messages.contains(where: { $0.role == .assistant }) {
-                let target = store.regenerationTarget
+            if let target = store.regenerationTarget {
                 Button {
-                    if let target {
-                        store.regenerate(target.id, in: target.sessionID, client: bridgeClient, controls: .phone)
-                    }
+                    store.regenerate(target.id, in: target.sessionID, client: bridgeClient, controls: .phone) { transcript.goToLatest() }
                 } label: {
                     Label("Answer again", systemImage: "arrow.clockwise")
                 }
-                .disabled(target == nil)
-                .accessibilityLabel("Regenerate last response")
-                .accessibilityHint("Asks the agent to answer the latest message again")
+                .accessibilityHint("Asks the agent to answer the same question again")
             }
 
             Toggle(isOn: Binding(

@@ -103,7 +103,7 @@ public enum ChatWrittenFileArtifacts {
             do { descriptor = try VerifiedPath.open(folder, flags: O_RDONLY | O_DIRECTORY) }
             catch let failure as VerifiedPath.Failure { note(folder.path, "unavailable: " + failure.message); continue }
             catch { note(folder.path, "unavailable: " + error.localizedDescription); continue }
-            guard let directory = fdopendir(descriptor) else {
+            guard let directory = unsafe fdopendir(descriptor) else {
                 note(folder.path, "unavailable: " + (unsafe String(cString: strerror(errno))))
                 close(descriptor)
                 continue

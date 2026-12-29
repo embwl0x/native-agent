@@ -72,7 +72,7 @@ struct TranscriptTableView: View {
             ZStack(alignment: .topLeading) {
                 if look.charted, let chart = contents.chart {
                     TableChartView(chart, sequence: Array(contents.rows.indices), selection: look.attention) { _ in menu }
-                        .environment(\.askTableCell, { point in
+                        .faceAction(\.askTableCell, { point in
                             guard let row = chart.row(named: point.x) else { return }
                             PhoneRoom.shared.ask(.about(origin.holding(row, in: contents, point: point)))
                         })

@@ -15,7 +15,7 @@ extension AgentPeerStore {
                 for old in previous where !now.contains(old.id) {
                     let links = held[Self.linkKey(old), default: []]
                     if !links.contains(where: { $0.id == old.id }) {
-                        held[Self.linkKey(old)] = links + [RetiredLink(id: old.id, allowElevation: old.allowElevation, readsDesk: old.readsDesk)]
+                        held[Self.linkKey(old)] = links + [RetiredLink(old)]
                     }
                 }
                 held = held.mapValues { $0.filter { !now.contains($0.id) } }.filter { !$0.value.isEmpty }
@@ -67,6 +67,16 @@ extension AgentPeerStore {
         let id: String
         let allowElevation: Bool?
         let readsDesk: Bool?
+        let route: String?
+        let earlierTranscripts: [String]?
+
+        init(_ peer: AgentPeerContact) {
+            id = peer.id
+            allowElevation = peer.allowElevation
+            readsDesk = peer.readsDesk
+            route = AgentConversationStore.routeFingerprint(peer)
+            earlierTranscripts = peer.earlierTranscripts
+        }
     }
 
     var retiredLinks: Kept<[String: [RetiredLink]]> {
@@ -78,17 +88,22 @@ extension AgentPeerStore {
         })
     }
 
-    func carryLevers(from previous: [AgentPeerContact], to peers: [AgentPeerContact],
-                             retired: [String: [RetiredLink]]) -> [AgentPeerContact] {
+    func carryRelinks(from previous: [AgentPeerContact], to peers: [AgentPeerContact],
+                      retired: [String: [RetiredLink]]) -> [AgentPeerContact] {
         let before = Set(previous.map(\.id)), now = Set(peers.map(\.id))
         var retired = retired
         for old in previous where !now.contains(old.id) {
-            retired[Self.linkKey(old), default: []].append(RetiredLink(id: old.id, allowElevation: old.allowElevation, readsDesk: old.readsDesk))
+            retired[Self.linkKey(old), default: []].append(RetiredLink(old))
         }
         let added = peers.filter { !before.contains($0.id) }
         var out = peers
         for (index, peer) in out.enumerated() where !before.contains(peer.id) {
-            let key = Self.linkKey(peer)
+            let key = Self.linkKey(peer), route = AgentConversationStore.routeFingerprint(peer)
+            let matches = retired[key]?.filter { $0.route == route && !now.contains($0.id) } ?? []
+            if matches.count == 1, let match = matches.first, Self.hostRowID(peer.endpoint) != nil,
+               peers.count(where: { AgentConversationStore.routeFingerprint($0) == route }) == 1 {
+                out[index].earlierTranscripts = ([match.id] + (match.earlierTranscripts ?? [])).filter { !now.contains($0) }
+            }
             guard added.count(where: { Self.linkKey($0) == key }) == 1, let last = retired[key]?.last(where: { $0.id != peer.id }) else { continue }
             if peer.readsDesk == nil, last.readsDesk == true { out[index].readsDesk = true }
             if peer.allowElevation == nil, last.allowElevation == true {

@@ -16,7 +16,8 @@ extension AppToolExecutor {
         fields["effects"] = .string("none")
         fields["dispatched"] = .bool(false)
         fields["failure_code"] = .string(code)
-        fields["message"] = .string("I couldn’t confirm the control, so I didn’t press it.")
+        let cause = result["error"]?.objectValue?["message"]?.nonemptyString
+        fields["message"] = .string(cause.map(ChromePageText.safe) ?? "I couldn’t confirm the control, so I didn’t press it.")
         if case .object(var receipt)? = fields["receipt"] {
             if read.snapshot != nil, receipt["retry"] == .string("fresh_snapshot_required") { receipt["retry"] = nil }
             fields["receipt"] = .object(receipt)
@@ -42,6 +43,7 @@ extension AppToolExecutor {
                 var item: [String: JSONValue] = ["label": .string(row.label), "role": .string(row.role)]
                 item["node_id"] = row.number.map(JSONValue.string)
                 item["blocked"] = row.actionBlock.map { .string($0.code) }
+                item["near"] = row.nearby.map(JSONValue.string)
                 return .object(item)
             }
             func change(_ old: ChromePageMirror.Row, identity: String?) -> JSONValue {
@@ -104,11 +106,9 @@ extension AppToolExecutor {
 
     static func joinScrolledRows(_ page: String, rows: [ChromePageMirror.Row], before: ChromePageMirror.Page, viewportChanged: Bool?,
                                  scrolled: [String: JSONValue], snapshot: JSONValue?) -> (text: String, window: JSONValue) {
-        let lines = page.components(separatedBy: "\n")
-        let ranges = ChromePageText.rowRanges(lines)
-        let held = Dictionary(scrolledRows(before.text, before.rows).compactMap { row in row.identity.map { ($0, row.words) } },
+        let held = Dictionary(scrolledRows(before.text, before.rows).rows.compactMap { row in row.identity.map { ($0, row.words) } },
             uniquingKeysWith: { first, _ in first })
-        let shown = scrolledRows(page, rows)
+        let (lines, ranges, shown) = scrolledRows(page, rows)
         var repeated = Set(shown.indices.filter { index in shown[index].identity.flatMap { held[$0] } == shown[index].words })
         let named = Set(shown.indices.filter { !repeated.contains($0) }.compactMap { shown[$0].sameTextAs })
         repeated = repeated.filter { !named.contains(shown[$0].number) }
@@ -138,19 +138,21 @@ extension AppToolExecutor {
     }
 
     private static func scrolledRows(_ page: String, _ rows: [ChromePageMirror.Row])
-        -> [(number: String, words: String, identity: String?, sameTextAs: String?)] {
+        -> (lines: [String], ranges: [Range<Int>], rows: [(number: String, words: String, identity: String?, sameTextAs: String?)]) {
         let identities = Dictionary(rows.compactMap { row in row.number.flatMap { number in row.identity.map { (number, $0) } } },
             uniquingKeysWith: { first, _ in first })
         let lines = page.components(separatedBy: "\n")
-        return ChromePageText.rowRanges(lines).map { range in
+        let ranges = ChromePageText.rowRanges(lines)
+        let shown = ranges.map { range in
             let text = lines[range].joined(separator: "\n")
             let number = String(text.drop { $0 == " " }.prefix { $0.isNumber })
             let words = text.replacingOccurrences(of: #"^\s*\d+  "#, with: "", options: .regularExpression)
                 .replacingOccurrences(of: #"\]\(\d+\)"#, with: "]", options: .regularExpression)
             let same = words.range(of: #"Same text as row \d+\."#, options: .regularExpression)
                 .map { String(words[$0].filter(\.isNumber)) }
-            return (number, same == nil ? words : words.replacingOccurrences(of: #"Same text as row \d+\."#, with: "Same text.", options: .regularExpression),
-                identities[number], same)
+            let comparable = same == nil ? words : words.replacingOccurrences(of: #"Same text as row \d+\."#, with: "Same text.", options: .regularExpression)
+            return (number: number, words: comparable, identity: identities[number], sameTextAs: same)
         }
+        return (lines, ranges, shown)
     }
 }

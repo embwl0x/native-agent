@@ -136,7 +136,7 @@ public final class ChatHistoryIndex: Sendable {
                     continue
                 }
                 guard present.insert(path).inserted else { continue }
-                guard access(file.path, R_OK) == 0 else {
+                guard unsafe access(file.path, R_OK) == 0 else {
                     noteStoreError(CocoaError(.fileReadNoPermission))
                     continue
                 }
@@ -172,19 +172,12 @@ public final class ChatHistoryIndex: Sendable {
         let storeError = self.storeError.withLock { $0 }, builtAgain = self.builtAgain.withLock { $0 }
         OrganPulse.record("history_index", found: now.rows - before.rows,
             note: "\(inventory.files) transcripts, \(inventory.repairs.count) candidates, \(now.rows - before.rows) rows projected, "
-                + "\(now.bytes - before.bytes) bytes hashed, \(now.words - before.words) words counted, \(String(format: "%.1f", seconds)) s"
+                + (unsafe "\(now.bytes - before.bytes) bytes hashed, \(now.words - before.words) words counted, \(String(format: "%.1f", seconds)) s")
                 + (builtAgain.map { "; built again from the transcripts: \($0)" } ?? "") + (storeError.map { "; not durable: \($0)" } ?? ""))
     }
 
     private func ensureAbsorbed(at file: URL) throws {
         try absorption.withLock { held in _ = try manifest(of: file, &held) }
-    }
-
-    func picture(of files: [URL]) throws -> HistoryPicture {
-        try absorption.withLock { held in
-            let (read, failed) = try manifests(of: files, &held)
-            return try picture(read, failed: failed, in: held.pool)
-        }
     }
 
     func manifests(of files: [URL], _ held: inout Absorption) throws -> (read: [URL: Manifest], failed: [URL: any Error]) {
@@ -201,7 +194,7 @@ public final class ChatHistoryIndex: Sendable {
     private func manifest(of file: URL, _ held: inout Absorption) throws -> Manifest {
         let path = key(file)
         guard let stamp = SnapshotTailOpLog.fileStamp(file), stamp != .absent else { throw CocoaError(.fileReadNoSuchFile) }
-        guard access(file.path, R_OK) == 0 else { throw CocoaError(.fileReadNoPermission) }
+        guard unsafe access(file.path, R_OK) == 0 else { throw CocoaError(.fileReadNoPermission) }
         let pool = try openDatabase()
         if held.pool !== pool { (held.pool, held.manifests, held.integrity) = (pool, [:], [:]) }
         let previous = try held.manifests[path] ?? savedManifest(path, in: pool)

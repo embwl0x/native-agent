@@ -51,13 +51,15 @@ public struct AgentPeerContact: Codable, Sendable, Equatable {
 
     static func appVersion(at path: String) -> String? {
         guard let data = try? Data(contentsOf: URL(fileURLWithPath: path).appendingPathComponent("Contents/Info.plist")),
-              let info = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any] else { return nil }
+              let info = try? unsafe PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any] else { return nil }
         return info["CFBundleShortVersionString"] as? String
     }
     public var id: String
     public var name: String
     public var who: String?
+    var earlierTranscripts: [String]?
     public var handles: [String]?
+    public var alsoCalled: [String]?
     public var endpoint: URL
     public var transport: AgentPeerTransport
     public var ability: String?
@@ -120,6 +122,12 @@ public struct AgentPeerContact: Codable, Sendable, Equatable {
         self.allowElevation = allowElevation
         self.provenInboundAt = provenInboundAt
         self.provenOutboundAt = provenOutboundAt
+    }
+
+    var names: [String] { [name] + (alsoCalled ?? []) + (handles ?? []) }
+
+    func isCalled(_ text: String) -> Bool {
+        (["peer:" + id, id] + names).contains { $0.caseInsensitiveCompare(text) == .orderedSame }
     }
 
     public static func credentialKey(for id: String) -> String { "agent-peer:\(id)" }

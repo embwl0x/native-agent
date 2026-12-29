@@ -53,10 +53,11 @@ extension AppModel {
         await engine.memory.loadGraph()
         for failure in await engine.tools.refreshNativePower() { recordRefreshFailure(failure.label, error: failure.error) }
         for failure in await engine.memory.refreshStatuses() { recordRefreshFailure(failure.label, error: failure.error) }
-        _ = await decodeLogged("getConnectorActions") { try await engine.connectors.refreshActions() }
+        let connectors = await engine.connectors.refreshActions(includingAccounts: true)
+        if case .failure(let error) = connectors.actions { recordRefreshFailure("getConnectorActions", error: error) }
         for failure in await engine.doctor.refreshHardening() { recordRefreshFailure(failure.label, error: failure.error) }
         _ = await decodeLogged("getTrustPolicy") { try await engine.trust.load() }
-        _ = await decodeLogged("getConnectors") { try await engine.connectors.refresh().get() }
+        if case .failure(let error) = connectors.accounts { recordRefreshFailure("getConnectors", error: error) }
         _ = await decodeLogged("getWorkspaces") { try await engine.connectors.refreshWorkspaces() }
         _ = await decodeLogged("getWatchdog") { await engine.doctor.refreshWatchdog(manager: backgroundLoopsManager) }
         if let detail = await engine.desk.timesFeed().failureDetail {

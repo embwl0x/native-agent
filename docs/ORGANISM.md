@@ -5,6 +5,8 @@ the agent's expectations of future events are resolved.
 
 ## Signal, state and posture
 
+[Mac body joints](SENSES.md#body-joints) are a separate input surface.
+
 `NativeCognitionRuntime` feeds checked signals to `OrganismKernel`. `CognitiveSomaticSignals` maps
 eligible cognitive events to body inputs. A lived turn can fold the checked event, appraisal and
 caring evidence. Tool and provider statuses enter the field with a neutral stamp and still reach
@@ -48,9 +50,7 @@ later signed confirmation still settles the matching event. The runtime drains f
 `CognitiveSubstrate` using typed evidence and leaves them at that boundary. An unreadable or stale
 source retains its uncertainty.
 
-The `dreamCompleted` signal's identity is the night, so `OrganismKernel` rests the body once per
-night; later dream passes of the same night find it already rested, and a body-only reset keeps
-the nights it has rested.
+A body-only reset preserves the [nights already rested](COGNITION_WIRING.md#dream-publication).
 
 `CognitiveSubstrate` slows recovery of task pressure and uncertainty, including quiet calming,
 when the agent's retained hurts from active cares overlap. Each hurt fades on a four-hour
@@ -87,14 +87,14 @@ a later event after it was made; a node met once keeps its standing and is not b
 ## The horizon family — `toward`
 
 `NativeCognitionRuntime` composes expectations from Desk deferrals, dated memory plans, staged
-approvals, open completions and peer jobs. It refreshes the horizon as source evidence and
-meaningful deadlines change, exposing eligible expectations and the next deadline. A deadline
-requests a source reading. Confirming or violating an expectation requires
-evidence from its source. The full dated inventory within the source window reaches the register.
+approvals, open completions and peer jobs. Each change or deadline rereads its source. Incomplete
+reads stay due. Clock and epoch changes renew all sources. An unchanged horizon with nothing to
+settle or save stays quiet. Only source evidence confirms or violates an expectation.
+The full dated inventory within the source window reaches the register.
 The memory source is the [standing plans](MEMORY_SYSTEM_MAP.md#plans), each keyed by its words.
 A future entry wins when it shares a row ID with an overdue one. The register selects the nearest
-eight future dated horizons within a week before constructing predictions. Undated peer waits
-have their own capacity. Eviction records no verdict.
+eight future dated horizons within a week before constructing predictions. Peer waits have separate capacity.
+An answer or newer inbound proof at any linked address meets the wait. Eviction records no verdict.
 `NativeCognitionRuntime` reports source completeness independently of rows. A never-written Desk
 is complete and empty. An unreadable Desk is incomplete. An empty, unreadable or truncated dated
 source set cannot settle an expectation. A missing dated source leaves its

@@ -42,7 +42,11 @@ struct ChatTranscript: View {
                 }
             }
         }
-        .onChange(of: scene == .active && transcript.uncovered) { transcript.controller?.visibilityChanged() }
+        .onChange(of: visibleConversation, initial: true) { _, visible in
+            ChatStore.inFront = visible
+            transcript.controller?.visibilityChanged()
+        }
+        .onDisappear { ChatStore.inFront = nil }
         .onChange(of: PhoneDestinations.shared.pending?.id) { _, id in
             if let previous = transcript.sought?.destination, previous != id { transcript.endSeek() }
         }
@@ -62,6 +66,11 @@ struct ChatTranscript: View {
         .sheet(isPresented: $showsSetup, onDismiss: { transcript.controller?.visibilityChanged() }) {
             PairingView(onSkip: { showsSetup = false }, onPaired: { showsSetup = false })
         }
+    }
+
+    private var visibleConversation: String? {
+        guard scene == .active, transcript.uncovered, !showsSetup, PhoneRoom.shared.composer?.presented == nil else { return nil }
+        return ChatStore.cleanSessionID(store.shownConversation)
     }
 
     private var input: MobileTranscriptInput {
@@ -88,7 +97,7 @@ struct ChatTranscript: View {
             hasNewer: page.hasNewer,
             isLoadingHistory: store.isLoadingHistory,
             expired: Set(messages.filter { store.isExpiredRequest($0) }.map(\.id)),
-            retries: Set(store.queuedSendsForSelectedSession.compactMap { $0.stopped != nil && store.canDeliverQueuedSend($0) ? $0.id : nil }),
+            retries: Set(store.queuedSendsForSelectedSession.compactMap { $0.stopped != nil && !$0.isHeldBack && $0.withdrawal == nil && store.canDeliverQueuedSend($0) ? $0.id : nil }),
             sendsEnabled: !(store.isLoading || store.isSwitchingSession)
         )
     }
@@ -97,12 +106,14 @@ struct ChatTranscript: View {
         MobileTranscriptActions(
             conversation: store.shownConversation ?? "",
             extend: { session, earlier in Task { await store.extendHistory(in: session, earlier: earlier) } },
-            sendNow: { id in store.sendNow(messageId: id, client: bridgeClient) },
-            retrySend: { id in store.sendQueuedNow(id) },
+            sendNow: { id in if store.sendNow(messageId: id, client: bridgeClient) { transcript.goToLatest() } },
+            retrySend: { id in if store.sendQueuedNow(id) { transcript.goToLatest() } },
             openPlace: { place in if let words = router.follow(place) { SystemToastCenter.shared.push(info: words) } },
             openThing: { thing, source in PhoneRoom.shared.open(thing, from: source) },
-            canRegenerate: !store.transcriptPage.hasNewer && store.regenerationTarget != nil,
-            regenerate: { id, session in store.regenerate(id, in: session, client: bridgeClient, controls: .phone) },
+            canRegenerate: store.regenerationTarget != nil,
+            regenerate: { id, session in
+                store.regenerate(id, in: session, client: bridgeClient, controls: .phone) { transcript.goToLatest() }
+            },
             canReadAloud: voiceOutput.canOfferReading,
             isReading: voiceOutput.isSpeaking,
             canContinue: { voiceOutput.canContinue($0) },
@@ -112,7 +123,7 @@ struct ChatTranscript: View {
     }
 
     private var emptyWords: (title: String?, line: String)? {
-        if !pairingStore.isPaired { return ("I live on your Mac", "Connect this iPhone and I can talk with you from anywhere.") }
+        if !pairingStore.isICloudSigned { return ("Write your first question here", IOSPairingPresentation.macDependence) }
         if let wait = bridgeClient.interruption { return (nil, wait.line) }
         if bridgeClient.connection.pairing.state == .broken { return (nil, bridgeClient.line) }
         if store.isStillComing { return (nil, "I'm getting our conversation from your Mac.") }
@@ -132,9 +143,9 @@ struct ChatTranscript: View {
                     .font(.body)
                     .foregroundStyle(AlivePalette.secondary)
                     .fixedSize(horizontal: false, vertical: true)
-                if !pairingStore.isPaired {
+                if !pairingStore.isICloudSigned {
                     Button { showsSetup = true } label: {
-                        Text("Connect this iPhone")
+                        Text("Set up your Mac")
                     }
                     .buttonStyle(.nativeAgentMain)
                     .padding(.top, 10)

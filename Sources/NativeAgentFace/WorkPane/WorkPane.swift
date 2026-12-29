@@ -249,6 +249,7 @@ private struct WorkPaneStepsLine: View {
 }
 
 private struct WorkPaneStepRows: View {
+    @State private var activityTarget: WorkDetailTarget?
     let sessionId: String
     @Environment(AppModel.self) private var appModel
     @State private var session = FacePageSession()
@@ -256,7 +257,8 @@ private struct WorkPaneStepRows: View {
     var body: some View {
         let steps = appModel.turnPart("steps", for: sessionId) { $0?.steps ?? [] }
         if !steps.isEmpty {
-            FaceView(face: WorkPaneFace.steps(steps), door: ReadOnlyFaceDoor { MacFaceLinks.open($0, appModel) }, session: session)
+            FaceView(face: WorkPaneFace.steps(steps), door: ReadOnlyFaceDoor { MacFaceLinks.open($0, appModel, card: $activityTarget) }, session: session)
+                .workDetail($activityTarget)
         }
     }
 }

@@ -68,7 +68,9 @@ extension MacSyncEngine {
         _ reads: MacSyncSnapshotReads, _ pass: MacSyncSnapshotPass, api: NativeAgentEngine
     ) async {
         let snapshotDir = pass.snapshotDir
-        let (overview, toolCatalog) = (reads.overview, reads.toolCatalog)
+        var overview = reads.overview
+        overview.experiences = []
+        let toolCatalog = reads.toolCatalog
         let (approvals, inbox) = (reads.approvals, reads.inbox)
         func write<T: Encodable & Sendable>(_ value: T, to filename: String) async { await passWrite(value, to: filename, pass) }
         func publish(_ build: SnapshotGroupBuild, to filename: String) async { await passPublish(build, to: filename, pass) }

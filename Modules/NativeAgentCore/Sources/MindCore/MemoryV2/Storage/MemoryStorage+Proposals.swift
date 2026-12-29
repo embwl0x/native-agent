@@ -7,8 +7,10 @@ import PersistenceCore
 
 extension MemoryStorage {
     private static let terminalProposalStatuses = "('accepted', 'rejected', 'superseded')"
-    static let visibleProposalSQL = "NOT " + tombstoneExistsSQL(
-        hash: "memory_tombstone_hash(proposals.content)", matching: "proposals.status = 'pending' OR \(forgottenMemorySQL)")
+    static let visibleProposalSQL = """
+        (CASE WHEN proposals.status = 'pending' THEN NOT \(repeatTombstoneSQL(content: "proposals.content"))
+         ELSE NOT \(exactTombstoneSQL(content: "proposals.content", matching: forgottenMemorySQL)) END)
+        """
 
     static func supersededByMarker(in metadata: JSONValue?) -> String? {
         metadata?.objectValue?["supersededBy"]?.nonemptyString
@@ -64,7 +66,7 @@ extension MemoryStorage {
                     JOIN proposals p ON p.id = link.value WHERE link.type = 'text'
                 UNION
                 SELECT id FROM proposals WHERE status = 'rejected'
-                    AND \(tombstoneExistsSQL(hash: "memory_tombstone_hash(proposals.content)"))
+                    AND \(exactTombstoneSQL(content: "proposals.content"))
                 UNION
                 SELECT id FROM proposals WHERE status = 'superseded' AND (
                     json_extract(metadata_json, '$.supersededBy') IS NULL
@@ -83,19 +85,46 @@ extension MemoryStorage {
             """, arguments: [dayStart])
     }
 
-    public func supersedeProposal(id: String, by successorId: String) async throws -> Bool {
-        guard id != successorId else { return false }
-        return try await dbPool.write { db in
-            guard let proposal = try Row.fetchOne(
-                db, sql: "SELECT * FROM proposals WHERE id = ?", arguments: [id]
-            ).map(Self.decodeProposal) else { throw MemoryV2Error.recordNotFound }
-            let successor = Self.supersededByMarker(in: proposal.metadata)
-            if proposal.status == "superseded" { return successor == successorId }
-            guard proposal.status == "pending", successor == nil || successor == successorId else { return false }
-            try Self.writeProposalSupersession(proposal, by: successorId, in: db)
-            try Self.pruneTerminalProposals(in: db)
-            return true
+    private static func proposal(_ id: String, in db: Database) throws -> StoredProposal? {
+        try Row.fetchOne(db, sql: "SELECT * FROM proposals WHERE id = ?", arguments: [id]).map(decodeProposal)
+    }
+
+    struct StalePendingReplacement: Error {}
+
+    func replayReplacement(_ target: MemoryManagerReviewedTarget, successor: String, operation: String) async throws {
+        try await dbPool.write { db in
+            guard let prior = try Self.proposal(successor, in: db),
+                prior.metadata?.objectValue?[AdaptiveMemoryPromoter.momentOperationKey] == .string(operation)
+            else { throw StalePendingReplacement() }
+            guard let old = try Self.pendingTarget(target, replaying: successor, in: db) else { return }
+            try Self.retire(old, by: prior, in: db)
         }
+    }
+
+    private static func pendingTarget(_ target: MemoryManagerReviewedTarget?, replaying successor: String? = nil,
+                                      in db: Database) throws -> StoredProposal? {
+        guard let target else { return nil }
+        guard target.pending, let old = try Self.proposal(target.id, in: db), MemoryManagerLane.contentFingerprint(old.content) == target.fingerprint
+        else { throw StalePendingReplacement() }
+        if let error = MemoryProposalEvidence(metadata: old.metadata).error {
+            throw MemoryV2Error.underlying("replace proposal: saved evidence is malformed: \(error)")
+        }
+        let link = supersededByMarker(in: old.metadata)
+        if old.metadata?.objectValue?["supersededBy"] != nil && link == nil {
+            throw MemoryV2Error.underlying("Unreadable successor for \(old.id)")
+        }
+        switch old.status {
+        case "superseded" where successor != nil && link == successor: return nil
+        case "pending" where link == nil || link == successor: return old
+        case "accepted", "rejected", "superseded", "pending": throw StalePendingReplacement()
+        default: throw MemoryV2Error.underlying("Unreadable proposal status for \(old.id)")
+        }
+    }
+
+    private static func retire(_ old: StoredProposal?, by successor: StoredProposal, in db: Database) throws {
+        guard let old, old.id != successor.id else { return }
+        try writeProposalSupersession(old, by: successor.id, in: db)
+        try pruneTerminalProposals(in: db)
     }
 
     private static func writeProposalSupersession(_ proposal: StoredProposal, by successorId: String,
@@ -111,9 +140,9 @@ extension MemoryStorage {
     }
 
     @discardableResult
-    public func stagePendingProposal(
+    func stagePendingProposal(
         _ proposal: StoredProposal,
-        insertIfAbsent: Bool,
+        replacing target: MemoryManagerReviewedTarget?, insertIfAbsent: Bool,
         merge: @Sendable (StoredProposal) throws -> JSONValue?,
         context: MemoryWriteContext
     ) async throws -> StoredProposal? {
@@ -121,32 +150,28 @@ extension MemoryStorage {
         stamped.metadata = try context.stamping(stamped.metadata, dataRoot: dataRoot)
         let incoming = stamped
         return try await dbPool.write { db -> StoredProposal? in
+            let old = try Self.pendingTarget(target, in: db)
             var proposal = incoming
-            if try Self.isTombstoned(content: proposal.content, in: db) {
+            if try Self.repeatsTombstone(content: proposal.content, in: db) {
                 throw MemoryStorageError.tombstoned(proposal.id)
             }
+            let changingKind = proposal.metadata?.objectValue?["kind"] == .string("correction") && old?.metadata?.objectValue?["kind"] != .string("correction")
             if let existing = try Row.fetchOne(db, sql: """
                 SELECT * FROM proposals WHERE status = 'pending' AND canonical_hash(content) = ?
-                  AND \(Self.visibleProposalSQL) ORDER BY staged_at DESC LIMIT 1
-                """, arguments: [Self.canonicalHash(proposal.content)]).map(Self.decodeProposal) {
+                  AND id IS NOT ? AND \(Self.visibleProposalSQL) ORDER BY staged_at DESC LIMIT 1
+                """, arguments: [Self.canonicalHash(proposal.content), changingKind ? old?.id : nil]).map(Self.decodeProposal) {
                 var merged = try MemorySenseProvenance.preserving(existing: existing.metadata, incoming: merge(existing))
                 let roots = try [MemoryRoot.roots(in: existing.metadata), MemoryRoot.roots(in: proposal.metadata)]
                 merged = MemoryRoot.setting(MemoryRoot.union(roots), in: merged)
-                let provenance = MemorySenseProvenance.merging(existing: merged, incoming: proposal.metadata)
-                if !provenance.isEmpty {
-                    var metadata: [String: JSONValue] = [:]
-                    if case .object(let values)? = merged { metadata = values }
-                    metadata.merge(provenance) { _, new in new }
-                    merged = .object(metadata)
-                }
+                merged = MemorySenseProvenance.addingVersions(from: proposal.metadata, to: merged)
                 try db.execute(sql: """
                     UPDATE proposals SET metadata_json = ?
                     WHERE id = ? AND status = 'pending'
                 """, arguments: [Self.encodeMetadata(merged), existing.id])
                 try Self.recordProposedCorrection(proposal, on: existing.id, review: context.correctionReview, in: db)
-                return try Row.fetchOne(
-                    db, sql: "SELECT * FROM proposals WHERE id = ?", arguments: [existing.id]
-                ).map(Self.decodeProposal)
+                try Self.retire(old, by: existing, in: db)
+                guard let updated = try Self.proposal(existing.id, in: db) else { throw MemoryV2Error.recordNotFound }
+                return updated
             }
             guard insertIfAbsent else { return nil }
             if let close = try Self.closeRejection(to: proposal.embedding, epoch: proposal.embeddingEpoch, in: db) {
@@ -154,11 +179,7 @@ extension MemoryStorage {
                 metadata[Self.closeRejectionKey] = .string(close)
                 proposal.metadata = .object(metadata)
             }
-            try Self.requireWritableEpoch(
-                in: db,
-                vector: proposal.embedding,
-                epoch: proposal.embeddingEpoch
-            )
+            try Self.requireWritableEpoch(in: db, vector: proposal.embedding, epoch: proposal.embeddingEpoch)
             try db.execute(sql: """
                 INSERT INTO proposals
                   (id, content, persona_id, source, staged_at, status,
@@ -173,8 +194,26 @@ extension MemoryStorage {
                 proposal.embeddingEpoch
             ])
             try Self.recordProposedCorrection(proposal, on: proposal.id, review: context.correctionReview, in: db)
-            try Self.pruneTerminalProposals(in: db)
+            if let old { try Self.retire(old, by: proposal, in: db) }
+            else { try Self.pruneTerminalProposals(in: db) }
             return proposal
+        }
+    }
+
+    static func checkCorrectionTarget(_ metadata: JSONValue?, created: String, observed: String?, subject: String, at date: Date) throws {
+        let fields = metadata?.objectValue
+        let rule = fields?["kind"] == .string("correction")
+        if rule || fields?["correction_subject"] != nil {
+            guard fields?["correction_subject"] == .string(subject) else {
+                throw MemoryV2Error.staleSupersession("The correction and its target have different subjects.")
+            }
+        }
+        let stamp = rule ? observed : (fields?["turn_at"] ?? .string(created)).stringValue
+        guard let stamp, let prior = MemoryRecallScoring.parseTimestamp(stamp) else {
+            throw MemoryStorageError.invalidTemporalEvidence("The correction target has no valid originating time.")
+        }
+        guard prior <= date else {
+            throw MemoryV2Error.staleSupersession("The memory being corrected is newer than the correction.")
         }
     }
 
@@ -189,7 +228,7 @@ extension MemoryStorage {
             case tombstoned
         }
         let outcome = try await dbPool.write { db -> AcceptOutcome in
-            guard var proposal = try Row.fetchOne(db, sql: "SELECT * FROM proposals WHERE id = ?", arguments: [id]).map(Self.decodeProposal) else {
+            guard var proposal = try Self.proposal(id, in: db) else {
                 throw MemoryStorageError.notFound(id)
             }
             guard proposal.status == "pending" else {
@@ -202,14 +241,8 @@ extension MemoryStorage {
                 throw MemoryV2Error.staleSupersession("The proposal's replacement target changed after it was read; review it again.")
             }
             let stampedConfidence = try MemoryProposalEvidence.confidence(in: proposal.metadata)
-            let provenance = MemorySenseProvenance.merging(existing: proposal.metadata, incoming: turnProvenance)
-            if !provenance.isEmpty {
-                var metadata: [String: JSONValue] = [:]
-                if case .object(let existing)? = proposal.metadata { metadata = existing }
-                metadata.merge(provenance) { _, incoming in incoming }
-                proposal.metadata = .object(metadata)
-            }
-            if try Self.isTombstoned(content: proposal.content, in: db) {
+            proposal.metadata = MemorySenseProvenance.addingVersions(from: turnProvenance, to: proposal.metadata)
+            if try Self.repeatsTombstone(content: proposal.content, in: db) {
                 try db.execute(sql: """
                     UPDATE proposals SET status = 'rejected', resolved_at = ?, rejection_reason = ?
                     WHERE id = ?
@@ -222,34 +255,30 @@ extension MemoryStorage {
                 if case .object(let o)? = proposal.metadata { return o }
                 return [:]
             }()
-            var subjectPredecessors: [StoredMemory] = []
+            var replaced: [StoredMemory] = []
+            let correction: (subject: String, at: Date)?
             if case .string("correction")? = proposalMeta["kind"] {
                 guard case .string(let subject)? = proposalMeta["correction_subject"],
                       case .string(let observedAt)? = proposalMeta["observed_at"],
                       let ruleDate = MemoryRecallScoring.parseTimestamp(observedAt) else {
                     throw MemoryStorageError.invalidTemporalEvidence("standing correction requires its subject and originating turn time")
                 }
-                subjectPredecessors = try Row.fetchAll(db, sql: """
+                correction = (subject, ruleDate)
+                replaced = try Row.fetchAll(db, sql: """
                     SELECT * FROM memories WHERE persona_id = ? AND status = 'active'
                       AND lifecycle NOT IN \(MemoryLifecycle.recallExcludedSQL)
                       AND json_extract(metadata_json, '$.kind') = 'correction'
                       AND json_extract(metadata_json, '$.correction_subject') = ?
                     """, arguments: [proposal.personaId, subject]).map(Self.decodeMemory)
-                for predecessor in subjectPredecessors {
-                    guard let observedAt = predecessor.observedAt,
-                          let priorDate = MemoryRecallScoring.parseTimestamp(observedAt) else {
-                        throw MemoryStorageError.invalidTemporalEvidence("prior standing correction time is not ISO-8601")
-                    }
-                    guard priorDate <= ruleDate else {
-                        throw MemoryV2Error.underlying("a newer standing correction already governs this subject")
-                    }
-                }
+            } else { correction = nil }
+            if let superseding, !replaced.contains(where: { $0.id == superseding.targetId }) {
+                replaced.append(try Self.reviewedSupersessionTarget(superseding, replacing: proposal.id, in: db))
             }
-            var replaced = subjectPredecessors
-            if let superseding, !replaced.contains(where: { $0.id == superseding.targetId }),
-               let target = try Row.fetchOne(db, sql: "SELECT * FROM memories WHERE id = ?", arguments: [superseding.targetId])
-                   .map(Self.decodeMemory) {
-                replaced.append(target)
+            if let correction {
+                for target in replaced {
+                    try Self.checkCorrectionTarget(target.metadata, created: target.createdAt, observed: target.observedAt,
+                                                   subject: correction.subject, at: correction.at)
+                }
             }
             let roots = try [MemoryRoot.roots(in: proposal.metadata)] + replaced.map { try MemoryRoot.roots(in: $0.metadata) }
             proposal.metadata = MemoryRoot.setting(MemoryRoot.union(roots), in: proposal.metadata)
@@ -288,7 +317,7 @@ extension MemoryStorage {
             if let superseding {
                 demoted.append(try Self.demoteSuperseded(dataRoot: self.dataRoot, superseding, by: &mem, in: db, namedScope: named))
             }
-            for predecessor in subjectPredecessors where predecessor.id != superseding?.targetId {
+            for predecessor in replaced where predecessor.id != superseding?.targetId {
                 demoted.append(try Self.demoteSuperseded(dataRoot: self.dataRoot, SupersedingAcceptance(
                     targetId: predecessor.id, expectedContentHash: SHA256Hex.of(utf8: predecessor.content),
                     reason: "superseded by explicit standing correction on the same subject"
@@ -405,14 +434,23 @@ extension MemoryStorage {
         if !MemoryRecallScoring.hasStarted(validFrom: replacement.validFrom, at: committedAt) {
             throw MemoryStorageError.invalidTemporalEvidence("replacement validity must have begun before it can supersede a memory")
         }
+        let replacementAt = replacement.validFrom.flatMap(MemoryRecallScoring.parseTimestamp) ?? committedAt
         let heldRoots = try MemoryRoot.roots(in: replacement.metadata)
         let roots = MemoryRoot.union([heldRoots, try MemoryRoot.roots(in: row.metadata)])
         var metadata = MemoryRoot.setting(roots, in: replacement.metadata)
         if case .object(var fields) = metadata, let held = row.metadata?.objectValue {
-            if !namedScope, MemoryKindStamp.agreementKinds.contains(fields["kind"]?.stringValue ?? ""),
+            if MemoryKindStamp.agreementKinds.contains(fields["kind"]?.stringValue ?? ""),
                Self.disclosureScopeKey(personaId: row.personaId, metadata: row.metadata)
                 == Self.disclosureScopeKey(personaId: replacement.personaId, metadata: metadata) {
-                fields["context_topics"] = Self.mergedTopics(fields["context_topics"], held["context_topics"])
+                if !namedScope { fields["context_topics"] = Self.mergedTopics(fields["context_topics"], held["context_topics"]) }
+                if MemoryRecordDisclosurePolicy.isTemporallyEligible(validTo: row.validTo, at: replacementAt) {
+                    MemoryLimit.carry(from: held, into: &fields)
+                    if fields[MemoryLimit.key]?.objectValue?["through"] != nil,
+                       let end = fields["valid_to"]?.stringValue, let date = MemoryRecallScoring.parseTimestamp(end),
+                       MemoryRecordDisclosurePolicy.isTemporallyEligible(validTo: replacement.validTo, at: date) {
+                        replacement.validTo = end
+                    }
+                }
             }
             if !MemoryDueDateStamp.isPlan(fields), MemoryDueDateStamp.isPlan(held) {
                 MemoryDueDateStamp.carry(from: held, into: &fields)
@@ -462,12 +500,11 @@ extension MemoryStorage {
         row.lifecycle = MemoryLifecycle.corrected
         row.updatedAt = now
         let replacementStart = replacement.validFrom ?? now
-        let end = replacement.validFrom.flatMap(MemoryRecallScoring.parseTimestamp) ?? committedAt
         let begun = row.validFrom.flatMap(MemoryRecallScoring.parseTimestamp)
         let priorEnd = row.validTo.flatMap(MemoryRecallScoring.parseTimestamp)
-        if let begun, end < begun {
+        if let begun, replacementAt < begun {
             row.validTo = row.validFrom
-        } else if priorEnd.map({ end < $0 }) ?? true {
+        } else if priorEnd.map({ replacementAt < $0 }) ?? true {
             row.validTo = replacementStart
         }
         try db.execute(sql: """
@@ -486,7 +523,7 @@ extension MemoryStorage {
 
     public func rejectProposal(id: String, reason: String?) async throws {
         try await dbPool.write { db in
-            guard let proposal = try Row.fetchOne(db, sql: "SELECT * FROM proposals WHERE id = ?", arguments: [id]).map(Self.decodeProposal) else {
+            guard let proposal = try Self.proposal(id, in: db) else {
                 throw MemoryStorageError.notFound(id)
             }
             guard proposal.status == "pending" else {
@@ -509,11 +546,7 @@ extension MemoryStorage {
 
     func getProposal(id: String) async throws -> StoredProposal? {
         try await dbPool.read { db in
-            try Row.fetchOne(
-                db,
-                sql: "SELECT * FROM proposals WHERE id = ?",
-                arguments: [id]
-            ).map(Self.decodeProposal)
+            try Self.proposal(id, in: db)
         }
     }
 

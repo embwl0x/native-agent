@@ -31,6 +31,7 @@ struct AttentionState {
 }
 
 struct AttentionBatch {
+    let epoch: UInt64
     let at: Date
     let mode: String
     let stream: any AttentionStream

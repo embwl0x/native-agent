@@ -6,6 +6,7 @@ import SenseCore
 // Blueprint: | `PhonePositions.swift` | `PhonePositions`: where the phone finds things in one revision of a conversation, worked out once for that revision: the rows it shows and the print of the saved lines each is drawn from, the place the newest line that does not read is told at, and the cards. The rows someone names open only those rows |
 
 final class PhonePositions: Sendable {
+    let retry: (answer: String, question: String)?
     private let gap: Int?
     private let session: String
     private let lines: [StandingTranscript.Line]
@@ -29,6 +30,13 @@ final class PhonePositions: Sendable {
                 cardRows.append(position)
             }
         }
+        let target = ExchangeRuns.retry(count: lines.count) { index in
+            lines[index].message.map { ExchangeRuns.Row($0, in: session) }
+        }
+        if let target, let first = target.questions.first, (gap ?? -1) < first, let question = lines[first].savedID,
+           let answer = lines[target.answer].savedID, let user = lines[first].message, user.row.hasAttachments || !user.content.isEmpty {
+            retry = (answer, question)
+        } else { retry = nil }
         self.lines = lines
         self.session = session
         self.gap = gap
@@ -45,6 +53,9 @@ final class PhonePositions: Sendable {
             var mark = lines[position].row?.row.print ?? 0
             if let card = cardIndex[position], card + 1 < cardRows.count {
                 mark = mark &* 31 &+ (lines[cardRows[card + 1]].row?.row.print ?? 0)
+            }
+            if let retry, retry.answer == id {
+                for byte in retry.question.utf8 { mark = mark &* 31 &+ UInt64(byte) }
             }
             return (index, id, mark)
         }

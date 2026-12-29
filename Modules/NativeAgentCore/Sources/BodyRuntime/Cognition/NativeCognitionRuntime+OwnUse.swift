@@ -1,3 +1,4 @@
+import PersistenceCore
 import Foundation
 import MindCore
 import NativeAgentCore
@@ -40,7 +41,7 @@ extension NativeCognitionRuntime {
         guard let run = thought.thought?.run, let session = thought.thought?.session else { return nil }
         let store = ExperienceStore.at(dataRoot)
         guard let heard = try await store.experience(Experience.answer(run: run))?.cause.first,
-              let row = try await store.experience(heard)?.evidence.first(where: { $0.source == TurnRunner.transcriptRef(session, "").source }) else { return nil }
+              let row = try await store.experience(heard)?.evidence.first(where: { $0.source == DataRootPaths.transcriptSource(session) }) else { return nil }
         return session + "/" + row.id
     }
 

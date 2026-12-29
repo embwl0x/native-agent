@@ -6,7 +6,7 @@ import Foundation
 import NativeAgentCore
 import NativeAgentShared
 import PersistenceCore
-// Blueprint: | `MindStream+Thought.swift` | Thought admission and opening material. The mind notices, wanders, cares and rests; work runs in its own conversations. A dream is owed first and alone. Its thought opens only on its dreams, with no part offered, and asks what stays so the answer carries the dream into the lineage unsteered. |
+// Blueprint: | `MindStream+Thought.swift` | Admit thoughts and gather their opening material, with owed dreams read together before other happenings |
 
 extension MindStream {
     public func think(_ attended: Attended) async {
@@ -30,11 +30,14 @@ extension MindStream {
         var owed: [Experience]?
         repeat {
             let next: (attended: Attended, done: CheckedContinuation<Void, Never>?) = thoughts.isEmpty
-                ? (attended: Attended(node: nil, drive: nil, happenings: [], readings: nil, mode: attended.mode), done: nil)
+                ? (attended: Attended(happenings: [], readings: nil, mode: attended.mode), done: nil)
                 : thoughts.removeFirst()
             let aside = next.attended.mode == "dream" && next.attended.night != nil
             if !aside { thoughtOffered = false }
-            let continuing = await thinkBatch(next.attended, excluding: attempted)
+            let standing = await claimExpired(next.attended)
+                ? Attended(happenings: [], readings: nil, mode: next.attended.mode) : next.attended
+            let continuing = await thinkBatch(standing, excluding: attempted)
+            if let claim = next.attended.claim { await cognition?.spend(claim) }
             attempted.formUnion(continuing.ids)
             owed = continuing.ids.isEmpty ? nil : await settle { try? await self.owedOnRoute(Attention.stream) }
             await cognition?.thoughtSettled()
@@ -53,6 +56,11 @@ extension MindStream {
                 return
             }
         } while !thoughts.isEmpty || thoughtOffered || owed?.contains(where: { !attempted.contains($0.id) }) == true
+    }
+
+    func claimExpired(_ attended: Attended) async -> Bool {
+        guard let claim = attended.claim else { return false }
+        return await cognition?.substrate.forgettingEpochs().mind != claim.epoch
     }
 
     private func thinkBatch(_ attended: Attended, excluding attempted: Set<String>) async -> (ids: [String], proceed: Bool) {
@@ -93,7 +101,7 @@ extension MindStream {
             happenings = dreams
         } else if !dreams.isEmpty {
             happenings.removeAll { $0.happening?.isDream == true }
-            let thought = await thinkBatch(Attended(node: nil, drive: nil, happenings: dreams, readings: nil, mode: "dream", night: .object([:])),
+            let thought = await thinkBatch(Attended(happenings: dreams, readings: nil, mode: "dream", night: .object([:])),
                 excluding: attempted)
             guard thought.proceed, !Task.isCancelled else { await giveBack(attended); return (thought.ids, false) }
             dreamt = thought.ids
@@ -157,12 +165,14 @@ extension MindStream {
         let taint = PeerDataTaint(dataRoot: dataRoot, restoring: peers + earlierSources)
         var origin = ChatMessageOrigin(surface: session, agent: "self", authored: .agent)
         origin.peerSources = taint.checkpointSources
-        var pursuits: (words: String, offers: Bool)?
+        var pursuits: String?
         if let care, let cognition {
             pursuits = await Self.pursuitLine(citing: cognition.substrate.careIDs(survivingAs: care.id).union([care.id]), dataRoot: dataRoot)
         }
         let surface = NativeCognitionRuntime.thoughtSurface(happenings)
         let hour = surface == NativeCognitionRuntime.studioWanderSurface
+        let offer = hour && care?.again != nil ? happenings.last { $0.happening?.isHour == true }?.happening : nil
+        let care = care?.forThought(trying: NativeCognitionRuntime.offeredTry(offer)?.stringValue)
         let unasked = hour ? await cognition?.substrate.wondersNothingOfUser() == true : false
         let text = Self.text(attended, happenings: happenings, care: care, unread: unread, hour: hour, asksUser: unasked, pursuits: pursuits)
         let photos: [MultimodalAttachment]
@@ -180,6 +190,7 @@ extension MindStream {
             return true
         }
         var turn = request.turn(dataRoot: dataRoot)
+        if let care { turn[CareNumbers.self]?.show(care.id, care.questions) }
         turn.modelSurface = surface
         turn.admission = admission
         turn.ownWork = care != nil || !happenings.contains { $0.happening?.ownWork == false }
@@ -192,9 +203,24 @@ extension MindStream {
         turn.causes = happenings.map(\.id)
         var recorded = thought
         recorded.run = turn.run
+        if unread == nil, attended.night == nil, attended.earlierDrive == nil, photos.isEmpty, turn.ownWork,
+           !hour, !happenings.isEmpty, happenings.allSatisfy({ $0.happening?.kind == .world || $0.happening?.kind == .self }) {
+            let words = Self.text(attended, happenings: happenings, care: care, unread: nil, hour: false,
+                                  asksUser: unasked, pursuits: pursuits, includeDrive: false)
+            var inputs = [JSONValue.string(words)]
+            for row in happenings {
+                guard var event = row.happening else { continue }
+                if event.once.hasPrefix(event.subject + ":") { event.once = "" }
+                if let value = try? JSONValue.fromEncodable(event) { inputs.append(value) }
+            }
+            if inputs.count == happenings.count + 1 {
+                if let readings = attended.readings { inputs.append(readings) }
+                recorded.quietEvidence = try? JSONValue.array(inputs).serializedSHA256()
+            }
+        }
         let id = Self.thoughtID(turn.run)
         do {
-            let (opening, doors) = try await reading(attended, care: care, happenings: happenings, thought: thought, unread: unread)
+            let (opening, doors) = try await reading(attended, care: care, happenings: happenings, thought: recorded, unread: unread)
             recorded.contributingDoors = doors
             if let care = attended.node?.care {
                 turn.careWakes = [CognitiveCareWake(careID: care, watch: doors.first ?? "attention", at: Date())]
@@ -205,12 +231,16 @@ extension MindStream {
             let told = try attended.night?.objectValue?["trials_told"].map {
                 try JSONDecoder().decode([EngineSleep.TrialTold].self, from: $0.serializedData(pretty: false))
             }
+            let epoch: UInt64?
+            if let claim = attended.claim { epoch = claim.epoch }
+            else { epoch = await cognition?.substrate.forgettingEpochs().mind }
             let run = ThoughtRun(turnID: turn.id, startedAt: turn.startedAt, process: ExperienceStore.processID,
                 thought: recorded, opening: opening, earlierSources: earlierSources,
-                mindEpoch: await cognition?.substrate.forgettingEpochs().mind, trialsTold: told)
+                mindEpoch: epoch, trialsTold: told, look: care?.look)
             turn[ThoughtRun.self] = run
             let proposed = Attention.Batch(route: session, deliveryID: id, members: turn.causes,
                 digest: SHA256Hex.of(utf8: text), context: try JSONEncoder().encode(run))
+            if await claimExpired(attended) { return true }
             guard NativeCognitionRuntime.innerLifeIsOn(defaults: .standard),
                   try !hour || OwnWork.current != .off && NativeCognitionRuntime.hourAlone(happenings, dataRoot: dataRoot, at: Date()) else {
                 await giveBack(attended)
@@ -326,16 +356,20 @@ extension MindStream {
         if let unread { reading["unread"] = .string(unread) }
         let evidence = try await Attention.thoughtEvidence(kind: thought.kind, doors: attended.contributingDoors(thought.happenings), dataRoot: dataRoot)
         let left = Set((care?.story ?? []).map(\.source))
-        var empty = 0
+        var empty = 0, unchanged = false
         for earlier in evidence.thoughts where earlier.outcome?.thought == .empty {
             if !left.isEmpty, let exchange = try await NativeCognitionRuntime.exchange(of: earlier, dataRoot: dataRoot),
                left.contains("exchange:" + exchange) { continue }
             empty += 1
+            if earlier.id == evidence.thoughts.last?.id, let basis = thought.quietEvidence,
+               earlier.thought?.quietEvidence == basis { unchanged = true }
         }
         let tries = evidence.thoughts.count + evidence.unreadable
         let standing = Expectation.stands(hits: empty, tries: tries, cHit: 1, cMiss: 1)
         let owed = happenings.contains { $0.happening?.owed == true } || Self.nightFaultPeers(attended) != nil
-        let silent = !owed && standing.stands && Double.random(in: 0..<1) >= Expectation.withholding(tries: tries, hits: empty)
+        let fresh = thought.isHour && (care?.again != nil || care?.hourChanges.freshAt != nil)
+        let silent = !owed && !fresh && (unchanged && evidence.unreadable == 0
+            || standing.stands && Double.random(in: 0..<1) >= Expectation.withholding(tries: tries, hits: empty))
         reading["noop"] = .object(["tries": .int(Int64(tries)), "empty": .int(Int64(empty)), "lower": .double(standing.lower),
                                    "unreadable": .int(Int64(evidence.unreadable)), "doors": .array(evidence.doors.map(JSONValue.string)),
                                    "stands": .bool(standing.stands), "silent": .bool(silent)])
@@ -391,7 +425,7 @@ extension MindStream {
     }
 
     private static func text(_ attended: Attended, happenings: [Experience], care: CognitiveCare?,
-                             unread: String?, hour: Bool, asksUser: Bool, pursuits: (words: String, offers: Bool)?) -> String {
+                             unread: String?, hour: Bool, asksUser: Bool, pursuits: String?, includeDrive: Bool = true) -> String {
         var lead: String
         let gathered = gatheredLines(attended, happenings)
         if attended.night != nil {
@@ -399,7 +433,7 @@ extension MindStream {
         } else if hour, care != nil {
             lead = "the user is away and this hour is yours"
         } else if let node = attended.node, node.care != nil || gathered.silent == 0 {
-            lead = "What gathered about \(node.about)" + (attended.drive.map { String(format: " (drive %.2f)", $0) } ?? "")
+            lead = "What gathered about \(node.about)" + (includeDrive ? attended.drive.map { unsafe String(format: " (drive %.2f)", $0) } ?? "" : "")
         } else {
             let kinds = Set(happenings.compactMap { $0.happening?.kind })
             lead = [kinds.contains(.body) ? "your body says something" : nil,
@@ -419,8 +453,8 @@ extension MindStream {
                 if let touched = care.touchedSince { said += "; " + touched }
             }
             if let lately = care.lately { said += "; lately: " + lately }
-            lines.append(said + "." + (pursuits?.words ?? "")
-                + " If this changed your mind, move it here without words: mind.care {question, answered or rest: true (which: number), stance and because, or let_go: true}.")
+            lines.append(said + "." + (pursuits ?? "")
+                + " If something changed: mind.care {question, again, answered or rest:true (which if many), stance, because, unless, or let_go:true}.")
         }
         if asksUser {
             lines.append("• You hold no question about the user. If there is something you would like to know about them, ask it once, in your own words: "
@@ -439,22 +473,15 @@ extension MindStream {
                 + "Act on worse trials as you judge. Nothing needed? End silently. Words stay in your stream.]")
             return lines.joined(separator: "\n")
         }
-        let unopened = care?.open == nil ? """
-            Start with what you most want to know or make. Keep it as its own care with mind.care {care, question}.\u{20}
-            """ : ""
-        let way = pursuits?.offers == true
-            ? "Choose one thing worth having. Start it as a pursuit for this and later hours."
-            : "Read, look, try, make or ask."
-        let closing = hour ? """
-            [Follow that care. \(unopened)\(way) Use studio.journal for work you met or made.\u{20}
-            """ : (unread == nil ? "[What this thought is about is above. If it asks nothing of you, "
+        let closing = hour ? "[You can leave this here without a word. "
+            : (unread == nil ? "[What this thought is about is above. If it asks nothing of you, "
                 : "[What could not be read is not settled: read it again, or leave it owed. If the rest asks nothing of you, ")
                 + "end now without words: that is a whole thought. "
         if care?.open != nil {
             lines.append("What the user's own things say stays on this Mac: beyond it, ask with a question's outside words, or with new ones "
                 + "that name nobody and quote nothing, kept by mind.care {question, outside}.")
         }
-        lines.append(closing + "To tell the user: app chat.post {message}. To keep something for later: queue.add. "
+        lines.append(closing + "To tell the user: app chat.post {message}. For later: queue.add. "
             + "Your words here stay in your own stream.]")
         return lines.joined(separator: "\n")
     }

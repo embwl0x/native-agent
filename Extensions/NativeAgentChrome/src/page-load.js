@@ -6,15 +6,15 @@ export class PageLoads {
     this.changed = changed;
     chrome.webNavigation.onBeforeNavigate.addListener(details => {
       if (details.frameId !== 0) return;
-      this.newDocument(details.tabId).navigating = true;
+      const state = this.documents.get(details.tabId) ?? this.newDocument(details.tabId);
+      state.pending = { url: details.url, superseded: state.pending?.fromTab ? null : state.pending?.url };
+      state.stopped = null;
       this.changed(details.tabId);
     });
     chrome.webNavigation.onCommitted.addListener(details => {
       if (details.frameId !== 0) return;
-      const previous = this.documents.get(details.tabId);
-      const state = previous && previous.documentId === details.documentId ? previous : this.newDocument(details.tabId);
+      const state = this.newDocument(details.tabId);
       state.documentId = details.documentId;
-      state.navigating = false;
       state.committedAt = this.now();
       state.url = details.url;
       state.transitionType = details.transitionType;
@@ -25,7 +25,8 @@ export class PageLoads {
     const routeChanged = details => {
       if (details.frameId !== 0) return;
       const state = this.documents.get(details.tabId) ?? this.newDocument(details.tabId);
-      this.documents.set(details.tabId, { ...state, documentId: details.documentId, url: details.url, navigating: false, sameDocument: true, loadingReason: null,
+      const pending = state.pending?.url === details.url ? null : state.pending;
+      this.documents.set(details.tabId, { ...state, documentId: details.documentId, url: details.url, pending, stopped: null, sameDocument: true, loadingReason: null,
         previousOccurrence: state.occurrence, occurrence: null,
         transitionType: details.transitionType, transitionQualifiers: details.transitionQualifiers ?? [], contentAt: null, contentBy: null, loadedAt: null, error: null });
       this.changed(details.tabId);
@@ -42,12 +43,36 @@ export class PageLoads {
     chrome.webNavigation.onErrorOccurred.addListener(details => {
       if (details.frameId !== 0) return;
       const state = this.documents.get(details.tabId) ?? this.newDocument(details.tabId);
-      if (details.documentId && state.documentId && details.documentId !== state.documentId) return;
-      state.error = details.error;
+      const error = details.error || "Chrome ended the navigation without a reason.";
+      if (state.pending || !details.documentId || !state.documentId) {
+        if (state.pending?.superseded === details.url) {
+          state.pending.superseded = null;
+          return;
+        }
+        if (state.pending && state.pending.url !== details.url && details.documentId && details.documentId === state.documentId) return;
+        state.pending = null;
+        state.stopped = { url: details.url, error };
+      } else if (details.documentId === state.documentId) state.error = error;
+      else return;
       this.changed(details.tabId);
     });
     chrome.tabs.onRemoved.addListener(tabId => this.remove(tabId));
     chrome.tabs.onReplaced.addListener((_added, removed) => this.remove(removed));
+  }
+
+  leaving(tab) {
+    const state = this.documents.get(tab.id);
+    if (state?.pending && !state.pending.fromTab) return true;
+    if (tab.pendingUrl && state?.stopped?.url !== tab.pendingUrl) {
+      const current = state ?? this.newDocument(tab.id);
+      if (current.pending?.url !== tab.pendingUrl) current.pending = { url: tab.pendingUrl, fromTab: true };
+      return true;
+    }
+    if (state?.pending) {
+      if (!tab.status) return true;
+      state.pending = null;
+    }
+    return !tab.url && tab.status === "loading";
   }
 
   now() { return performance.timeOrigin + performance.now(); }
@@ -60,7 +85,7 @@ export class PageLoads {
   }
 
   reader(tabId, state, documentId, observation) {
-    if (state.navigating || this.documents.get(tabId) !== state || !observation.occurrence || observation.occurrence === state.previousOccurrence
+    if (this.documents.get(tabId) !== state || !observation.occurrence || observation.occurrence === state.previousOccurrence
       || (state.occurrence && state.occurrence !== observation.occurrence) || (state.url && state.url !== observation.url)
       || (state.documentId && state.documentId !== documentId)) return;
     state.occurrence = observation.occurrence;
@@ -75,7 +100,7 @@ export class PageLoads {
 
   readerBlocked(tabId, documentId, reason) {
     const state = this.documents.get(tabId);
-    if (state?.navigating || (state?.documentId && state.documentId !== documentId)) return;
+    if (state?.documentId && state.documentId !== documentId) return;
     const current = state ?? this.newDocument(tabId);
     current.documentId = documentId;
     current.blocked = reason;

@@ -16,8 +16,8 @@ struct TranscriptTurnLineRow: View {
     var body: some View {
         let line = TranscriptTurnType.line(TranscriptLook.Mac.bodySize, scale: scale)
         Group {
-            if active, let clock = reading.clock, !reading.still(at: Date()) {
-                TimelineView(TranscriptTurnClock(from: clock.startedAt, until: reading.activity.stallsAt)) { context in
+            if active, let clock = reading.clock, !reading.still {
+                TimelineView(.periodic(from: clock.startedAt, by: 1)) { context in
                     row(at: context.date, line: line)
                 }
             } else {
@@ -31,35 +31,35 @@ struct TranscriptTurnLineRow: View {
         let quiet = TranscriptTurnType.font(TranscriptLook.Mac.labelSize, scale: scale)
         let floor = TranscriptLook.Mac.bodySize * scale * 5
         return ViewThatFits(in: .horizontal) {
-            layout(at: instant, line: line, floor: floor) {
+            layout(line: line, floor: floor) {
                 meta(at: instant)
                 TranscriptTurnTrail(reading: reading, condensed: false)
                 TranscriptTurnGlimpse(session: session, height: max(12, line - 4))
             }
-            layout(at: instant, line: line, floor: floor) {
+            layout(line: line, floor: floor) {
                 meta(at: instant)
                 TranscriptTurnTrail(reading: reading, condensed: true)
                 TranscriptTurnGlimpse(session: session, height: max(12, line - 4))
             }
-            layout(at: instant, line: line, floor: floor) {
+            layout(line: line, floor: floor) {
                 meta(at: instant)
                 TranscriptTurnTrail(reading: reading, condensed: true)
             }
-            layout(at: instant, line: line, floor: floor) {
+            layout(line: line, floor: floor) {
                 meta(at: instant)
             }
-            layout(at: instant, line: line, floor: floor) {
+            layout(line: line, floor: floor) {
                 EmptyView()
             }
         }
         .font(quiet)
     }
 
-    private func layout<Extras: View>(at instant: Date, line: CGFloat, floor: CGFloat, @ViewBuilder extras: () -> Extras) -> some View {
+    private func layout<Extras: View>(line: CGFloat, floor: CGFloat, @ViewBuilder extras: () -> Extras) -> some View {
         HStack(spacing: NativeAgentSpacing.sm) {
             AgentMarkAlive(session: session, animates: active)
                 .frame(width: TranscriptTurnType.mark, height: TranscriptTurnType.mark)
-            words(at: instant)
+            words
                 .frame(minWidth: floor, idealWidth: floor, maxWidth: .infinity, alignment: .leading)
                 .layoutPriority(1)
             extras()
@@ -99,9 +99,9 @@ struct TranscriptTurnLineRow: View {
                                               removal: .move(edge: .top).combined(with: .opacity))
     }
 
-    private func words(at instant: Date) -> some View {
-        let doing = reading.doing(at: instant)
-        let said = reading.words(at: instant)
+    private var words: some View {
+        let doing = reading.action
+        let said = reading.words
         let after = reading.aside ?? ""
         return ZStack(alignment: .leading) {
             Text("\(Text(doing).foregroundStyle(ShellInk.text))\(Text(after.isEmpty ? "" : " · " + after).foregroundStyle(ShellInk.quiet))")
@@ -122,7 +122,7 @@ struct TranscriptTurnLineRow: View {
 
     @ViewBuilder
     private func meta(at instant: Date) -> some View {
-        if !reading.still(at: instant), let elapsed = reading.elapsed(at: instant) {
+        if !reading.still, let elapsed = reading.elapsed(at: instant) {
             Text(MacChatTurnCardFormat.duration(elapsed))
                 .foregroundStyle(ShellInk.quiet)
                 .monospacedDigit()
@@ -197,7 +197,6 @@ private struct TranscriptTurnGlimpse: View {
     let session: String
     let height: CGFloat
     @Environment(AppModel.self) private var appModel
-    @State private var hovering = false
 
     var body: some View {
         let preview = appModel.turnPart("transcript.turnLine.glimpse", for: session) { turn -> TurnFace.Preview? in
@@ -206,21 +205,7 @@ private struct TranscriptTurnGlimpse: View {
             return preview
         }
         if let preview, let data = preview.imageData {
-            let shape = RoundedRectangle(cornerRadius: NativeAgentRadius.control, style: .continuous)
-            TurnPreviewImage(data: data, caption: preview.caption)
-                .aspectRatio(16.0 / 10.0, contentMode: .fill)
-                .frame(width: (height * 1.6).rounded(), height: height)
-                .clipShape(shape)
-                .overlay(shape.strokeBorder(NativeAgentShell.hairline, lineWidth: 0.5).allowsHitTesting(false))
-                .onHover { hovering = $0 }
-                .onDisappear { hovering = false }
-                .popover(isPresented: $hovering, arrowEdge: .top) {
-                    TurnPreviewImage(data: data, caption: preview.caption)
-                        .aspectRatio(contentMode: .fit)
-                        .frame(maxWidth: 480, maxHeight: 300)
-                        .clipShape(RoundedRectangle(cornerRadius: NativeAgentRadius.inline, style: .continuous))
-                        .padding(NativeAgentSpacing.sm)
-                }
+            TurnPreviewImage(data: data, caption: preview.caption, glimpseHeight: height)
                 .help(preview.caption)
                 .accessibilityLabel("What I am looking at: \(preview.caption)")
                 .accessibilityIdentifier("chat.turn.preview")

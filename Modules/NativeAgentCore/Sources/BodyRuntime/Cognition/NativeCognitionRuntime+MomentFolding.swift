@@ -142,7 +142,7 @@ extension NativeCognitionRuntime {
         }
         if let dose, let reading = fold.caring, let heard {
             await caringReceiptLog.amendReceipt(heard: heard, reading: reading, outcome: dose,
-                tendernessAfter: await organismKernel.snapshot().chemicalState.tenderness)
+                tendernessAfter: await organismKernel.tenderness)
         }
         guard persist else { return true }
         bodyReadOrder.write { cachedBodyRead = nil }

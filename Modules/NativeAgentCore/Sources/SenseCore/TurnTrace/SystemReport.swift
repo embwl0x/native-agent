@@ -25,42 +25,62 @@ public struct SystemReport: Sendable, Equatable {
     public static let folders = [URL.libraryDirectory, URL(fileURLWithPath: "/Library", isDirectory: true)]
         .map { $0.appendingPathComponent("Logs/DiagnosticReports", isDirectory: true) }
 
-    private static let read = Mutex<[URL: SystemReport?]>([:])
+    private static let read = Mutex<[URL: (written: Date, report: SystemReport?)]>([:])
 
-    public static func all(since: Date) throws -> [SystemReport] {
+    static func all(since: Date) -> (reports: [SystemReport], issue: String?) {
         let app = ProcessInfo.processInfo.processName
-        return try folders.flatMap { folder -> [SystemReport] in
+        var reports: [SystemReport] = []
+        var issue: String?
+        for folder in folders {
             let files: [URL]
             do { files = try FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: [.contentModificationDateKey]) }
-            catch CocoaError.fileReadNoSuchFile { return [] }
-            catch CocoaError.fileReadNoPermission { return [] }
-            return files.compactMap { file in
-                let name = file.lastPathComponent
-                guard name.hasPrefix(app + "-") || name.hasPrefix(app + "_") || name.hasPrefix("JetsamEvent-"),
-                      let written = try? file.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate,
-                      written >= since, let report = kept(file, app: app), report.at >= since else { return nil }
-                return report
+            catch CocoaError.fileReadNoSuchFile { continue }
+            catch {
+                if issue == nil { issue = folder.path + ": " + error.localizedDescription }
+                continue
             }
-        }.sorted { $0.at > $1.at }
+            for file in files {
+                let name = file.lastPathComponent
+                guard name.hasPrefix(app + "-") || name.hasPrefix(app + "_") || name.hasPrefix("JetsamEvent-") else { continue }
+                do {
+                    guard let written = try file.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate else {
+                        throw CocoaError(.fileReadUnknown)
+                    }
+                    guard written >= since, let report = try kept(file, written: written, app: app), report.at >= since else { continue }
+                    reports.append(report)
+                } catch {
+                    if issue == nil { issue = name + ": " + error.localizedDescription }
+                }
+            }
+        }
+        return (reports.sorted { $0.at > $1.at }, issue)
     }
 
-    private static func kept(_ file: URL, app: String) -> SystemReport? {
-        if let known = read.withLock({ $0[file] }) { return known }
-        guard let data = try? Data(contentsOf: file), !data.isEmpty else { return nil }
+    private static func kept(_ file: URL, written: Date, app: String) throws -> SystemReport? {
+        if let known = read.withLock({ $0[file] }), known.written == written { return known.report }
+        let data = try Data(contentsOf: file)
+        guard !data.isEmpty else { throw CocoaError(.fileReadCorruptFile) }
         let report: SystemReport?
-        if file.pathExtension == "diag" { report = overuse(String(decoding: data.prefix(65_536), as: UTF8.self), file: file) }
+        if file.pathExtension == "diag" { report = try overuse(String(decoding: data.prefix(65_536), as: UTF8.self), file: file) }
         else {
             guard let end = data.firstIndex(of: 10),
-                  let body = try? JSONSerialization.jsonObject(with: data[data.index(after: end)...]) as? [String: Any] else { return nil }
-            report = file.lastPathComponent.hasPrefix("JetsamEvent-") ? memory(body, app: app, file: file) : crash(body, app: app, file: file)
+                  let body = try JSONSerialization.jsonObject(with: data[data.index(after: end)...]) as? [String: Any] else {
+                throw CocoaError(.fileReadCorruptFile)
+            }
+            if file.lastPathComponent.hasPrefix("JetsamEvent-") { report = try memory(body, app: app, file: file) }
+            else { report = try crash(body, app: app, file: file) }
         }
-        read.withLock { $0[file] = .some(report) }
+        read.withLock { $0[file] = (written, report) }
         return report
     }
 
-    private static func crash(_ body: [String: Any], app: String, file: URL) -> SystemReport? {
-        guard let at = date(body["captureTime"] as? String), let pid = body["pid"] as? Int, let exception = body["exception"] as? [String: Any],
-              let bundle = body["bundleInfo"] as? [String: Any], bundle["CFBundleIdentifier"] as? String == Bundle.main.bundleIdentifier else { return nil }
+    private static func crash(_ body: [String: Any], app: String, file: URL) throws -> SystemReport? {
+        guard let bundle = body["bundleInfo"] as? [String: Any], let id = bundle["CFBundleIdentifier"] as? String else {
+            throw CocoaError(.fileReadCorruptFile)
+        }
+        guard id == Bundle.main.bundleIdentifier else { return nil }
+        guard let at = date(body["captureTime"] as? String), let pid = body["pid"] as? Int,
+              let exception = body["exception"] as? [String: Any] else { throw CocoaError(.fileReadCorruptFile) }
         let termination = body["termination"] as? [String: Any]
         let why = termination?["indicator"] as? String ?? exception["signal"] as? String ?? exception["type"] as? String ?? "no reason recorded"
         let images = (body["usedImages"] as? [[String: Any]] ?? []).map { $0["name"] as? String ?? "" }
@@ -83,21 +103,24 @@ public struct SystemReport: Sendable, Equatable {
         return places.first { !$0.image.hasPrefix("libsystem_") }.map { $0.symbol + " of " + $0.image }
     }
 
-    private static func memory(_ body: [String: Any], app: String, file: URL) -> SystemReport? {
-        guard let at = date(body["date"] as? String), let ended = (body["processes"] as? [[String: Any]] ?? []).first(where: {
-            $0["name"] as? String == app && $0["reason"] != nil
-        }), let pid = ended["pid"] as? Int else { return nil }
+    private static func memory(_ body: [String: Any], app: String, file: URL) throws -> SystemReport? {
+        guard let processes = body["processes"] as? [[String: Any]] else { throw CocoaError(.fileReadCorruptFile) }
+        guard let ended = processes.first(where: { $0["name"] as? String == app && $0["reason"] != nil }) else { return nil }
+        guard let at = date(body["date"] as? String), let pid = ended["pid"] as? Int else { throw CocoaError(.fileReadCorruptFile) }
         return SystemReport(file: file, kind: .memory, at: at, why: ended["reason"] as? String ?? "no reason recorded", part: nil, build: nil,
                             pid: Int32(clamping: pid))
     }
 
-    private static func overuse(_ text: String, file: URL) -> SystemReport? {
+    private static func overuse(_ text: String, file: URL) throws -> SystemReport? {
         let lines = text.split(separator: "\n")
         func field(_ name: String) -> String? {
             lines.first { $0.hasPrefix(name + ":") }.map { $0.dropFirst(name.count + 1).trimmingCharacters(in: .whitespaces) }
         }
-        guard field("Identifier") == Bundle.main.bundleIdentifier, let action = field("Action taken"), action != "none",
-              let at = date(field("End time") ?? field("Date/Time")), let pid = field("PID").flatMap({ Int32($0) }) else { return nil }
+        guard let id = field("Identifier"), let action = field("Action taken") else { throw CocoaError(.fileReadCorruptFile) }
+        guard id == Bundle.main.bundleIdentifier, action != "none" else { return nil }
+        guard let at = date(field("End time") ?? field("Date/Time")), let pid = field("PID").flatMap({ Int32($0) }) else {
+            throw CocoaError(.fileReadCorruptFile)
+        }
         let place = lines.first { $0.contains(".swift:") }?.firstMatch(of: /[\w+]+\.swift/).map { String($0.output) }
         return SystemReport(file: file, kind: .stopped, at: at, why: (field("Event") ?? "overuse") + ": " + action, part: place,
                             build: field("Version")?.split(separator: " ").first.map(String.init), pid: pid)

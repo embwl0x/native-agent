@@ -174,9 +174,9 @@ extension AppToolExecutor {
             }) {
                 return badArgs("bad_input", "I can't stop a blank \(name). Nothing ran.", "args." + name, accepted: action.arguments.choices)
             }
-            args = try Self.resolvingConversationPrefix(Self.normalizedCallArguments(action,
+            args = try Self.resolvingConversation(Self.normalizedCallArguments(action,
                 properties["why"] == nil ? given.filter { $0.key != "why" } : given,
-                schema: schema, recordShims: door.turn.doorPreview == nil), dataRoot: door.turn.dataRoot)
+                schema: schema, recordShims: door.turn.doorPreview == nil), action: action, properties: properties, dataRoot: door.turn.dataRoot)
         case nil, .null?: args = [:]
         default:
             return badArgs("invalid_args", "Pass args as an object. Nothing ran.", "args", accepted: acceptedNames)
@@ -205,6 +205,9 @@ extension AppToolExecutor {
                         return badArgs(code, "\(path) is not accepted. Nothing ran.", path, accepted: acceptedNames)
                     }
                     if problem.path == "args", ["anyOf", "oneOf"].contains(problem.keyword), !action.arguments.ways.isEmpty {
+                        if action.id == "record.read", validationArgs["of"] == nil || validationArgs["of"] == .string("notebook") {
+                            return badArgs("bad_input", "Which history, experiences or details?", "args.of", accepted: "experiences or details")
+                        }
                         let choices = action.arguments.choices
                         let near = action.arguments.ways.filter { way in
                             !way.keys.isEmpty && way.keys.allSatisfy { validationArgs[$0] != nil } && way.fixed.allSatisfy { validationArgs[$0.key] == $0.value }
@@ -376,7 +379,7 @@ extension AppToolExecutor {
             operations?.record(action, args: args, thrown: error, turn: turn)
             throw error
         }
-        operations?.record(action, args: args, result: ran.result, turn: turn)
+        operations?.record(action, args: args, ran: ran, turn: turn)
         return ran.receipt
     }
 
@@ -436,6 +439,25 @@ extension AppToolExecutor {
             door.receipt["detail"] = .string("""
                 Arguments and available preflight checks passed. See checks_not_run; this does not prove the action can run. Nothing was done.
                 """)
+            if action.tool == "agent_cancel" {
+                let target = call.filter { !$0.key.hasPrefix("__") && $0.value != .null }
+                door.receipt["stop_target"] = .object(target)
+                door.receipt["read_with"] = AgentCancelArgs.reading(target)
+                let label: String
+                if let id = target["job"]?.stringValue {
+                    let workspace = ChatWorkspaceBinding.operation(turn: turn, invocation: execution.invocation, jobs: agentJobs.store)
+                    let audience = AgentScreen.WorkAudience(workspace, scope: turn.verifiedSessionID ?? turn.session, root: agentJobs.dataRoot)
+                    let job = try AgentJobs.namedJob(id, agent: target["agent"]?.stringValue, in: agentJobs.store.jobs(),
+                        tool: action.tool, audience: audience, dataRoot: agentJobs.dataRoot)
+                    let preview = job.stopPreview(attempt: target["attempt"]?.nonblankString)
+                    label = preview.label
+                    door.receipt["detail"] = .string(preview.means + " Nothing was done.")
+                } else {
+                    label = target["exchange"] != nil ? "Stop waiting on one send"
+                        : target["clear_queue"] == .bool(true) ? "Stop the current reply and clear the queue" : "Stop the current reply"
+                }
+                door.receipt[ToolResult.receiptLabel] = .string(label)
+            }
             if action.tool == "chat_post", let named = call["session_id"]?.stringValue, !named.isEmpty {
                 door.receipt["checked_session_id"] = .string(named)
             }

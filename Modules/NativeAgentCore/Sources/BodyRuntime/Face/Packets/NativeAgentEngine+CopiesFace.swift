@@ -45,7 +45,7 @@ extension NativeAgentEngine {
         let root = dataRoot
         let offers = try await VolumeIO.run(on: .copies) {
             let local = try? CopyHistory.complete(in: root)
-            return read.shelf.others.map { Self.arrival($0, shelf: read.shelf, local: local) }
+            return read.shelf.others.compactMap { Self.arrival($0, shelf: read.shelf, local: local) }
         }
         return rows + offers
     }
@@ -53,9 +53,11 @@ extension NativeAgentEngine {
     private static let checkDrive = "Check that the copy has finished uploading in iCloud Drive, then come back here."
     private static let movingMacs = "I’ll bring my chats, memories and files. Move projects outside my files separately. Watches and scheduled helpers can run on both Macs and may still look in the old folders."
 
-    private static func arrival(_ folder: CopyShelf.Folder, shelf: CopyShelf, local: CopyHistory?) -> PartFace.Row {
+    private static func arrival(_ folder: CopyShelf.Folder, shelf: CopyShelf, local: CopyHistory?) -> PartFace.Row? {
         let row = "arrival.copy." + folder.id
-        for (index, copy) in folder.copies.enumerated() {
+        let candidates = folder.copies.filter { $0.summary?.emptyHistory != true || $0.receipt?.isByItself == false }
+        if candidates.isEmpty && !folder.copies.isEmpty { return nil }
+        for (index, copy) in candidates.enumerated() {
             let standing = CopyShelf.standing(of: copy)
             guard standing.isSound || standing.isUnknown else { continue }
             let name = copy.summary?.agent ?? folder.agent ?? "your agent"
@@ -125,10 +127,10 @@ extension NativeAgentEngine {
             if !shelf.troubles.isEmpty { return ("I couldn't check all your backups. Open the list to see why.", .failed) }
             if !shelf.mine.isEmpty { return ("I found earlier backups on this Mac." + off, .attention) }
             if !shelf.others.isEmpty { return ("I found backups in iCloud Drive. Open the list to see them.", .attention) }
-            return (shelf.driveIsOn ? "No copy of me yet. I make one each day in your iCloud Drive." : "No local copy yet." + off, .attention)
+            return (shelf.driveIsOn ? "I’ll start monthly iCloud Drive copies once I have a chat or a memory." : "No local copy yet." + off, .attention)
         }
         let line = "Last copy \(CopyWords.moment(latest.at)), \(standing.isUnknown ? Self.recordAway : standing.words)."
-        return (line + off, !standing.isSound && !standing.isUnknown ? .failed : off.isEmpty ? nil : .attention)
+        return (line + off, !standing.failures.isEmpty || (!standing.isSound && !standing.isUnknown) ? .failed : off.isEmpty ? nil : .attention)
     }
 
     private static let recordAway = "and iCloud has not brought its record to this Mac yet"
@@ -146,7 +148,7 @@ extension NativeAgentEngine {
         }
         let kept = 5
         var sections: [PartFace.Section] = [.init(id: "copies.mine", title: "Mine", style: .list,
-            footer: "Daily copies follow iCloud Drive on this Mac. I keep the newest \(CopyMaker.keepCount) daily copies, their parts and every copy you request. " + Self.stays,
+            footer: "With iCloud Drive on, I keep the latest \(CopyMaker.keepCount) uploaded monthly copies, their parts and any you request. " + Self.stays,
             rows: try await copyRows(Array(read.shelf.mine.prefix(kept)), from: nil, read: read)
                 + (read.shelf.mine.isEmpty && read.shelf.others.isEmpty && read.shelf.troubles.isEmpty
                     ? [.init(id: "copies.none", title: "No copies here yet", tone: .quiet)] : []))]
@@ -204,7 +206,7 @@ extension NativeAgentEngine {
         let location = stands.prefix(1).uppercased() + String(stands.dropFirst())
         let detail = dates.isEmpty ? location : dates + " " + location
         return .init(id: copy.id, title: copy.form == .earlier ? "As I was until " + moment : moment, detail: detail,
-            tone: standing.isSound || away ? nil : .failed,
+            tone: (standing.isSound || away) && standing.failures.isEmpty ? nil : .failed,
             actions: [.init(id: "restore", label: "Go back to this", call: PartFace.Call("backup.restore", ["id": .string(copy.id)]), unavailable: refusal,
                             confirm: question(copy, moment: moment, from: folder))],
             rows: inside)

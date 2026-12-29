@@ -19,7 +19,11 @@ struct ActivityView: View {
             MobileFaceRows(page: "today") { pushed = $0 }
                 .readingPieces(enabled: pushed == nil) { rows in
                     guard let pairing = AgentNameCache.fingerprint(iCloudBridge.shared.pairingSecretForPhoneRequests) else { return }
-                    let words = rows.map { KnownWord(event: $0.id, at: Date()) }
+                    guard let news = sync.faces["today"]?.drawnFace?.news.flatMap(\.allRows) else { return }
+                    let words = rows.compactMap { seen in
+                        news.first { $0.id == seen.id && $0.reachable == seen }.map { KnownWord(change: $0, at: Date()) }
+                    }
+                    guard !words.isEmpty else { return }
                     Task { await iCloudBridge.shared.tellKnown(words, pairing: pairing) }
                 }
         }

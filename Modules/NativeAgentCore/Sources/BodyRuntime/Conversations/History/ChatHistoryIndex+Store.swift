@@ -6,11 +6,9 @@ import NativeAgentShared
 import PersistenceCore
 import SenseCore
 import Synchronization
-// Blueprint: | `ChatHistoryIndex+Store.swift` | `chat/index/history.sqlite`, derived from the transcripts: which rows each file holds and where they end, exchange membership, visible words, file references and receipts, and what was said filed under its words. One transcript's new rows, those its new notes changed, receipts, places and revision land in one commit, together with the lines search holds in memory. When the projector, the word rules or the tables changed, or the file is damaged, it is built again from the transcripts and says so |
+// Blueprint: | `ChatHistoryIndex+Store.swift` | Commit transcript membership, words, references, receipts and file revisions together in chat/index/history.sqlite and rebuild on damage or a changed projection, schema or word rule |
 
 extension ChatHistoryIndex {
-    private static let projector = "history-projection-9"
-
     private static let tables = """
         CREATE TABLE line (number INTEGER PRIMARY KEY AUTOINCREMENT, hash BLOB NOT NULL UNIQUE, valid INTEGER NOT NULL, shape INTEGER NOT NULL,
             said INTEGER NOT NULL, has_words INTEGER NOT NULL, mechanical INTEGER NOT NULL, role TEXT, room TEXT, revision TEXT, run_id TEXT, message_id TEXT, timestamp TEXT,
@@ -31,7 +29,7 @@ extension ChatHistoryIndex {
         CREATE TABLE posting (word INTEGER NOT NULL, block INTEGER NOT NULL, entries BLOB NOT NULL, PRIMARY KEY(word, block)) WITHOUT ROWID;
         """
 
-    private static let law = Int32(truncatingIfNeeded: fnv1a64([projector, tables, HistoryPassages.rule].joined(separator: "\n")))
+    private static let law = Int32(truncatingIfNeeded: fnv1a64([ChatHistorySearchRow.projectionRevision, tables, HistoryPassages.rule].joined(separator: "\n")))
 
     func openDatabase() throws -> DatabasePool {
         try database.withLock { held in
@@ -158,13 +156,16 @@ extension ChatHistoryIndex {
                     tally.bytes += bytes.count
                     number = try Int.fetchOne(known, arguments: [hash])
                     if number == nil {
-                        let bindings = try catalog ?? AppActions.policyCatalog(dataRoot: dataRoot, turn: nil)
-                        if catalog == nil {
-                            catalog = bindings
-                            TurnTraceBus.fireFromContext(kind: "history.projection.catalog", payload: .object([
-                                "bindings": .int(Int64(bindings.count)), "rows": .int(Int64(transcript.lines.count - standing.count))]), turn: nil)
+                        let projected = try autoreleasepool {
+                            try Self.project(bytes, hash: hash, saved: line.row, in: db) {
+                                if let catalog { return catalog }
+                                let bindings = try AppActions.policyCatalog(dataRoot: dataRoot, turn: nil)
+                                catalog = bindings
+                                TurnTraceBus.fireFromContext(kind: "history.projection.catalog", payload: .object([
+                                    "bindings": .int(Int64(bindings.count)), "rows": .int(Int64(transcript.lines.count - standing.count))]), turn: nil)
+                                return bindings
+                            }
                         }
-                        let projected = try autoreleasepool { try Self.project(bytes, hash: hash, saved: line.row, catalog: bindings, in: db) }
                         number = projected.number
                         tally.rows += 1
                         if let words = projected.words {
@@ -238,9 +239,10 @@ extension ChatHistoryIndex {
         return file
     }
 
-    private static func project(_ bytes: Data, hash: Data, saved: HistoryChatMessage?, catalog: [String: AppActionBinding], in db: Database) throws
+    private static func project(_ bytes: Data, hash: Data, saved: HistoryChatMessage?, in db: Database,
+                                policy: () throws -> [String: AppActionBinding]) throws
         -> (number: Int, words: HistoryPassages.Words?) {
-        let (row, receipt) = String(data: bytes, encoding: .utf8).map { ToolDispatcher.chatHistorySearchRow($0, catalog: catalog) }
+        let (row, receipt) = try String(data: bytes, encoding: .utf8).map { try ChatHistorySearchRow.project($0, policy: policy) }
             ?? (ChatHistorySearchRow(valid: false, identity: "not UTF-8", content: "", searchable: "", displayPrefix: ""), nil)
         let words = receipt == nil && !row.isDamaged ? HistoryPassages.Words(row.searchable) : nil
         let content: String? = row.content == (row.isToolRow ? "" : row.rawContent ?? "") ? nil : row.content

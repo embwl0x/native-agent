@@ -221,6 +221,7 @@ struct FaceWindowCommands: Commands {
 
 @MainActor @Observable final class FaceSession {
     static let shared = FaceSession()
+    static let displayFrame = DisplayFrame()
     let client: PipeFaceClient
     let model: AppModel
     @ObservationIgnored private var router: FaceCallRouter?

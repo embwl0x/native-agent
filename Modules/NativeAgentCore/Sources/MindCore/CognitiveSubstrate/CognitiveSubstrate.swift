@@ -136,36 +136,9 @@ public actor CognitiveSubstrate {
 
     static let pendingCompletionMaxAge: TimeInterval = 10 * 60
 
-    private var landingScores: [UUID: (score: Double, at: Date)] = [:]
-    static let landingScoreCapacity = 256
-
     var capsulePresentationState = CognitiveCapsulePresentationState()
-    static let soundRutTurnCounterCap = 10_000
+    static let reminderTurnCounterCap = 10_000
     var capsulePresentationDirty = false
-
-    func soundLandingScoreSnapshot() -> [UUID: Double] {
-        landingScores.mapValues(\.score)
-    }
-
-    func stampLandingScore(_ score: Double, forNodeId id: UUID, at now: Date) {
-        let bounded = (score).clampedSigned()
-        if bounded == 0 {
-            if landingScores[id] != nil { landingScores[id] = (0, now) }
-            return
-        }
-        landingScores[id] = (bounded, now)
-        pruneLandingScores()
-    }
-
-    private func pruneLandingScores() {
-        let liveIds = Set(field.peekNodes().map(\.id))
-        landingScores = landingScores.filter { liveIds.contains($0.key) }
-        guard landingScores.count > Self.landingScoreCapacity else { return }
-        let keep = landingScores
-            .sorted { $0.value.at > $1.value.at }
-            .prefix(Self.landingScoreCapacity)
-        landingScores = Dictionary(uniqueKeysWithValues: keep.map { ($0.key, $0.value) })
-    }
 
     var dynamics: PersonalityDynamicsConfiguration {
         (try? dependencies.dynamics()) ?? .unavailable
@@ -291,7 +264,6 @@ public actor CognitiveSubstrate {
         pendingVerificationEvictions.removeAll(keepingCapacity: false)
         verificationEvictionEpoch &+= 1
         pendingCompletion = nil
-        landingScores.removeAll(keepingCapacity: false)
         capsulePresentationState = CognitiveCapsulePresentationState()
         clearCaringState()
         capsulePresentationDirty = false

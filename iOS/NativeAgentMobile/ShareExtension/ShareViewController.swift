@@ -9,6 +9,7 @@ import NativeAgentShared
 final class ShareViewController: UIViewController {
     override func viewDidLoad() {
         super.viewDidLoad()
+        PhoneDevice.identify()
         let model = ShareComposeModel(context: extensionContext)
         let host = UIHostingController(rootView: ShareComposeView(model: model))
         addChild(host)
@@ -27,7 +28,7 @@ final class ShareViewController: UIViewController {
 @MainActor
 @Observable
 final class ShareComposeModel {
-    enum Stage: Equatable { case composing, going, waiting(String) }
+    enum Stage: Equatable { case composing, saving, going, waiting(String) }
 
     var name = "NativeAgent"
     var note = ""
@@ -47,7 +48,7 @@ final class ShareComposeModel {
     func load() async {
         defer { loading = false }
         guard pairingFingerprint != nil else {
-            error = "This iPhone is not paired with a Mac yet."
+            error = "This \(PhoneDevice.name) is not paired with a Mac yet."
             return
         }
         do {
@@ -75,11 +76,7 @@ final class ShareComposeModel {
                     files.append(try await file(from: provider, types))
                 }
             }
-            let joined = parts.joined(separator: "\n\n")
-            guard joined.utf8.count <= SharedChatInbox.maxTextBytes else {
-                throw SharedChatInbox.failure("This text is too long to share. Select a shorter passage.")
-            }
-            text = joined
+            text = parts.joined(separator: "\n\n")
             attachments = files
             previews = images
         } catch { self.error = error.localizedDescription }
@@ -137,34 +134,35 @@ final class ShareComposeModel {
         }
     }
 
-    func send() async {
-        guard stage == .composing else { return }
-        let item: SharedChatItem
-        do {
-            let isDocument = text.count > InHand.carryLimit, whole = Data(text.utf8)
-            let document = isDocument ? [MultimodalAttachment(type: "file", base64: whole.base64EncodedString(), mime: "text/plain",
-                                                              name: "Shared text.txt", byteSize: whole.count)] : []
-            item = try ShareSending.signed(SharedChatItem(
-                id: id, createdAt: Date(), text: note.trimmingCharacters(in: .whitespacesAndNewlines),
-                handed: text.isEmpty || isDocument ? nil : text, attachments: attachments + document, pairingFingerprint: pairingFingerprint, place: place))
-            try SharedChatInbox.save(item)
-            error = nil
-        } catch {
-            self.error = error.localizedDescription
-            return
+    func send() {
+        guard stage == .composing, !loading else { return }
+        stage = .saving
+        error = nil
+        Task { [note, text, attachments] in
+            do {
+                let (item, url) = try await ShareSending.save(id: id, note: note, text: text, files: attachments,
+                                                             pairing: pairingFingerprint, place: place)
+                await deliver(item, from: url)
+            } catch {
+                self.error = error.localizedDescription
+                stage = .composing
+            }
         }
+    }
+
+    private func deliver(_ item: SharedChatItem, from url: URL) async {
         guard let message = item.message else {
-            stage = .waiting("It's kept on this iPhone and goes by itself the next time I'm awake here.")
+            stage = .waiting("It's kept on this \(PhoneDevice.name) and goes by itself the next time I'm awake here.")
             return
         }
         stage = .going
         do {
             try await ShareSending.send(message, pressed: item.createdAt)
-            try SharedChatInbox.retireTransferred(SharedChatInbox.file(id))
+            try SharedChatInbox.retireTransferred(url)
             finish()
         } catch {
             ModuleLog(category: "NativeAgentShare")("[NativeAgentShare] shared message %@ waits: %@", id.uuidString, error.localizedDescription)
-            stage = .waiting("I couldn't reach iCloud just now. It's kept on this iPhone and goes by itself the next time I'm awake here.")
+            stage = .waiting("I couldn't reach iCloud just now. It's kept on this \(PhoneDevice.name) and goes by itself the next time I'm awake here.")
         }
     }
 
@@ -184,6 +182,8 @@ private struct ShareComposeView: View {
                         Label("Waiting to go to \(model.placeName)", systemImage: "clock")
                             .font(.system(.title2, weight: .semibold))
                         Text(words)
+                    } else if model.stage == .saving {
+                        ProgressView("Saving…")
                     } else if model.stage == .going {
                         ProgressView("Sending to \(model.placeName)…")
                     } else if model.loading {
@@ -216,11 +216,13 @@ private struct ShareComposeView: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button(model.stage == .composing ? "Cancel" : "Done") { model.finish() }
+                    if model.stage != .saving {
+                        Button(model.stage == .composing ? "Cancel" : "Done") { model.finish() }
+                    }
                 }
                 if model.stage == .composing, model.pairingFingerprint != nil {
                     ToolbarItem(placement: .confirmationAction) {
-                        Button("Send") { Task { await model.send() } }
+                        Button("Send") { model.send() }
                             .buttonStyle(.glassProminent)
                             .disabled(model.loading || (model.text.isEmpty && model.attachments.isEmpty))
                     }

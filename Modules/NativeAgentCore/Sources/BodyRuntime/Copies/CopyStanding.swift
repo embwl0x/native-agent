@@ -3,7 +3,7 @@ import Foundation
 import NativeAgentShared
 import PersistenceCore
 import Synchronization
-// Blueprint: | `CopyStanding.swift` | What a copy stands on, answered once for the daily rhythm, Doctor, the app's readings and the page: the worst of its own archive and every pack it names, or not known while iCloud holds a record of one |
+// Blueprint: | `CopyStanding.swift` | What a copy stands on, answered once for the monthly copy, Doctor, the app's readings and the page: local integrity apart from upload of the folder record and every required receipt and archive |
 
 public struct CopyStanding: Equatable, Sendable {
     public enum Reading: Equatable, Sendable {
@@ -19,6 +19,7 @@ public struct CopyStanding: Equatable, Sendable {
     public let parts: Int
     public let verified: Bool
     let onDisk: Bool
+    var failures: [URL: String] = [:]
 
     public var isSound: Bool {
         switch reading {
@@ -30,7 +31,10 @@ public struct CopyStanding: Equatable, Sendable {
     public var isUnknown: Bool { reading == .unknown }
 
     public var words: String {
-        switch reading {
+        if let first = failures.keys.min(by: { $0.path < $1.path }), let why = failures[first] {
+            return "saved here, but iCloud couldn’t take \(first.lastPathComponent). " + why
+        }
+        return switch reading {
         case .inCloud: "in iCloud"
         case .sending(let left): parts == 1 ? "still uploading" : "still uploading, \(parts - left) of \(parts) parts there"
         case .onThisMac: "only on this Mac"
@@ -81,39 +85,58 @@ extension CopyShelf {
         var missing: [String] = []
         var unknown = false
         var waiting = 0
+        var failures: [URL: String] = [:]
+        func uploaded(_ url: URL) -> Bool {
+            do {
+                switch try CloudFiles.sending(url) {
+                case .sent: return true
+                case .waiting: break
+                case .failed(let why): failures[url] = why
+                }
+            } catch { failures[url] = error.localizedDescription }
+            return false
+        }
         var verified = true
         var onDisk = true
         for name in parts {
             let folder = copy.place.folder.appendingPathComponent(name, isDirectory: true)
             let archive = folder.appendingPathComponent(CopyReceipt.archiveName)
             do {
-                guard let info = try CopyFiles.entry(archive) else {
+                guard try CopyFiles.isFolder(folder), let info = try CopyFiles.entry(archive) else {
                     missing.append(name)
                     continue
                 }
+                guard info.st_mode & S_IFMT == S_IFREG else { return answer(.unreadable("\(name) is not a file")) }
                 if info.st_flags & UInt32(SF_DATALESS) != 0 { onDisk = false }
                 guard let receipt = try Self.receipt(in: folder) else {
                     if try CopyFiles.exists(folder.appendingPathComponent(CopyReceipt.filename)) { unknown = true } else { missing.append(name) }
                     continue
                 }
+                if name == copy.url.lastPathComponent, receipt != copy.receipt { return answer(.unreadable("its record changed")) }
                 guard info.st_size == receipt.sizeBytes else { return answer(.unreadable("\(name) is not the size its record says")) }
                 switch try isVerified(archive, receipt: receipt, checking: checking) {
                 case false?: return answer(.unreadable("the bytes of \(name) are not the ones I wrote"))
-                case nil: verified = false
+                case nil:
+                    if checking, info.st_flags & UInt32(SF_DATALESS) == 0 { return answer(.unreadable("\(name) changed during verification")) }
+                    verified = false
                 case true?: break
                 }
                 guard copy.place.cloud else { continue }
-                switch try CloudFiles.sending(archive) {
-                case .sent: break
-                case .waiting: waiting += 1
-                case .failed(let why): return answer(.unreadable("iCloud could not take \(name): \(why)"))
-                }
+                let sent = uploaded(archive)
+                let recorded = uploaded(folder.appendingPathComponent(CopyReceipt.filename))
+                if !sent || !recorded { waiting += 1 }
             } catch { return answer(.unreadable("\(name): \(error.localizedDescription)")) }
         }
         if !missing.isEmpty { return answer(.missing(missing)) }
         guard !unknown else { return answer(.unknown) }
         guard copy.place.cloud else { return answer(.onThisMac, verified, onDisk: onDisk) }
-        return answer(waiting == 0 ? .inCloud : .sending(left: waiting), verified, onDisk: onDisk)
+        if copy.place.folder.path != CopyPlace.cloudParent().path {
+            let about = copy.place.folder.appendingPathComponent(CopyAbout.filename)
+            if !uploaded(about) { waiting = max(1, waiting) }
+        }
+        var standing = answer(waiting == 0 ? .inCloud : .sending(left: waiting), verified, onDisk: onDisk)
+        standing.failures = failures
+        return standing
     }
 
     private static func folderStanding(_ folder: URL) -> CopyStanding.Reading {

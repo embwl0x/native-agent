@@ -1,9 +1,8 @@
 import Foundation
-import GRDB
 import NativeAgentCore
 import PersistenceCore
 import SenseCore
-// Blueprint: | `MemorySenseProvenance.swift` | `MemorySenseProvenance`, `MemoryStorage.markVersionWrong`: warnings and sense-version metadata |
+// Blueprint: | `MemorySenseProvenance.swift` | `MemorySenseProvenance`: warnings and sense-version metadata |
 
 public enum MemorySenseProvenance {
     public static let warning = "from a sense version later found wrong"
@@ -39,6 +38,12 @@ public enum MemorySenseProvenance {
         return ["sense_versions": .array(versions)]
     }
 
+    static func addingVersions(from incoming: JSONValue?, to existing: JSONValue?) -> JSONValue? {
+        let versions = merging(existing: existing, incoming: incoming)
+        guard !versions.isEmpty else { return existing }
+        return .object((existing?.objectValue ?? [:]).merging(versions) { _, new in new })
+    }
+
     static func preserving(existing: JSONValue?, incoming: JSONValue?) throws -> JSONValue? {
         guard case .object(let old)? = existing,
               old["sense_versions"] != nil || old["sense_version_later_wrong"] == .bool(true) else { return incoming }
@@ -48,34 +53,5 @@ public enum MemorySenseProvenance {
         for (key, value) in merging(existing: incoming, incoming: existing) { metadata[key] = value }
         if old["sense_version_later_wrong"] == .bool(true) { metadata["sense_version_later_wrong"] = .bool(true) }
         return .object(metadata)
-    }
-}
-
-extension MemoryStorage: SenseMemoryProvenanceSink {
-    public func markVersionWrong(senseID: String, version: Int) async throws {
-        guard !senseID.isEmpty, version > 0 else {
-            throw SenseFailure(code: "bad_provenance", message: "Cannot flag memories: sense id and positive version are required.")
-        }
-        let changed = try await dbPool.write { db -> [StoredMemory] in
-            try db.execute(sql: "INSERT OR IGNORE INTO memory_wrong_sense_versions (sense_id, version) VALUES (?, ?)", arguments: [senseID, version])
-            let rows = try Row.fetchAll(db, sql: """
-                SELECT * FROM memories WHERE EXISTS (
-                  SELECT 1 FROM json_each(memories.metadata_json, '$.sense_versions') ref
-                  WHERE json_extract(ref.value, '$.sense_id') = ?
-                    AND json_extract(ref.value, '$.version') = ?
-                ) AND COALESCE(json_extract(metadata_json, '$.sense_version_later_wrong'), 0) != 1
-                """, arguments: [senseID, version]).map(Self.decodeMemory)
-            return try rows.map { row in
-                var row = row
-                guard case .object(var metadata)? = row.metadata else {
-                    throw MemoryStorageError.databaseUnavailable("sense provenance metadata is not an object")
-                }
-                metadata["sense_version_later_wrong"] = .bool(true)
-                row.metadata = .object(metadata)
-                try db.execute(sql: "UPDATE memories SET metadata_json = ? WHERE id = ?", arguments: [Self.encodeMetadata(row.metadata), row.id])
-                return row
-            }
-        }
-        await pokeProjectionHooks(changed)
     }
 }

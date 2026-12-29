@@ -86,13 +86,13 @@ extension AppActions {
         AppAction("mind.settle_body", "diagnostics", "Calm the agent's body (settle it when wound up)", answers: HostWords.self, tool: "mind_run", input: verb("settle_body")),
         AppAction("mind.reset_body", "diagnostics", "Reset the agent's body", answers: HostWords.self, tool: "mind_run", input: verb("reset_body")),
         AppAction("mind.care", "personality", """
-            Move a care in my turn. care takes its full title or "the user" for their root. Omit for this thought’s care or the most pressing. \
-            question adds one, folds: true gathers all into it. outside gives search words naming nobody and quoting nothing from here. \
-            answered closes a question. rest: true lets it rest, with or without an answer. Set which to its number or words, \
-            or repeat it in question. A different question asks the next. stance with because changes where I stand. \
-            let_go: true alone releases the care and keeps its story. An untrusted agent’s words in this turn block changes
-            """, [.optional("care", .thing(ThreadEntry.self)), .optional("question"), .optional("outside"), .optional("folds", .boolean), .optional("answered"), .optional("which"),
-                  .optional("stance"), .optional("because"), .optional("rest", .boolean), .optional("let_go", .boolean)], answers: ThreadEntry.self,
+            Full care title or "the user". Omit for this thought’s care or most pressing. \
+            question adds one. folds:true gathers all into it. again:true picks my next free try. outside gives search words naming nobody, quoting nothing here. \
+            answered closes one, kept whole; its first 240 characters come back in passing. rest:true with or without it. For several give which (number or words) \
+            or repeat in question. A new question asks the next. stance with because and optional unless (what would change my mind, "" clears). \
+            let_go:true alone releases it and keeps its story. Untrusted agents’ words block changes
+            """, [.optional("care", .thing(ThreadEntry.self)), .optional("question"), .optional("outside"), .optional("folds", .boolean), .optional("again", .boolean), .optional("answered"), .optional("which"),
+                  .optional("stance"), .optional("because"), .optional("unless"), .optional("rest", .boolean), .optional("let_go", .boolean)], answers: ThreadEntry.self,
                   ways: [.init("", ["question"]), .init("", ["answered"]), .init("", ["stance", "because"]),
                          .init("", fixed: ["rest": .bool(true)]), .init("", fixed: ["let_go": .bool(true)])],
                   tool: "mind_run", input: verb("care"), argumentNames: ["care": ["subject"], "question": ["concern"]]),

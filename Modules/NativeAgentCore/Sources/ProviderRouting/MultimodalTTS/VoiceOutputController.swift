@@ -1,13 +1,13 @@
 import Foundation
 import NativeAgentShared
 import Observation
-// Blueprint: | `VoiceOutputController.swift` | One reading at a time in the voice the user's settings choose, whole or as its answer grows, a sentence at a time (`TalkPlayback`): silent while the microphone is open, taken up again after a press without words, ended at once by words, Stop or Quiet, and told to who asked when it was heard to its end |
+// Blueprint: | `VoiceOutputController.swift` | One reading at a time in the voice the user's settings choose, whole or as its answer grows, a sentence at a time (`TalkPlayback`): silent while the microphone is open, taken up again after a press without words, given back by the answer to a spoken interruption, ended by Stop or Quiet, and told to who asked when it was heard to its end |
 
 @Observable
 @MainActor
 public final class VoiceOutputController {
     public enum Progress: Sendable { case following, playable, began, closed }
-    public enum Microphone: Sendable { case opened, words, closed }
+    public enum Microphone: Sendable { case opened, closed(String?) }
 
     public private(set) var speechOwnerID: String?
     private var errorMessage: String?
@@ -16,9 +16,9 @@ public final class VoiceOutputController {
     @ObservationIgnored private var playback = TalkPlayback()
     @ObservationIgnored private var growing: String?
     @ObservationIgnored private var hasSounded = false
-    @ObservationIgnored private var wasCut = false
+    @ObservationIgnored private weak var held: TalkPlayback?
+    @ObservationIgnored private var interrupted: (clip: String, pause: TalkPlayback.Pause)?
     @ObservationIgnored private var progress: @MainActor (Progress) -> Void = { _ in }
-    @ObservationIgnored private var onHeard: @MainActor () -> Void = {}
     @ObservationIgnored private var opening: ScopedWaiter?
     @ObservationIgnored private var reading: Task<Void, Never>?
     private let failureMessage: @Sendable (any Error, String) -> String
@@ -32,13 +32,14 @@ public final class VoiceOutputController {
         self.failureCause = failureCause
         NotificationCenter.default.addObserver(forName: UserDefaults.didChangeNotification, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated {
-                guard let self, self.isSpeaking || self.growing != nil, VoicePreference.quiet() else { return }
+                guard let self, self.isSpeaking || self.growing != nil || self.interrupted != nil, VoicePreference.quiet() else { return }
                 self.stop()
             }
         }
     }
 
     public var isSpeaking: Bool { speechOwnerID != nil }
+    public var speakingAnswer: String? { playback.currentRun }
 
     public func isSpeaking(ownerID: String) -> Bool { speechOwnerID == ownerID }
 
@@ -54,7 +55,7 @@ public final class VoiceOutputController {
         answer: String? = nil,
         dataRoot: URL,
         onCut: @escaping @MainActor (HeardTo) -> Void = { _ in },
-        onHeard: @escaping @MainActor () -> Void = {},
+        onHeard: @escaping @MainActor (String) -> Void = { _ in },
         policy: @escaping @MainActor () async throws -> TrustPolicy,
         text: @escaping @MainActor () async throws -> String
     ) {
@@ -77,7 +78,7 @@ public final class VoiceOutputController {
         ownerID: String,
         dataRoot: URL,
         onCut: @escaping @MainActor (HeardTo) -> Void,
-        onHeard: @escaping @MainActor () -> Void,
+        onHeard: @escaping @MainActor (String) -> Void,
         progress: @escaping @MainActor (Progress) -> Void,
         policy: @escaping @MainActor () async throws -> TrustPolicy
     ) {
@@ -87,57 +88,69 @@ public final class VoiceOutputController {
         progress(.following)
         playback.onPlayable = { _ in progress(.playable) }
         growing = ownerID
-        if MicrophoneFloor.shared.isHeld { playback.hold() }
+        if MicrophoneFloor.shared.isHeld { microphone(.opened) }
         reading = Task { await chooseVoice(for: playback, dataRoot: dataRoot, policy: policy) }
     }
 
     public func isFollowing(ownerID: String) -> Bool { growing == ownerID }
 
-    public func grow(ownerID: String, answer: String, text: String, kept: String?, finished: Bool) {
+    public func grow(ownerID: String, answer: String, text: String, kept: String?, finished: Bool, returning pause: TalkPlayback.Pause?) {
         guard growing == ownerID else { return }
         let boundary = kept.map { SpokenBoundary(stream: text, kept: $0) }
-        guard playback.receive(run: answer, text: text, kept: boundary, finished: finished) else {
+        guard playback.receive(run: answer, text: text, kept: boundary, finished: finished, returning: pause) else {
             return close(playback, failure: "The answer changed after I began saying it. Its final words are in the conversation.")
         }
         if finished { growing = nil }
         if !playback.isIdle { speechOwnerID = ownerID }
-        else if finished { finish(playback) }
+        else if finished { close(playback) }
     }
 
     public func takeUp(ownerID: String) {
         if growing == ownerID { playback.reopen() }
     }
 
-    public func stop() { close(playback) }
+    public func stop() {
+        interrupted = nil
+        close(playback)
+    }
+
+    public func takeInterruption(clip: String?, cut: HeardTo?) -> TalkPlayback.Pause? {
+        defer { interrupted = nil }
+        guard let interrupted, interrupted.clip == clip, interrupted.pause.cut == cut else { return nil }
+        return interrupted.pause
+    }
 
     public func microphone(_ change: Microphone) {
         switch change {
-        case .opened: playback.hold()
-        case .words:
+        case .opened:
+            interrupted = nil
+            held = playback
+            playback.hold()
+        case .closed(let clip):
+            defer { held = nil }
+            guard let clip, held === playback else { return playback.resume() }
             progress(.closed)
-            wasCut = true
-            playback.retire()
+            interrupted = playback.retire().map { (clip, $0) }
             if growing == nil { close(playback) }
             speechOwnerID = nil
             opening?.resume()
             opening = nil
-            if MicrophoneFloor.shared.isHeld { playback.hold() }
-        case .closed:
-            if !MicrophoneFloor.shared.isHeld { playback.resume() }
         }
     }
 
     private func replace() {
-        playback.onCut = { _, _ in }
+        interrupted = nil
+        playback.onCut = { _ in }
         close(playback)
         errorMessage = nil
         errorOwnerID = nil
     }
 
     private func begin(_ ownerID: String, onCut: @escaping @MainActor (HeardTo) -> Void,
-                       onHeard: @escaping @MainActor () -> Void) -> TalkPlayback {
+                       onHeard: @escaping @MainActor (String) -> Void) -> TalkPlayback {
         let playback = TalkPlayback()
-        playback.onCut = { cut, _ in onCut(cut) }
+        playback.onCut = { onCut($0) }
+        playback.onFinished = { onHeard($0) }
         playback.onFirstSound = { [weak self, weak playback] _ in
             guard let self, self.playback === playback else { return }
             progress(.began)
@@ -151,21 +164,13 @@ public final class VoiceOutputController {
         }
         playback.onDone = { [weak self, weak playback] in
             guard let self, let playback, !playback.isGrowing else { return }
-            finish(playback)
+            close(playback)
         }
         self.playback = playback
-        self.onHeard = onHeard
         speechOwnerID = ownerID
         hasSounded = false
-        wasCut = false
         opening = ScopedWaiter()
         return playback
-    }
-
-    private func finish(_ playback: TalkPlayback) {
-        let wasHeard = self.playback === playback && hasSounded && !wasCut, tell = onHeard
-        close(playback)
-        if wasHeard { tell() }
     }
 
     private func close(_ playback: TalkPlayback, failure: String? = nil) {

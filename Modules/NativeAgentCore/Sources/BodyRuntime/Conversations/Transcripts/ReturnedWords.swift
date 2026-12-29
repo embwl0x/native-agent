@@ -67,10 +67,10 @@ public struct ReturnedWords: Codable, Sendable {
             guard !turn.isEmpty, NativeAgentChatSessionID.normalizedPathComponent(session) == session,
                   let heard = try await ExperienceStore.at(root).experience(turn), heard.kind == .heard,
                   heard.attribution?.speaker == .owner, let when = DeskClock.parseISO(heard.at), when <= at else { return nil }
-            let source = TurnRunner.transcriptRef(session, "").source
+            let source = DataRootPaths.transcriptSource(session)
             let messages = heard.evidence.filter { $0.source == source }
             guard messages.count == 1, let message = messages.first?.id, !message.isEmpty else { return nil }
-            let rows = try await StandingTranscripts.saved(at: SessionHistoryReader.liveTranscript(session, in: root)).rows
+            let rows = try await StandingTranscripts.saved(at: DataRootPaths.liveTranscript(session, in: root)).rows
             guard !rows.contains(where: {
                 $0.savedMessageID != message && ExchangeLineage.Receipt($0.facts)?.turn == turn
             }) else { return nil }

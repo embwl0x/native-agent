@@ -14,7 +14,7 @@ extension AgentScreen {
         static func acknowledge(_ rows: [Self], root: URL, at: Date) {
             guard !rows.isEmpty else { return }
             let marks = Dictionary(rows.map { ($0.key, $0.mark) }, uniquingKeysWith: { a, b in a.at > b.at ? a : b })
-            AgentScreen.markSeen(root, marks: marks, only: Set(marks.keys), now: at)
+            AgentScreen.markSeen(root, marks: marks, only: Set(marks.keys), looked: false, now: at)
         }
     }
 
@@ -50,7 +50,7 @@ extension AgentScreen {
             }
             WorkRow.acknowledge(rows, root: root, at: Date())
             HeldSends(dataRoot: root).considered(rows.compactMap { row in
-                row.key.hasPrefix(Self.heldKey) && row.mark.fp == "awaited" ? String(row.key.dropFirst(Self.heldKey.count)) : nil
+                row.key.hasPrefix(Self.heldKey) && HeldSend.openMarks.contains(row.mark.fp) ? String(row.key.dropFirst(Self.heldKey.count)) : nil
             }, at: Date())
         }
     }

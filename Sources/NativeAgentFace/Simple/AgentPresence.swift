@@ -8,8 +8,10 @@ struct SimpleAgentCard: View {
     let chat: (() -> Void)?
     let asks: Bool
     let hud: InHUD?
+    @Environment(\.faceDrawing) private var drawing
     @Environment(AppModel.self) private var appModel
     @State private var press = WaitingPress()
+    @State private var activityTarget: WorkDetailTarget?
 
     init(selected: Bool, chat: (() -> Void)? = nil, asks: Bool = false, hud: InHUD? = nil) {
         self.selected = selected
@@ -43,8 +45,8 @@ struct SimpleAgentCard: View {
             self.partner = turn.phase == .delegation && !partner.isEmpty ? partner : nil
         }
 
-        func line(at instant: Date) -> String {
-            switch activity.kind(at: instant) {
+        var line: String {
+            switch activity.kind {
             case .stopping: "Stopping…"
             case .needsYou: detail ?? "Waiting on you"
             case .still: "No movement"
@@ -57,11 +59,11 @@ struct SimpleAgentCard: View {
         }
     }
 
-    private func doing(_ said: Said?, at instant: Date) -> Line {
+    private func doing(_ said: Said?) -> Line {
         if let named = appModel.writing.named[appModel.activeChatSessionId] {
             return Line(text: named.line, waiting: named.waits, link: named.link, follows: "Open it", piece: named.piece)
         }
-        if let said { return Line(text: said.line(at: instant), waiting: said.activity.kind == .needsYou) }
+        if let said { return Line(text: said.line, waiting: said.activity.kind == .needsYou) }
         let list = appModel.waitingList
         if let newest = list.matters.first {
             return Line(text: asks ? newest.title : "Waiting on you", waiting: true, asks: asks,
@@ -69,7 +71,9 @@ struct SimpleAgentCard: View {
         }
         if let words = list.words { return Line(text: words) }
         guard list.isRead else { return Line(text: "Checking what waits on you…") }
-        if let news = appModel.news { return Line(text: news, asks: asks, opens: "Open what's new. " + news) }
+        let shown = HUDController.shared.replyShown
+        let answered = hud != nil && shown != nil && shown == HUDController.shared.replyWaiting ? appModel.activeChatSessionId : nil
+        if let news = appModel.news?.line(besideAnswerIn: answered) { return Line(text: news, asks: asks, opens: "Open what's new. " + news) }
         if hud != nil, HUDController.shared.morningOffered { return Line(text: "Today", asks: true, opens: "Open Today’s news") }
         guard let presence = appModel.countPart("presence", { $0?.presence }) else { return Line(text: "Checking what's still out…") }
         return Line(text: presence.line, link: presence.link)
@@ -89,9 +93,7 @@ struct SimpleAgentCard: View {
 
     var body: some View {
         let said = appModel.turnPart("presenceLine", for: appModel.activeChatSessionId, Said.init)
-        TimelineView(said?.activity.schedule ?? AgentActivity(.rest).schedule) { context in
-            card(doing(said, at: context.date))
-        }
+        card(doing(said)).workDetail($activityTarget)
     }
 
     private func card(_ line: Line) -> some View {
@@ -136,7 +138,7 @@ struct SimpleAgentCard: View {
             .padding(.horizontal, NativeAgentSpacing.md)
             .padding(.vertical, NativeAgentSpacing.md)
             .overlay(alignment: .trailing) {
-                if let piece = line.piece {
+                if drawing.shown, let piece = line.piece {
                     MadePicture(version: piece, size: CGSize(width: Self.picture, height: Self.picture))
                         .clipShape(RoundedRectangle(cornerRadius: ShellRadius.inline, style: .continuous))
                         .padding(.trailing, NativeAgentSpacing.md)
@@ -187,7 +189,7 @@ struct SimpleAgentCard: View {
 
     private func follow(_ link: String) {
         Task {
-            do { try await MacFaceLinks.followOwn(link, appModel) }
+            do { try await MacFaceLinks.followOwn(link, appModel) { activityTarget = $0 } }
             catch { SystemToastCenter.shared.push(info: error.localizedDescription) }
         }
     }

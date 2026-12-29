@@ -17,8 +17,7 @@ extension AgentJob {
     var label: String {
         switch state {
         case .working where checking != nil: "Checking its work"
-        case .working where codexWait != nil: codexWait?.label ?? ""
-        case .working: stopPending ? "Stop asked, not confirmed" : "Working"
+        case .working: stopPending ? "Stop asked, not confirmed" : following ?? codexWait?.label ?? (isOwn || messageStanding == nil ? "Working" : messageWord)
         case .needsYou where isContinuing: stopPending ? "Stop asked, not confirmed" : "Working on from the user's answer"
         case .needsYou:
             switch asks {
@@ -26,8 +25,8 @@ extension AgentJob {
             case .elsewhere: "Waiting for an answer in " + name
             case .user, nil: "Waiting for the user's answer"
             }
-        case .stopped where endingUnknown && send != nil: "No longer watched"
-        case .failed where endingUnknown: "Ending unknown"
+        case .stopped where endingUnknown && !isOwn: "No longer watched"
+        case .failed where endingUnknown: "No confirmed result"
         case .done: "Done, its check passed"
         case .delivered where attempt?.relay?.reported != nil && judgment == nil: "Reported, unverified"
         case .delivered: checkGap.map { "Delivered, " + $0 } ?? (send == nil ? "Delivered" : "Answered")
@@ -64,13 +63,14 @@ extension AgentJob {
         var words: [String] = []
         if endingUnknown {
             let sight = attempt?.sight
+            if send != nil, messageStanding?.heard == true { words.append("Its message was found in \(name)’s session.") }
             words.append("Why its ending is unknown: " + (sight?.why.words ?? "not recorded") + ". "
-                + (sight?.seen.map { "Last seen \(NativeTimestampFormat.fractionalZulu($0))." }
-                    ?? (sight?.why == .unmatched ? "It was never seen there." : "When it was last seen was not recorded.")))
+                + (sight?.seen.map { "Last seen \(NativeTimestampFormat.local($0))." }
+                    ?? (sight?.why == .unmatched ? "I haven’t seen a matching turn there." : "When it was last seen was not recorded.")))
         }
         if stopPending {
             words.append("It was asked to stop and has not confirmed." + (attempt?.stopSent.map {
-                " The stop was sent \(NativeTimestampFormat.fractionalZulu($0)). " + (attempt?.stopAnswer ?? "No answer to it was recorded.") } ?? ""))
+                " The stop was sent \(NativeTimestampFormat.local($0)). " + (attempt?.stopAnswer ?? "No answer to it was recorded.") } ?? ""))
         }
         if state.isTerminal, report?.partial == true { words.append("Its text is what it had given before it ended, not a finished answer.") }
         if let report, report.truncated, report.whole == nil { words.append("Only part of its text was kept.") }

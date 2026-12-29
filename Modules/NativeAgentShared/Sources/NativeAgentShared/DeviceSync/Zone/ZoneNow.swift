@@ -9,6 +9,7 @@ public struct ZoneNow: Codable, Sendable, Equatable {
         public var place: String
         public var id: String
         public var since: Date?
+        public var message: String?
 
         public init(_ kind: Kind, at place: String, _ id: String, since: Date?) {
             self.kind = kind

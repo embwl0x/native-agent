@@ -65,7 +65,7 @@ extension iCloudBridge {
                     if ["completed", "failed_before_answer"].contains(row.state) { return .completed }
                     if let reader = row.joinedRunId { return .joined(to: reader, in: row.assistantSessionId ?? message.sessionID) }
                     if row.state == "reserved", let session = row.assistantSessionId {
-                        let path = SessionHistoryReader.liveTranscript(try TurnRunner.resolveSessionId(session), in: dataRoot)
+                        let path = DataRootPaths.liveTranscript(try TurnRunner.resolveSessionId(session), in: dataRoot)
                         let reader = try await DurableFiles.withFileLock(path) { () async throws -> TurnAdmission.Steered? in
                             let saved = try await StandingTranscripts.saved(at: path)
                             guard let input = saved.rows.first(where: { $0.role == "user" && $0.savedRunID == message.id }) else {
@@ -144,7 +144,7 @@ extension iCloudBridge {
 
     nonisolated static func putBackInLine(_ message: BridgeMessage, session: String, dataRoot: URL) async throws -> Bool {
         guard try !TurnRunner.hasReplyCheckpoint(dataRoot: dataRoot, sessionId: session, runId: message.id) else { return false }
-        let transcript = dataRoot.appendingPathComponent("chat/messages/\(session).jsonl")
+        let transcript = DataRootPaths.liveTranscript(session, in: dataRoot)
         let rows = try await StandingTranscripts.saved(at: transcript).rows
         guard !rows.contains(where: { $0.savedRunID == message.id || $0.savedMessageID == message.id }) else { return false }
         return try await holdingChat(message.id, dataRoot: dataRoot) {

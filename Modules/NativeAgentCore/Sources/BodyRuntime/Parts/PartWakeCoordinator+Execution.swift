@@ -93,7 +93,7 @@ extension PartWakeCoordinator {
         }
     }
 
-    static func runCarried(_ entry: MyQueue.Entry, engine: NativeAgentEngine) async -> JSONValue {
+    static func runCarried(_ entry: MyQueue.Entry, engine: NativeAgentEngine, read: LiveFaces.Read? = nil) async -> JSONValue {
         let dataRoot = engine.dataRoot, step = entry.step, handle = entry.item.handle
         guard var planned = DeskStep.plannedAction(step.action)?.objectValue else {
             return .object(["status": .string("refused"), "reason": .string("invalid_action"), "effects": .string("none"),
@@ -101,7 +101,10 @@ extension PartWakeCoordinator {
         }
         let watching = planned.removeValue(forKey: "watch") != nil
         planned["news"] = nil
-        let call = planned
+        let call: [String: JSONValue]
+        if let read {
+            call = ["action": .string(read.action), "args": .object(read.args)]
+        } else { call = planned }
         let action = call["action"]?.stringValue ?? ""
         let part = action.hasPrefix("authored.") ? String(action.dropFirst(9)) : nil
         let taint = PeerDataTaint(dataRoot: dataRoot, restoring: step.peers + step.elevated)
@@ -184,6 +187,12 @@ extension PartWakeCoordinator {
     }
 
     package static func habitReadsOnly(_ step: DeskStep, dataRoot: URL) -> Bool {
+        if let question = step.question {
+            guard let reads = try? LiveFaces.Read.declaration(question["reads"] ?? .null, watching: true), !reads.isEmpty else { return false }
+            return reads.values.allSatisfy { read in
+                (try? AppActions.action(read.action, dataRoot: dataRoot, turn: nil)?.readOnly(args: read.args)) == true
+            }
+        }
         guard let call = DeskStep.plannedAction(step.action)?.objectValue,
               let action = call["action"]?.stringValue, !action.isEmpty else { return false }
         let args: [String: JSONValue] = if case .object(let values)? = call["args"] { values } else { [:] }

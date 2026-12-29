@@ -22,6 +22,7 @@ struct ZoneRow: Decodable {
         var row = ChatMessageRecord(id: c.known("id") ?? "", sessionId: c.known("sessionId"), role: role ?? "", content: content ?? "",
                                     createdAt: c.known("createdAt") ?? "", runId: c.known("runId"), source: c.known("source"),
                                     metadata: c.known("metadata"))
+        row.retryQuestion = c.known("retryQuestion")
         row.textExtent = c.known("textExtent")
         row.interactionJSON = c.known("interactionJSON")
         row.interactionDescriptorJSON = c.known("interactionDescriptorJSON")

@@ -26,6 +26,7 @@ public struct TurnRows: Sendable, Equatable {
     public var questionRunID: String?
     public var inHand: InHand?
     public var heardTo: HeardTo?
+    public var viewpoint: MessageViewpoint?
     public var draftRevision: DraftRevision?
     public init() {}
 }

@@ -1,4 +1,4 @@
-import { pageLoads } from "./background.js";
+import { pageLoads, workspace } from "./background.js";
 // Blueprint: | `background+act-watch.js` | What followed a click or a key, watched from before it: the document, a dialog, the control, a tab it opened |
 
 const watched = new Map();
@@ -13,25 +13,23 @@ function noteOpened(sourceTabId, tabId, url) {
   if (act && tabId !== sourceTabId) act.opened.set(tabId, url || act.opened.get(tabId) || "");
 }
 
-export function watchAct(tabId, route, actionId) {
-  const document = pageLoads.documents.get(tabId) ?? null;
-  const act = { tabId, actionId, documentId: route.documentId, document,
+export function watchAct({ tabId, userSequence }, route, actionId) {
+  const document = pageLoads.documents.get(tabId);
+  const act = { tabId, userSequence, actionId, documentId: route.documentId, frameId: route.frameId,
+    snapshotId: route.localSnapshotId, nodeId: route.localNodeId, pending: document?.pending,
     before: { documentId: document?.documentId, url: document?.url }, opened: new Map() };
   watched.set(tabId, act);
   return act;
 }
 
-export function forgetAct(tabId) { watched.delete(tabId); }
+export function forgetAct(tabId, actionId) {
+  if (actionId === undefined || watched.get(tabId)?.actionId === actionId) watched.delete(tabId);
+}
 
 function arrivedSince({ tabId, before }) {
   const current = pageLoads.documents.get(tabId);
   return before.documentId && before.url && current?.documentId && current.url && !current.error && current.transitionQualifiers
     && (current.documentId !== before.documentId || current.url !== before.url) ? current : null;
-}
-
-function leavingSince({ tabId, document }) {
-  const current = pageLoads.documents.get(tabId);
-  return Boolean(document?.documentId || document?.url) && Boolean(current) && current !== document && !current.documentId && !current.error;
 }
 
 export async function documentReplaced(tabId, route) {
@@ -41,28 +39,38 @@ export async function documentReplaced(tabId, route) {
 }
 
 export async function whatFollowed(act, seen) {
-  const arrived = arrivedSince(act), judged = judge(seen, arrived, leavingSince(act));
+  const tab = await chrome.tabs.get(act.tabId).catch(() => null);
+  const current = pageLoads.documents.get(act.tabId);
+  const leaving = tab && pageLoads.leaving(tab) && (!act.pending || act.pending !== current?.pending);
+  const arrived = leaving ? null : arrivedSince(act);
+  const judged = judge(seen, arrived, leaving);
   const opened = await Promise.all([...act.opened].map(async ([tabId, url]) => {
     const tab = await chrome.tabs.get(tabId).catch(() => null);
     return { tabId, url: tab?.pendingUrl || tab?.url || url, title: tab?.title ?? "", ...(tab ? {} : { closed: true }) };
   }));
+  if (!currentAct(act)) return { outcome: "outcome_unknown", consequence: "none_seen", verification: "outcome_unknown" };
   return { ...judged, ...(opened.length && ["none_seen", "target_gone"].includes(judged.consequence) ? { consequence: "tab_opened", verification: "verified" } : {}),
     ...(opened.length ? { opened } : {}),
     ...(arrived ? { documentId: arrived.documentId, url: arrived.url, transitionQualifiers: arrived.transitionQualifiers } : {}) };
 }
 
+function currentAct(act) {
+  return watched.get(act.tabId) === act && workspace.tabForId(act.tabId)?.userSequence === act.userSequence;
+}
+
 export async function followedAct(tabId) {
   const act = watched.get(tabId);
-  if (!act) return null;
-  watched.delete(tabId);
+  if (!act || !currentAct(act)) return null;
   let seen = { consequence: "none_seen", verification: "page_acknowledged", ...(act.destination ? { destination: act.destination } : {}) };
   if (act.documentId && !arrivedSince(act)) {
-    const response = await chrome.tabs.sendMessage(tabId, { type: "nativeagent.page.act.followed", watchedId: act.actionId },
-      { documentId: act.documentId }).catch(() => null);
-    if (response?.ok && response.result.watched) seen = { ...seen, ...response.result };
+    const { actionId, userSequence, snapshotId, nodeId, documentId, frameId } = act;
+    const response = await chrome.tabs.sendMessage(tabId, { type: "nativeagent.page.act.followed",
+      actionId, tabId, userSequence, snapshotId, nodeId }, { documentId, frameId }).catch(() => null);
+    if (response?.ok && response.result?.watched) seen = { ...seen, ...response.result };
   }
   const kept = Object.fromEntries(["dialog", "targetChange", "movedTo"].filter(key => seen[key] !== undefined).map(key => [key, seen[key]]));
-  return { actionId: act.actionId, ...kept, ...await whatFollowed(act, seen) };
+  const judged = await whatFollowed(act, seen);
+  return currentAct(act) ? { actionId: act.actionId, ...kept, ...judged } : null;
 }
 
 function judge(result, navigation, leaving) {

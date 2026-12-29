@@ -95,20 +95,16 @@ extension AdaptiveMemoryPromoter {
         }
     }
 
-    private func stageDecision(_ run: MemoryInterpretationRun, _ raw: MemoryManagerDecision, operation: String) async {
+    private func stageDecision(_ run: MemoryInterpretationRun, _ decision: MemoryManagerDecision, operation: String) async {
         let memory = run.memory, momentID = run.momentID, turn = run.turn, senseReads = run.senseReads
         let fromReply: Bool = run.fromReply, incoming: (key: String, trusted: Bool) = run.incoming
         let origin = run.origin, sessionId = run.sessionId, user: String = run.user, isPeer: Bool = run.isPeer
-        let originalHumanName = run.originalHumanName, existing = run.existing, turnId = run.turnId
+        let originalHumanName = run.originalHumanName, turnId = run.turnId
         let redactedQuotes = run.interpretation?.redactedQuotes == true
         let assistant = redactedQuotes ? TurnSecretRedactor.redactText(run.assistant) : run.assistant
-        let decision = raw
         guard let resolved = await resolveUpdateTarget(run, decision) else { return }
         let supersededPending = resolved.supersededPending, updateTarget = resolved.updateTarget
-        guard decision.action != .skip else { return }
-        guard decision.confidence >= MemoryManagerLane.confidenceFloor else {
-            return
-        }
+        guard decision.action != .skip, decision.confidence >= MemoryManagerLane.confidenceFloor else { return }
         guard decision.grounding != nil else {
             run.stagingFailed = true
             nativeLog("MemoryV2: decision in moment %@ has no attributed grounding; left meant", momentID)
@@ -116,53 +112,52 @@ extension AdaptiveMemoryPromoter {
         }
         if decision.action == .restate {
             guard let target = decision.reviewedTarget, target.id == decision.updatesId else { return }
-            await recordRestatement(run, decision, target: target, kind: decision.kind)
+            await recordRestatement(run, review: correctionReview(run, decision, agreement: target), kind: decision.kind)
             return
         }
         if decision.action == .ended {
             await endFact(run, decision)
             return
         }
+        if decision.plan != nil {
+            guard !fromReply, decision.grounding?.source == .incoming, decision.grounding?.attribution == .speaker else { return }
+        }
         let isCorrection = decision.kind == "correction"
+        let keep = fromReply
+            ? MemoryManagerLane.statementRejectionReason(decision, userMessage: "", assistantMessage: assistant ?? "") == nil
+            : incoming.trusted && (!isCorrection || incoming.key == CognitiveCare.ownerKey)
         if let prior = run.priorOps[operation] {
-            guard await finishPendingSupersession(supersededPending, by: prior.id, memory: memory) else {
-                run.stagingFailed = true
-                return
-            }
-            let keepsIt = fromReply
-                ? MemoryManagerLane.statementRejectionReason(decision, userMessage: "", assistantMessage: assistant ?? "") == nil
-                : incoming.trusted && (!isCorrection || incoming.key == CognitiveCare.ownerKey)
-            if prior.status == "pending", keepsIt {
-                do {
-                    _ = try await memory.acceptProposal(id: prior.id, context: MemoryWriteContext(turn: turn, senseReads: senseReads, telling: nil))
-                    run.accepted.append(AdaptiveCandidate(content: decision.statement, score: decision.confidence,
-                                                      kind: decision.kind))
-                    if isCorrection { run.savedCorrections += 1 }
-                } catch {
-                    nativeLog("MemoryV2: fact \(prior.id) left for the agent's review, not kept: \(error)")
+            if supersededPending != nil, let target = decision.reviewedTarget {
+                do { try await memory.replayReplacement(target, successor: prior.id, operation: operation) }
+                catch is MemoryStorage.StalePendingReplacement { return }
+                catch {
+                    run.stagingFailed = true
+                    nativeLog("MemoryV2: pending replacement could not be settled: \(error)")
+                    return
                 }
             }
+            if prior.status == "pending", keep, await accept(prior, run) {
+                run.accepted.append(AdaptiveCandidate(content: decision.statement, score: decision.confidence, kind: decision.kind))
+                if isCorrection { run.savedCorrections += 1 }
+            }
             return
         }
-        if isCorrection, origin?.occurredAt == nil || origin?.sessionId != sessionId {
-            run.failedCorrections += 1
-            nativeLog("MemoryV2: standing correction not saved: originating turn timestamp unavailable")
-            return
-        }
-        if isCorrection, let updateTarget,
-           updateTarget.kind != "correction"
-            || (updateTarget.correctionSubject != nil && updateTarget.correctionSubject != decision.correctionSubject) {
-            return
-        }
-        if isCorrection, let old = supersededPending {
-            guard old.metadata?.objectValue?["kind"]?.stringValue == "correction",
-                  old.metadata?.objectValue?["correction_subject"]?.stringValue == decision.correctionSubject,
-                  let timestamp = old.metadata?.objectValue?["observed_at"]?.stringValue,
-                  let priorDate = MemoryRecallScoring.parseTimestamp(timestamp),
-                  let sourceDate = origin?.occurredAt, priorDate <= sourceDate else {
+        if isCorrection {
+            guard let sourceDate = origin?.occurredAt, origin?.sessionId == sessionId, let subject = decision.correctionSubject else {
                 run.failedCorrections += 1
-                nativeLog("MemoryV2: standing correction not saved: pending rule chronology or subject unavailable or newer")
+                nativeLog("MemoryV2: standing correction not saved: originating turn or subject unavailable")
                 return
+            }
+            if let created = updateTarget?.createdAt ?? supersededPending?.createdAt {
+                let observed = updateTarget?.observedAt ?? supersededPending?.metadata?.objectValue?["observed_at"]?.stringValue
+                do {
+                    try MemoryStorage.checkCorrectionTarget(updateTarget?.extras ?? supersededPending?.metadata,
+                        created: created, observed: observed, subject: subject, at: sourceDate)
+                } catch {
+                    run.failedCorrections += 1
+                    nativeLog("MemoryV2: standing correction not saved: \(error)")
+                    return
+                }
             }
         }
         let shownUser = redactedQuotes ? TurnSecretRedactor.redactText(user) : user
@@ -205,15 +200,7 @@ extension AdaptiveMemoryPromoter {
             }
             return
         }
-        if isCorrection, decision.action == .add, let kept = existing.first(where: {
-            MemoryKindStamp.agreementKinds.contains($0.kind ?? "") &&
-                MemoryStorage.contentHash($0.content) == MemoryStorage.contentHash(decision.statement)
-        }) {
-            await recordRestatement(run, decision, target: .init(id: kept.id,
-                fingerprint: MemoryManagerLane.contentFingerprint(kept.content), pending: false), kind: kept.kind ?? decision.kind)
-            return
-        }
-        await proposeDecision(run, decision, operation: operation, isCorrection: isCorrection,
+        await proposeDecision(run, decision, operation: operation, keep: keep,
                               supersededPending: supersededPending, updateTarget: updateTarget)
     }
 
@@ -229,12 +216,12 @@ extension AdaptiveMemoryPromoter {
         return CorrectionReview(agreement: agreement, evidence: grounding.evidence, target: decision.challenged)
     }
 
-    private func recordRestatement(_ run: MemoryInterpretationRun, _ decision: MemoryManagerDecision,
-                                   target: MemoryManagerReviewedTarget, kind: String) async {
-        guard let review = correctionReview(run, decision, agreement: target) else { return }
+    private func recordRestatement(_ run: MemoryInterpretationRun, review: CorrectionReview?, kind: String, limit: JSONValue? = nil) async {
+        guard let review, let target = review.agreement else { return }
+        var metadata = MemoryDataProvenance.turnMetadata(turnId: run.turnId, origin: run.origin)
+        metadata[MemoryLimit.key] = limit
         do {
-            if try await run.memory.repeatCorrection(target, kind: kind, surface: run.surface,
-                turnMetadata: MemoryDataProvenance.turnMetadata(turnId: run.turnId, origin: run.origin), review: review,
+            if try await run.memory.repeatCorrection(target, kind: kind, surface: run.surface, turnMetadata: metadata, review: review,
                 context: MemoryWriteContext(turn: run.turn, senseReads: run.senseReads, telling: run.told(fromReply: false))) {
                 run.savedCorrections += 1
             }
@@ -250,14 +237,21 @@ extension AdaptiveMemoryPromoter {
               let target = decision.reviewedTarget, !target.pending, target.id == decision.updatesId,
               !MemoryKindStamp.agreementKinds.contains(decision.kind)
                 || (grounding.source == .incoming && incoming.key == CognitiveCare.ownerKey) else { return }
+        if decision.kind == "schedule", grounding.source == .reply {
+            guard !fromReply, !run.isPeer, incoming.key == CognitiveCare.ownerKey,
+                  let recorded = run.moment.input?.turn, Self.personSpoke(recorded) else { return }
+            let delivered = run.judging ? run.replyDelivered : await replyDelivered(recorded)
+            guard delivered else { return }
+        }
         let redacted = run.interpretation?.redactedQuotes == true
         let said = redacted ? TurnSecretRedactor.redactText(user) : user
         let reply = redacted ? TurnSecretRedactor.redactText(run.assistant) : run.assistant
         guard MemoryManagerLane.groundingRejectionReason(decision, userMessage: fromReply ? "" : said, assistantMessage: reply ?? "") == nil else { return }
         do {
+            let told = grounding.source == .reply
             try await run.memory.endMemory(id: target.id, fingerprint: target.fingerprint, ending: .init(
-                at: run.origin?.occurredAt ?? Date(), by: grounding.source == .reply ? "self" : incoming.key, words: grounding.evidence,
-                session: run.origin?.sessionId ?? run.sessionId, message: run.origin?.messageId),
+                at: (told ? run.moment.input?.turn?.repliedAt : nil) ?? run.origin?.occurredAt ?? Date(), by: told ? "self" : incoming.key,
+                words: grounding.evidence, session: run.origin?.sessionId ?? run.sessionId, message: told ? nil : run.origin?.messageId),
                 context: MemoryWriteContext(turn: run.turn, senseReads: run.senseReads, telling: nil))
         } catch {
             run.stagingFailed = true
@@ -266,10 +260,10 @@ extension AdaptiveMemoryPromoter {
     }
 
     private func resolveUpdateTarget(_ run: MemoryInterpretationRun, _ decision: MemoryManagerDecision) async
-        -> (supersededPending: ProposalRecord?, updateTarget: MemoryManagerExistingMemory?)? {
+        -> (supersededPending: ProposalRecord?, updateTarget: MemoryRecord?)? {
         let memory = run.memory, momentID = run.momentID
         var supersededPending: ProposalRecord?
-        var updateTarget: MemoryManagerExistingMemory?
+        var updateTarget: MemoryRecord?
         if decision.action == .update {
             guard let target = decision.reviewedTarget, target.id == decision.updatesId else {
                 run.stagingFailed = true
@@ -278,19 +272,12 @@ extension AdaptiveMemoryPromoter {
             }
             if target.pending {
                 guard let old = run.proposalsByID[target.id] else { return nil }
-                guard MemoryManagerLane.contentFingerprint(old.content) == target.fingerprint else {
-                    run.stagingFailed = true
-                    return nil
-                }
                 supersededPending = old
             } else {
                 do {
-                    if let row = try await memory.authorityRecord(id: target.id) {
-                        guard MemoryManagerLane.contentFingerprint(row.text) == target.fingerprint else { return nil }
-                        updateTarget = MemoryManagerExistingMemory(id: row.id, content: row.text,
-                            correctionSubject: row.extras?.objectValue?["correction_subject"]?.stringValue,
-                            kind: row.memoryKind)
-                    }
+                    guard let row = try await memory.authorityRecord(id: target.id),
+                          MemoryManagerLane.contentFingerprint(row.text) == target.fingerprint else { return nil }
+                    updateTarget = row
                 } catch { run.stagingFailed = true; return nil }
             }
         }
@@ -298,25 +285,41 @@ extension AdaptiveMemoryPromoter {
     }
 
     private func proposeDecision(_ run: MemoryInterpretationRun, _ decision: MemoryManagerDecision, operation: String,
-                                 isCorrection: Bool, supersededPending: ProposalRecord?,
-                                 updateTarget: MemoryManagerExistingMemory?) async {
+                                 keep: Bool, supersededPending: ProposalRecord?,
+                                 updateTarget: MemoryRecord?) async {
         let memory = run.memory, sessionId = run.sessionId, surface = run.surface, origin = run.origin, turnId = run.turnId
         let turn = run.turn, senseReads = run.senseReads, fromReply: Bool = run.fromReply
-        let assistant = run.interpretation?.redactedQuotes == true ? TurnSecretRedactor.redactText(run.assistant) : run.assistant
+        let isCorrection = decision.kind == "correction"
         let incoming: (key: String, trusted: Bool) = run.incoming
-        let replacedContent = updateTarget?.content ?? supersededPending?.content
+        let replacedContent = updateTarget?.text ?? supersededPending?.content
         do {
             try Task.checkCancellation()
             let words = MemoryStorage.sameWordsKey(decision.statement)
             if !isCorrection, run.comparisons.contains(where: {
                 $0 != replacedContent && MemoryStorage.sameWordsKey($0) == words
             }) { return }
-            let keep = fromReply
-                ? MemoryManagerLane.statementRejectionReason(decision, userMessage: "", assistantMessage: assistant ?? "") == nil
-                : incoming.trusted && (!isCorrection || incoming.key == CognitiveCare.ownerKey)
             var source = MemoryDataProvenance.sourceMetadata(sessionId: origin?.sessionId ?? sessionId,
                 messageId: origin?.messageId, turnId: turnId, at: origin?.occurredAt ?? Date(),
                 speaker: decision.grounding?.source == .reply ? "self" : incoming.key, words: decision.grounding?.evidence)
+            let heldLimit = (updateTarget?.extras ?? supersededPending?.metadata)?.objectValue?[MemoryLimit.key]
+            let checksLimit = heldLimit?.objectValue != nil || (decision.limit != nil && decision.limit != .plain)
+            let repeated = isCorrection && decision.action == .add ? run.existing.first {
+                MemoryKindStamp.agreementKinds.contains($0.kind ?? "") &&
+                    MemoryStorage.contentHash($0.content) == MemoryStorage.contentHash(decision.statement)
+            } : nil
+            let agreement = repeated.map {
+                MemoryManagerReviewedTarget(id: $0.id, fingerprint: MemoryManagerLane.contentFingerprint($0.content), pending: false)
+            } ?? decision.reviewedTarget
+            let review = isCorrection || checksLimit ? correctionReview(run, decision, agreement: agreement) : nil
+            if checksLimit {
+                guard let limit = decision.limit, let at = origin?.occurredAt, review != nil,
+                      limit.stamp(&source, words: run.personWords, at: at) else { return }
+                if let held = supersededPending?.metadata?.objectValue { MemoryLimit.carry(from: held, into: &source) }
+            }
+            if let repeated {
+                await recordRestatement(run, review: review, kind: repeated.kind ?? decision.kind, limit: source[MemoryLimit.key] ?? .null)
+                return
+            }
             if !fromReply, !run.isPeer, incoming.trusted, incoming.key == CognitiveCare.ownerKey,
                let grounding = decision.grounding, grounding.source == .incoming, grounding.attribution == .speaker,
                run.personWords.contains(grounding.evidence), !ContextSecretContentPolicy.containsSecretLikeContent(grounding.evidence),
@@ -324,7 +327,7 @@ extension AdaptiveMemoryPromoter {
                 source[MemoryPersonNames.key] = .array(names.map(JSONValue.string))
             }
             var context = MemoryWriteContext(turn: turn, senseReads: senseReads, telling: run.told(fromReply: decision.grounding?.source == .reply))
-            if isCorrection { context.correctionReview = correctionReview(run, decision, agreement: decision.reviewedTarget) }
+            if isCorrection { context.correctionReview = review }
             let proposal = try await memory.propose(
                 content: decision.statement,
                 source: "\(isCorrection ? "standing-correction" : MemoryManagerLane.sourcePrefix):\(sessionId)",
@@ -338,33 +341,17 @@ extension AdaptiveMemoryPromoter {
                 ).merging(MemoryDataProvenance.turnMetadata(turnId: turnId, origin: origin)) { current, _ in current }
                     .merging(source) { current, _ in current }
                     .merging([Self.momentOperationKey: .string(operation)]) { current, _ in current },
-                context: context
+                replacing: supersededPending == nil ? nil : decision.reviewedTarget, context: context
             )
             run.comparisons.append(decision.statement)
-            guard await finishPendingSupersession(supersededPending, by: proposal.id, memory: memory) else {
-                run.stagingFailed = true
-                run.staged.append(proposal)
-                return
-            }
-            let candidate = AdaptiveCandidate(
-                content: decision.statement,
-                score: decision.confidence,
-                kind: decision.kind
-            )
-            run.accepted.append(candidate)
-            var kept = false
-            if keep {
-                do {
-                    _ = try await memory.acceptProposal(id: proposal.id, context: MemoryWriteContext(turn: turn, senseReads: senseReads, telling: nil))
-                    kept = true
-                } catch {
-                    nativeLog("MemoryV2: fact \(proposal.id) left for the agent's review, not kept: \(error)")
-                }
-            }
+            run.accepted.append(AdaptiveCandidate(content: decision.statement, score: decision.confidence, kind: decision.kind))
+            let kept = keep ? await accept(proposal, run) : false
             if !kept { run.staged.append(proposal) }
             if isCorrection {
                 if kept { run.savedCorrections += 1 } else { run.pendingCorrections += 1 }
             }
+        } catch is MemoryStorage.StalePendingReplacement {
+            return
         } catch MemoryStorageError.tombstoned {
             return
         } catch {
@@ -374,17 +361,12 @@ extension AdaptiveMemoryPromoter {
         }
     }
 
-    private func finishPendingSupersession(_ old: ProposalRecord?, by successor: String,
-                                          memory: MemoryStore) async -> Bool {
-        guard let old, old.id != successor else { return true }
+    private func accept(_ proposal: ProposalRecord, _ run: MemoryInterpretationRun) async -> Bool {
         do {
-            guard try await memory.supersedeProposal(id: old.id, by: successor) else {
-                nativeLog("MemoryV2: proposal \(old.id) could not be retired by \(successor)")
-                return false
-            }
+            _ = try await run.memory.acceptProposal(id: proposal.id, context: MemoryWriteContext(turn: run.turn, senseReads: run.senseReads, telling: nil))
             return true
         } catch {
-            nativeLog("MemoryV2: pending statement \(old.id) not retired by its correction: \(error)")
+            nativeLog("MemoryV2: fact \(proposal.id) left for the agent's review, not kept: \(error)")
             return false
         }
     }

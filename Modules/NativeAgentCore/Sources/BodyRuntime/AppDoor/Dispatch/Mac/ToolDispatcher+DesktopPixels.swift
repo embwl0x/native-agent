@@ -6,7 +6,7 @@ import Darwin
 import NativeAgentShared
 import CoreGraphics
 import SenseCore
-// Blueprint: | `ToolDispatcher+DesktopPixels.swift` | `ToolDispatcher`, `desktopPixelsRequested` (an app, part or window asks for that window, not the desktop), `desktopPixels`: the primary screen as the user sees it, in one picture; settled saves |
+// Blueprint: | `ToolDispatcher+DesktopPixels.swift` | `ToolDispatcher`, `desktopPixelsRequested` (an app, part or window asks for that window, not the desktop), `desktopPixels`: the primary screen as the user sees it, in one picture; `screenPixels`: what every picture of the screen needs first, a model turn to show it in, the Screen Recording grant and a screen that is awake; settled saves |
 
 extension ToolDispatcher {
     func impl_mac_screenshot_save(turn: Turn, invocation: ChatToolInvocation, input: MacScreenshotSaveArgs, surface: String) async throws -> JSONValue {
@@ -81,13 +81,13 @@ extension ToolDispatcher {
         var paths = [path]
         if selectors.isEmpty {
             var count: UInt32 = 0
-            guard CGGetActiveDisplayList(0, nil, &count) == .success, count > 0 else {
+            guard unsafe CGGetActiveDisplayList(0, nil, &count) == .success, count > 0 else {
                 throw ToolFailureError("The active display list was empty or unreadable.", effects: .none,
                     tap: "Mac > display connection", personDecides: true, code: "active_displays_unavailable",
                     instruction: "Ask the user to connect or wake a display before saving a screenshot.")
             }
             var displays = [CGDirectDisplayID](repeating: 0, count: Int(count))
-            guard CGGetActiveDisplayList(count, &displays, &count) == .success else {
+            guard unsafe CGGetActiveDisplayList(count, &displays, &count) == .success else {
                 throw ToolFailureError("The active display list could not be read.", effects: .none,
                     tap: "Mac > display connection", personDecides: true, code: "active_displays_unavailable",
                     instruction: "Ask the user to check the display connection before saving a screenshot.")
@@ -162,6 +162,28 @@ extension ToolDispatcher {
 
     static func desktopPixels(turn: Turn, invocation: ChatToolInvocation, context: MacOperationContext,
                               input: [String: JSONValue]) async -> JSONValue {
+        await screenPixels(turn: turn, invocation: invocation, context: context, input: input) { source, sink in
+            let shot = try await source.captureDesktop(context: context)
+            guard let image = shot.cgImage,
+                  let picture = LocalToolImage.picture(image, points: max(shot.bounds.w, shot.bounds.h), within: sink.limit) else {
+                throw MacScreenCaptureFailure.encodeFailed
+            }
+            let delivered = LocalToolImage.deliver(picture, name: LocalToolImage.screenshotName(of: "the primary desktop", source: "primary-desktop"), sink: sink)
+            guard let result = delivered.objectValue, ToolResult(delivered).said("ok"),
+                  result["image_pixels"] == .bool(true), let id = result["name"]?.stringValue else { return delivered }
+            let frame = MacImageFrames.remember(MacScreenViewGeometry(bounds: shot.bounds, pixelWidth: picture.width,
+                pixelHeight: picture.height, capture: shot.capture), id: id, turn: turn)
+            return try MacLook(note: [
+                "The primary screen as the user sees it, without NativeAgent's own windows (mac.look app:\"NativeAgent\" shows those). "
+                    + "Inspect it to assess the outcome; a capture alone does not verify an action. Protected video shows black.",
+                result["note"]?.stringValue, frame.words,
+            ].compactMap { $0 }.joined(separator: " "), name: id, width: picture.width, height: picture.height, imagePixels: true,
+                capturedAt: shot.capture?.timestamp, image: frame.fields).answer(status: "ok")
+        }
+    }
+
+    static func screenPixels(turn: Turn, invocation: ChatToolInvocation, context: MacOperationContext, input: [String: JSONValue],
+                             look: (SystemMacScreenCaptureSource, LocalToolImage.Sink) async throws -> JSONValue) async -> JSONValue {
         var desktopEffects = "none"
         func failed(_ code: String, _ detail: String, instruction: String, remedy: JSONValue? = nil) -> JSONValue {
             .object(["status": .string(code == "cancelled" ? "cancelled" : "failed"),
@@ -212,26 +234,8 @@ extension ToolDispatcher {
                 instruction: "Inspect the current app's text and controls; correct the reported wake failure before requesting pixels.")
         }
         guard !Task.isCancelled else { return cancelled() }
-        let shot: MacScreenShot
-        do { shot = try await source.captureDesktop(context: context) }
+        do { return try await look(source, sink) }
         catch is CancellationError { return cancelled() }
-        catch { return failed(error as? MacScreenCaptureFailure ?? .operationFailed("desktop capture", error.localizedDescription)) }
-        guard let image = shot.cgImage,
-              let picture = LocalToolImage.picture(image, points: max(shot.bounds.w, shot.bounds.h), within: sink.limit) else {
-            return failed(.encodeFailed)
-        }
-        let delivered = LocalToolImage.deliver(picture, name: LocalToolImage.screenshotName(of: "the primary desktop", source: "primary-desktop"), sink: sink)
-        guard let result = delivered.objectValue, ToolResult(delivered).said("ok"),
-              result["image_pixels"] == .bool(true), let id = result["name"]?.stringValue else { return delivered }
-        let frame = MacImageFrames.remember(MacScreenViewGeometry(bounds: shot.bounds, pixelWidth: picture.width,
-            pixelHeight: picture.height, capture: shot.capture), id: id, turn: turn)
-        do {
-            return try MacLook(note: [
-                "The primary screen as the user sees it, without NativeAgent's own windows. Inspect it to assess the outcome; "
-                    + "a capture alone does not verify an action. Protected video shows black.",
-                result["note"]?.stringValue, frame.words,
-            ].compactMap { $0 }.joined(separator: " "), name: id, width: picture.width, height: picture.height, imagePixels: true,
-                capturedAt: shot.capture?.timestamp, image: frame.fields).answer(status: "ok")
-        } catch { return failed("answer_unwritable", error.localizedDescription, instruction: "Take the picture again.") }
+        catch { return failed(error as? MacScreenCaptureFailure ?? .operationFailed("screen capture", error.localizedDescription)) }
     }
 }

@@ -8,9 +8,17 @@ extension DoctorRuntime {
     public static var supportSnapshotDoctorReuseTTL: TimeInterval { 90 }
 
     public static func mergeReport(_ current: DoctorReport, liveChecks: [CheckResult]) -> DoctorReport {
-        let liveIDs = Set(liveChecks.map(\.id))
-        let checks = current.checks.filter { !liveIDs.contains($0.id) } + liveChecks
-        return DoctorReport(status: DoctorReadout.doctorRollup(checks.map(\.status)), repaired: current.repaired, checks: checks)
+        var checks = current.checks
+        if let aggregate = liveChecks.first(where: { $0.id == DoctorLoopHealth.doctorCheckID }) {
+            DoctorLoopRecovery.replace(in: &checks, aggregate: aggregate, details: liveChecks.filter { $0.id.hasPrefix(DoctorLoopRecovery.checkPrefix) })
+        }
+        for row in liveChecks where !DoctorLoopRecovery.owns(row.id) {
+            if let index = checks.firstIndex(where: { $0.id == row.id }) {
+                checks[index] = row.carryingReceipt(from: checks[index])
+            } else { checks.append(row) }
+        }
+        let status = current.interrupted == true ? current.status : DoctorReadout.doctorRollup(checks.map(\.status))
+        return DoctorReport(status: status, repaired: current.repaired, checks: checks, interrupted: current.interrupted)
     }
 
     public static func reusableSupportReport(

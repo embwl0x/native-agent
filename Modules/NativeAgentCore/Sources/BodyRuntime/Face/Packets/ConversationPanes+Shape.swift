@@ -39,7 +39,7 @@ extension ConversationPanes {
         static func face(title: String?, line: String? = nil, tone: PartFace.Tone? = nil, sections: [JSONValue]) -> JSONValue {
             var fields: [String: JSONValue] = ["sections": .array(sections)]
             fields["title"] = title.map(JSONValue.string)
-            fields["line"] = line?.split(whereSeparator: \.isNewline).first.map { .string(clip(String($0), ViewLine.limit)) }
+            fields["line"] = line?.split(whereSeparator: \.isNewline).first.map { .string(TextClipping.ellipsized(String($0), ViewLine.limit)) }
             fields["tone"] = tone.map { .string($0.rawValue) }
             return .object(fields)
         }
@@ -74,14 +74,14 @@ extension ConversationPanes {
         private static var empty: JSONValue { face(title: nil, line: "Nothing here now", sections: [rows([["title": .string("Nothing here now")]])]) }
 
         private static func record(_ fields: [String: JSONValue]) -> JSONValue {
-            let title = fields["title"]?.stringValue.map { clip($0, cell) }
+            let title = fields["title"]?.stringValue.map { TextClipping.ellipsized($0, cell) }
             let stated = states.lazy.compactMap { fields[$0]?.stringValue }.first
             let tone = stated.flatMap(standing(of:))
             let told = fields.filter { !unsaid.contains($0.key) }
             if told.count == 1, let (key, value) = told.first, value.finiteDoubleValue != nil {
                 let plain = key.allSatisfy { $0.isLetter || $0.isNumber || $0 == "_" }
                 return face(title: title, tone: tone, sections: [plain ? stat("reads.of.value." + key, label: words(key))
-                    : block("stat", ["label": .string(clip(words(key), cell)), "value": value])])
+                    : block("stat", ["label": .string(TextClipping.ellipsized(words(key), cell)), "value": value])])
             }
             let plain = told.filter { !texts.contains($0.key) }.sorted { $0.key < $1.key }.compactMap { key, value in
                 said(value).map { row(words(key), $0) }
@@ -106,13 +106,13 @@ extension ConversationPanes {
             let line = items.count == 1 ? entries.first.flatMap(name) : "\(items.count) entries"
             if entries.allSatisfy({ time($0) != nil }) {
                 let events = entries.map { entry in
-                    JSONValue.object(["time": .string(clip(time(entry) ?? "", PartFace.Timeline.timeLimit)), "words": .string(clip(name(entry) ?? "", long))])
+                    JSONValue.object(["time": .string(TextClipping.ellipsized(time(entry) ?? "", PartFace.Timeline.timeLimit)), "words": .string(TextClipping.ellipsized(name(entry) ?? "", long))])
                 }
                 return face(title: title, line: line, tone: tone, sections: held + [block("timeline", ["events": .array(events)])])
             }
             let cells = entries.enumerated().map { index, entry in
-                var fields: [String: JSONValue] = ["label": .string(clip(name(entry) ?? String(index + 1), cell))]
-                fields["value"] = figures.lazy.compactMap { entry[$0].flatMap(said) }.first { $0 != name(entry) }.map { .string(clip($0, cell)) }
+                var fields: [String: JSONValue] = ["label": .string(TextClipping.ellipsized(name(entry) ?? String(index + 1), cell))]
+                fields["value"] = figures.lazy.compactMap { entry[$0].flatMap(said) }.first { $0 != name(entry) }.map { .string(TextClipping.ellipsized($0, cell)) }
                 return JSONValue.object(fields)
             }
             return face(title: title, line: line, tone: tone, sections: held + [block("table", ["rows": .array(cells)])])
@@ -150,11 +150,11 @@ extension ConversationPanes {
 
         private static func said(_ value: JSONValue) -> String? {
             switch value {
-            case .string(let text): text.isEmpty ? nil : clip(text.split(whereSeparator: \.isNewline).joined(separator: " "), long)
+            case .string(let text): text.isEmpty ? nil : TextClipping.ellipsized(text.split(whereSeparator: \.isNewline).joined(separator: " "), long)
             case .int, .double: value.finiteDoubleValue?.formatted(.number.precision(.fractionLength(0...2)))
             case .bool(let on): on ? "Yes" : "No"
             case .array(let items): items.contains { $0.objectValue != nil || $0.arrayValue != nil } || items.isEmpty ? nil
-                : clip(items.compactMap(said).joined(separator: ", "), long)
+                : TextClipping.ellipsized(items.compactMap(said).joined(separator: ", "), long)
             case .object, .null: nil
             }
         }
@@ -186,7 +186,7 @@ extension ConversationPanes {
 
         private static func stat(_ path: String, label: String?) -> JSONValue {
             var fields: [String: JSONValue] = ["bind": .object(["value": .string(path)])]
-            fields["label"] = label.map { .string(clip($0, cell)) }
+            fields["label"] = label.map { .string(TextClipping.ellipsized($0, cell)) }
             return block("stat", fields)
         }
 
@@ -202,6 +202,5 @@ extension ConversationPanes {
                                                                              "format": .string("markdown"), "text": .string(held)])])
         }
 
-        static func clip(_ text: String, _ limit: Int) -> String { text.count > limit ? String(text.prefix(limit - 1)) + "\u{2026}" : text }
     }
 }

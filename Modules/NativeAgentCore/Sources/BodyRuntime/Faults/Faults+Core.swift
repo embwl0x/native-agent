@@ -6,10 +6,10 @@ import SenseCore
 
 extension Faults {
     static func doctor(_ root: URL) async -> [Fault] {
-        let loop = DoctorLoopRecovery.checkPrefix, manager = BackgroundLoopLifetimes.shared
+        let manager = BackgroundLoopLifetimes.shared
         var rows = await NativeAgentEngine.forRoot(root).doctor.report?.checks ?? []
         if await manager.isRunning() {
-            rows.removeAll { $0.id.hasPrefix(loop) || $0.id == DoctorLoopHealth.doctorCheckID }
+            rows.removeAll { DoctorLoopRecovery.owns($0.id) }
             let reading = await DoctorLoopRecovery.measure(manager: manager, dataRoot: root)
             rows += (reading.details.isEmpty ? [reading.aggregate] : reading.details)
                 .map { $0.settled(liveAvailable: $0.repair_available == true, coreAvailable: false) }

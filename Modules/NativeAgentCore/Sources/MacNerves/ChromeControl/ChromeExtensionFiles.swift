@@ -120,8 +120,8 @@ struct ChromeExtensionFiles {
     static func codeDigest(folder: URL, manifest: [String: Any], seen: inout Seen) -> String? {
         var queue = ["manifest.json"]
         if let background = manifest["background"] as? [String: Any], let worker = background["service_worker"] as? String { queue.append(worker) }
-        queue += ["src/page-agent+fields.js", "src/page-agent+survey.js", "src/page-agent+order.js", "src/page-agent+form.js", "src/page-agent+access.js",
-                  "src/page-agent+input.js", "src/page-agent+waits.js", "src/page-agent.js"]
+        let reader = "src/page-reader.json"
+        queue.append(reader)
         guard let imports = try? NSRegularExpression(pattern: #"from\s*["'](\.{1,2}/[^"']+\.js)["']|import\s*["'](\.{1,2}/[^"']+\.js)["']"#) else { return nil }
         var files: [String: Data] = [:]
         var walked = Set<String>()
@@ -131,6 +131,11 @@ struct ChromeExtensionFiles {
             seen.insert(folder.appendingPathComponent(path))
             guard let bytes = try? Data(contentsOf: folder.appendingPathComponent(path)) else { continue }
             files[path] = bytes
+            if path == reader {
+                guard let scripts = try? JSONDecoder().decode([String].self, from: bytes), !scripts.isEmpty,
+                      scripts.allSatisfy({ $0.wholeMatch(of: /src\/page-agent(?:\+[a-z-]+)?\.js/) != nil }) else { return nil }
+                queue += scripts
+            }
             guard path.hasSuffix(".js"), let source = String(data: bytes, encoding: .utf8) else { continue }
             let directory = path.lastIndex(of: "/").map { String(path[...$0]) } ?? ""
             for match in imports.matches(in: source, range: NSRange(source.startIndex..., in: source)) {

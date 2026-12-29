@@ -59,7 +59,7 @@ public struct EngineAgentBridgeCompletionSender: AgentBridgeCompletionSending {
             loop.dataRoot.standardizedFileURL == dataRoot.standardizedFileURL else {
         throw DeliveryError.missingSlackDestination
       }
-      return try await loop.recoverReply(response, originRunId: response.runId, route: route)
+      return try await loop.recoverReply(response, originRunId: response.runId, route: route, priorVerdict: priorVerdict)
     }, recoverIOS: {
       guard let sync = try engine().deviceSync else {
         throw PersistenceCoreError.ioFailure("The originating runtime has no phone delivery owner.")

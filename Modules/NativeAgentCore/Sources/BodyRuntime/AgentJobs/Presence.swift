@@ -13,6 +13,7 @@ struct Presence: Sendable, Equatable {
 
     enum Stop: String, Sendable {
         case finished
+        case stopped
         case failed = "hit an error"
         case spent = "ran out of usage"
         case asks = "needs you"
@@ -27,12 +28,14 @@ struct Presence: Sendable, Equatable {
     var since: Date?
     var stopped: Date?
     var question: String?
+    var closingQuestion = false
     var closing: String?
     var ended: SessionStory.Ending?
     var why: String?
     let known: Known
     var process: ContactCaller?
     var request: String?
+    var asked: String?
     var progress: String?
     var moved: Date?
     var exchange = Exchange()
@@ -50,12 +53,15 @@ struct Presence: Sendable, Equatable {
         case .idle, .closed:
             switch ended {
             case .answered: .finished
+            case .stopped: .stopped
             case .failed: .failed
             default: nil
             }
         case .working, .unknown: nil
         }
     }
+
+    var doing: String? { (exchange.by == nil ? asked ?? request : request ?? asked).map { "on \"" + AgentScreen.clip($0, 120) + "\"" } ?? closing.map { AgentScreen.clip($0, 120) } }
 
     var read: String {
         switch known {

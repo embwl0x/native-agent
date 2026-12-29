@@ -13,10 +13,6 @@ extension SettingsActions {
         typealias Subject = NSObject
         var affectsPhone = true
     }
-    public static let fullMacRefusal =
-        "Below Full Mac, turning Full Mac on is the user's: it is made when they ask for it in their own turn, or on their card. The agent's "
-        + "own preset choices are Safe, Work mode and Builder, and a choice that widens what the agent may do asks the user."
-
     public static let activityTitleChoices = ["apps", "windows", "browsers"]
     public static let activityRetentionChoices = ["7", "14", "30", "90"]
     public static let macPresetChoices = ["off", "watch", "assistant", "full"]

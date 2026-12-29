@@ -64,71 +64,15 @@ public struct ICloudIncomingTurnForwarder: Sendable {
     @MainActor
     public func forwardToSwiftRuntime(_ msg: BridgeMessage, route: ICloudPhoneRoute) async -> Bool {
         let receivedAt = Date()
-        let remoteMetadata = msg.metadata ?? [:]
-        let routeKey = route.routeKey
         let phone = ICloudPhoneCall(msg: msg, route: route)
-        let trimmedSessionID = msg.sessionID?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let resolvedSessionID: String
-        if let trimmedSessionID, !trimmedSessionID.isEmpty {
-            guard let safeSessionID = NativeAgentChatSessionID.normalizedPathComponent(trimmedSessionID) else {
-                nativeLog("[iCloudBridge] dropping iOS msg %@: invalid sessionID %@", msg.id, trimmedSessionID)
-                return await writeErrorReply(
-                    "iPhone message rejected: invalid chat session id.",
-                    sessionID: nil, to: phone
-                )
-            }
-            resolvedSessionID = safeSessionID
-        } else {
-            do {
-                let root = sync.dataRoot
-                resolvedSessionID = try await sync.storage.perform {
-                    try iCloudBridge.readChat(msg.id, dataRoot: root).assistantSessionId ?? UUID().uuidString
-                }
-            } catch {
-                nativeLog("[iCloudBridge] reply session could not be read: %@", error.localizedDescription)
-                return false
-            }
+        let input: PhoneInput
+        switch await receive(phone) {
+        case .ended(let handled): return handled
+        case .ready(let ready): input = ready
         }
-        do {
-            guard try await sync.bridge.incomingVerifier.verifies(msg) else {
-                nativeLog("[iCloudBridge] phone message %@ no longer matches the pairing", msg.id)
-                return false
-            }
-        } catch {
-            nativeLog("[iCloudBridge] phone pairing unavailable: %@", error.localizedDescription)
-            return false
-        }
-        let incomingAttachments = (msg.attachments ?? []).map { attachment in
-            var attachment = attachment
-            attachment.path = nil
-            attachment.made = nil
-            return attachment
-        }
-        guard incomingAttachments.allSatisfy({ !$0.base64.isEmpty }) else {
-            return await writeErrorReply("iPhone attachment rejected: no file bytes were sent. Attach the file again.", sessionID: resolvedSessionID, to: phone)
-        }
-        let chatFileAccess: String
-        do { chatFileAccess = try Self.iCloudChatFileAccess(from: remoteMetadata) }
-        catch { return await writeErrorReply(error.localizedDescription, sessionID: resolvedSessionID, to: phone) }
-        let isControlHandoff = UserMessageIntentSignals.isControlHandoff(msg.text)
-        if isControlHandoff, trimmedSessionID?.isEmpty != false {
-            return await writeErrorReply("Control handoff requires a signed message naming its chat session.", sessionID: nil, to: phone)
-        }
+        let resolvedSessionID = input.session
         let turnID = TurnTraceContext.mintTurnId()
-        let replacementAssistantMessageID = ICloudChatReplacementIntent
-            .decode(remoteMetadata)?.assistantMessageID
-        let suppressUserAppend = replacementAssistantMessageID != nil
-        let replyRoute = ChatToolSessionContext.ReplyRoute(
-            surface: "ios", sourceKey: routeKey,
-            replyTo: route.replyTo, correlationId: msg.id)
-        let request = TurnRequest(message: Self.words(of: msg), sessionID: resolvedSessionID, fileAccess: chatFileAccess,
-            surface: "ios", suppressUserAppend: suppressUserAppend,
-            envelope: TurnEnvelope(surface: "ios", commandSignatureVerified: true,
-                deliveryRoute: replyRoute),
-            verifiedSessionID: resolvedSessionID, replyRoute: replyRoute,
-            attribution: suppressUserAppend ? MessageAttribution(.unknown, relay: .init(surface: "ios"), evidence: .unknown) : nil,
-            pinnedRunID: msg.id,
-            replacementAssistantMessageID: .some(replacementAssistantMessageID))
+        let request = Self.request(phone, input)
         let admittedTurn: Turn
         do { admittedTurn = try TurnAdmission.registerStop(request.turn(dataRoot: sync.dataRoot, id: turnID), sessionID: resolvedSessionID) }
         catch {
@@ -155,12 +99,124 @@ public struct ICloudIncomingTurnForwarder: Sendable {
 
         let receivedAtHandoffGeneration = port.controlHandoffGeneration(sessionID: resolvedSessionID)
 
-        if isControlHandoff {
+        var turn = admittedTurn.with(\.rows.viewpoint, request.suppressUserAppend ? nil : MessageViewpoint.sent(in: msg.metadata ?? [:], session: resolvedSessionID))
+        turn[ICloudPhoneRoute.Sender.self] = route.device
+        if input.isControlHandoff {
             return await answerControlHandoff(phone, resolvedSessionID: resolvedSessionID,
-                admittedTurn: admittedTurn.with(\.rows.pinnedUserMessageID, UUID(uuidString: msg.id) == nil ? nil : msg.id))
+                admittedTurn: turn.with(\.rows.pinnedUserMessageID, UUID(uuidString: msg.id) == nil ? nil : msg.id))
         }
 
-        let takeover = await MacWorkContinuation.admit(msg.text)
+        return await answer(phone, input, turn, turnID: turnID, suppressUserAppend: request.suppressUserAppend,
+                            receivedAtHandoffGeneration: receivedAtHandoffGeneration)
+    }
+
+    private struct PhoneInput {
+        let session: String
+        let attachments: [NativeAgentShared.MultimodalAttachment]
+        let access: String
+        let isControlHandoff: Bool
+        var retry: MacChatRetrySnapshot? = nil
+    }
+
+    private enum Pickup {
+        case ready(PhoneInput)
+        case ended(Bool)
+    }
+
+    @MainActor
+    private func receive(_ phone: ICloudPhoneCall) async -> Pickup {
+        let msg = phone.msg, remoteMetadata = msg.metadata ?? [:]
+        let trimmedSessionID = msg.sessionID?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedSessionID: String
+        if let trimmedSessionID, !trimmedSessionID.isEmpty {
+            guard let safeSessionID = NativeAgentChatSessionID.normalizedPathComponent(trimmedSessionID) else {
+                nativeLog("[iCloudBridge] dropping iOS msg %@: invalid sessionID %@", msg.id, trimmedSessionID)
+                return .ended(await writeErrorReply(
+                    "iPhone message rejected: invalid chat session id.",
+                    sessionID: nil, to: phone
+                ))
+            }
+            resolvedSessionID = safeSessionID
+        } else {
+            do {
+                let root = sync.dataRoot
+                resolvedSessionID = try await sync.storage.perform {
+                    try iCloudBridge.readChat(msg.id, dataRoot: root).assistantSessionId ?? UUID().uuidString
+                }
+            } catch {
+                nativeLog("[iCloudBridge] reply session could not be read: %@", error.localizedDescription)
+                return .ended(false)
+            }
+        }
+        do {
+            guard try await sync.bridge.incomingVerifier.verifies(msg) else {
+                nativeLog("[iCloudBridge] phone message %@ no longer matches the pairing", msg.id)
+                return .ended(false)
+            }
+        } catch {
+            nativeLog("[iCloudBridge] phone pairing unavailable: %@", error.localizedDescription)
+            return .ended(false)
+        }
+        let incomingAttachments = (msg.attachments ?? []).map { attachment in
+            var attachment = attachment
+            attachment.path = nil
+            attachment.made = nil
+            return attachment
+        }
+        guard incomingAttachments.allSatisfy({ !$0.base64.isEmpty }) else {
+            return .ended(await writeErrorReply("iPhone attachment rejected: no file bytes were sent. Attach the file again.", sessionID: resolvedSessionID, to: phone))
+        }
+        let chatFileAccess: String
+        do { chatFileAccess = try Self.iCloudChatFileAccess(from: remoteMetadata) }
+        catch { return .ended(await writeErrorReply(error.localizedDescription, sessionID: resolvedSessionID, to: phone)) }
+        if remoteMetadata["suppressUserAppend"] == "true" || remoteMetadata["replacementAssistantMessageId"] != nil
+            || remoteMetadata["replacementUserMessageId"] != nil {
+            do {
+                guard let intent = ICloudChatReplacementIntent.decode(remoteMetadata), trimmedSessionID == resolvedSessionID,
+                      msg.handed == nil else { throw ChatOrchestrationError.underlying("This retry needs its chat and answer.") }
+                let retry = try await MacChatRetrySnapshot.phone(intent, question: remoteMetadata["replacementUserMessageId"],
+                                                                session: resolvedSessionID, root: sync.dataRoot)
+                let files = try await CodexCompletionTranscriptEvidence.replay(retry.attachments, dataRoot: sync.dataRoot)
+                return .ready(PhoneInput(session: resolvedSessionID, attachments: files, access: chatFileAccess,
+                                         isControlHandoff: false, retry: retry))
+            } catch {
+                return .ended(await writeErrorReply(error.localizedDescription, sessionID: resolvedSessionID, to: phone))
+            }
+        }
+        let isControlHandoff = UserMessageIntentSignals.isControlHandoff(msg.text)
+        if isControlHandoff, trimmedSessionID?.isEmpty != false {
+            return .ended(await writeErrorReply("Control handoff requires a signed message naming its chat session.", sessionID: nil, to: phone))
+        }
+        return .ready(PhoneInput(session: resolvedSessionID, attachments: incomingAttachments,
+                                 access: chatFileAccess, isControlHandoff: isControlHandoff))
+    }
+
+    private static func request(_ phone: ICloudPhoneCall, _ input: PhoneInput) -> TurnRequest {
+        let msg = phone.msg, route = phone.route, routeKey = route.routeKey
+        let resolvedSessionID = input.session, chatFileAccess = input.access
+        let replacementAssistantMessageID = input.retry?.assistantMessageId
+        let suppressUserAppend = replacementAssistantMessageID != nil
+        let replyRoute = ChatToolSessionContext.ReplyRoute(
+            surface: "ios", sourceKey: routeKey,
+            replyTo: route.replyTo, correlationId: msg.id)
+        return TurnRequest(message: input.retry?.priorUserText ?? Self.words(of: msg), sessionID: resolvedSessionID, fileAccess: chatFileAccess,
+            surface: "ios", suppressUserAppend: suppressUserAppend,
+            envelope: TurnEnvelope(surface: "ios", commandSignatureVerified: true,
+                deliveryRoute: replyRoute),
+            verifiedSessionID: resolvedSessionID, replyRoute: replyRoute,
+            origin: .some(input.retry?.priorUserOrigin),
+            attribution: suppressUserAppend ? MessageAttribution(.unknown, relay: .init(surface: "ios"), evidence: .unknown) : nil,
+            pinnedRunID: msg.id,
+            replacementAssistantMessageID: .some(replacementAssistantMessageID))
+    }
+
+    @MainActor
+    private func answer(_ phone: ICloudPhoneCall, _ input: PhoneInput, _ admittedTurn: Turn, turnID: String,
+                        suppressUserAppend: Bool, receivedAtHandoffGeneration: Int) async -> Bool {
+        let msg = phone.msg, route = phone.route, routeKey = route.routeKey
+        let remoteMetadata = msg.metadata ?? [:], resolvedSessionID = input.session
+        let incomingAttachments = input.attachments, chatFileAccess = input.access
+        let takeover = suppressUserAppend ? nil : await MacWorkContinuation.admit(msg.text)
 
         if let answered = await preparePhoneSession(phone, resolvedSessionID: resolvedSessionID,
             receivedAtHandoffGeneration: receivedAtHandoffGeneration) {
@@ -176,11 +232,12 @@ public struct ICloudIncomingTurnForwarder: Sendable {
         ]
         let chatClient = port.residentChatClient()
         var inHand: InHand?
-        if let handed = msg.handed { inHand = await port.handed(handed, in: resolvedSessionID) }
-        else if let held = InHand.sent(in: remoteMetadata) { inHand = await port.pointed(held, in: resolvedSessionID) }
-        let heardTo = HeardTo.sent(in: remoteMetadata)?.withoutSecrets
-        let beside = await Self.beside(msg, pictures: incomingAttachments.filter { $0.type == "image" })
-        let turn = admittedTurn.with(\.beside, beside).with(\.rows.inHand, inHand).with(\.rows.heardTo, heardTo).with(\.macContinuation, takeover)
+        if !suppressUserAppend, let handed = msg.handed { inHand = await port.handed(handed, in: resolvedSessionID) }
+        else if !suppressUserAppend, let held = InHand.sent(in: remoteMetadata) { inHand = await port.pointed(held, in: resolvedSessionID) }
+        let heardTo = suppressUserAppend ? nil : HeardTo.sent(in: remoteMetadata)?.withoutSecrets
+        let beside = suppressUserAppend ? nil : await Self.beside(msg, pictures: incomingAttachments.filter { $0.type == "image" })
+        let turn = admittedTurn.with(\.rows.replacementUserMessageID, input.retry?.priorUserMessageId)
+            .with(\.beside, beside).with(\.rows.inHand, inHand).with(\.rows.heardTo, heardTo).with(\.macContinuation, takeover)
             .with(\.rows.pinnedUserMessageID, suppressUserAppend || UUID(uuidString: msg.id) == nil ? nil : msg.id)
             .with(\.answerIsHeard, remoteMetadata[Turn.answerHeardKey] == "true")
         guard !supersededByControlHandoff(phone, resolvedSessionID, receivedAtHandoffGeneration) else {
@@ -305,7 +362,10 @@ public struct ICloudIncomingTurnForwarder: Sendable {
         chatClient: TurnRunner, turn: Turn, registered: ScopedWaiter
     ) async -> MacSyncEngine.ICloudChatOutcome {
         let msg = phone.msg
-        let root = sync.dataRoot, words = Self.words(of: msg)
+        let root = sync.dataRoot
+        guard let words = turn.userText else {
+            return .ran(.failure(ChatOrchestrationError.underlying("The phone turn is missing its input.")), partial: "")
+        }
         do {
             let helper = try SessionConversation.checkedIsHelper(resolvedSessionID)
             let operation: (Turn) async throws -> MacSyncEngine.ICloudChatOutcome = { turn in
@@ -317,7 +377,14 @@ public struct ICloudIncomingTurnForwarder: Sendable {
                     nativeLog("[iCloudBridge] phone dispatch was not claimed: %@", error.localizedDescription)
                     return .undispatched
                 }
-                if suppressUserAppend { registered.resume() }
+                if suppressUserAppend {
+                    registered.resume()
+                    guard let id = turn.rows.replacementAssistantMessageID, let expected = turn.rows.replacementUserMessageID,
+                          let read = try await chatClient.history.standing(resolvedSessionID).value?.replay,
+                          read.question(before: id)?.savedMessageID == expected else {
+                        throw ChatOrchestrationError.underlying("The conversation changed before I could answer again.")
+                    }
+                }
                 return await TurnTraceContext.$turnId.withValue(turn.id) { () -> MacSyncEngine.ICloudChatOutcome in
                     if helper {
                         let written = Mutex("")
@@ -374,13 +441,11 @@ public struct ICloudIncomingTurnForwarder: Sendable {
             _ = try await StandingBotContinuity.openSession(for: bot, dataRoot: root)
             return
         }
-        let sessionsPath = root
-            .appendingPathComponent("chat", isDirectory: true)
-            .appendingPathComponent("sessions.json")
-        let nowISO = NativeTimestampFormat.plainZulu(Date())
+        let sessionsPath = DataRootPaths.chatSessionIndex(in: root)
+        let nowISO = NativeTimestampFormat.fractionalZulu(Date())
         let entry: [String: JSONValue] = [
             "id": .string(sessionID),
-            "title": .string("New Chat"),
+            "title": .string(ChatSession.placeholderTitle),
             "createdAt": .string(nowISO),
             "updatedAt": .string(nowISO),
             "source": .string("ios"),

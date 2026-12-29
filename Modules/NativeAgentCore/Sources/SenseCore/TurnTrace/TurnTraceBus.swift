@@ -21,7 +21,7 @@ public actor TurnTraceBus {
         }
     }
 
-    private var sinks: [UUID: AsyncStream<TurnTraceEvent>.Continuation] = [:]
+    private var sinks: [UUID: (Set<String>?, AsyncStream<TurnTraceEvent>.Continuation)] = [:]
 
     private nonisolated let persistLane: TurnTracePersistLane
     private nonisolated let persistQueue = _FIFO<Queued>(capacity: 4096)
@@ -33,14 +33,14 @@ public actor TurnTraceBus {
 
 
     public func subscribe(
-        capacity: Int = TurnTraceBus.defaultBufferCapacity
+        capacity: Int = TurnTraceBus.defaultBufferCapacity, kinds: Set<String>? = nil
     ) -> Subscription {
         let id = UUID()
         let cap = max(1, capacity)
         let (stream, continuation) = AsyncStream<TurnTraceEvent>.makeStream(
             bufferingPolicy: .bufferingNewest(cap)
         )
-        sinks[id] = continuation
+        sinks[id] = (kinds, continuation)
         continuation.onTermination = { [weak self] _ in
             Task { [weak self] in await self?.removeSink(id) }
         }
@@ -52,7 +52,7 @@ public actor TurnTraceBus {
     }
 
     private func removeSink(_ id: UUID) {
-        sinks.removeValue(forKey: id)?.finish()
+        sinks.removeValue(forKey: id)?.1.finish()
     }
 
 
@@ -352,7 +352,7 @@ public actor TurnTraceBus {
     }
 
     func deliverToSubscribers(_ event: TurnTraceEvent) {
-        for continuation in sinks.values {
+        for (kinds, continuation) in sinks.values where kinds?.contains(event.kind) != false {
             if case .terminated = continuation.yield(event) { continuation.finish() }
         }
     }

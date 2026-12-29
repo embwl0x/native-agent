@@ -17,7 +17,7 @@ extension AgentJobs {
         guard expanded.hasPrefix("/") else { return .failure(JobRefusal("where must be an absolute path or start with ~. Nothing was sent.")) }
         let folder = URL(fileURLWithPath: expanded).standardizedFileURL.resolvingSymlinksInPath()
         var isDirectory: ObjCBool = false
-        guard FileManager.default.fileExists(atPath: folder.path, isDirectory: &isDirectory), isDirectory.boolValue else {
+        guard unsafe FileManager.default.fileExists(atPath: folder.path, isDirectory: &isDirectory), isDirectory.boolValue else {
             return .failure(JobRefusal("\(folder.path) is not a folder on this Mac. Nothing was sent."))
         }
         do {

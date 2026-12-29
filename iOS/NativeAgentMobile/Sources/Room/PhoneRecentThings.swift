@@ -11,12 +11,17 @@ struct PhoneRecent: Identifiable, Equatable {
 
     var id: MadeThing.Subject { thing.subject }
 
-    @MainActor static func gather(opened: [MadeShelf.Held]) -> [PhoneRecent] {
-        let shelf = ConversationShelf.shared
+    @MainActor static var rooms: Set<String> {
+        let selected = [ChatStore.shared.shownSessionID, PhoneRoom.mainConversation].compactMap { $0 }
+        return Set(selected + ConversationShelf.shared.conversations.prefix(6).map(\.id))
+    }
+
+    @MainActor static func gather(in selected: Set<String>, opened: [MadeShelf.Held]) -> [PhoneRecent]? {
+        guard selected == rooms else { return nil }
         var found: [MadeThing.Subject: PhoneRecent] = [:]
-        let rooms = [ChatStore.shared.shownSessionID, PhoneRoom.mainConversation].compactMap { $0 } + shelf.conversations.prefix(6).map(\.id)
-        for conversation in Set(rooms) {
-            for message in shelf.window(conversation) where message.role == .assistant {
+        for conversation in selected {
+            guard let room = ConversationShelf.shared.loadedRoom(conversation) else { return nil }
+            for message in room.messages + room.untaken where message.role == .assistant {
                 for attachment in message.attachments {
                     let thing = MadeThing(conversation: conversation, message: message.id.uuidString, attachment: attachment)
                     guard UTType(filenameExtension: thing.type)?.conforms(to: .audio) != true, let at = message.at else { continue }

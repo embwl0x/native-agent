@@ -11,7 +11,7 @@ import NativeAgentShared
 extension TurnRunner {
     public static func retainRequestedResult(dataRoot: URL, sessionId: String, runId: String, deliveryId: String) async throws {
         guard NativeAgentChatSessionID.normalizedPathComponent(sessionId) == sessionId else { throw CocoaError(.fileReadInvalidFileName) }
-        let path = dataRoot.appendingPathComponent("chat/messages/\(sessionId).jsonl")
+        let path = DataRootPaths.liveTranscript(sessionId, in: dataRoot)
         let eventID = "requested-result:" + deliveryId
         try await DurableFiles.withFileLock(path) {
             let read = try await StandingTranscripts.saved(at: path)
@@ -119,7 +119,8 @@ extension TurnRunner {
         return text
     }
 
-    private typealias ReplyEvidence = (delivery: ChatResponse, transcript: ChatResponse, repliedAt: Date?, careMomentOwed: Bool)
+    private typealias ReplyEvidence = (delivery: ChatResponse, transcript: ChatResponse, repliedAt: Date?, careMomentOwed: Bool,
+                                      reason: TurnEngineResult.TerminalReason?)
 
     @concurrent private static func savedReplyEvidence(dataRoot: URL, sessionId: String, runId: String?, turnId: String?,
         deliveryId: String? = nil, requestDigest: String? = nil
@@ -127,7 +128,7 @@ extension TurnRunner {
         guard NativeAgentChatSessionID.normalizedPathComponent(sessionId) == sessionId else {
             throw CocoaError(.fileReadInvalidFileName)
         }
-        let path = dataRoot.appendingPathComponent("chat/messages/\(sessionId).jsonl")
+        let path = DataRootPaths.liveTranscript(sessionId, in: dataRoot)
         let read = try await DurableFiles.withFileLock(path) { try await StandingTranscripts.saved(at: path) }
         let rows = read.rows
         let needsBinding = runId == nil
@@ -149,7 +150,7 @@ extension TurnRunner {
                     content: content, attachments: attachments, deliveryId: deliveryId, requestDigest: requestDigest)
                 let response = ChatResponse(runId: runId, model: "explicit-assistant-reply", output: content, sessionId: sessionId,
                     attachments: attachments, terminalState: .completed)
-                return (response, response, nil, false)
+                return (response, response, nil, false, .replyCompleted)
             }
             guard let raw = metadata["outcomeObservation"], let outcome = ResponseOutcomeObservationV2(jsonValue: raw),
                   outcome.sessionID == sessionId, fields["id"] == .string(outcome.messageID),
@@ -160,12 +161,20 @@ extension TurnRunner {
             let attachments = try CodexCompletionTranscriptEvidence.decodeAttachments(metadata["attachments"])
             try CodexCompletionTranscriptEvidence.validateBinding(metadata, sessionId: sessionId, runId: runId,
                 content: content, attachments: attachments, deliveryId: deliveryId, requestDigest: requestDigest)
+            let reason: TurnEngineResult.TerminalReason?
+            if let raw = metadata["terminalReason"] {
+                guard let value = raw.stringValue.flatMap(TurnEngineResult.TerminalReason.init(rawValue:)), value.state == state else {
+                    throw MacChatTurnTranscriptProofReaderError.invalidEvidence
+                }
+                reason = value
+            } else { reason = nil }
             let outboundReply = try savedOutboundReply(in: metadata)
             var response = ChatResponse(runId: runId, model: outcome.providerModel ?? "", reasoningEffort: outcome.reasoningEffort,
                 output: content, sessionId: sessionId, attachments: attachments, terminalState: state)
             if case .int(let count)? = metadata["workingCommentaryChars"] { response.workingCommentaryCharacters = Int(count) }
             if state != .completed {
-                response.runtimeStatus = state == .waiting ? "waiting on you" : state.rawValue
+                response.runtimeStatus = reason == .approvalRequired ? "waiting for approval"
+                    : reason == .interactionRequired ? "waiting on you" : state.rawValue
                 if case .string(let failure)? = metadata["error"] { response.statusDetail = failure }
             }
             var delivery = response
@@ -193,11 +202,11 @@ extension TurnRunner {
                 steeredBy: line.provenanceFailure == nil ? recordedTurn.steeringStamp(sources: sources) : ["unrecorded"],
                 conversation: (sessionId, outcome.turnID))
             let repliedAt = fields["createdAt"]?.stringValue.flatMap { NativeTimestampFormat.parseISO8601FractionalFirst($0) }
-            return (delivery, response, repliedAt, metadata["careMomentOwed"] == .bool(true))
+            return (delivery, response, repliedAt, metadata["careMomentOwed"] == .bool(true), reason)
         }
         if try silentTurn(dataRoot: dataRoot, sessionId: sessionId, runId: runId, turnId: turnId) != nil {
             let response = ChatResponse(runId: runId, model: "", output: "", sessionId: sessionId, terminalState: .completed)
-            return (response, response, nil, false)
+            return (response, response, nil, false, .replyCompleted)
         }
         return nil
     }
@@ -247,7 +256,7 @@ extension TurnRunner {
         let deliveryPending = replySaved && terminal.isReplyTerminal && checkpoint?.hasRedeliveryOwner == true && !silent
         if deliveryPending {
             checkpoint?.deliveryPending = true
-            try checkpoint?.write(dataRoot: dataRoot)
+            if let checkpoint { _ = TurnCheckpointWriter.persist(checkpoint, dataRoot: dataRoot) }
         }
         if replySaved, terminal.isReplyTerminal, !silent {
             do { try await TurnContinuationRuntime.retainMirrorIntent(sessionId: sessionId, runId: runId, dataRoot: dataRoot) }
@@ -267,9 +276,7 @@ extension TurnRunner {
         }
         if replySaved, let checkpoint, !deliveryPending, checkpoint.canRetire(confirmingProse: record.confirmsCheckpointProse) {
             do { try checkpoint.remove(dataRoot: dataRoot) }
-            catch where terminal.kind == "turn.cancelled" {
-                nativeLog("Turn cancellation is saved; checkpoint cleanup remains owed: %@", error.localizedDescription)
-            }
+            catch { nativeLog("Turn checkpoint cleanup remains owed: %@", error.localizedDescription) }
         }
     }
 
@@ -311,6 +318,45 @@ extension TurnRunner {
         return id
     }
 
+    private func settleRecoveredReply(_ saved: ReplyEvidence, checkpoint: TurnCheckpoint, history: ResumedHistory,
+                                      careWakes: [CognitiveCareWake]?, restoredTurn: Turn, taint: PeerDataTaint,
+                                      work: ChatTurnWork, turn: Turn) async throws -> ChatResponse {
+        let response = saved.delivery
+        let transcriptText = saved.transcript.output
+        guard let state = response.terminalState else { throw MacChatTurnTranscriptProofReaderError.invalidEvidence }
+        let counters = TurnEngineResult.LoopCounters(restoring: checkpoint.log ?? [])
+        var payload: [String: JSONValue] = [
+            "schema": .string("metacognition.observed.v1"), "status": .string(state.rawValue),
+            "observedBy": .string("checkpoint_recovery"), "emptyReplyRoundCount": .int(Int64(counters.emptyReplyRoundCount)),
+            "silence": response.isSilentCompletion ? .string(checkpoint.turnId) : .null,
+        ]
+        payload["terminalReason"] = saved.reason.map { .string($0.rawValue) }
+        let terminal = TurnTraceEvent(turnId: checkpoint.turnId, kind: saved.reason?.traceKind ?? "turn.terminal",
+            sessionId: checkpoint.sessionId, surface: checkpoint.surface, payload: .object(payload), turn: turn)
+        try await settle { [self, restoredTurn] in
+            if saved.careMomentOwed, checkpoint.sessionId == Happening.stream, let careWakes, !careWakes.isEmpty,
+               !transcriptText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                guard let origin = try history.origin.get() else {
+                    throw ChatOrchestrationError.underlying("The saved care reply's opening row is missing; repair its transcript.")
+                }
+                let careTurn = restoredTurn.with(\.peerSteering, taint).with(\.afterTurnOrigin, origin).with(\.careWakes, careWakes)
+                try await engine.recordRecoveredCareReply(userMessage: checkpoint.userMessage, assistantMessage: transcriptText,
+                    sessionId: checkpoint.sessionId, surface: checkpoint.surface, repliedAt: saved.repliedAt, turn: careTurn, work: work)
+            }
+            var reader = restoredTurn.with(\.peerSteering, taint)
+            if checkpoint.sessionId == Attention.stream {
+                let reads = history.resumed.dispatches.compactMap { try? $0.get().record }
+                let origin = try? history.origin.get()
+                let observation = ToolLoopTraceObservation()
+                observation.record(counters, dispatches: reads, reply: transcriptText)
+                reader = reader.with(\.observation, observation).with(\.careWakes, careWakes ?? []).with(\.afterTurnOrigin, origin)
+            }
+            try await settleTurnCheckpoint(terminal, sessionId: checkpoint.sessionId, runId: checkpoint.runId,
+                replySettlement: .success(transcriptText), turn: reader, response: saved.delivery)
+        }
+        return response
+    }
+
     func resumeTurn(_ checkpoint: TurnCheckpoint, request: TurnRequest,
                     progress: TurnEventSink? = nil, turn: Turn, work: ChatTurnWork) async throws -> ChatResponse? {
         guard try DataRootLife.isCurrent(checkpoint.lifeID, in: dataRoot) else { throw CancellationError() }
@@ -332,41 +378,8 @@ extension TurnRunner {
         let taint = PeerDataTaint(dataRoot: turn.dataRoot, restoring: restoring, elevated: elevated, grants: grants)
         if let saved = try await Self.savedReplyEvidence(dataRoot: dataRoot, sessionId: checkpoint.sessionId,
                                                          runId: checkpoint.runId, turnId: checkpoint.turnId) {
-            let response = saved.delivery
-            let transcriptText = saved.transcript.output
-            let state = response.terminalState ?? .completed
-            let reason: TurnEngineResult.TerminalReason = state == .completed ? .replyCompleted
-                : state == .waiting ? .interactionRequired : state == .failed ? .executionFailed
-                : state == .stopped ? .cancelled : .incomplete
-            let counters = TurnEngineResult.LoopCounters(restoring: checkpoint.log ?? [])
-            let terminal = TurnTraceEvent(turnId: checkpoint.turnId, kind: "turn.terminal",
-                sessionId: checkpoint.sessionId, surface: checkpoint.surface, payload: .object([
-                    "schema": .string("metacognition.observed.v1"), "status": .string(state.rawValue),
-                    "terminalReason": .string(reason.rawValue), "observedBy": .string("checkpoint_recovery"),
-                    "emptyReplyRoundCount": .int(Int64(counters.emptyReplyRoundCount)),
-                    "silence": response.isSilentCompletion ? .string(checkpoint.turnId) : .null]), turn: turn)
-            try await settle { [self, restoredTurn] in
-                if saved.careMomentOwed, checkpoint.sessionId == Happening.stream, let careWakes, !careWakes.isEmpty,
-                   !transcriptText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    guard let origin = try history.origin.get() else {
-                        throw ChatOrchestrationError.underlying("The saved care reply's opening row is missing; repair its transcript.")
-                    }
-                    let careTurn = restoredTurn.with(\.peerSteering, taint).with(\.afterTurnOrigin, origin).with(\.careWakes, careWakes)
-                    try await engine.recordRecoveredCareReply(userMessage: checkpoint.userMessage, assistantMessage: transcriptText,
-                        sessionId: checkpoint.sessionId, surface: checkpoint.surface, repliedAt: saved.repliedAt, turn: careTurn, work: work)
-                }
-                var reader = restoredTurn.with(\.peerSteering, taint)
-                if checkpoint.sessionId == Attention.stream {
-                    let reads = history.resumed.dispatches.compactMap { try? $0.get().record }
-                    let origin = try? history.origin.get()
-                    let observation = ToolLoopTraceObservation()
-                    observation.record(counters, dispatches: reads, reply: transcriptText)
-                    reader = reader.with(\.observation, observation).with(\.careWakes, careWakes ?? []).with(\.afterTurnOrigin, origin)
-                }
-                try await settleTurnCheckpoint(terminal, sessionId: checkpoint.sessionId, runId: checkpoint.runId,
-                    replySettlement: .success(transcriptText), turn: reader, response: saved.delivery)
-            }
-            return response
+            return try await settleRecoveredReply(saved, checkpoint: checkpoint, history: history, careWakes: careWakes,
+                                                  restoredTurn: restoredTurn, taint: taint, work: work, turn: turn)
         }
         let unbound = try MessageDelivery.unboundInput(checkpoint, among: history.messages)
         let evidence = try await TurnTracePersistLane(dataRootOverride: dataRoot)

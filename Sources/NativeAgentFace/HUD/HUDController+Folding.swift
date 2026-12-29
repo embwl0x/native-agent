@@ -1,6 +1,6 @@
 import AppKit
 import NativeAgentShared
-// Blueprint: | `HUDController+Folding.swift` | A pane put aside without closing it: folded to an orb at its own spot, its content kept and told it is out of sight, the keyboard it held handed on and, when the user unfolds it, taken back, and unfolded into the same view, scroll, words and focus where it stood; what Escape does, nearest first (the drag, resize or arranging, the sheet of the window it was pressed in, then `FaceEscapes`' one order, open places, and folding that window last, or putting a view that came out of the card back in it, a field that is typed in having first say); and what each pane calls itself, the page it reads (`ownPage`) and whether something in it waits on the user |
+// Blueprint: | `HUDController+Folding.swift` | A pane put aside without closing it: folded to an orb at its own spot (collisions settled together by home display, depth and key without moving a saved spot), its content kept and told it is out of sight, the keyboard it held handed on and, when the user unfolds it, taken back, and unfolded into the same view, scroll, words and focus where it stood; what Escape does, nearest first (the drag, resize or arranging, the sheet of the window it was pressed in, then `FaceEscapes`' one order, open places, and folding that window last, or putting a view that came out of the card back in it, a field that is typed in having first say); and what each pane calls itself, the page it reads (`ownPage`) and whether something in it waits on the user |
 
 extension HUDController {
     private static let escapeKey: UInt16 = 53
@@ -36,8 +36,76 @@ extension HUDController {
 
     func rest(_ panel: HUDPanel) {
         panel.keepFocus()
-        HUDMotion.fold(panel, away: true, to: drawn(panel))
+        settleOrbs(folding: panel)
         panel.drew(why: "the user has folded it to an orb")
+    }
+
+    private struct Orb {
+        let panel: HUDPanel
+        let frame: NSRect
+        let visible: NSRect
+        let resident: Bool
+        let depth: Int
+    }
+
+    func settleOrbs(folding: HUDPanel? = nil, moving: HUDPanel? = nil, curve: HUDFrameAnimator.Curve = .glide) {
+        var foldedPanels = visiblePanels.filter { $0 !== folding && folded($0) }
+        if let folding { foldedPanels.append(folding) }
+        var orbs: [Orb] = []
+        var taken: [NSRect] = []
+        for panel in foldedPanels {
+            if panel.inHand {
+                taken.append(glass(panel))
+                continue
+            }
+            guard let kept = standing(panel.pane) else { continue }
+            let spot = kept.orb ?? kept.spot.folded(from: kept.spot.frame.size)
+            let home = spot.home
+            let screen = home ?? NSScreen.screens.first
+            let frame = spot.placed(HUDPanel.orb, on: screen)
+            let resident = spot.screen != nil ? home != nil : spot.display == nil || spot.display == home?.displayID
+            orbs.append(Orb(panel: panel, frame: frame, visible: screen?.visibleFrame ?? frame, resident: resident, depth: rank(panel)))
+        }
+        orbs.sort {
+            if $0.resident != $1.resident { return $0.resident }
+            if $0.depth != $1.depth { return $0.depth > $1.depth }
+            return $0.panel.pane.key < $1.panel.pane.key
+        }
+        func clear(_ frame: NSRect) -> Bool {
+            !taken.contains { hypot($0.midX - frame.midX, $0.midY - frame.midY) < HUDPanel.orbGlass }
+        }
+        func place(_ orb: Orb, at frame: NSRect) {
+            taken.append(frame.insetBy(dx: HUDPanel.margin, dy: HUDPanel.margin))
+            let panel = orb.panel
+            if panel === folding { HUDMotion.fold(panel, away: true, to: frame) }
+            else if resting(panel) != frame { HUDMotion.settle(panel, to: frame, curve: panel === moving ? curve : .glide) }
+        }
+        var displaced: [Orb] = []
+        for orb in orbs {
+            if clear(orb.frame) { place(orb, at: orb.frame) }
+            else { displaced.append(orb) }
+        }
+        for orb in displaced {
+            let start = orb.frame, visible = orb.visible
+            let step = HUDPanel.orbGlass + 8
+            var distance = step
+            var next: NSRect?
+            while next == nil, distance < max(visible.width, visible.height) {
+                let along = [start.offsetBy(dx: distance, dy: 0), start.offsetBy(dx: -distance, dy: 0),
+                             start.offsetBy(dx: 0, dy: distance), start.offsetBy(dx: 0, dy: -distance)]
+                next = along.first { visible.contains($0) && clear($0) }
+                distance += step
+            }
+            if let spot = next ?? Self.free(start, in: visible, avoiding: taken, orbs: true) {
+                place(orb, at: spot)
+            } else {
+                let room = visible.insetBy(dx: start.width / 2, dy: start.height / 2)
+                let centers = taken.map(\.midX).filter { room.minX < $0 && $0 < room.maxX }
+                let xs = [room.minX] + centers.sorted() + [room.maxX]
+                let gap = zip(xs, xs.dropFirst()).max { $0.1 - $0.0 < $1.1 - $1.0 }
+                if let (left, right) = gap { place(orb, at: start.offsetBy(dx: (left + right) / 2 - start.midX, dy: 0)) }
+            }
+        }
     }
 
     func unfold(_ pane: HUDPane, keys: Bool = true) {
@@ -49,6 +117,7 @@ extension HUDController {
         raised(pane)
         panel.orderFrontRegardless()
         HUDMotion.fold(panel, away: false, to: target)
+        settleOrbs()
         if keys, panel.heldKeys {
             NSApp.activate()
             panel.makeKey()
@@ -88,6 +157,17 @@ extension HUDController {
         guard foldable(panel.pane), !folded(panel) else { return false }
         fold(panel.pane)
         return true
+    }
+
+    func standing(_ panel: HUDPanel) -> String {
+        let title = title(of: panel.pane)
+        if folded(panel) { return "HUD button, folded from “\(title)”" }
+        return switch panel.pane {
+        case .presence: "HUD card, “\(title)”"
+        case .chat: "HUD chat, “\(title)”"
+        case .palette: "HUD command palette"
+        case .page, .work, .own: "HUD pane, “\(title)”"
+        }
     }
 
     func title(of pane: HUDPane) -> String {

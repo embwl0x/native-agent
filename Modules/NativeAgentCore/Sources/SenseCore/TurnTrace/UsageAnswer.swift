@@ -38,12 +38,15 @@ struct UsageGroup {
         var credits: Decimal? = 0
         var costs: Int64 = 0
 
+        private static let measurements = [
+            "inputTokens", "cacheReadInputTokens", "cacheCreationInputTokens", "cacheWriteInputTokens",
+            "cacheWrite5mInputTokens", "cacheWrite1hInputTokens", "cacheWrite30mInputTokens", "cacheWrite12hInputTokens",
+            "outputTokens", "reasoningOutputTokens", "durationMs"
+        ].map { ($0, AnswerName($0).stringValue) }
+
         mutating func add(_ fields: [String: JSONValue], charge: [String: JSONValue]?) throws {
             calls += 1
-            for field in ["inputTokens", "cacheReadInputTokens", "cacheCreationInputTokens", "cacheWriteInputTokens",
-                          "cacheWrite5mInputTokens", "cacheWrite1hInputTokens", "cacheWrite30mInputTokens", "cacheWrite12hInputTokens",
-                          "outputTokens", "reasoningOutputTokens", "durationMs"] {
-                let key = AnswerName(field).stringValue
+            for (field, key) in Self.measurements {
                 guard let value = try TraceMeasurement.value(fields[field], field: field) else {
                     missing[key, default: 0] += 1
                     continue

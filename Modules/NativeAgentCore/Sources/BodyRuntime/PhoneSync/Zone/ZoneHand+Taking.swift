@@ -18,26 +18,6 @@ extension ZoneHand {
         }
     }
 
-    func takeWhatWaits(_ road: Road) async throws {
-        for thing in try road.store.things(.message, pen: .user) where !taking.contains(thing.name) {
-            guard let message = try? thing.read(ZoneMessage.self), let sent = message.sent, let session = thing.session,
-                  sent.sessionID == session, ZoneName.message(sent.id, in: session) == thing.name else { continue }
-            if message.withdrawn == true {
-                try await retire(thing, message, sent, road)
-                continue
-            }
-            if message.during == .waits, !UserMessageIntentSignals.isControlHandoff(sent.text) {
-                let line = thing.name.dropLast(sent.id.count)
-                guard !taking.contains(where: { $0.hasPrefix(line) }), await !isAnswering(session) else { continue }
-            }
-            taking.insert(thing.name)
-            if !UserMessageIntentSignals.isControlHandoff(sent.text) {
-                await sync.bridge.phoneArrivals.join(sent.id, in: session)
-            }
-            Task { await take(thing, message, sent, session, road) }
-        }
-    }
-
     func names(of name: String, _ message: ZoneMessage?) -> [String] {
         [name] + (message?.files ?? []).indices.map { ZoneName.file($0, of: name) }
     }
@@ -57,7 +37,8 @@ extension ZoneHand {
 
     private func readAgain(_ name: String, _ road: Road) async throws -> ZoneThing? {
         let now = try await road.transport.zoneThing(name, in: road.zone)
-        if let now, now.pen == .user, now.isSealed(with: road.secret) { try road.store.put([now]) }
+        if let now, !now.isSealed(with: road.secret) { throw DeviceSyncError.unauthorized }
+        if let now, now.pen == .user { try road.store.put([now]) }
         else { try road.store.remove([name]) }
         return now
     }
@@ -67,37 +48,97 @@ extension ZoneHand {
         return await sync.bridge.isAnswering(session)
     }
 
-    private func take(_ thing: ZoneThing, _ message: ZoneMessage, _ given: BridgeMessage, _ session: String, _ road: Road) async {
-        defer { taking.remove(thing.name) }
-        do {
-            let sent = try await withFiles(given, message, thing.name, road)
-            guard sent.sender == "ios", sent.verifySignature(secret: road.secret) else { throw Refusal.unverified }
-            var held = TakenPhoneMessage(message: sent, name: thing.name, isOurs: false)
-            let root = sync.dataRoot, secret = road.secret
-            try await sync.storage.perform { [held] in try iCloudBridge.keepTaken(held, under: secret, dataRoot: root) }
-            guard try await takePen(thing, message, session, ending: nil, road) else {
-                try await sync.storage.perform { try iCloudBridge.dropTaken(sent.id, under: secret, dataRoot: root) }
-                await sync.bridge.phoneArrivals.leave(sent.id, in: session)
-                return
+    func take(_ arrival: Arrival, held: TakenPhoneMessage?, _ road: Road) async {
+        let session = arrival.session, id = arrival.id, name = ZoneName.message(id, in: session)
+        let root = sync.dataRoot, secret = road.secret
+        defer {
+            woken.remove(arrival.key)
+            arrivals.removeAll { $0.key == arrival.key }
+            admissionChanged()
+        }
+        var held = held
+        while self.road === road {
+            do {
+                if var taken = held {
+                    if !isFirst(arrival), !arrivals.contains(where: { $0.key == arrival.key && $0.registered }) {
+                        await rest(arrival.key)
+                        continue
+                    }
+                    if !taken.isOurs {
+                        let now = try await readAgain(name, road)
+                        guard let body = try await openPickup(now, for: taken, road) else {
+                            try road.store.noteLaid([], removed: names(of: name, road.store.laid(name)?.laid.extra), in: session)
+                            try await sync.storage.perform { try iCloudBridge.dropTaken(id, under: secret, dataRoot: root) }
+                            held = nil
+                            continue
+                        }
+                        if try road.store.laid(name) == nil {
+                            try road.store.noteLaid([.init(name: name, digest: digest(of: body), ordinal: body.place, extra: body)], in: session)
+                        }
+                        taken.isOurs = true
+                        try await sync.storage.perform { [taken] in try iCloudBridge.keepTaken(taken, under: secret, dataRoot: root) }
+                        held = taken
+                    }
+                    if try road.store.thing(name) != nil { try road.store.remove([name]) }
+                    guard self.road === road else { return }
+                    if let i = arrivals.firstIndex(where: { $0.key == arrival.key }) { arrivals[i].device = taken.device }
+                    if await sync.bridge.answer(taken, under: secret) { return }
+                    guard self.road === road else { return }
+                    await rest(arrival.key, for: NAMacPresence.receiveInterval)
+                    continue
+                }
+                guard let thing = try road.store.thing(name) else { return }
+                let message = try thing.read(ZoneMessage.self)
+                guard thing.pen == .user, let given = message.sent, given.id == id, given.sessionID == session else { return }
+                if message.withdrawn == true {
+                    try await retire(thing, message, given, road)
+                    continue
+                }
+                let prepared: Result<BridgeMessage, Refusal>
+                do {
+                    let sent = try await withFiles(given, message, name, road)
+                    guard sent.sender == "ios", sent.verifySignature(secret: secret) else { throw Refusal.unverified }
+                    prepared = .success(sent)
+                } catch let refusal as Refusal { prepared = .failure(refusal) }
+                while self.road === road, try road.store.thing(name) == thing {
+                    if isFirst(arrival) {
+                        if arrival.control || message.during != .waits { break }
+                        if await !isAnswering(session) { break }
+                    }
+                    guard self.road === road else { return }
+                    await rest(arrival.key)
+                }
+                guard self.road === road, try road.store.thing(name) == thing else { continue }
+                switch prepared {
+                case .failure(let refusal):
+                    if try await takePen(thing, message, session, ending: .init(state: "error", words: refusal.words), road) {
+                        try road.store.remove([name])
+                        return
+                    }
+                case .success(let sent):
+                    var taken = TakenPhoneMessage(message: sent, name: name, isOurs: false, pickup: try pickup(message), device: message.device?.id)
+                    try await sync.storage.perform { [taken] in try iCloudBridge.keepTaken(taken, under: secret, dataRoot: root) }
+                    held = taken
+                    guard self.road === road else { return }
+                    guard try await takePen(thing, message, session, held: taken, ending: nil, road) else {
+                        try await sync.storage.perform { try iCloudBridge.dropTaken(id, under: secret, dataRoot: root) }
+                        held = nil
+                        continue
+                    }
+                    taken.isOurs = true
+                    try await sync.storage.perform { [taken] in try iCloudBridge.keepTaken(taken, under: secret, dataRoot: root) }
+                    held = taken
+                    if await !isAnswering(session), self.road === road { beginAnswer(to: taken.message, in: session) }
+                }
+            } catch {
+                await note("conversation take", error)
+                guard self.road === road else { return }
+                await rest(arrival.key, for: NAMacPresence.receiveInterval, after: error)
             }
-            held.isOurs = true
-            try await sync.storage.perform { [held] in try iCloudBridge.keepTaken(held, under: secret, dataRoot: root) }
-            try road.store.remove([thing.name])
-            if self.road?.zone == road.zone, await !isAnswering(session) { beginAnswer(to: sent, in: session) }
-            await sync.bridge.answer(held, under: secret)
-        } catch let refusal as Refusal {
-            if (try? await takePen(thing, message, session, ending: .init(state: "error", words: refusal.words), road)) == true {
-                try? road.store.remove([thing.name])
-            }
-            await sync.bridge.phoneArrivals.leave(given.id, in: session)
-        } catch {
-            await sync.bridge.phoneArrivals.leave(given.id, in: session)
-            await sync.bridge.recordSendResult(operation: "conversation take", error: error)
-            nativeLog("[iCloudBridge] a phone message is not taken yet: %@", error.localizedDescription)
         }
     }
 
-    private func takePen(_ thing: ZoneThing, _ message: ZoneMessage, _ session: String, ending: ZoneMessage.Ending?,
+    private func takePen(_ thing: ZoneThing, _ message: ZoneMessage, _ session: String, held: TakenPhoneMessage? = nil, ending: ZoneMessage.Ending?,
                          _ road: Road) async throws -> Bool {
         var body = message
         body.during = nil
@@ -116,13 +157,31 @@ extension ZoneHand {
         try road.store.noteLaid([ZoneStore.Laid(name: thing.name, digest: digest(of: body), ordinal: place, extra: body)] + files, in: session)
         do { try await road.transport.saveZone([taken], in: road.zone, unlessChanged: true) }
         catch let failure as ZoneFailure where failure == .changed || failure == .gone {
-            guard try await readAgain(thing.name, road)?.pen == .agent else {
+            let now = try await readAgain(thing.name, road)
+            guard let held, try await openPickup(now, for: held, road) != nil else {
                 try road.store.noteLaid([], removed: [thing.name] + files.map(\.name), in: session)
                 wake("read")
                 return false
             }
         }
         return true
+    }
+
+    private func pickup(_ body: ZoneMessage) throws -> String {
+        SHA256Hex.of(utf8: try ZoneThing.text(ZoneMessage(sent: body.sent, files: body.files)))
+    }
+
+    func openPickup(_ now: ZoneThing?, for held: TakenPhoneMessage, _ road: Road) async throws -> ZoneMessage? {
+        guard let now, now.kind == .message, now.pen == .agent, now.name == held.name,
+              let session = held.message.sessionID, now.session == session, now.name == ZoneName.message(held.message.id, in: session),
+              now.isSealed(with: road.secret), let body = try? now.read(ZoneMessage.self),
+              body.ending == nil, body.withdrawn != true, body.joined == nil, body.times.finished == nil,
+              let sent = body.sent, sent.id == held.message.id, sent.sessionID == session else { return nil }
+        if let expected = held.pickup { return try pickup(body) == expected ? body : nil }
+        if let original = try road.store.laid(now.name)?.laid.extra,
+           original.sent != sent || original.files != body.files { return nil }
+        do { return try await withFiles(sent, body, now.name, road) == held.message ? body : nil }
+        catch is Refusal { return nil }
     }
 
     private func withFiles(_ given: BridgeMessage, _ message: ZoneMessage, _ name: String, _ road: Road) async throws -> BridgeMessage {
@@ -138,15 +197,21 @@ extension ZoneHand {
         guard let attachments = given.attachments else { return given }
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent("taken-" + UUID().uuidString, isDirectory: true)
         defer { try? FileManager.default.removeItem(at: folder) }
-        var filled = attachments
-        for (index, file) in files.enumerated() {
-            guard let slot = filled.firstIndex(where: { $0.id == file.attachment }), filled[slot].base64.isEmpty else { continue }
-            let url = folder.appendingPathComponent(String(index))
-            do { try await road.transport.fetchZoneFile(ZoneName.file(index, of: name), in: road.zone, to: url) }
-            catch ZoneFailure.gone { throw Refusal.fileGone }
-            let data = try Data(contentsOf: url)
-            guard SHA256Hex.of(data) == file.sha256 else { throw Refusal.unverified }
-            filled[slot].base64 = data.base64EncodedString()
+        let filled = try await withThrowingTaskGroup(of: (Int, String).self) { group in
+            var result = attachments
+            for (index, file) in files.enumerated() {
+                guard let slot = attachments.firstIndex(where: { $0.id == file.attachment }), attachments[slot].base64.isEmpty else { continue }
+                group.addTask {
+                    let url = folder.appendingPathComponent(String(index))
+                    do { try await road.transport.fetchZoneFile(ZoneName.file(index, of: name), in: road.zone, to: url) }
+                    catch ZoneFailure.gone { throw Refusal.fileGone }
+                    let data = try Data(contentsOf: url)
+                    guard SHA256Hex.of(data) == file.sha256 else { throw Refusal.unverified }
+                    return (slot, data.base64EncodedString())
+                }
+            }
+            for try await (slot, value) in group { result[slot].base64 = value }
+            return result
         }
         return given.carrying(filled)
     }

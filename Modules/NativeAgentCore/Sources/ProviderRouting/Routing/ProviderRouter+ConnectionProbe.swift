@@ -32,9 +32,19 @@ public extension ProviderRouter {
             return .init(provider_id: id, verdict: .missingCredential, error: "Paste a key first.")
         }
 
-        let credential = LLMProviderStatusFeed.fingerprint(apiKey)
-        let name = ProviderHold.name(id)
+        let probe = KeyProbe(id: id, apiKey: apiKey, credential: LLMProviderStatusFeed.fingerprint(apiKey), dataRoot: dataRoot)
+        if id == "kimi-code" || id == "amazon_bedrock" { return try await probe.completion() }
+        return try await probe.account(saved: draftKey == nil)
+    }
+
+    private struct KeyProbe: Sendable {
+        let id: String
+        let apiKey: String
+        let credential: String
+        let dataRoot: URL
+
         func failed(_ failure: ProviderFailure?, model: String?, evidence: String) -> NativeAgentShared.ProviderTestResult {
+            let name = ProviderHold.name(id)
             let message: String
             switch failure {
             case .authExpired: message = "\(name) rejected this key. Paste a new one."
@@ -71,7 +81,7 @@ public extension ProviderRouter {
             return failed(ambiguous ? ProviderFailure.wire(detail, fallback: .refused) : cause, model: model, evidence: evidence)
         }
 
-        if id == "kimi-code" || id == "amazon_bedrock" {
+        func completion() async throws -> NativeAgentShared.ProviderTestResult {
             let snapshot = try await ProviderRouter(dataRoot: dataRoot).checkedProviderSnapshot()
             let probeModel = try snapshot.probeModel(for: id)
             let messages = [["role": "user", "content": "ping"]]
@@ -96,12 +106,8 @@ public extension ProviderRouter {
                 validate = nil
             }
             req.timeoutInterval = .infinity
-            let start = Date()
             do {
-                let (body, response) = try await ProviderHTTP.session.data(for: req)
-                let ms = String(format: "%.0f", Date().timeIntervalSince(start) * 1000)
-                guard let http = response as? HTTPURLResponse else { throw URLError(.badServerResponse) }
-                try ProviderFailure.checkNetworkAccess(http)
+                let (body, http, ms) = try await load(req)
                 let code = http.statusCode
                 if (200..<300).contains(code) {
                     guard !body.isEmpty, validate != nil || (try? JSONSerialization.jsonObject(with: body) as? [String: Any])?["content"] is [Any] else {
@@ -129,34 +135,17 @@ public extension ProviderRouter {
             }
         }
 
-        let modelsEndpoint: URL? = switch id {
-        case "moonshot": MoonshotModelCatalog.endpoint
-        case "openrouter": URL(string: "https://openrouter.ai/api/v1/key")
-        default: FirstPartyModelDiscovery.endpoint(id)
-        }
-        guard let modelsEndpoint else { throw URLError(.badURL) }
-        var req = URLRequest(url: modelsEndpoint)
-        req.httpMethod = "GET"
-        if id == "anthropic" {
-            req.setValue(apiKey, forHTTPHeaderField: "x-api-key")
-            req.setValue("2023-06-01", forHTTPHeaderField: "anthropic-version")
-        } else if id == "google" {
-            req.setValue(apiKey, forHTTPHeaderField: "x-goog-api-key")
-        } else {
-            req.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
-        }
-        req.timeoutInterval = .infinity
-        let requested = Date()
         typealias Response = (body: Data, http: HTTPURLResponse, ms: String)
-        let load: @Sendable () async throws -> Response = { [req] in
+        func load(_ req: URLRequest) async throws -> Response {
             let start = Date()
             let (body, response) = try await ProviderHTTP.session.data(for: req)
-            let ms = String(format: "%.0f", Date().timeIntervalSince(start) * 1000)
+            let ms = unsafe String(format: "%.0f", Date().timeIntervalSince(start) * 1000)
             guard let http = response as? HTTPURLResponse else { throw URLError(.badServerResponse) }
             try ProviderFailure.checkNetworkAccess(http)
             return (body, http, ms)
         }
-        let decode: @Sendable (Response) async throws -> ModelCatalogFetch? = { response in
+
+        func decode(_ response: Response) async throws -> ModelCatalogFetch? {
             guard (200..<300).contains(response.http.statusCode) else { return nil }
             guard let reply = try? JSONSerialization.jsonObject(with: response.body) as? [String: Any],
                   reply["error"] == nil || reply["error"] is NSNull else { throw ProviderFailure.malformedResponse }
@@ -169,33 +158,54 @@ public extension ProviderRouter {
             }
             return try await FirstPartyModelDiscovery.fetch(route: id, token: apiKey, session: ProviderHTTP.session, firstPage: response.body)
         }
-        do {
-            let response: Response
-            var catalogDetail: String?
-            let catalog = id == "moonshot" ? MoonshotModelCatalog.cache : FirstPartyModelDiscovery.catalog(for: id)
-            if draftKey == nil, let catalog {
-                let (received, error) = try await catalog.probe(credential: apiKey, dataRoot: dataRoot, load: load, decode: decode)
-                response = received
-                catalogDetail = error?.reason.replacingOccurrences(of: apiKey, with: "[redacted]")
+
+        func account(saved: Bool) async throws -> NativeAgentShared.ProviderTestResult {
+            let modelsEndpoint: URL? = switch id {
+            case "moonshot": MoonshotModelCatalog.endpoint
+            case "openrouter": URL(string: "https://openrouter.ai/api/v1/key")
+            default: FirstPartyModelDiscovery.endpoint(id)
+            }
+            guard let modelsEndpoint else { throw URLError(.badURL) }
+            var req = URLRequest(url: modelsEndpoint)
+            req.httpMethod = "GET"
+            if id == "anthropic" {
+                req.setValue(apiKey, forHTTPHeaderField: "x-api-key")
+                req.setValue("2023-06-01", forHTTPHeaderField: "anthropic-version")
+            } else if id == "google" {
+                req.setValue(apiKey, forHTTPHeaderField: "x-goog-api-key")
             } else {
-                response = try await load()
-                _ = try await decode(response)
+                req.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
             }
-            let (body, http, ms) = response
-            if (200..<300).contains(http.statusCode) {
-                if id == "openrouter", draftKey == nil, let reply = try? JSONValue.parse(body).objectValue {
-                    PlanUse.keyLimits(reply, request: req, root: dataRoot, at: requested)
+            req.timeoutInterval = .infinity
+            let requested = Date()
+            do {
+                let response: Response
+                var catalogDetail: String?
+                let catalog = id == "moonshot" ? MoonshotModelCatalog.cache : FirstPartyModelDiscovery.catalog(for: id)
+                if saved, let catalog {
+                    let (received, error) = try await catalog.probe(credential: apiKey, dataRoot: dataRoot, load: { [req] in try await self.load(req) }, decode: decode)
+                    response = received
+                    catalogDetail = error?.reason.replacingOccurrences(of: apiKey, with: "[redacted]")
+                } else {
+                    response = try await load(req)
+                    _ = try await decode(response)
                 }
-                return .init(provider_id: id, verdict: .passed,
-                             detail: "latency=\(ms)ms" + (catalogDetail.map { "; model list not saved: \($0)" } ?? ""),
-                             error: catalogDetail == nil ? nil : "I couldn't update the model list. Refresh it in Providers.",
-                             credential: credential)
+                let (body, http, ms) = response
+                if (200..<300).contains(http.statusCode) {
+                    if id == "openrouter", saved, let reply = try? JSONValue.parse(body).objectValue {
+                        PlanUse.keyLimits(reply, request: req, root: dataRoot, at: requested)
+                    }
+                    return .init(provider_id: id, verdict: .passed,
+                                 detail: "latency=\(ms)ms" + (catalogDetail.map { "; model list not saved: \($0)" } ?? ""),
+                                 error: catalogDetail == nil ? nil : "I couldn't update the model list. Refresh it in Providers.",
+                                 credential: credential)
+                }
+                return refused(http, body, model: nil, ms: ms)
+            } catch {
+                try Task.checkCancellation()
+                if error is CancellationError { throw error }
+                return interrupted(error)
             }
-            return refused(http, body, model: nil, ms: ms)
-        } catch {
-            try Task.checkCancellation()
-            if error is CancellationError { throw error }
-            return interrupted(error)
         }
     }
 }

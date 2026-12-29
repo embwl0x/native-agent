@@ -8,6 +8,19 @@ import MacNerves
 import DeskCore
 import ProviderRouting
 // Blueprint: | `ApprovalExecution+Settlement.swift` | Provenance checks precede spend; receipts precede continuation. |
+extension ApprovalInbox {
+    @discardableResult
+    func recordReplayOutcome(_ id: String, executedAction: JSONValue, detail: String, onlyIfMissing: Bool = false) async -> Bool {
+        do {
+            try await annotateExecution(id, executedAction: executedAction, detail: detail, onlyIfMissing: onlyIfMissing)
+            return true
+        } catch {
+            nativeLog("[approvals] execution record write failed for \(id): \(TurnSecretRedactor.redactText(error.localizedDescription))")
+            return false
+        }
+    }
+}
+
 extension ApprovalExecution {
     static let saveDeskReceiptAction = "save_desk_receipt"
 
@@ -76,9 +89,7 @@ extension ApprovalExecution {
         defer { if !receiptOwnsRelease { owners.release(root: dataRoot, approvalID: rec.id) } }
         if let retained = owners.settlement(root: dataRoot, approvalID: rec.id) {
             receiptOwnsRelease = true
-            if case .success = await settleApprovalExecution(rec.id, dataRoot: dataRoot, settlement: retained), !Task.isCancelled {
-                await ensureChatToolApprovalOutcomeReceipt(approvalID: rec.id, dataRoot: dataRoot, reportInBackground: reportInBackground)
-            }
+            await finishChatApproval(rec.id, dataRoot: dataRoot, settlement: retained, reportInBackground: reportInBackground)
             return
         }
         guard rec.state.isTerminal, !rec.takenBack, let decision = rec.approvalDecision else { return }
@@ -95,7 +106,7 @@ extension ApprovalExecution {
                     return
                 }
             }
-            try? await ApprovalInbox(root: dataRoot).annotateExecution(
+            await ApprovalInbox(root: dataRoot).recordReplayOutcome(
                 rec.id,
                 executedAction: outcome.reporting(.object([
                     "op": .string(op),
@@ -115,9 +126,7 @@ extension ApprovalExecution {
                 "status": .string("blocked"), "effects": .string("none"),
                 "error": .string(error.localizedDescription),
             ]), detail: "This card's record of who asked for it cannot be read, so it did not run. Asking again makes a new card.")
-            if case .success = await settleApprovalExecution(rec.id, dataRoot: dataRoot, settlement: refused), !Task.isCancelled {
-                await ensureChatToolApprovalOutcomeReceipt(approvalID: rec.id, dataRoot: dataRoot, reportInBackground: reportInBackground)
-            }
+            await finishChatApproval(rec.id, dataRoot: dataRoot, settlement: refused, reportInBackground: reportInBackground)
             return
         }
         if !MacInjectionToolNames.isInjectionTool(replay.toolName) {
@@ -135,11 +144,11 @@ extension ApprovalExecution {
                 let interrupted = Self.interruptedSettlement(action: replay.toolName, op: "chat_tool_approval_replay",
                     fields: ["tool": .string(replay.toolName), "surface": .string(replay.surface),
                              "error": .string("execution already started; automatic replay refused")])
-                try? await inbox.annotateExecution(rec.id, executedAction: interrupted.action, detail: interrupted.detail, onlyIfMissing: true)
+                await inbox.recordReplayOutcome(rec.id, executedAction: interrupted.action, detail: interrupted.detail, onlyIfMissing: true)
                 await ensureChatToolApprovalOutcomeReceipt(approvalID: rec.id, dataRoot: dataRoot, reportInBackground: reportInBackground)
                 return
             case .unavailable:
-                try? await inbox.annotateExecution(
+                await inbox.recordReplayOutcome(
                     rec.id,
                     executedAction: .object([
                         "op": .string("chat_tool_approval_replay"),
@@ -156,7 +165,20 @@ extension ApprovalExecution {
             }
         }
         try? await ApprovalInbox(root: dataRoot).markRunning(rec.id)
-        let settlement: ApprovalExecutionOwners.Settlement
+        let settlement = await replayApprovedTool(rec, replay: replay, dataRoot: dataRoot, carried: carried)
+        receiptOwnsRelease = true
+        await finishChatApproval(rec.id, dataRoot: dataRoot, settlement: settlement, reportInBackground: reportInBackground)
+    }
+
+    private func finishChatApproval(_ id: String, dataRoot: URL, settlement: ApprovalExecutionOwners.Settlement,
+                                    reportInBackground: Bool) async {
+        if case .success = await settleApprovalExecution(id, dataRoot: dataRoot, settlement: settlement), !Task.isCancelled {
+            await ensureChatToolApprovalOutcomeReceipt(approvalID: id, dataRoot: dataRoot, reportInBackground: reportInBackground)
+        }
+    }
+
+    private func replayApprovedTool(_ rec: ApprovalRecord, replay: ChatToolApprovalReplay, dataRoot: URL,
+                                    carried: (sources: [String], elevated: [String])) async -> ApprovalExecutionOwners.Settlement {
         do {
             let ceiling = try replay.fileAccessCeiling.get()
             let tools = effects.toolDispatchClient(
@@ -225,11 +247,11 @@ extension ApprovalExecution {
             }
             let receipt = Self.toolApprovalExecutionReceipt(toolName: replay.toolName, surface: replay.surface, result: result, turn: turn,
                 operation: "chat_tool_approval_replay")
-            settlement = .init(action: receipt.action,
+            return .init(action: receipt.action,
                 detail: "", result: result)
         } catch {
             nativeLog("[approvals] approved chat tool replay failed for \(rec.id): \(error)")
-            settlement = .init(action: .object([
+            return .init(action: .object([
                     "op": .string("chat_tool_approval_replay"),
                     "tool": .string(replay.toolName),
                     "surface": .string(replay.surface),
@@ -238,11 +260,8 @@ extension ApprovalExecution {
                 ]),
                 detail: "\(replay.toolName) approved replay FAILED: \(error.localizedDescription)")
         }
-        receiptOwnsRelease = true
-        if case .success = await settleApprovalExecution(rec.id, dataRoot: dataRoot, settlement: settlement), !Task.isCancelled {
-            await ensureChatToolApprovalOutcomeReceipt(approvalID: rec.id, dataRoot: dataRoot, reportInBackground: reportInBackground)
-        }
     }
+
     @discardableResult
     public func ensureChatToolApprovalOutcomeReceipt(
         approvalID: String,
@@ -348,18 +367,18 @@ extension ApprovalExecution {
                             Do not repeat the approved action or ask to approve this card again.
                             """)
                     await MyQueue.acknowledgeCardHandoff(resume.handoff, dataRoot: dataRoot)
-                } catch let error as TurnContinuationRuntime.ApprovalFollowUpOutcomeUnknown {
-                    try await settle { try await retainUncertainHandoff(error.localizedDescription) }
-                    await effects.chatTurnCompleted(sessionID: replay.sessionId)
-                    return true
-                } catch is CancellationError where Task.isCancelled {
-                    _ = try await settle { try await inbox.annotateChatContinuation(approvalID, done: true, settlement: "stopped") }
-                    await effects.chatTurnCompleted(sessionID: replay.sessionId)
-                    return true
                 } catch {
-                    try await inbox.releaseUnadmittedChatContinuation(rec.id, reason: TurnSecretRedactor.redactText(error.localizedDescription))
+                    let unfinished = error as? TurnContinuationRuntime.CardFollowUpUnfinished
+                    guard unfinished != nil || (error is CancellationError && Task.isCancelled) else {
+                        try await inbox.releaseUnadmittedChatContinuation(rec.id, reason: TurnSecretRedactor.redactText(error.localizedDescription))
+                        await effects.chatTurnCompleted(sessionID: replay.sessionId)
+                        return false
+                    }
+                    if unfinished?.stopped == true, resume.handoff.isEmpty {
+                        _ = try await settle { try await inbox.annotateChatContinuation(approvalID, done: true, settlement: "stopped") }
+                    } else { try await settle { try await retainUncertainHandoff(error.localizedDescription) } }
                     await effects.chatTurnCompleted(sessionID: replay.sessionId)
-                    return false
+                    return true
                 }
                 _ = try await inbox.annotateChatContinuation(rec.id, done: true, settlement: "completed")
                 _ = await AgentScreen.resume(card: rec.id, decision: decision, completed: resultClass == .succeeded,

@@ -142,7 +142,7 @@ extension TelegramPollLoop {
         } catch is CancellationError {
             return
         } catch {
-            let retryDelay = await commandMenuBackoff.recordFailure()
+            let retryDelay = await commandMenuBackoff.recordFailure(error)
             await writeStatePatch([
                 "commandMenu": .object([
                     "botIdentity": .string(botIdentity),

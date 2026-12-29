@@ -20,6 +20,8 @@ extension AbilityStore {
         case cas(String, expected: JSONValue, value: JSONValue, ttl: Int64?)
         case page
 
+        private static let keyBytes = 256
+
         var writes: Bool { writeKey != nil }
 
         var keyedWrite: Bool {
@@ -48,6 +50,25 @@ extension AbilityStore {
             return data
         }
 
+        init(_ callback: SenseWire.Callback, fields: [String: JSONValue]) throws {
+            guard callback.reply == .state else { throw SenseFailure(code: "bad_state", message: "Expected a notebook operation.") }
+            let args: [JSONValue]
+            if callback == .list {
+                args = fields["prefix"].map { [$0] } ?? []
+            } else {
+                guard let key = fields["key"] else { throw SenseFailure(code: "bad_state", message: "Sense state requires a key.") }
+                if callback == .cas || callback == .set {
+                    guard let value = fields["value"] else { throw SenseFailure(code: "bad_state", message: "Sense state requires a JSON value.") }
+                    let options = fields["options"].map { [$0] } ?? []
+                    if callback == .cas {
+                        guard let expected = fields["expected"] else { throw SenseFailure(code: "bad_state", message: "Compare-and-swap requires an expected value.") }
+                        args = [key, expected, value] + options
+                    } else { args = [key, value] + options }
+                } else { args = [key] }
+            }
+            try self.init(String(callback.rawValue.dropFirst("state_".count)), args, allowsDefaultEntry: false)
+        }
+
         init(_ operation: String, _ args: [JSONValue], allowsDefaultEntry: Bool = true) throws(SenseFailure) {
             let bad = SenseFailure(code: "bad_state", message: """
                 Use get(key), set(key, value, options?), delete(key), list(prefix?), or cas(key, expected, value, options?). \
@@ -57,13 +78,13 @@ extension AbilityStore {
                 if args.isEmpty { self = .list(""); return }
                 guard args.count == 1 else { throw bad }
                 if args[0] == .null { self = .list(""); return }
-                guard case .string(let prefix) = args[0], prefix.utf8.count <= SenseWire.stateKeyBytes else { throw bad }
+                guard case .string(let prefix) = args[0], prefix.utf8.count <= Self.keyBytes else { throw bad }
                 self = .list(prefix)
                 return
             }
             if allowsDefaultEntry, operation == "get", args.isEmpty { self = .get("part"); return }
             if allowsDefaultEntry, operation == "set", args.count == 1 { self = .set("part", args[0], ttl: nil, preservesIdenticalWrite: true); return }
-            guard case .string(let key)? = args.first, SenseWire.validStateKey(key) else { throw bad }
+            guard case .string(let key)? = args.first, !key.isEmpty, key.utf8.count <= Self.keyBytes else { throw bad }
             func ttl(at index: Int) throws(SenseFailure) -> Int64? {
                 guard args.count > index else { return nil }
                 guard args.count == index + 1 else { throw bad }
@@ -161,16 +182,19 @@ extension AbilityStore {
                 entry.expires_at.map { $0 <= now } == true ? key : nil
             }
             for key in expired { state.removeValue(forKey: key); metadata.removeValue(forKey: key) }
+            if case .cas(let key, let expected, _, _) = call, (state[key] ?? .null) != expected {
+                return .object(["swapped": .bool(false), "current_rev": state[key].map { _ in .int(metadata[key]?.rev ?? 0) } ?? .null])
+            }
             let keyLimit = max(notebookMaxKeys, state.count)
             func encoded() throws -> Data {
                 var envelope = state
                 if !metadata.isEmpty { envelope[""] = try .fromEncodable(metadata) }
                 return try JSONEncoder().encode(envelope)
             }
-            func listRow(_ key: String) throws -> JSONValue? {
+            func listRow(_ key: String, bytes: Int? = nil) throws -> JSONValue? {
                 guard let value = state[key] else { return nil }
                 let entry = metadata[key]
-                return .object(["key": .string(key), "bytes": .int(Int64(try JSONEncoder().encode(value).count)),
+                return .object(["key": .string(key), "bytes": .int(Int64(try bytes ?? JSONEncoder().encode(value).count)),
                                 "rev": .int(entry?.rev ?? 0), "updated_at": entry.map { .string($0.updated_at.formatted(.iso8601)) } ?? .null,
                                 "expires_at": entry?.expires_at.map { .string($0.formatted(.iso8601)) } ?? .null])
             }
@@ -178,14 +202,17 @@ extension AbilityStore {
                 (key, try listRow(key) ?? .null, try encoded().count)
             } else { nil }
             var changed = !expired.isEmpty
+            var writtenBytes: Int?
             func set(_ key: String, _ value: JSONValue, ttl: Int64?, preservesIdenticalWrite: Bool) throws -> Int64 {
                 let previous = metadata[key]
                 if preservesIdenticalWrite, state[key] == value, previous?.expires_at == nil { return previous?.rev ?? 0 }
-                guard try JSONEncoder().encode(value).count <= SenseWire.stateValueBytes else {
+                let bytes = try JSONEncoder().encode(value).count
+                guard bytes <= notebookValueBytes else {
                     throw SenseFailure(code: "state_limit", message: "Notebook values must be at most 256 KiB.")
                 }
                 let (rev, overflow) = (previous?.rev ?? 0).addingReportingOverflow(1)
                 guard !overflow else { throw SenseFailure(code: "state_limit", message: "Notebook key exhausted its revisions.") }
+                writtenBytes = bytes
                 state[key] = value
                 metadata[key] = NotebookMetadata(updated_at: now, expires_at: ttl.map { now.addingTimeInterval(Double($0)) }, rev: rev)
                 changed = true
@@ -212,10 +239,7 @@ extension AbilityStore {
                 if state.removeValue(forKey: key) != nil { changed = true }
                 metadata.removeValue(forKey: key)
                 result = .null
-            case .cas(let key, let expected, let value, let ttl):
-                guard (state[key] ?? .null) == expected else {
-                    return .object(["swapped": .bool(false), "current_rev": state[key].map { _ in .int(metadata[key]?.rev ?? 0) } ?? .null])
-                }
+            case .cas(let key, _, let value, let ttl):
                 result = .object(["swapped": .bool(true), "rev": .int(try set(key, value, ttl: ttl, preservesIdenticalWrite: false))])
             }
             guard changed else { return result }
@@ -224,7 +248,7 @@ extension AbilityStore {
                 throw SenseFailure(code: "state_limit", message: "Notebook is limited to 2 MiB and 256 keys.")
             }
             let delta: JSONValue? = if let before {
-                .object(["key": .string(before.key), "before": before.row, "after": try listRow(before.key) ?? .null,
+                .object(["key": .string(before.key), "before": before.row, "after": try listRow(before.key, bytes: writtenBytes) ?? .null,
                          "bytes": .int(Int64(data.count - before.bytes))])
             } else { nil }
             do { try DurableFiles.writeDataAtomicDurable(data, to: notebook) }

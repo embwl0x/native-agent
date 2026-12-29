@@ -103,10 +103,10 @@ public struct AgentConversationContinuation: Sendable {
             let resumed = AgentConversationSession.resumeQueued(turn: turn, mac: .init(dataRoot: dataRoot), conversation: .init(),
                 workspace: workspace, row, dataRoot: dataRoot) { tool, input, turn, conversation, mac in
                 let chain = try makeGatedToolDispatchClient(tools: tools, jobStore: engine.resolve().agentJobs.store, fileAccess: "auto", dataRoot: dataRoot,
-                    verifiedSessionId: session)
+                    verifiedSessionId: turn.verifiedSessionID)
                 var invocation = ChatToolInvocation().serving(conversation: conversation.internalRead)
                 invocation.macOperation = mac
-                return try await chain.dispatch(tool: tool, input: input, surface: surface, turn: turn, invocation: invocation)
+                return try await chain.dispatch(tool: tool, input: input, surface: turn.envelope?.surface ?? surface, turn: turn, invocation: invocation)
             }
             if !resumed { waitingForContacts = true }
         }
@@ -369,7 +369,7 @@ public struct AgentConversationContinuation: Sendable {
         let route = AgentBridgeCompletionRoute(asking: row, turnSessionId: session)
         let retainedReply: HistoryChatMessage?
         if notice == nil, peer != nil {
-            let path = dataRoot.appendingPathComponent("chat/messages/\(session).jsonl")
+            let path = DataRootPaths.liveTranscript(session, in: dataRoot)
             retainedReply = try await DurableFiles.withFileLock(path) { try await StandingTranscripts.saved(at: path).rows }
                 .last { $0.row.line.answers == row.operationID }
             guard retainedReply == nil || retainedReply?.savedRunID != nil else { throw CocoaError(.fileReadCorruptFile) }
@@ -398,6 +398,9 @@ public struct AgentConversationContinuation: Sendable {
         let encoder = JSONEncoder(); encoder.outputFormatting = [.sortedKeys]
         let digest = try await lifecycle.cachedRequestDigest(deliveryId: deliveryID)
             ?? SHA256Hex.of(try encoder.encode(receipt))
+        let returns = route.turnSessionId != nil && SessionConversation.kind(row.scopeSessionID, dataRoot: dataRoot)?.isPersonConversation == true
+        let speech = returns ? ChatTurnSteering.Speech(into: row.scopeSessionID, source: session, dataRoot: dataRoot) : nil
+        defer { speech?.leave() }
         let answered: Answered
         do {
             answered = try await answer(deliveryID, digest: digest, session: session, route: route, principal: row.agent,
@@ -421,6 +424,7 @@ public struct AgentConversationContinuation: Sendable {
                 request.contactFrame = frame
                 var asked = request.turn(dataRoot: dataRoot)
                 asked.causes = [row.operationID]
+                asked[ChatTurnSteering.Speech.self] = speech
                 let incomingTurn = asked
                 let admitted = try await TurnAdmission.admittedRun(turn: incomingTurn,
                     arrival: request.arrival(retainedReply != nil ? .saved : .shown), dataRoot: dataRoot, waitForCapacity: true) { [request] turn in
@@ -483,6 +487,8 @@ public struct AgentConversationContinuation: Sendable {
                     -> TurnAdmission.Admitted<(ChatResponse, Turn)>)
         async throws -> Answered {
         let runID = runID ?? CausalTransitionEvidence.opaqueIdentity(deliveryID)
+        guard let release = lifecycle.carry(deliveryID) else { return .held }
+        defer { release() }
         let response: ChatResponse
         let turn: Turn
         switch try await lifecycle.claim(deliveryId: deliveryID, requestDigest: digest, sessionId: session, responseRunId: runID,

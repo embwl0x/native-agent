@@ -16,7 +16,7 @@ public actor AdaptiveMemoryPromoter {
     var finishInterpretation: (@Sendable (AfterTurnContext, String, [AfterTurnPart]) async -> Bool)?
     var door: LivedMomentDoor?
     var inFlightMoments: Set<String> = []
-    var recordedMoments: [String: String] = [:]
+    private var awaitingJudgment: [String: [@Sendable () async -> Void]] = [:]
     private var owedRecordings: [UUID: Task<String?, Never>] = [:]
     var recoveries: [String: (value: RecoveryCheckpoint, route: String?)] = [:]
     var pendingLiveObservations = 0
@@ -61,6 +61,7 @@ public actor AdaptiveMemoryPromoter {
         assistantMessage: String,
         sessionId: String,
         surface: String = "chat",
+        moment: String?,
         turn: Turn,
         senseReads: SenseTurnReads?
     ) async -> AdaptiveMemoryObservation {
@@ -79,10 +80,12 @@ public actor AdaptiveMemoryPromoter {
                 if observationID == id { observationTail = nil; observationID = nil }
             }
             _ = await previous?.value
-            return await self.interpretAndObserve(userMessage: userMessage,
+            let observation = await self.interpretAndObserve(userMessage: userMessage,
                 assistantMessage: assistantMessage,
                 sessionId: sessionId, surface: surface, origin: origin,
-                turnId: turn.id, turn: turn, senseReads: senseReads)
+                moment: moment, turn: turn, senseReads: senseReads)
+            if let moment, observation.extraction.semanticStatus != .deferred { self.judged(moment) }
+            return observation
         }
         observationTail = operation
         liveOperations[id] = operation
@@ -104,6 +107,7 @@ public actor AdaptiveMemoryPromoter {
         standingAgentName: String? = nil,
         repliedAt: Date? = nil,
         recalled: ShownRecall? = nil,
+        heardWaits: [String]? = nil,
         turn: Turn
     ) async -> String? {
         guard let door else { return nil }
@@ -118,11 +122,11 @@ public actor AdaptiveMemoryPromoter {
             elevatedSources: steer.elevated, originPrincipal: turn.originPrincipal,
             attribution: origin.map(\.attribution) ?? turn.messageAttribution,
             carriedSources: steer.sources, careWakes: origin?.careWakes, fileAccessCeiling: turn.fileAccessCeiling)
+        momentTurn.heardWaits = heardWaits
         momentTurn.recalled = recalled
         momentTurn.ownWork = turn.ownWork
         let owedTurn = momentTurn
         let recordingID = UUID()
-        let turnID = turn.id
         let recording = Task<String?, Never> {
             defer { owedRecordings[recordingID] = nil }
             let careWake = owedTurn.isCareWake
@@ -139,28 +143,30 @@ public actor AdaptiveMemoryPromoter {
             if share == .settlement { recorded.settlesOnly = true }
             let kept = recorded
             let id = await settle { await door.recordOwed(kept) }
-            if let id, !stopped {
-                inFlightMoments.insert(id)
-                recordedMoments[turnID] = id
-            }
+            if let id, !stopped { inFlightMoments.insert(id) }
             return id
         }
         owedRecordings[recordingID] = recording
         return await recording.value
     }
 
-    private func liveMomentID(turnId: String) -> String? {
-        guard door != nil, let id = recordedMoments[turnId] else { return nil }
-        return inFlightMoments.contains(id) ? id : nil
+    public func whenJudged(_ moment: String, _ done: @escaping @Sendable () async -> Void) {
+        awaitingJudgment[moment, default: []].append(done)
+        if stopped { judged(moment) }
+    }
+
+    func judged(_ moment: String) {
+        for done in awaitingJudgment.removeValue(forKey: moment) ?? [] { Task { await done() } }
+    }
+
+    func judgedAll() {
+        for moment in Array(awaitingJudgment.keys) where stopped || !inFlightMoments.contains(moment) { judged(moment) }
     }
 
     public func sleep() async {
         stopped = true
-        heldDrainIsIdle = nil
         for operation in liveOperations.values { operation.cancel() }
-        let recordings = Array(owedRecordings.values)
-        for recording in recordings { _ = await recording.value }
-        _ = await observationTail?.value
+        await shutdown()
     }
 
     public func shutdown() async {
@@ -169,6 +175,7 @@ public actor AdaptiveMemoryPromoter {
         let recordings = Array(owedRecordings.values)
         for recording in recordings { _ = await recording.value }
         _ = await observationTail?.value
+        judgedAll()
     }
 
     public func configureInterpretation(
@@ -190,23 +197,59 @@ public actor AdaptiveMemoryPromoter {
     private func interpretAndObserve(userMessage: String, assistantMessage: String,
                                      sessionId: String,
                                      surface: String, origin: AfterTurnOrigin?,
-                                     turnId: String?, turn: Turn,
+                                     moment: String?, turn: Turn,
                                      senseReads: SenseTurnReads?) async -> AdaptiveMemoryObservation {
         let skipped = AdaptiveMemoryObservation(proposals: [], extraction: .init(
             candidates: [], semanticStatus: .skipped
         ))
-        let momentID = turnId.flatMap { liveMomentID(turnId: $0) }
-        defer {
-            if let momentID { inFlightMoments.remove(momentID) }
-            if let turnId { recordedMoments[turnId] = nil }
-        }
-        guard let momentID,
+        defer { if let moment { inFlightMoments.remove(moment) } }
+        guard door != nil, let moment, inFlightMoments.contains(moment),
               !Task.isCancelled, let memory else { return skipped }
         return await interpretMemoryManager(
             memory: memory, userMessage: userMessage,
             assistantMessage: assistantMessage, sessionId: sessionId, surface: surface,
-            origin: origin, turnId: turnId,
-            momentID: momentID, turn: turn, senseReads: senseReads)
+            origin: origin, turnId: turn.id,
+            momentID: moment, turn: turn, senseReads: senseReads)
+    }
+
+    enum MomentShare: Sendable { case whole, settlement }
+
+    func share(whole: Bool, settles: () async -> Bool) async -> MomentShare? {
+        guard !whole else { return .whole }
+        return await settles() ? .settlement : nil
+    }
+
+    func actedWhileOpen(_ turn: CognitiveMomentTurn, dataRoot: URL) async -> Bool? {
+        do {
+            if let id = turn.turnId { try await (TurnTraceContext.bus ?? .shared).flush(turnId: id) }
+            let acts = try await MemoryManagerAct.completedActs(turn, dataRoot: dataRoot)
+            guard !acts.isEmpty else { return false }
+            return try await DeskStore(dataRoot: dataRoot).liveState().items.contains { MemoryManagerAct.canSettle($0, with: acts) }
+        } catch {
+            TurnTraceBus.fire(TurnTraceEvent(turnId: turn.turnId ?? turn.sessionId, kind: "memory.promise.evidence",
+                sessionId: turn.sessionId, surface: turn.surface,
+                payload: .object(["unavailable": .string(error.localizedDescription)]), turn: nil))
+            return nil
+        }
+    }
+
+    static func settlementWords(_ turn: CognitiveMomentTurn) -> String {
+        personSpoke(turn) ? turn.asked : ""
+    }
+
+    package static func personSpoke(_ turn: CognitiveMomentTurn) -> Bool {
+        if let attribution = turn.attribution { return attribution.speaker == .owner }
+        return personSpoke(principal: turn.originPrincipal, standingAgent: turn.standingAgentName,
+            envelope: TurnEnvelope.fromPersistedMetadata(turn.envelope), surface: turn.surface)
+    }
+
+    func replyDelivered(_ turn: CognitiveMomentTurn) async -> Bool {
+        guard turn.repliedAt != nil, !turn.assistant.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              turn.standingAgentName == nil, turn.originPrincipal == "person" || turn.originPrincipal == "self",
+              let envelope = TurnEnvelope.fromPersistedMetadata(turn.envelope),
+              AgentBridgeCompletionRoute.Kind(surface: envelope.replyRoute.surface) == .local,
+              let kind = await conversationKind(turn.sessionId) else { return false }
+        return kind == .direct || kind == .channel || Self.personSpoke(turn)
     }
 
     private static func wholeMoment(careWake: Bool, ownWork: Bool, messageID: String?) -> Bool {
@@ -268,7 +311,7 @@ public actor AdaptiveMemoryPromoter {
     }
 
     package func reflectionReading(user: String, reply: String, session: String?, surface: String, standingAgent: String?, turn: Turn,
-                                   routine: Bool) async -> JSONValue? {
+                                   routine: Bool, holdsPromises: Bool) async -> JSONValue? {
         guard let door else { return nil }
         do {
             let kind = try SessionConversation.checkedKind(session, dataRoot: door.dataRoot, includingArchived: true)
@@ -281,7 +324,7 @@ public actor AdaptiveMemoryPromoter {
                                          words: user, attested: false) != nil
             let subject = Self.reflectionClass(surface: surface, session: session, principal: turn.originPrincipal, whole: whole, peer: peer, reply: reply)
             let reading = try await Self.emptyRoundReading(dataRoot: door.dataRoot, kind: "reflection", subject: subject,
-                cMiss: 4, maySkip: kind != nil && (!whole || (routine && subject.hasPrefix("self:"))))
+                cMiss: 4, maySkip: !holdsPromises && kind != nil && (!whole || (routine && subject.hasPrefix("self:"))))
             guard !whole, case .object(var fields) = reading, fields["quiet"] == .bool(true) else { return reading }
             let evidence = CognitiveMomentTurn(sessionId: session ?? "", surface: surface, user: "", asked: "", assistant: "", turnId: turn.id)
             if await actedWhileOpen(evidence, dataRoot: door.dataRoot) != true { fields["quiet"] = .bool(false) }

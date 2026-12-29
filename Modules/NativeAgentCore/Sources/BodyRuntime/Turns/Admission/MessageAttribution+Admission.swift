@@ -25,7 +25,7 @@ extension MessageAttribution {
     }
 
     static func contact(credential: String?, through route: String? = nil, via: String?, conversationID: String?,
-                        replyTo: String?, identity: AgentContactIdentity?, reportedCodexThread: UUID? = nil) -> Self {
+                        replyTo: String?, identity: AgentContactIdentity?, reportedCodexThread: UUID? = nil, speakingAs: String? = nil) -> Self {
         let door = credential ?? route
         let peer = identity?.peers.first { $0["id"] == door }
         let relay = Relay(surface: AgentBridgeSurface.id, via: via ?? peer?["transport"], contactID: door,
@@ -34,7 +34,7 @@ extension MessageAttribution {
         guard let credential, !credential.isEmpty, peer != nil else {
             return Self(.unknown, relay: relay, evidence: .unknown)
         }
-        return Self(.peer(id: credential), relay: relay)
+        return Self(.peer(id: credential), relay: relay, displayName: speakingAs)
     }
 
     static func reply(from source: String?, through door: String, conversationID: String?, to replyID: String,
@@ -42,6 +42,13 @@ extension MessageAttribution {
         let respondent = source.flatMap { $0.hasPrefix("peer:") ? String($0.dropFirst(5)).trimmedNonEmpty : nil }
         return contact(credential: respondent, through: door, via: nil, conversationID: conversationID,
                        replyTo: replyID, identity: identity)
+    }
+
+    var isCorrespondent: Bool {
+        switch speaker {
+        case .owner, .peer, .helper: true
+        case .person, .unknown, .body, .myself: false
+        }
     }
 
     var heardFrom: String {

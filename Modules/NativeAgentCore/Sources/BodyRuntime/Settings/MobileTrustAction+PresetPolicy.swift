@@ -30,15 +30,17 @@ extension MobileTrustAction.Preset {
 
     public func save(
         dataRoot: URL,
-        fullMacConfirmed: Bool,
+        fullMacConfirmed: Bool, expecting: [String: JSONValue]? = nil,
         guardedByLockedPolicy: (@Sendable ([String: JSONValue]) throws -> Void)? = nil
-    ) async throws -> TrustPolicy {
+    ) async throws -> TrustCenter.PolicyWrite {
         guard !plan.requiresFullMacConfirmation || fullMacConfirmed else {
             throw TrustCenterError.invalidRequest
         }
-        return try await TrustCenter(dataRoot: dataRoot).applyPresetPatchChecked(
-            patch.mapValues { JSONValue(fromFoundation: $0) }, guardedByLockedPolicy: guardedByLockedPolicy)
+        return try await TrustCenter(dataRoot: dataRoot).writeSetting(
+            policyPatch, expecting: expecting, guardedByLockedPolicy: guardedByLockedPolicy)
     }
+
+    var policyPatch: [String: JSONValue] { patch.mapValues { JSONValue(fromFoundation: $0) } }
 
     var patch: [String: Any] {
         let plan = plan, full = plan.agentAccessMode == "full"

@@ -352,7 +352,7 @@ extension CognitiveSubstrate {
         if let completion = entry.completion, completion.nodeKey != tagged,
            !legacy || !field.hasLived(seq, key: completion.nodeKey) {
             if !reaction.isEmpty {
-                reconsolidateCompletion(completion, outcome: entry.outcome, now: event.occurredAt, reaction: weighted.valence)
+                reconsolidateCompletion(completion, outcome: entry.outcome, reaction: weighted.valence)
             }
             if legacy { field.markLived(seq, key: completion.nodeKey) }
         }
@@ -416,7 +416,7 @@ extension CognitiveSubstrate {
         }
         let listed = priors.map { prior -> String in
             let minutes = max(0, request.at.timeIntervalSince(prior.at) / 60).rounded(.towardZero) + 0
-            let ago = minutes < 60
+            let ago = unsafe minutes < 60
                 ? String(format: "%.0f min ago", minutes)
                 : String(format: "%.0f h %.0f min ago", (minutes / 60).rounded(.towardZero),
                          minutes.truncatingRemainder(dividingBy: 60))

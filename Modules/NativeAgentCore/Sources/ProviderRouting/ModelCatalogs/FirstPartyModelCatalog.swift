@@ -284,12 +284,6 @@ public enum FirstPartyModelCatalog {
             ?? shippedDescriptor(for: modelID, providerID: provider)
     }
 
-    public static func listedSpelling(_ modelID: String, providerID: String, dataRoot: URL = PersistenceCore.defaultDataRoot()) -> String? {
-        let provider = providerID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return FirstPartyModelDiscovery.liveDescriptor(for: modelID, route: provider, dataRoot: dataRoot)?.id
-            ?? (provider == "deepseek" ? shippedDescriptor(for: modelID, providerID: provider)?.id : nil)
-    }
-
     static func shippedDescriptor(for modelID: String, providerID: String) -> FirstPartyModelDescriptor? {
         let id = modelID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let lookup = providerID == "deepseek" ? deepSeekModelID(id) : id
@@ -337,33 +331,6 @@ public enum FirstPartyModelCatalog {
         }
     }
 
-    public static func routeCarries(_ modelID: String, providerID: String?, dataRoot: URL = PersistenceCore.defaultDataRoot()) -> Bool {
-        guard let providerID else { return true }
-        let catalog = models(forProviderID: providerID)
-        guard hasCatalog(providerID) else { return true }
-        let id = modelID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let route = providerID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if FirstPartyModelDiscovery.isLiveRoute(route) {
-            let list = FirstPartyModelDiscovery.currentList(route: route, dataRoot: dataRoot)
-            return !list.isLive || list.row(for: route == "deepseek" ? deepSeekModelID(id) : id) != nil
-        }
-        return catalog.contains { $0.id.lowercased() == id }
-    }
-
-    public static func pickerRow(_ modelID: String, providerID: String, rows: [JSONValue], dataRoot: URL) -> [String: JSONValue]? {
-        let route = providerID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if let listed = FirstPartyModelDiscovery.liveDescriptor(for: modelID, route: route, dataRoot: dataRoot) { return listed.providerJSON() }
-        return rows.lazy.compactMap(\.objectValue).first { $0["id"] == .string(modelID) }
-    }
-
-    public static func routeListsUnrunnable(_ modelID: String, providerID: String, dataRoot: URL = PersistenceCore.defaultDataRoot()) -> Bool {
-        let route = providerID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard FirstPartyModelDiscovery.isLiveRoute(route) else { return false }
-        let id = modelID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return FirstPartyModelDiscovery.currentList(route: route, dataRoot: dataRoot).unrunnable
-            .contains { FirstPartyModelDiscovery.sameModel($0, id) }
-    }
-
     public static func hasCatalog(_ providerID: String) -> Bool {
         !models(forProviderID: providerID).isEmpty
             || FirstPartyModelDiscovery.isLiveRoute(providerID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
@@ -383,7 +350,12 @@ public enum FirstPartyExecutionControls {
     public static func maxOutputTokens(
         model: String, providerID: String, dataRoot: URL = PersistenceCore.defaultDataRoot()
     ) throws -> Int {
-        guard let descriptor = FirstPartyModelCatalog.descriptor(for: model, providerID: providerID, dataRoot: dataRoot) else {
+        try maxOutputTokens(model: model, providerID: providerID,
+            descriptor: FirstPartyModelCatalog.descriptor(for: model, providerID: providerID, dataRoot: dataRoot))
+    }
+
+    static func maxOutputTokens(model: String, providerID: String, descriptor: FirstPartyModelDescriptor?) throws -> Int {
+        guard let descriptor else {
             throw LLMError.providerError(message: "Output budget for \(model) on \(providerID) is unknown. Refresh Providers and select a catalog model.")
         }
         return descriptor.maxOutputTokens ?? 65_536
@@ -413,31 +385,21 @@ public enum FirstPartyExecutionControls {
         }
     }
 
-    public static func anthropicEffort(
-        model: String, requested: String?, providerID: String = "anthropic", dataRoot: URL = PersistenceCore.defaultDataRoot()
-    ) throws -> String? {
-        guard let requested else { return nil }
-        guard let descriptor = FirstPartyModelCatalog.descriptor(for: model, providerID: providerID, dataRoot: dataRoot) else {
-            throw LLMError.providerError(message: "Think controls for \(model) are unknown. Choose a catalog model in Providers.")
-        }
-        let normalized = requested.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard descriptor.supportedReasoningEfforts.contains(normalized) else {
-            throw LLMError.providerError(message: "Think level '\(requested)' is unsupported for \(model). Choose a supported level in Providers.")
-        }
-        return normalized == "none" || normalized == "default" ? nil : normalized
-    }
-
-    public static func applyAnthropicControls(
-        to body: inout [String: Any], model: String, call: LLMCall,
-        providerID: String = "anthropic", dataRoot: URL = PersistenceCore.defaultDataRoot()
+    static func applyAnthropicControls(
+        to body: inout [String: Any], model: String, call: LLMCall, descriptor: FirstPartyModelDescriptor?
     ) throws {
-        if FirstPartyModelCatalog.descriptor(for: model, providerID: providerID, dataRoot: dataRoot)?.adaptiveThinking == true {
+        if descriptor?.adaptiveThinking == true {
             body["thinking"] = ["type": "adaptive", "display": "omitted"]
         }
-        guard let effort = try anthropicEffort(model: model, requested: call.admission?.reasoningEffort,
-                                               providerID: providerID, dataRoot: dataRoot) else {
-            return
+        guard let requested = call.admission?.reasoningEffort else { return }
+        guard let descriptor else {
+            throw LLMError.providerError(message: "Think controls for \(model) are unknown. Choose a catalog model in Providers.")
         }
+        let effort = requested.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard descriptor.supportedReasoningEfforts.contains(effort) else {
+            throw LLMError.providerError(message: "Think level '\(requested)' is unsupported for \(model). Choose a supported level in Providers.")
+        }
+        guard effort != "none", effort != "default" else { return }
         var outputConfig = body["output_config"] as? [String: Any] ?? [:]
         outputConfig["effort"] = effort
         body["output_config"] = outputConfig

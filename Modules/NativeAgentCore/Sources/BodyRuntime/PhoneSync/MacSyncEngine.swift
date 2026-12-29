@@ -19,6 +19,7 @@ public final class MacSyncEngine: ObservableObject {
     }
 
     var snapshotDir: URL?
+    var madeDownload: MacSyncActionRouter.MadeDownload?
     var snapshotIntegrityWatcher: FileChangeWatcher?
     var snapshotIntegrityReconcileTask: Task<Void, Never>?
     var snapshotIntegrityReconcileQueued = false
@@ -71,7 +72,7 @@ public final class MacSyncEngine: ObservableObject {
             if activeChatTasks[sessionID]?.isEmpty == true { activeChatTasks[sessionID] = nil }
         }
         await settle { await registered.park() }
-        sync.bridge.phoneArrivals.leave(message.id, in: message.sessionID ?? message.id)
+        await sync.zone.registered(message.id)
         return await task.value
     }
 

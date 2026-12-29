@@ -38,15 +38,18 @@ extension ContextPreparedTurn {
         var standing = self.standing
         for row in lessons { standing[row] = true }
         var selector = ContextSelector(memoryStandout: ContextSelectionConfiguration.ambientStandoutDeviations)
+        selector.isOpening = false
         selector.standingLines = standingLines
         guard let (run, _) = try? selector.measureRecall(need.moment(written, embedding: embedding), from: generation,
                                                         pinnedTo: lease.snapshot, standing: standing),
               VectorMath.isCrowd(run.touch.weighed) else { return nil }
         let bar = max(selector.memoryStandout, VectorMath.bestOfChance(among: run.touch.looks))
+        let mark = selector.nearMark(among: run.touch.weighed, model: run.need.queryEmbeddingModelID)
         var near: (atom: ContextStoredAtom, standing: Double)?
         for row in table.order where run.eligible[row] {
             guard lessons.contains(row) || agreements && table[row].occasion.isStandingAgreement,
                   let strength = run.touch.relevance[row], strength >= bar,
+                  !selector.isFar(row, in: run.touch, past: mark),
                   near.map({ strength > $0.standing }) ?? true else { continue }
             near = (table[row].atom, strength)
         }

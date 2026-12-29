@@ -27,11 +27,11 @@ public enum MacScreenPageCompiler {
         let unreadableEditorCount: Int
     }
 
-    public static func compile(snapshot: MacAXTreeSnapshot, redactedNodes: [JSONValue], percept: MacLookPercept,
-                               frameID: String, isFront: Bool, menuReading: MacMenuBar.Reading?,
-                               settableAttributes: (MacAXNode) -> [String]) throws -> Compilation {
+    static func compile(_ reading: MacPerceptionCompiler.Reading, redactedNodes: [JSONValue]?, percept: MacLookPercept,
+                        frameID: String, isFront: Bool, menuReading: MacMenuBar.Reading?,
+                        settableAttributes: (MacAXNode) -> [String]) throws -> Compilation {
         try withoutActuallyEscaping(settableAttributes) { settableAttributes in
-            let page = PageCompilation(snapshot: snapshot, redactedNodes: redactedNodes, percept: percept, frameID: frameID,
+            let page = PageCompilation(reading, redactedNodes: redactedNodes, percept: percept, frameID: frameID,
                 isFront: isFront, menuReading: menuReading, settableAttributes: settableAttributes)
             page.openPage()
             try page.ownCaptions()

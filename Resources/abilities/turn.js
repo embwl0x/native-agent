@@ -130,13 +130,23 @@ function chooseHour(cares, notebook) {
   function pull(care) {
     var meant = 1 + care.magnitude + care.folded;
     var use = (care.hits + 1) / (care.tries + 2);
-    return meant * (care.questions.length ? 1.5 : 1) * care.elapsed / 3600 * use;
+    return meant * (care.questions.length ? 1.5 : 1) * use;
   }
-  return cares.reduce(function (a, b) {
+  var chosen = cares.reduce(function (a, b) {
+    if (a && !a.inHand && a.again) return a;
+    if (!b.inHand && b.again) return b;
+    if (b.freshAt == null && !b.changed && !b.inHand) return a;
+    if (!a) return b;
+    if (a.freshAt !== b.freshAt) {
+      if (a.freshAt == null) return b;
+      if (b.freshAt == null) return a;
+      return b.freshAt > a.freshAt ? b : a;
+    }
     if ((a.touch === null) !== (b.touch === null)) return a.touch === null ? b : a;
     var left = pull(a), right = pull(b);
     return (left === right ? a.id < b.id : left < right) ? b : a;
-  }).id;
+  }, null);
+  return chosen && chosen.id;
 }
 
 function hear(h, felt) {
@@ -145,9 +155,6 @@ function hear(h, felt) {
 
 // What nobody asked about is worth what it touches of the agent's cares, past chance and with charge, or what it
 // crosses of what would change the agent's mind or answers of what the agent wants to know, as often as what such thoughts left was stood on when that care came up with the user, and how much energy the agent has today.
-// Time of its own is a need, as the night is: alone for half an hour, an hour is worth the part of eight hours gone by since
-// the agent last had one, and twice its curiosity on top. It is offered again each hour of the agent's day the user stays
-// away and lands on the care of what the agent has in hand, or with empty hands on the one care of its own it would go to, so it gathers there with everything else that touches that care.
 function weigh(h, felt) {
   if (h.subject === "night" && h.door === "sense:night") {
     var r = felt.rest, hours = r && r.hoursSinceNight;

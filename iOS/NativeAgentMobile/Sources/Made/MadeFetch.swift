@@ -56,7 +56,7 @@ final class MadeFetch {
 
     func open(quietly: Bool = false) async {
         guard let pairing else {
-            trouble = "Pair this iPhone with your Mac to open this."
+            trouble = "Pair this \(PhoneDevice.name) with your Mac to open this."
             return
         }
         if let bringing {
@@ -95,7 +95,8 @@ final class MadeFetch {
             case .piece(let ref, let version):
                 let (first, bytes) = try await iCloudSyncEngine.shared.madeFilePart(.init(ref: ref, version: version, part: 0), pairing: pairing)
                 guard held?.held.revision != first.revision || held?.held.version != first.version else { return }
-                try await whole(first, bytes: bytes, of: ref, pairing: pairing).write(to: arrived, options: .completeFileProtectionUntilFirstUserAuthentication)
+                try await gather(first, bytes: bytes, of: ref, pairing: pairing)
+                try await Self.write(parts, count: first.parts, to: arrived)
                 try await keep(arrived, as: MadeThing(subject: thing.subject, name: first.name, type: first.type), version: first.version,
                                revision: first.revision, quietly: quietly, pairing: pairing)
                 parts = [:]
@@ -122,12 +123,12 @@ final class MadeFetch {
         file = kept
     }
 
-    private func whole(_ first: MadeFilePart, bytes: Data, of ref: String, pairing: String) async throws -> Data {
+    private func gather(_ first: MadeFilePart, bytes: Data, of ref: String, pairing: String) async throws {
         if partial?.version != first.version || partial?.revision != first.revision || partial?.size != first.size { parts = [:] }
         partial = (first.version, first.revision, first.size)
         parts[0] = bytes
         here = Double(parts.count) / Double(first.parts)
-        guard first.parts > 1 else { return bytes }
+        guard first.parts > 1 else { return }
         let missing = (1..<first.parts).filter { parts[$0] == nil }
         try await withThrowingTaskGroup(of: (MadeFilePart, Data).self) { group in
             var asks = missing.map { MadeFileRequest(ref: ref, version: first.version, part: $0, revision: first.revision) }[...]
@@ -142,11 +143,23 @@ final class MadeFetch {
                 if let next = asks.popFirst() { group.addTask { try await iCloudSyncEngine.shared.madeFilePart(next, pairing: pairing) } }
             }
         }
-        var whole = Data(capacity: first.size)
-        for index in 0..<first.parts {
-            guard let part = parts[index] else { throw SyncError.persistence("Part of this didn’t arrive. Open it again.") }
-            whole.append(part)
+    }
+
+    @concurrent nonisolated private static func write(_ parts: [Int: Data], count: Int, to url: URL) async throws {
+        func part(_ index: Int) throws -> Data {
+            guard let data = parts[index] else { throw SyncError.persistence("Part of this didn’t arrive. Open it again.") }
+            return data
         }
-        return whole
+        try part(0).write(to: url, options: .completeFileProtectionUntilFirstUserAuthentication)
+        guard count > 1 else { return }
+        let file = try FileHandle(forWritingTo: url)
+        do {
+            try file.seekToEnd()
+            for index in 1..<count { try file.write(contentsOf: part(index)) }
+        } catch {
+            try? file.close()
+            throw error
+        }
+        try file.close()
     }
 }

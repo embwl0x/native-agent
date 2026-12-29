@@ -99,37 +99,7 @@ extension AppToolExecutor {
         let code = input["code"]?.scalarText ?? ""
         let scope = turn.verifiedSessionID ?? ""
         if input["trial_id"] != nil || input["digest"] != nil {
-            guard let trial = input["trial_id"]?.scalarText, let digest = input["digest"]?.scalarText,
-                  input["keep"] == .bool(true), !scope.isEmpty,
-                  (["code", "place", "why", "show", "apps"] + Array(AbilityStore.partKeys)).allSatisfy({ input[$0] == nil || input[$0] == .null }) else {
-                return Self.failure("invalid_args", """
-                    Keep with trial_id, digest and keep:true in the conversation that tried it. Omit code, place, why, show, apps and ability headers; use a \
-                    new trial to revise the candidate.
-                    """)
-            }
-            do {
-                let started = ContinuousClock.now
-                let candidate = try registry.programs.load(id: trial, digest: digest)
-                let wakes = JSONValue.stringArray(candidate.manifest.objectValue?["wake"])
-                _ = try Parts.checkedWakes(wakes)
-                let key = try await ManifestSigner(dataRoot: registry.root.deletingLastPathComponent()).loadOrCreateSigningKey()
-                let (published, page) = try await registry.keep(candidate, key: key, scope: scope, turn: turn)
-                timing["write_ms"] = .double(Self.senseMilliseconds(since: started))
-                SenseDoorViews.shared.forget(corner: published.corner, scope: scope)
-                var made = SenseMade(place: published.corner.key, page: page, senseId: published.id, version: published.version,
-                                     trialId: trial, digest: digest)
-                made.scheduled(await Parts.scheduleReceipt(published.id, wakes, in: [:], dataRoot: registry.root.deletingLastPathComponent()))
-                return try made.answer(status: "kept")
-            } catch let error as NSError where error.domain == "CapabilityLifecycle" {
-                return Self.failure("owners_call", error.localizedDescription,
-                    extra: ["sense_id": .string(trial), "digest": .string(digest)])
-            } catch {
-                var failure = Self.ownedFailure(error, code: "trial_unavailable", owner: "sense \(trial) version \(digest)",
-                    instruction: "Read this sense's retained versions before revising it; keeping this trial was not verified.",
-                    next: ["action": .string("sense.versions"), "args": .object(["sense_id": .string(trial)])], effects: .unknown).objectValue ?? [:]
-                failure["sense_id"] = .string(trial); failure["digest"] = .string(digest)
-                return .object(failure)
-            }
+            return await keepSenseTrial(input, registry: registry, scope: scope, turn: turn, timing: &timing)
         }
         let place = input["place"]?.scalarText.map(SenseDoorViews.placeIdentity)
         let views = SenseDoorViews.shared.latest.filter {
@@ -166,15 +136,7 @@ extension AppToolExecutor {
         case .stream, .need: return Self.failure("unsupported_corner", Self.senseMakingScope)
         }
         if showMaterial {
-            let shape: JSONValue = switch material {
-            case .accessibility(let tree): .object(["kind": .string("accessibility"), "tree": tree])
-            case .file(let path, let bytes, _): .object(["kind": .string("file"), "path": .string(path), "bytes": .int(Int64(bytes)),
-                                                      "data": .string("base64 file bytes, given to the sense at runtime")])
-            case .pageSnapshot(let snapshot): .object(["kind": .string("page"), "snapshot": snapshot])
-            case .text(let text): .object(["kind": .string("text"), "text": .string(text)])
-            }
-            do { return try SenseMade(place: corner.key, material: shape, kit: kit).answer(status: "material") }
-            catch { return ChatToolOutcome.failure(error: error, tool: "app", effects: ToolFailureError.Effects.none) }
+            return Self.senseMaterial(material, corner: corner, kit: kit)
         }
         guard !code.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             return Self.failure("invalid_args", Self.senseMakingScope + """
@@ -275,6 +237,54 @@ extension AppToolExecutor {
             failure.merge(identity) { _, identity in identity }
             return .object(failure)
         }
+    }
+
+    @MainActor
+    private func keepSenseTrial(_ input: [String: JSONValue], registry: FileSenseRegistry, scope: String, turn: Turn,
+                                timing: inout [String: JSONValue]) async -> JSONValue {
+        guard let trial = input["trial_id"]?.scalarText, let digest = input["digest"]?.scalarText,
+              input["keep"] == .bool(true), !scope.isEmpty,
+              (["code", "place", "why", "show", "apps"] + Array(AbilityStore.partKeys)).allSatisfy({ input[$0] == nil || input[$0] == .null }) else {
+            return Self.failure("invalid_args", """
+                Keep with trial_id, digest and keep:true in the conversation that tried it. Omit code, place, why, show, apps and ability headers; use a \
+                new trial to revise the candidate.
+                """)
+        }
+        do {
+            let started = ContinuousClock.now
+            let candidate = try registry.programs.load(id: trial, digest: digest)
+            let wakes = JSONValue.stringArray(candidate.manifest.objectValue?["wake"])
+            _ = try Parts.checkedWakes(wakes)
+            let key = try await ManifestSigner(dataRoot: registry.root.deletingLastPathComponent()).loadOrCreateSigningKey()
+            let (published, page) = try await registry.keep(candidate, key: key, scope: scope, turn: turn)
+            timing["write_ms"] = .double(Self.senseMilliseconds(since: started))
+            SenseDoorViews.shared.forget(corner: published.corner, scope: scope)
+            var made = SenseMade(place: published.corner.key, page: page, senseId: published.id, version: published.version,
+                                 trialId: trial, digest: digest)
+            made.scheduled(await Parts.scheduleReceipt(published.id, wakes, in: [:], dataRoot: registry.root.deletingLastPathComponent()))
+            return try made.answer(status: "kept")
+        } catch let error as NSError where error.domain == "CapabilityLifecycle" {
+            return Self.failure("owners_call", error.localizedDescription,
+                extra: ["sense_id": .string(trial), "digest": .string(digest)])
+        } catch {
+            var failure = Self.ownedFailure(error, code: "trial_unavailable", owner: "sense \(trial) version \(digest)",
+                instruction: "Read this sense's retained versions before revising it; keeping this trial was not verified.",
+                next: ["action": .string("sense.versions"), "args": .object(["sense_id": .string(trial)])], effects: .unknown).objectValue ?? [:]
+            failure["sense_id"] = .string(trial); failure["digest"] = .string(digest)
+            return .object(failure)
+        }
+    }
+
+    private static func senseMaterial(_ material: SenseMaterial, corner: SenseCorner, kit: String) -> JSONValue {
+        let shape: JSONValue = switch material {
+        case .accessibility(let tree): .object(["kind": .string("accessibility"), "tree": tree])
+        case .file(let path, let bytes, _): .object(["kind": .string("file"), "path": .string(path), "bytes": .int(Int64(bytes)),
+                                                  "data": .string("base64 file bytes, given to the sense at runtime")])
+        case .pageSnapshot(let snapshot): .object(["kind": .string("page"), "snapshot": snapshot])
+        case .text(let text): .object(["kind": .string("text"), "text": .string(text)])
+        }
+        do { return try SenseMade(place: corner.key, material: shape, kit: kit).answer(status: "material") }
+        catch { return ChatToolOutcome.failure(error: error, tool: "app", effects: ToolFailureError.Effects.none) }
     }
 
     private static func placeID(_ corner: SenseCorner) -> String {

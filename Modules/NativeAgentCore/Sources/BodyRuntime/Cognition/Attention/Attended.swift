@@ -6,8 +6,9 @@ import PersistenceCore
 // Blueprint: | `Attended.swift` | The admitted members and their contributions to a thought or work hour |
 
 public struct Attended: Sendable {
-    public let node: AttentionNode?
-    public let drive: Double?
+    let claim: AttentionClaim?
+    public var node: AttentionNode? { claim?.node }
+    public var drive: Double? { claim?.drive }
     public let happenings: [Experience]
     public let earlierDrive: Attention.EarlierDrive?
     public let readings: JSONValue?
@@ -65,9 +66,9 @@ public struct Attended: Sendable {
     public let unread: String?
     public let night: JSONValue?
 
-    init(node: AttentionNode?, drive: Double?, happenings: [Experience], readings: JSONValue?, mode: String, unread: String? = nil,
+    init(claim: AttentionClaim? = nil, happenings: [Experience], readings: JSONValue?, mode: String, unread: String? = nil,
          night: JSONValue? = nil, earlierDrive: Attention.EarlierDrive? = nil, judgments: [String: Judgment] = [:]) {
-        self.node = node; self.drive = drive; self.happenings = happenings; self.readings = readings; self.mode = mode; self.unread = unread
+        self.claim = claim; self.happenings = happenings; self.readings = readings; self.mode = mode; self.unread = unread
         self.night = night; self.earlierDrive = earlierDrive
         self.judgments = judgments
     }

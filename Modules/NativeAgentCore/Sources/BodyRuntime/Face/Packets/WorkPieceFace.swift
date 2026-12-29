@@ -16,8 +16,11 @@ extension NativeAgentEngine {
         guard let item = state.items.first(where: { $0.handle == handle }) else {
             throw PartCallError(code: "item_unavailable", message: "That piece of work is no longer on the Desk.")
         }
-        let going = await WorkInHand.going(state, dataRoot: dataRoot, at: now).contains { $0.handle == handle }
-        let (doing, tone) = await workStanding(item, in: state, going: going, at: now)
+        let plan = WorkInHand.isRoundCandidate(item, at: now) ? DeskSequencing.compute(state, now: now) : nil
+        let going = if let plan {
+            await WorkInHand.isGoing(item, in: state, plan: plan, live: Set(ChatTurnSteering.liveSessions(dataRoot: dataRoot)), dataRoot: dataRoot, at: now)
+        } else { false }
+        let (doing, tone) = await workStanding(item, in: state, plan: plan, going: going, at: now)
         let stands = !item.status.isTerminal && tone != .attention && item.round?.outcome != .stopped
         let stop = PartFace.Action(id: "stop", label: "Stop", doors: ["mac"], call: .init(Self.stopWork, ["handle": .string(handle)]))
         let version = Self.chosenRow(item, dataRoot: dataRoot)
@@ -32,7 +35,7 @@ extension NativeAgentEngine {
         return PartFace(title: item.plainTitle, line: doing, tone: tone, sections: [section])
     }
 
-    private func workStanding(_ item: DeskItem, in state: DeskState, going: Bool, at now: Date) async -> (words: String, tone: PartFace.Tone) {
+    private func workStanding(_ item: DeskItem, in state: DeskState, plan: DeskSequencing.Plan?, going: Bool, at now: Date) async -> (words: String, tone: PartFace.Tone) {
         if item.status.isTerminal { return (item.status == .done ? "Done" : "Let go", .done) }
         if item.isStopped { return ("Stopped by you", .quiet) }
         if let turn = ChatCancelFlag.inFlightTurns(dataRoot: dataRoot).first(where: { $0.sessionId == item.workSession }) {
@@ -44,7 +47,7 @@ extension NativeAgentEngine {
         }
         if item.requiresOwnerInput { return (item.blockedReason.trimmedNonEmpty ?? "Waiting on you", .attention) }
         let live = Set(ChatTurnSteering.liveSessions(dataRoot: dataRoot))
-        let standing = WorkInHand.standing(item, in: state, plan: DeskSequencing.compute(state, now: now), live: live, dataRoot: dataRoot, at: now)
+        let standing = WorkInHand.standing(item, in: state, plan: plan ?? DeskSequencing.compute(state, now: now), live: live, dataRoot: dataRoot, at: now)
         return switch standing {
         case .going?: (item.opensLook ? "A fresh look is opening" : "The next round is opening", .live)
         case .resting(let words)?: (words, .quiet)
@@ -62,7 +65,7 @@ extension NativeAgentEngine {
         case true?: break
         }
         guard let session = step.session, let run = step.run, NativeAgentChatSessionID.normalizedPathComponent(session) == session,
-              let rows = try? await StandingTranscripts.saved(at: dataRoot.appendingPathComponent("chat/messages/\(session).jsonl")).rows else { return known }
+              let rows = try? await StandingTranscripts.saved(at: DataRootPaths.liveTranscript(session, in: dataRoot)).rows else { return known }
         let exchanges = ExchangeRuns(rows), exchange = exchanges.of(run, in: session)
         let asks = rows.filter { $0.role == "user" && exchanges.exchange($0) == exchange }
         guard asks.count == 1, let words = asks[0].content.trimmedNonEmpty else { return known }

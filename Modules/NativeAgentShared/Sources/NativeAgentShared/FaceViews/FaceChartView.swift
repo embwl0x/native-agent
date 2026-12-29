@@ -1,23 +1,9 @@
 import Charts
 import Foundation
 import SwiftUI
-// Blueprint: | `FaceChartView.swift` | A chart block drawn with Swift Charts in the family's inks on the door's caption type: smooth round-capped lines, each series after the first on its own dash (eight patterns, none repeated), rounded bars stacked, grouped or normalized on a zero baseline in the rule ink (stacked segments on one width parted by a thin seam in the label plate), areas fading down under their line (several stacked at a weight whose every boundary carries its series' line on its dash, grouped ones as a wash under each line), points each series in its own symbol, a series' uncertainty bands drawn behind its marks by `FaceChartBands` on a line, point, single or grouped area chart, a series' last point marked and a lone series' last value labelled on the label plate (the y scale padded to hold it inside the plot, so it never meets the axis name above), a sector ring of parts with its total on the door's figure type over its words in caption type, the pair centred in the ring and scaled down together by one factor when it would not fit inside the hole, its key beside the ring, or beneath it when the block is under 320 points wide so the ring keeps the width, a part worth 0 kept in the legend and the domain without a slice, a cell grid handed to `FaceCellGrid` and a line or point chart's small multiples to `FaceChartMultiples`; one series in the lead ink and several, or a ring's parts, in the inks' series palette, a series' picked ink (1 to 12) its palette place, a highlighted series keeping its hue on the full stroke while every other steps back to the muted greys (alternating two strengths, each 3:1 or more) on the fine stroke, its own dash and seams, drawn last only where nothing stacks, so stacked and grouped data keep their order; `accent` drawing in the lead ink and only good, warn and bad in their status inks; only horizontal gridlines, in the faint grid ink, and the zero line in the rule ink when the values cross it; tick labels with steady digits held off the plot, each given one place finer than the smallest step its axis can take (large numbers in short form only while that keeps them apart, years plain), a numeric x labelled at a round step chosen so its labels (the last x among them) never number more than asked or than one per 56 points of the block's width, a labelled x asking Swift Charts for about that many, each axis's name at its own end of its axis, every secondary word in the quiet ink; several lines (or grouped areas) named at their own ends (`FaceChartEnds`) while every name fits, else, or where the legend is asked, the key (`FaceChartKey`) beneath the plot; a numeric x spanning the data's and its references' extent through `FaceChartScale` (never overflowing) with its last x labelled, reference lines, bands, x ranges and callouts (a dot at the point), their labels set by `FaceChartNotes` so none sits on another and only movable labels stay up while the pointer rests; the pointer resting on the nearest x the chart holds, that one x shared through the face's `FaceAttention` with every chart naming the same link, or the x a name pointed at anywhere in the face stands at, what is not about that name receding, each showing a rule there with each series' value and band at that exact x on the plate at the plot's top inside it (or "no reading here"), a chart with no point at that x saying so on the plate; every value a reader asks for the exact value, or, when the chart's source wrote its values and places down (`FaceChartWords`), those very words, its axes in the same unit, its x labelled at the places it holds and a missing value a gap in the line; a ring's parts spoken with their share and a part worth 0 spoken from its legend row; non-finite values left out, and when nothing remains "Nothing to draw yet", inside the plot under the chart's own reference lines and bands when it declares them; changes easing on the door's glide (still under Reduce Motion), one stale note beneath when a bound read is stale; set from the block's top when a levelled row of columns makes the card taller |
+// Blueprint: | `FaceChartView.swift` | Swift Charts drawing, axes, legends, annotation placement and interaction for a chart block |
 
 struct FaceChartView: View {
-    private struct Plot<X: Plottable>: Identifiable {
-        let id: Int
-        let series: String
-        let index: Int
-        let x: X
-        let y: Double
-        let low: Double?
-        let high: Double?
-        let words: String
-        let run: Int
-        var last = false
-        var alone = false
-    }
-
     private struct Edge<X: Plottable>: Identifiable {
         let id: Int
         let series: String
@@ -25,13 +11,6 @@ struct FaceChartView: View {
         let x: X
         let top: Double
         let outer: Bool
-    }
-
-    private struct Placed<X: Plottable>: Identifiable {
-        let id: Int
-        let reference: PartFace.Chart.Reference
-        let x: X?
-        let to: X?
     }
 
     static let height: CGFloat = 200
@@ -46,9 +25,18 @@ struct FaceChartView: View {
     private static let symbols: [BasicChartSymbolShape] = [.circle, .square, .triangle, .diamond, .pentagon, .plus, .cross, .asterisk]
 
     let chart: PartFace.Chart
-    var drawing: String? = nil
-    var written: FaceChartWords? = nil
-    var tall: CGFloat = FaceChartView.height
+    let drawing: String?
+    let written: FaceChartWords?
+    let tall: CGFloat
+    let numeric: Bool
+    let names: [String]
+
+    init(chart: PartFace.Chart, drawing: String? = nil, written: FaceChartWords? = nil, tall: CGFloat = FaceChartView.height) {
+        (self.chart, self.drawing, self.written, self.tall) = (chart, drawing, written, tall)
+        numeric = chart.mark != "cell" && chart.numeric
+        names = Self.distinct(chart.series.map(\.name))
+    }
+
     @Environment(\.chartHand) private var chartHand
     @Environment(\.faceStyle) private var style
     @Environment(\.faceSecondaryInk) private var quietInk
@@ -69,14 +57,12 @@ struct FaceChartView: View {
     private var yName: String { chart.y ?? "y" }
     private var single: Bool { chart.series.count == 1 }
     private var cells: Bool { chart.mark == "cell" }
-    private var parted: Bool { chart.mark == "sector" || cells }
+    var parted: Bool { chart.mark == "sector" || cells }
     private var lined: Bool { chart.mark == "line" || chart.mark == "area" || !Self.known(chart.mark) }
     private var multiples: Bool { chart.multiples == true && !single && PartFace.Chart.multiplied.contains(chart.mark) }
     private var gridded: Bool { chart.grid != false && !parted }
     private var xs: [Double] { chart.series.flatMap { $0.points.compactMap(\.x.numeric) }.filter(\.isFinite) }
-    private var numeric: Bool { chart.numeric && !cells }
     private var small: Font { style.caption }
-    private var names: [String] { Self.distinct(chart.series.map(\.name)) }
     private var ys: [Double] { chart.series.flatMap { $0.points.map(\.y) }.filter(\.isFinite) }
     private var highlight: String? { chart.highlight.flatMap { name in names.contains(name) && !single ? name : nil } }
 
@@ -219,7 +205,10 @@ struct FaceChartView: View {
     private var axes: some View {
         let ink = self.ink, xStep = numeric ? self.xStep : 1, yStep = self.yStep, empty = !drawable
         let naming = named && pointedX == nil && pointedLabel == nil, pointed = pointedX != nil || pointedLabel != nil
-        return drawn
+        let projection: Projection = numeric
+            ? .numbers(plots { $0.numeric.flatMap { $0.isFinite ? $0 : nil } })
+            : .labels(plots { Optional($0.words) })
+        return drawn(plotted(projection))
             .chartXAxis {
                 if numeric {
                     AxisMarks(position: .bottom, values: xTicks) { value in
@@ -251,7 +240,7 @@ struct FaceChartView: View {
             .chartBackground { proxy in
                 GeometryReader { geometry in
                     if let frame = proxy.plotFrame {
-                        FaceChartBands(runs: bands(proxy, origin: geometry[frame].origin), plot: geometry[frame])
+                        FaceChartBands(runs: bands(projection, proxy, origin: geometry[frame].origin), plot: geometry[frame])
                     }
                 }
             }
@@ -277,7 +266,7 @@ struct FaceChartView: View {
                                 .position(x: plot.midX, y: plot.midY)
                                 .allowsHitTesting(false)
                         } else if naming {
-                            FaceChartEnds(ends: ends(proxy, origin: plot.origin), expected: names.count, plot: plot, collide: $collide)
+                            FaceChartEnds(ends: ends(projection, proxy, origin: plot.origin), expected: names.count, plot: plot, collide: $collide)
                         }
                     }
                 }
@@ -291,29 +280,30 @@ struct FaceChartView: View {
             : FaceChartNotes.notes(given, x: { Optional($0.words) }, proxy: proxy, origin: origin, ink: ink, clear: { shade.clear($0) })
     }
 
-    private func ends(_ proxy: ChartProxy, origin: CGPoint) -> [FaceChartEnds.End] {
+    private func ends(_ projection: Projection, _ proxy: ChartProxy, origin: CGPoint) -> [FaceChartEnds.End] {
         let colours = self.colours
         func end<X: Plottable>(_ plot: Plot<X>) -> FaceChartEnds.End? {
-            guard let x = proxy.position(forX: plot.x), let y = proxy.position(forY: plot.y) else { return nil }
+            guard plot.last, let x = proxy.position(forX: plot.x), let y = proxy.position(forY: plot.y) else { return nil }
             return FaceChartEnds.End(name: plot.series, index: plot.index, colour: plot.index < colours.count ? colours[plot.index] : ink.lead,
                                      at: CGPoint(x: origin.x + x, y: origin.y + y))
         }
-        if numeric {
-            let numbers: [Plot<Double>] = plots { $0.numeric.flatMap { $0.isFinite ? $0 : nil } }
-            return numbers.filter(\.last).compactMap { end($0) }
+        switch projection {
+        case .numbers(let points): return points.compactMap { end($0) }
+        case .labels(let points): return points.compactMap { end($0) }
         }
-        let labels: [Plot<String>] = plots { Optional($0.words) }
-        return labels.filter(\.last).compactMap { end($0) }
     }
 
-    private func bands(_ proxy: ChartProxy, origin: CGPoint) -> [FaceChartBands.Run] {
-        guard Self.banding(chart), chart.series.contains(where: { $0.points.contains { $0.low != nil && $0.high != nil } }) else { return [] }
-        if numeric {
-            let numbers: [Plot<Double>] = plots { $0.numeric.flatMap { $0.isFinite ? $0 : nil } }
-            return FaceChartBands.runs(numbers.map { (series: $0.index, x: $0.x, low: $0.low, high: $0.high) }, colours: colours, fallback: ink.lead, proxy: proxy, origin: origin)
+    private func bands(_ projection: Projection, _ proxy: ChartProxy, origin: CGPoint) -> [FaceChartBands.Run] {
+        func runs<X: Plottable>(_ points: [Plot<X>]) -> [FaceChartBands.Run] {
+            guard points.contains(where: { $0.low != nil }) else { return [] }
+            return FaceChartBands.runs(points.map { (series: $0.index, x: $0.x, low: $0.low, high: $0.high) },
+                                       colours: colours, fallback: ink.lead, proxy: proxy, origin: origin)
         }
-        let labels: [Plot<String>] = plots { Optional($0.words) }
-        return FaceChartBands.runs(labels.map { (series: $0.index, x: $0.x, low: $0.low, high: $0.high) }, colours: colours, fallback: ink.lead, proxy: proxy, origin: origin)
+        guard Self.banding(chart) else { return [] }
+        switch projection {
+        case .numbers(let points): return runs(points)
+        case .labels(let points): return runs(points)
+        }
     }
 
     static func banding(_ chart: PartFace.Chart) -> Bool {
@@ -418,7 +408,7 @@ struct FaceChartView: View {
         })
     }
 
-    @ViewBuilder private var drawn: some View {
+    @ViewBuilder private func drawn(_ plotted: some View) -> some View {
         if chart.mark == "point" && !single {
             plotted.chartForegroundStyleScale(domain: names, range: colours)
                 .chartSymbolScale(domain: names, range: Array(Self.symbols.prefix(max(1, names.count))))
@@ -428,9 +418,10 @@ struct FaceChartView: View {
         }
     }
 
-    @ViewBuilder private var plotted: some View {
-        if numeric {
-            let numbers: [Plot<Double>] = ordered(plots { $0.numeric.flatMap { $0.isFinite ? $0 : nil } })
+    @ViewBuilder private func plotted(_ projection: Projection) -> some View {
+        switch projection {
+        case .numbers(let raw):
+            let numbers = ordered(raw)
             let placed: [Placed<Double>] = references { $0.numeric }, shade = self.shade
             Chart {
                 ForEach(placed.filter { $0.reference.span != nil }) { reference($0).opacity(shade.clear($0.reference)) }
@@ -445,8 +436,8 @@ struct FaceChartView: View {
             }
             .chartXScale(domain: xExtent)
             .chartXSelection(value: pointedXBinding)
-        } else {
-            let labels: [Plot<String>] = ordered(plots { Optional($0.words) })
+        case .labels(let raw):
+            let labels = ordered(raw)
             let placed: [Placed<String>] = references { Optional($0.words) }, shade = self.shade
             let drawn = Chart {
                 ForEach(placed.filter { $0.reference.span != nil }) { reference($0).opacity(shade.clear($0.reference)) }
@@ -495,63 +486,9 @@ struct FaceChartView: View {
         }
     }
 
-    private func amount(_ point: PartFace.Chart.Point, of series: Int) -> String {
-        written?.cells[series][point.x] ?? PartFace.amount(point.y)
-    }
-
-    private func plots<X: Plottable>(_ pick: (PartFace.Chart.X) -> X?) -> [Plot<X>] {
-        var plots: [Plot<X>] = []
-        for (place, series) in chart.series.enumerated() {
-            let index = names.firstIndex(of: series.name) ?? 0
-            let start = plots.count
-            var run = 0
-            for point in series.points {
-                guard point.y.isFinite else {
-                    if written != nil { run += 1 }
-                    continue
-                }
-                guard let x = pick(point.x) else { continue }
-                let banded = point.low.flatMap { low in point.high.map { low.isFinite && $0.isFinite && low <= $0 } } == true
-                plots.append(Plot(id: plots.count, series: series.name, index: index, x: x, y: point.y,
-                                  low: banded ? point.low : nil, high: banded ? point.high : nil,
-                                  words: amount(point, of: place), run: run))
-            }
-            guard plots.count > start else { continue }
-            let tail = numeric
-                ? (start..<plots.count).max { (plots[$0].x as? Double ?? 0) < (plots[$1].x as? Double ?? 0) } ?? plots.count - 1
-                : plots.count - 1
-            plots[tail].last = true
-            guard run > 0 else { continue }
-            for place in start..<plots.count {
-                plots[place].alone = (place == start || plots[place - 1].run != plots[place].run)
-                    && (place == plots.count - 1 || plots[place + 1].run != plots[place].run)
-            }
-        }
-        return plots
-    }
-
     private func ordered<X: Plottable>(_ plots: [Plot<X>]) -> [Plot<X>] {
         guard let highlight, unstacked else { return plots }
         return plots.filter { $0.series != highlight } + plots.filter { $0.series == highlight }
-    }
-
-    private func references<X: Plottable>(_ pick: (PartFace.Chart.X) -> X?) -> [Placed<X>] {
-        var placed: [Placed<X>] = []
-        for (index, reference) in (parted ? [] : chart.references ?? []).enumerated() {
-            if [reference.y, reference.from, reference.to, reference.at?.y].contains(where: { $0.map { !$0.isFinite } ?? false }) { continue }
-            if let at = reference.at {
-                if let x = pick(at.x) { placed.append(Placed(id: index, reference: reference, x: x, to: nil)) }
-            } else if let span = reference.span {
-                if span.count == 2, let from = pick(span[0]), let to = pick(span[1]) {
-                    placed.append(Placed(id: index, reference: reference, x: from, to: to))
-                }
-            } else if reference.y != nil || (reference.from != nil && reference.to != nil) {
-                placed.append(Placed(id: index, reference: reference, x: nil, to: nil))
-            } else if let x = reference.x.flatMap(pick) {
-                placed.append(Placed(id: index, reference: reference, x: x, to: nil))
-            }
-        }
-        return placed
     }
 
     private var unstacked: Bool {

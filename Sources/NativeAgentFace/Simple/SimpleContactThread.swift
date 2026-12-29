@@ -190,13 +190,3 @@ private struct SimpleThreadActions: View {
         }
     }
 }
-
-extension FaceActReply {
-    func checkedContactAcceptance() throws {
-        switch self {
-        case .committed: return
-        case .failed(let failure), .refused(let failure): throw failure
-        default: throw FaceActionFeedback.unexpected("contact send acceptance")
-        }
-    }
-}

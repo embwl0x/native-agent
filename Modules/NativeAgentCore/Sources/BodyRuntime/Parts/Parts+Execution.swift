@@ -264,8 +264,9 @@ extension Parts {
     @concurrent private func runSelected(id: String, input: JSONValue, pinned: String?, preview: Bool, replay: OwnedProgramRunner.Replay?,
         projection: Bool = false, invocation: Invocation) async throws -> JSONValue {
         var invocation = invocation
+        let encoded = OwnedProgramRunner.Input(input)
         if !projection {
-            guard case .object = input, try input.serializedData(pretty: false).count <= 4 * 1024 * 1024 else {
+            guard case .object = input, try encoded.bytes.get().count <= 4 * 1024 * 1024 else {
                 throw SenseFailure(code: "input_limit", message: "part.call input is a JSON object of at most 4 MiB.", remedy: .object([
                     "kind": .string("correct_arguments"), "instruction": .string("Pass a JSON object of at most 4 MiB; read the ability's params."),
                     "next_call": Self.readCall(id)]))
@@ -335,7 +336,7 @@ extension Parts {
         }
         let admittedInvocation = invocation
         let perform: @Sendable () async throws -> JSONValue = {
-            try await self.runAdmitted(candidate, input: input, revision: revision, dependencySnapshot: dependencySnapshot,
+            try await self.runAdmitted(candidate, input: encoded, revision: revision, dependencySnapshot: dependencySnapshot,
                 preview: preview, replay: replay, projection: projection, host: host, invocation: admittedInvocation)
         }
         if !projection {
@@ -347,7 +348,7 @@ extension Parts {
         return try await perform()
     }
 
-    private func runAdmitted(_ candidate: OwnedProgramStore.Candidate, input suppliedInput: JSONValue,
+    private func runAdmitted(_ candidate: OwnedProgramStore.Candidate, input encoded: OwnedProgramRunner.Input,
         revision: [String], dependencySnapshot selectedSnapshot: JSONValue,
         preview: Bool, replay: OwnedProgramRunner.Replay?, projection: Bool, host: any OwnedProgramToolHost,
         invocation: Invocation) async throws -> JSONValue {
@@ -364,16 +365,15 @@ extension Parts {
             throw SenseFailure(code: "digest_needs_moment", message: "The turn digest runs on a recorded moment through after-turn interpretation.")
         }
         if id == DreamPart.id, !projection {
-            guard let dream, suppliedInput == dream.input, !preview, replay == nil, !candidate.program.isResident else {
+            guard let dream, encoded.value == dream.input, !preview, replay == nil, !candidate.program.isResident else {
                 throw SenseFailure(code: "dream_needs_night", message: "The dream cycle runs once on the dream or REM owner's captured evidence.")
             }
         }
         if id == FieldRepairPart.id, !projection {
-            guard let fieldRepair, suppliedInput == fieldRepair.input, !preview, replay == nil, !candidate.program.isResident else {
+            guard let fieldRepair, encoded.value == fieldRepair.input, !preview, replay == nil, !candidate.program.isResident else {
                 throw SenseFailure(code: "field_repair_needs_reading", message: "Field repair needs the organism owner's captured reading.")
             }
         }
-        let input = suppliedInput
         let binding = OwnedProgramRunner.Binding(revision: revision)
         var selected: OwnedProgram
         if projection {
@@ -406,7 +406,7 @@ extension Parts {
         let profile = ToolHost(base: host, candidate: candidate, broker: broker, streamRun: .init(wake: invocation.execution.wake),
             dataRoot: root, openScreenWatch: invocation.openScreenWatch,
             projection: projection, preview: preview,
-            readOnly: invocation.execution.turn?[ToolHost.ChildRead.self] == true || ToolHost.readOnly(candidate, input: input),
+            readOnly: invocation.execution.turn?[ToolHost.ChildRead.self] == true || ToolHost.readOnly(candidate, input: encoded.value),
             admission: {
                 try await binding.check(self.abilities.revision() + host.dependencyRevision()) {
                     _ = try await self.checkSelected(candidate, pinned: digest, invocation: invocation)
@@ -414,9 +414,12 @@ extension Parts {
             })
         await broker.begin()
         var execution = invocation.execution
+        if !projection, !preview, judgment == nil, dream == nil, fieldRepair == nil {
+            execution.capture = OwnedProgramRunner.Capture(isWake: execution.wake != nil)
+        }
         execution.dependencySnapshot = projection ? nil : (id: id, version: digest, shapes: dependencySnapshot)
-        let reply = await withTaskCancellationHandler {
-            await OwnedProgramRunner(dataRoot: root).run(program, input: input, preview: preview, replay: replay, host: profile, execution: execution)
+        let (reply, input) = await withTaskCancellationHandler {
+            await OwnedProgramRunner(dataRoot: root).run(program, admitted: encoded, preview: preview, replay: replay, host: profile, execution: execution)
         } onCancel: { broker.cancelStreams(profile.streamRun) }
         var result = Self.fields(reply)
         let watched = await settle { await broker.finish(run: profile.streamRun) }
@@ -472,7 +475,7 @@ extension Parts {
             }
             if result["status"] != .string("ok"), result["checker"] == nil { result["checker"] = .string("part") }
             return await abilities.settleRun(id: id, version: digest, receipt: .object(result), input: replay == nil ? input : nil,
-                dependencySnapshot: dependencySnapshot, turn: invocation.execution.turn, at: startedAt)
+                dependencySnapshot: dependencySnapshot, turn: invocation.execution.turn, at: startedAt, history: execution.capture?.data)
         }
         return .object(result)
     }

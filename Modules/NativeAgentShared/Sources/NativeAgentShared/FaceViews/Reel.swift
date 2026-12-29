@@ -79,19 +79,22 @@ public struct Reel: Sendable, Equatable {
     }
 
     public var seconds: Double { places.last?.end ?? 0 }
-    public var takes: [Take] {
+    public var takes: [Take] { Self.takes(places, sounds) }
+
+    static func takes(_ places: [Place], _ sounds: [Sound]) -> [Take] {
         var seen = Set<Take>()
         return (places.compactMap(\.take) + sounds.compactMap(\.take)).filter { seen.insert($0).inserted }
     }
 
-    public func place(at moment: Double) -> Place? {
-        let places = places
+    public func place(at moment: Double) -> Place? { Self.place(at: moment, in: places) }
+
+    static func place(at moment: Double, in places: [Place]) -> Place? {
         return places.first { moment >= $0.at && moment < $0.end } ?? places.last.flatMap { moment >= $0.at ? $0 : nil }
     }
 
     public static func clock(_ seconds: Double) -> String {
         let tenths = Int((seconds * 10).rounded()), left = tenths % 10
-        return String(format: "%d:%02d", tenths / 600, tenths / 10 % 60) + (left == 0 ? "" : ".\(left)")
+        return unsafe String(format: "%d:%02d", tenths / 600, tenths / 10 % 60) + (left == 0 ? "" : ".\(left)")
     }
 
     public static func length(_ seconds: Double) -> String {

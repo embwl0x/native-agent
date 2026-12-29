@@ -19,7 +19,7 @@ final class TranscriptTextView: NSTextView {
         guard size != frame.size else { return }
         super.setFrameSize(size)
         for view in subviews where controller?.attachments.hosts(view) != true && controller?.isTurnLine(view) != true
-            && controller?.quoteButtons.contains(view) != true && view.frame.size != size {
+            && controller?.quoteButtons.contains(view) != true && controller?.edgeViews.contains(view) != true && view.frame.size != size {
             view.setFrameSize(size)
             view.needsDisplay = true
         }
@@ -36,7 +36,8 @@ final class TranscriptTextView: NSTextView {
         }
         guard let container = textContainer, container.size.width != column else { return }
         let resize = { container.size = NSSize(width: column, height: CGFloat.greatestFiniteMagnitude) }
-        if let controller { controller.changeContainerWidth(column, resize) } else { resize() }
+        if let controller { controller.together { controller.changeContainerWidth(column, resize) } }
+        else { resize() }
     }
 
 
@@ -48,7 +49,7 @@ final class TranscriptTextView: NSTextView {
     }
 
     static func shows(_ session: String) -> Bool {
-        mounted.allObjects.contains { $0.controller?.sessionID == session && $0.controller?.isActive == true && $0.controller?.isDrawn == true }
+        mounted.allObjects.contains { $0.controller?.sessionID == session && $0.controller?.isExposed == true }
     }
 
     override func viewDidMoveToWindow() {
@@ -70,9 +71,11 @@ final class TranscriptTextView: NSTextView {
     override func layout() {
         super.layout()
         resolvedLine = nil
-        controller?.viewportDidLayout()
-        controller?.placeHostedViews()
-        controller?.placeTurnLine()
+        guard let controller else { return }
+        controller.together {
+            controller.viewportDidLayout()
+            controller.placeHostedViews()
+        }
     }
 
     override func prepareContent(in rect: NSRect) {
@@ -90,7 +93,7 @@ final class TranscriptTextView: NSTextView {
 
     private var shownHostedViews: [NSView] {
         guard let controller else { return [] }
-        let views = controller.attachments.shownViews + controller.quoteButtons
+        let views = controller.attachments.shownViews + controller.quoteButtons + controller.edgeViews
         guard let line = controller.turnLineHost, controller.hostsTurnLine(line) else { return views }
         return views + [line]
     }
@@ -125,10 +128,12 @@ final class TranscriptTextView: NSTextView {
     }
 
     override func accessibilityHitTest(_ point: NSPoint) -> Any? {
-        if let window {
+        let hosted: NSView? = MainActor.assumeIsolated {
+            guard let window else { return nil }
             let local = convert(window.convertPoint(fromScreen: point), from: nil)
-            if let view = shownHostedViews.last(where: { $0.frame.contains(local) }) { return view.accessibilityHitTest(point) }
+            return shownHostedViews.last { $0.frame.contains(local) }
         }
+        if let hosted { return hosted.accessibilityHitTest(point) }
         return super.accessibilityHitTest(point)
     }
 
@@ -177,7 +182,7 @@ final class TranscriptTextView: NSTextView {
         guard let root = window?.contentView?.superview ?? window?.contentView else { return false }
         let point = root.superview?.convert(event.locationInWindow, from: nil) ?? event.locationInWindow
         guard let hit = root.hitTest(point), hit.isDescendant(of: self) else { return false }
-        return controller?.attachments.hosts(hit) != true && controller?.quoteButtons.contains(hit) != true
+        return controller?.attachments.hosts(hit) != true && controller?.quoteButtons.contains(hit) != true && controller?.edgeViews.contains(where: { hit.isDescendant(of: $0) }) != true
     }
 
     private func lineUnder(_ point: NSPoint) -> (line: NSTextLineFragment, inLine: CGPoint, rect: NSRect)? {
@@ -236,13 +241,13 @@ final class TranscriptTextView: NSTextView {
     override func selectAll(_ sender: Any?) {
         guard let controller else { super.selectAll(sender); return }
         let byPerson = NativePersonInput.isPressing
-        controller.withCompleteDocument { [weak self] in self?.selectCompleteDocument(byPerson: byPerson) }
+        controller.selectWhole(moves: false) { [weak self] in self?.selectCompleteDocument(byPerson: byPerson) == true }
     }
 
-    private func selectCompleteDocument(byPerson: Bool) {
-        guard controller.map({ $0.reaches($0.holdAll(), or: "The whole conversation couldn’t be selected") }) != false else { return }
-        guard let controller else { return super.selectAll(nil) }
+    private func selectCompleteDocument(byPerson: Bool) -> Bool {
+        guard let controller, controller.reaches(controller.holdAll(), or: "The whole conversation couldn’t be selected") else { return false }
         controller.userSelects(byPerson: byPerson) { super.selectAll(nil) }
+        return selectedRange().length > 0
     }
 
     override func scrollToBeginningOfDocument(_ sender: Any?) {
@@ -258,11 +263,12 @@ final class TranscriptTextView: NSTextView {
 
     override func scrollToEndOfDocument(_ sender: Any?) {
         guard let controller else { super.scrollToEndOfDocument(sender); return }
-        guard controller.reaches(controller.holdLatest(), or: "The newest message couldn’t be shown") else { return }
-        controller.readerMove { super.scrollToEndOfDocument(sender) }
+        controller.goToLatest()
     }
 
     override func moveToEndOfDocument(_ sender: Any?) {
+        controller?.cancelSelection()
+        controller?.chooseDestination()
         guard controller.map({ $0.reaches($0.holdLatest(), or: "The newest message couldn’t be shown") }) != false else { return }
         super.moveToEndOfDocument(sender)
     }
@@ -270,41 +276,48 @@ final class TranscriptTextView: NSTextView {
     override func moveToEndOfDocumentAndModifySelection(_ sender: Any?) {
         guard let controller else { super.moveToEndOfDocumentAndModifySelection(sender); return }
         let byPerson = NativePersonInput.isPressing
-        controller.withCompleteDocument { [weak self] in self?.selectToCompleteEnd(byPerson: byPerson) }
+        controller.selectWhole(moves: true) { [weak self] in self?.selectToCompleteEnd(byPerson: byPerson) == true }
     }
 
-    private func selectToCompleteEnd(byPerson: Bool) {
-        guard let controller, controller.reaches(controller.holdAll(), or: "The selection couldn’t reach the newest message") else { return }
+    private func selectToCompleteEnd(byPerson: Bool) -> Bool {
+        guard let controller, controller.reaches(controller.holdAll(), or: "The selection couldn’t reach the newest message") else { return false }
         controller.userSelects(byPerson: byPerson) { controller.readerMove { super.moveToEndOfDocumentAndModifySelection(nil) } }
+        return selectedRange().length > 0
     }
 
     override func moveToBeginningOfDocument(_ sender: Any?) {
         guard let controller else { super.moveToBeginningOfDocument(sender); return }
         let byPerson = NativePersonInput.isPressing
-        controller.withStart { [weak self] in self?.moveToCompleteBeginning(selecting: false, byPerson: byPerson) }
+        controller.cancelSelection()
+        controller.withStart(caret: true) { [weak self] in _ = self?.moveToCompleteBeginning(selecting: false, byPerson: byPerson) }
     }
 
     override func moveToBeginningOfDocumentAndModifySelection(_ sender: Any?) {
         guard let controller else { super.moveToBeginningOfDocumentAndModifySelection(sender); return }
         let byPerson = NativePersonInput.isPressing
-        controller.withCompleteDocument { [weak self] in self?.moveToCompleteBeginning(selecting: true, byPerson: byPerson) }
+        controller.selectWhole(moves: true) { [weak self] in self?.moveToCompleteBeginning(selecting: true, byPerson: byPerson) == true }
     }
 
-    private func moveToCompleteBeginning(selecting: Bool, byPerson: Bool) {
-        guard let controller else { return }
+    private func moveToCompleteBeginning(selecting: Bool, byPerson: Bool) -> Bool {
+        guard let controller else { return false }
         guard selecting ? controller.reaches(controller.holdAll(), or: "The selection couldn’t reach the first message")
-                : controller.reaches(controller.holdStart(), or: "The first message couldn’t be shown") else { return }
+                : controller.reaches(controller.holdStart(), or: "The first message couldn’t be shown") else { return false }
         controller.userSelects(byPerson: byPerson) {
             controller.readerMove {
                 if selecting { super.moveToBeginningOfDocumentAndModifySelection(nil) }
                 else { super.moveToBeginningOfDocument(nil) }
             }
         }
+        return selectedRange().length > 0
     }
 
     override func copy(_ sender: Any?) {
-        guard let controller, controller.hasPendingDocumentCommand else { super.copy(sender); return }
-        controller.withCompleteDocument { [weak self] in self?.copyCompleteSelection() }
+        guard let controller, controller.model.history.selection != nil else {
+            controller?.model.history.openingCopy = nil
+            super.copy(sender)
+            return
+        }
+        controller.model.history.selection?.copy = { [weak self] in self?.copyCompleteSelection() }
     }
 
     private func copyCompleteSelection() { super.copy(nil) }
@@ -343,6 +356,7 @@ final class TranscriptTextView: NSTextView {
     override func menu(for event: NSEvent) -> NSMenu? {
         guard let controller else { return super.menu(for: event) }
         let chosen = selectedRange()
+        let selection = selectedRanges.map(\.rangeValue).filter { $0.length > 0 }
         var native: NSMenu?
         controller.userSelects(byPerson: NativePersonInput.isPress(event)) { native = super.menu(for: event) }
         let menu = native ?? NSMenu()
@@ -373,7 +387,11 @@ final class TranscriptTextView: NSTextView {
         if let message, message.role == "assistant" { add("Revise…", "pencil", #selector(revise(_:))) }
         if message != nil {
             ours.append(.separator())
-            add("Remember this", "brain", #selector(rememberThis(_:)), enabled: message?.role == "assistant")
+            if let message, message.role == "assistant", !selection.isEmpty {
+                target?.selectedWords = controller.selectedWords(selection, in: message.id)
+            }
+            add("Remember this", "brain", #selector(rememberThis(_:)),
+                enabled: message?.role == "assistant" && (selection.isEmpty || target?.selectedWords != nil))
             add("Show message data", "curlybraces", #selector(showMessageData(_:)))
         }
         for (offset, item) in ours.enumerated() { menu.insertItem(item, at: offset) }
@@ -403,8 +421,8 @@ final class TranscriptTextView: NSTextView {
     }
 
     @objc func copyAsMarkdown(_ sender: Any?) {
-        if let controller, controller.hasPendingDocumentCommand {
-            controller.withCompleteDocument { [weak self] in self?.copyAsMarkdown(sender) }
+        if let controller, controller.model.history.selection != nil {
+            controller.model.history.selection?.copy = { [weak self] in self?.copyAsMarkdown(sender) }
             return
         }
         if selectedRange().length > 0 {
@@ -438,8 +456,8 @@ final class TranscriptTextView: NSTextView {
     }
 
     @objc func rememberThis(_ sender: Any?) {
-        guard let id = target(sender)?.message?.id else { return }
-        controller?.remember(id)
+        guard let target = target(sender), let message = target.message, message.session == controller?.sessionID else { return }
+        controller?.remember(message.id, selection: target.selectedWords)
     }
 
     @objc func showMessageData(_ sender: Any?) {
@@ -465,6 +483,7 @@ final class TranscriptMenuTarget: NSObject {
     let message: TranscriptMessageReference?
     let codeBlockID: String?
     let thing: InHand?
+    var selectedWords: String?
 
     init(message: TranscriptMessageReference?, codeBlockID: String?, thing: InHand?) {
         self.message = message
@@ -489,6 +508,7 @@ final class TranscriptDocumentScrollView: NSScrollView, HUDSized {
 
     override func scrollWheel(with event: NSEvent) {
         guard let controller else { super.scrollWheel(with: event); return }
+        controller.chooseDestination()
         controller.readerMove(onlyIfScrolled: true) { super.scrollWheel(with: event) }
     }
 

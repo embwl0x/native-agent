@@ -19,24 +19,8 @@ extension ToolDispatcher {
         let plans = desk.sequencingPlan(at: now)
         let selected = handle == nil ? nil : matches?.first
         if let selected, let start = input.detailOffset {
-            let text = try DeskPage.renderRecord(selected, in: state, plans: plans, dataRoot: dataRoot, peerName: peerName)
-            let version = SHA256Hex.of(Data(text.utf8))
-            if start > 0, input.detailVersion != version {
-                return .changed(.object(["status": .string("record_changed"), "handle": .string(selected.handle),
-                    "message": .string("The recorded work changed; reopen its complete record to read the current version.")]))
-            }
-            let window = reach.isCode ? reach.room / 2 : 12_000
-            let lower = text.index(text.startIndex, offsetBy: start, limitedBy: text.endIndex) ?? text.endIndex
-            let upper = text.index(lower, offsetBy: window, limitedBy: text.endIndex) ?? text.endIndex
-            var read = DeskReading()
-            read.record = DeskEntry(selected, state: state, plans: plans, dataRoot: dataRoot, peerName: peerName, listed: false)
-            read.detailText = String(text[lower..<upper])
-            read.detailOffset = start
-            read.detailVersion = version
-            read.hasMoreDetails = upper < text.endIndex
-            read.nextDetailOffset = upper < text.endIndex ? start + window : nil
-            read.meaning = "Recorded work. Readiness covers Desk dependencies only. No external verification or authority."
-            return .item(read)
+            return try detailPage(selected, start: start, version: input.detailVersion, state: state, plans: plans,
+                                  dataRoot: dataRoot, reach: reach, peerName: peerName)
         }
         lazy var intentions = state.items.filter { $0.project == MyQueue.project && MyQueue.entry($0) != nil }
         let pageSize = reach.rows(input.limit, usual: 25, most: 100)
@@ -166,14 +150,42 @@ extension ToolDispatcher {
         return .list(read, found: true)
     }
 
+    private static func detailPage(_ selected: DeskItem, start: Int, version requested: String?, state: DeskState,
+                                   plans: DeskSequencing.Plan, dataRoot: URL, reach: Reach, peerName: (String) -> String?) throws -> DeskPageRead {
+        let text = try DeskPage.renderRecord(selected, in: state, plans: plans, dataRoot: dataRoot, peerName: peerName)
+        let version = SHA256Hex.of(Data(text.utf8))
+        if start > 0, requested != version {
+            return .changed(.object(["status": .string("record_changed"), "handle": .string(selected.handle),
+                "message": .string("The recorded work changed; reopen its complete record to read the current version.")]))
+        }
+        let window = reach.isCode ? reach.room / 2 : 12_000
+        let lower = text.index(text.startIndex, offsetBy: start, limitedBy: text.endIndex) ?? text.endIndex
+        let upper = text.index(lower, offsetBy: window, limitedBy: text.endIndex) ?? text.endIndex
+        var read = DeskReading()
+        read.record = DeskEntry(selected, state: state, plans: plans, dataRoot: dataRoot, peerName: peerName, listed: false)
+        read.detailText = String(text[lower..<upper])
+        read.detailOffset = start
+        read.detailVersion = version
+        read.hasMoreDetails = upper < text.endIndex
+        read.nextDetailOffset = upper < text.endIndex ? start + window : nil
+        read.meaning = "Recorded work. Readiness covers Desk dependencies only. No external verification or authority."
+        return .item(read)
+    }
+
     private static func stretches(_ notes: some Sequence<DeskNote>, most: Int, whole: Bool) -> [(newest: DeskNote, oldest: String, count: Int)] {
         func said(_ note: DeskNote) -> String? {
-            whole || note.carriedOccurrence == nil ? nil : note.text.filter { !$0.isNumber }
+            guard !whole, note.carriedOccurrence != nil else { return nil }
+            if let time = note.text.prefixMatch(of: #/^Ran (?:[1-9]|1[0-2]):[0-5][0-9][ \u{202F}](?:AM|PM): /#) {
+                return "Ran " + note.text[time.range.upperBound...]
+            }
+            guard let time = note.text.prefixMatch(of: /^(Said|Filed) (?:(?:Sun|Mon|Tue|Wed|Thu|Fri|Sat) (?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) (?:[1-9]|[12][0-9]|3[01]) )?at (?:[01][0-9]|2[0-3]):[0-5][0-9]: "/),
+                  note.text.hasSuffix("\"") else { return nil }
+            return String(time.1) + " " + note.text[time.range.upperBound...]
         }
         var stretches: [(newest: DeskNote, oldest: String, count: Int)] = [], last: String?
         for note in notes {
             let words = said(note)
-            if let words, words == last {
+            if let words, let last, words.utf8.elementsEqual(last.utf8) {
                 stretches[stretches.count - 1].count += 1
                 stretches[stretches.count - 1].oldest = note.ts
                 continue

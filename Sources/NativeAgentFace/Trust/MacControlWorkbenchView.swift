@@ -58,7 +58,7 @@ struct MacControlWorkbenchView: View {
                 return await readOperation(submission)
             }
             guard let action = MacControlWorkbenchAction(rawValue: submission.action),
-                  submission.expectedCall == PartFace.Call("workbench", ["action": .string(action.rawValue)]),
+                  submission.expectedCall.matches(PartFace.Call("workbench", ["action": .string(action.rawValue)])),
                   let values = submission.values else {
                 return .interrupted(WireFailure(code: "workbench_form_invalid",
                     message: "Open the workbench again; the submitted action does not match its form.", cause: nil, effects: .none))

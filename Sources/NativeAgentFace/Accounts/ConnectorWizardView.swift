@@ -70,7 +70,7 @@ struct ConnectorWizardView: View {
     }
     private func refresh() async {
         do {
-            _ = try await appModel.protectedFormAct(.refresh(.panel(SidebarItem.connectors.rawValue)))
+            try await appModel.protectedFormAct(.refresh(.panel(SidebarItem.connectors.rawValue))).checkedAcknowledgement()
             readIssue = nil
         } catch { readIssue = TurnSecretRedactor.redactText(error.localizedDescription) }
     }

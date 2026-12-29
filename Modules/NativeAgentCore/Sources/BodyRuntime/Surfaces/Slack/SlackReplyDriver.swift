@@ -79,9 +79,10 @@ struct SlackReplyDriver: Sendable {
                 switch try await send(file, of: reply) {
                 case .shut(let reason): return .rejected(reason)
                 case .over(let ending):
-                    let previous = reply.notes?.count ?? 0
+                    let previous = reply.notices.count
                     reply = reply.ended(file, ending)
-                    if let notes = reply.notes, notes.count > previous {
+                    let notes = reply.notices
+                    if notes.count > previous {
                         parts.append(.words(notes[previous]))
                         text.append(notes[previous])
                         safe = TurnSecretRedactor.redactSlackTokens(in: text)
@@ -130,7 +131,9 @@ struct SlackReplyDriver: Sendable {
 
     private func send(_ index: Int, of reply: SlackPreparedReply) async throws -> Upload {
         let upload = reply.uploads[index]
-        guard let data = KeptCopy.sendable(URL(fileURLWithPath: upload.path)) else { return .over(.changed) }
+        let data: Data
+        do { data = try KeptCopy.verified(URL(fileURLWithPath: upload.path)).bytes }
+        catch { return .over(.unavailable(error)) }
         let sharing = OSAllocatedUnfairLock(initialState: false)
         let answer: JSONValue
         do {

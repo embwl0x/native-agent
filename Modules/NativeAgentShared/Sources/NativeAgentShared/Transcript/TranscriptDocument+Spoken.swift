@@ -28,6 +28,12 @@ extension TranscriptDocument {
         return whole.dropLast().compactMap(spokenPiece).flatMap(sentences) + growingSentences(growing)
     }
 
+    static func spokenPhrases(in block: TranscriptBlock) -> [String] {
+        guard block.role == "assistant", !block.source.isEmpty,
+              let text = spokenPiece(TranscriptPiece(kind: block.kind, source: block.source)) else { return [] }
+        return SpokenReading.normalized(sentences(text))
+    }
+
     private static func growingSentences(_ piece: TranscriptPiece) -> [String] {
         switch piece.kind {
         case .reply, .quote, .listItem: break
@@ -143,7 +149,11 @@ public struct SpokenReading: Sendable {
     }
 
     private static func words(_ text: String, finished: Bool) -> [String] {
-        TranscriptDocument.spokenSentences(text, finished: finished).map {
+        normalized(TranscriptDocument.spokenSentences(text, finished: finished))
+    }
+
+    fileprivate static func normalized(_ sentences: [String]) -> [String] {
+        sentences.map {
             $0.split(whereSeparator: \.isWhitespace).joined(separator: " ")
         }.filter { $0.contains { $0.isLetter || $0.isNumber } }
     }
@@ -184,7 +194,17 @@ public struct SpokenPosition: Codable, Hashable, Sendable {
     private let digest: String
     private let interrupted: String?
 
-    init(_ phrases: ArraySlice<String>, interrupted: String? = nil) {
+    public let total: Int?
+    private let extent: Int?
+    private let whole: String?
+    private let beyond: [Int]?
+    var completed: Set<Int> { Set(beyond ?? []) }
+
+    init(_ phrases: ArraySlice<String>, interrupted: String? = nil, source: [String]? = nil, growing: Bool = false, beyond: Set<Int> = []) {
+        total = growing ? nil : source?.count
+        extent = growing ? source?.count : nil
+        whole = source.map { SHA256Hex.of(utf8: $0.joined(separator: "\n")) }
+        self.beyond = beyond.isEmpty ? nil : beyond.sorted()
         count = phrases.count
         self.interrupted = interrupted.map { SHA256Hex.of(utf8: $0) }
         digest = SHA256Hex.of(utf8: phrases.joined(separator: "\n"))
@@ -196,6 +216,13 @@ public struct SpokenPosition: Codable, Hashable, Sendable {
 
     public func matches(_ phrases: [String]) -> Bool {
         guard count >= 0, count <= phrases.count else { return false }
-        return self == Self(phrases.prefix(count), interrupted: interrupted == nil ? nil : phrases.dropFirst(count).first)
+        let prefix = Self(phrases.prefix(count), interrupted: interrupted == nil ? nil : phrases.dropFirst(count).first)
+        guard digest == prefix.digest, interrupted == prefix.interrupted else { return false }
+        if let size = total ?? extent, let whole {
+            return size >= count && size <= phrases.count && (total == nil || total == phrases.count)
+                && whole == SHA256Hex.of(utf8: phrases.prefix(size).joined(separator: "\n"))
+                && (beyond ?? []).allSatisfy { $0 > count && $0 < size }
+        }
+        return whole == nil && total == nil && extent == nil && beyond == nil
     }
 }

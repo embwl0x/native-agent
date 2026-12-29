@@ -14,6 +14,7 @@ function face(input) {
         const by = root.by !== null ? root.by : null;
         if (root.how === "told") return root.you ? (source.startsWith("standing-correction") ? "You corrected me" : "You told me")
             : by !== null ? by + " told me" : "I was told";
+        if (root.how === "kept_reply") return "You kept my reply";
         if (root.how === "noticed") return "I noticed it";
         if (root.how === "inferred") return source.startsWith("dream:") ? "It came to me in a dream" : "I worked it out";
         if (root.how === "verified") return "I checked it";

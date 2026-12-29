@@ -155,12 +155,13 @@ extension LoopScheduler {
     }
 
     func recordFailure(
-        loopId: String, error: String
+        loopId: String, error: String, duration: Duration?
     ) async {
         var st = states[loopId] ?? LoopState(loopId: loopId)
         let now = Date()
         st.lastError = error
         st.lastTickAt = now
+        st.lastDuration = duration
         st.tickCount += 1
         st.lastOutcome = .failed(error: error)
         states[loopId] = st
@@ -171,7 +172,7 @@ extension LoopScheduler {
     }
 
     func recordResult(
-        loopId: String, outcome: LoopTickOutcome, startedAt: Date? = nil
+        loopId: String, outcome: LoopTickOutcome, startedAt: Date?, duration: Duration?
     ) async {
         var st = states[loopId] ?? LoopState(loopId: loopId)
         let now = Date()
@@ -183,6 +184,7 @@ extension LoopScheduler {
             persistedLastCompleted[loopId] = now
         }
         st.lastTickAt = now
+        st.lastDuration = duration
         st.tickCount += 1
         states[loopId] = st
         tellHealth()

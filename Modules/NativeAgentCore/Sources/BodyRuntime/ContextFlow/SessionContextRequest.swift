@@ -1,12 +1,10 @@
-import Dispatch
 import Foundation
-import Synchronization
 import NativeAgentCore
 import NativeAgentShared
 import PersistenceCore
 import MindCore
 import ProviderRouting
-// Blueprint: | `SessionContextRequest.swift` | Size the request from checked history, reuse earlier leads for the same delivered rows within a replay, carry what the opening is told beside its history, and hold whole-turn boundaries for the live request |
+// Blueprint: | `SessionContextRequest.swift` | Size the request from checked history, set the turn's notes apart from the message they stand before, carry what the opening is told beside its history, and hold whole-turn boundaries for the live request |
 
 public struct SessionContextRequest: Sendable {
     public let characters: Int
@@ -33,47 +31,9 @@ public struct SessionContextRequest: Sendable {
 }
 
 package struct SessionReplaySpec: Sendable {
-    final class EarlierLeads: Sendable {
-        typealias Selection = SessionHistoryPromptRenderer.Earlier
-        private struct State {
-            var delivered: Set<String>?
-            var leads: Selection?
-            var renders: Int64 = 0
-            var reuses: Int64 = 0
-            var renderUs: Int64 = 0
-        }
-
-        private let state = Mutex(State())
-        private let render: @Sendable (Set<String>) -> Selection?
-
-        init(_ render: @escaping @Sendable (Set<String>) -> Selection?) {
-            self.render = render
-        }
-
-        func select(excluding delivered: Set<String>) -> Selection? {
-            state.withLock { last in
-                if last.delivered == delivered {
-                    last.reuses += 1
-                    return last.leads
-                }
-                let start = DispatchTime.now().uptimeNanoseconds
-                last.leads = render(delivered)
-                last.renderUs += Int64((DispatchTime.now().uptimeNanoseconds - start) / 1_000)
-                last.renders += 1
-                last.delivered = delivered
-                return last.leads
-            }
-        }
-
-        var totals: (renders: Int64, reuses: Int64, renderUs: Int64) {
-            state.withLock { ($0.renders, $0.reuses, $0.renderUs) }
-        }
-    }
-
     package let replacementUserMessageID: String?
     package var historySnapshot: SessionHistoryTail? = nil
     var told: String? = nil
-    var historyLeads: EarlierLeads? = nil
     package var currentUser: SessionHistoryPromptRenderer.Renderable? = nil
     var hiddenHand: String? = nil
     package var strand: SessionStrand.Lineage? = nil {
@@ -88,6 +48,9 @@ package struct SessionReplaySpec: Sendable {
 }
 
 package enum SessionRequestMessages {
+    package static let notesOpen = "[My notes for this turn: what I know beside the conversation. Nobody is saying this to me.]\n\n"
+    package static let notesClose = "\n\n[End of my notes. The message I am answering now:]\n\n"
+
     package struct Seed: Sendable {
         package let messages: [LLMMessage]
         package let sent: SentTurnContext
@@ -95,12 +58,11 @@ package enum SessionRequestMessages {
     }
     package static func seed(history: [LLMMessage], block: String, liveBlocks: [LLMContentBlock]? = nil,
         model: String, provider: String?, userText: String,
-        hand: String? = nil, replayText: String? = nil, images: [LLMContentBlock]) -> Seed {
+        address: String? = nil, hand: String? = nil, replayText: String? = nil, images: [LLMContentBlock]) -> Seed {
         let sent = SentTurnContext(model: model, provider: provider, userText: userText)
-        let spoken = replayText ?? SessionHistoryPromptRenderer.Renderable.held(hand, userText)
-        var blocks: [LLMContentBlock] = []
-        if let liveBlocks { blocks += liveBlocks }
-        else if !block.isEmpty { blocks.append(.text(block)) }
+        let spoken = replayText ?? ((address ?? "") + SessionHistoryPromptRenderer.Renderable.held(hand, userText))
+        var blocks: [LLMContentBlock] = liveBlocks ?? (block.isEmpty ? [] : [.text(block)])
+        if !blocks.isEmpty { blocks = [.text(notesOpen)] + blocks + [.text(notesClose)] }
         blocks += images.isEmpty ? [.text(spoken)] : LLMMessage.userWithImages(spoken, images: images).content
         var messages = history
         let index: Int

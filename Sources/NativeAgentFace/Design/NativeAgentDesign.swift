@@ -288,8 +288,6 @@ enum NativeAgentShellLayout {
     static let blurbWidth: CGFloat = 460
     static let avatarSize: CGFloat = 30
     static let avatarLargeSize = sendButtonSize
-    static let tourRailWidth: CGFloat = 180
-    static let tourRailRowHeight: CGFloat = 30
     static let plateGap = NativeAgentSpacing.sm
     static let plateInsets = EdgeInsets(
         top: NativeAgentSpacing.md, leading: NativeAgentSpacing.lg,

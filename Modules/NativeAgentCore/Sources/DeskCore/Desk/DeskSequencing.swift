@@ -43,6 +43,7 @@ public enum DeskSequencing {
         public var byHandle: [String: ItemPlan]
         public var children: [String?: [DeskItem]]
         public var nextUp: [String]
+        package var nextDeferBoundary: Date?
 
         public init(byHandle: [String: ItemPlan] = [:], nextUp: [String] = [], children: [String?: [DeskItem]] = [:]) {
             self.byHandle = byHandle
@@ -69,10 +70,13 @@ public enum DeskSequencing {
     }
 
     public static func isDeferred(_ item: DeskItem, now: Date) -> Bool {
+        deferral(item, after: now) != nil
+    }
+
+    private static func deferral(_ item: DeskItem, after now: Date) -> Date? {
         guard let raw = item.deferUntil?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !raw.isEmpty,
-              let until = parseDeferStamp(raw) else { return false }
-        return until > now
+              !raw.isEmpty, let until = parseDeferStamp(raw), until > now else { return nil }
+        return until
     }
 
     public static func isActionableBlocked(_ item: DeskItem, now: Date) -> Bool {
@@ -98,27 +102,58 @@ public enum DeskSequencing {
         }
     }
 
-    public static func compute(_ state: DeskState, now: Date = Date()) -> Plan {
-        compute(items: state.items, now: now)
-    }
-
-    package static func compute(items: [DeskItem], now: Date) -> Plan {
+    private static func graph(_ items: [DeskItem]) -> (items: [String: DeskItem], children: [String?: [DeskItem]],
+        blockers: [String: [String]], needs: [String: [String]]) {
         let children = Dictionary(grouping: items, by: \.parent)
         var byHandle: [String: DeskItem] = [:]
         byHandle.reserveCapacity(items.count)
         for item in items { byHandle[item.handle] = item }
 
         var effectiveBlockers: [String: [String]] = [:]
-        var deferred: [String: Bool] = [:]
         for item in items {
             effectiveBlockers[item.handle] = directBlockers(of: item, lookup: { byHandle[$0] })
-            deferred[item.handle] = isDeferred(item, now: now)
         }
 
         var needs: [String: [String]] = [:]
         for item in items {
             needs[item.handle] = (effectiveBlockers[item.handle] ?? []).filter { !$0.hasPrefix("exp:") }
                 + (children[item.handle] ?? []).filter { !$0.status.isTerminal }.map(\.handle)
+        }
+        return (byHandle, children, effectiveBlockers, needs)
+    }
+
+    static func validateDependencies(of item: DeskItem, in state: DeskState) throws {
+        guard !item.status.isTerminal else { return }
+        var items = state.items
+        guard let index = items.firstIndex(where: { $0.handle == item.handle }) else { return }
+        items[index] = item
+        let edges = graph(items).needs
+        var parent: [String: String] = [:]
+        var frontier = [item.handle]
+        while let node = frontier.popLast() {
+            for next in edges[node] ?? [] where parent[next] == nil {
+                if next == item.handle {
+                    var path = [next, node]
+                    while let last = path.last, let prior = parent[last] { path.append(prior) }
+                    throw DeskError.blockedOnCycle(handle: next, handles: Array(path.reversed()))
+                }
+                parent[next] = node
+                frontier.append(next)
+            }
+        }
+    }
+
+    public static func compute(_ state: DeskState, now: Date = Date()) -> Plan {
+        compute(items: state.items, now: now)
+    }
+
+    package static func compute(items: [DeskItem], now: Date) -> Plan {
+        let (byHandle, children, effectiveBlockers, needs) = graph(items)
+        var boundary: Date?
+        let deferred = byHandle.mapValues { item in
+            guard let until = deferral(item, after: now) else { return false }
+            boundary = min(boundary ?? until, until)
+            return true
         }
         let onCycle = cycleNodes(in: items, effectiveBlockers: needs)
         var waitsOutsideSubtree: Set<String> = []
@@ -186,7 +221,9 @@ public enum DeskSequencing {
             plans[item.handle]?.isReady = false
             plans[item.handle]?.heldBy = ancestor
         }
-        return Plan(byHandle: plans, nextUp: nextUp(in: items, plans: plans), children: children)
+        var plan = Plan(byHandle: plans, nextUp: nextUp(in: items, plans: plans), children: children)
+        plan.nextDeferBoundary = boundary
+        return plan
     }
 
     private static func nextUp(in items: [DeskItem], plans: [String: ItemPlan]) -> [String] {

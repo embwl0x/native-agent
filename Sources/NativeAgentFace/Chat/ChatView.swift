@@ -6,7 +6,6 @@ import NativeAgentShared
 
 struct ChatView: View {
     @Environment(AppModel.self) var appModel
-    @Environment(\.accessibilityReduceMotion) var reduceMotion
     @Environment(\.chatStage) var chatStage
     var chatPageIsVisible: Bool { chatStage.shown }
     @Environment(\.layoutProfile) var layoutProfile
@@ -24,7 +23,6 @@ struct ChatView: View {
 
     @State var voiceOwner = UUID()
     @FocusState var inputFocused: Bool
-    @State var transcriptLatestRequest = 0
     @State var transcriptRooms = ChatTranscriptRooms()
     var transcriptHandle: TranscriptDocumentHandle { transcriptRooms.handle(for: appModel.activeChatSessionId) }
     @State var clearConfirmation = ChatClearConfirmationState()

@@ -98,8 +98,12 @@ extension CognitiveSubstrate {
         await recordReceipt(kind: "mind.reject", payload: .object([
             "source": .string(source), "terms": .array(terms.map { .string($0) }),
         ]))
-        do { try await persistMindLedger(epoch: epoch) }
-        catch let discarded as CognitiveWriteDiscarded { return discarded.description }
+        do {
+            await waitForMaintenanceTransition()
+            try requireMindEpoch(epoch)
+            let now = dependencies.now()
+            try await persistArtifactTransition(epoch: epoch, artifacts: dispositionArtifacts(at: now), at: now)
+        } catch let discarded as CognitiveWriteDiscarded { return discarded.description }
         catch { return "kept for this session, not saved: \(error)" }
         return nil
     }
@@ -109,15 +113,21 @@ extension CognitiveSubstrate {
         "\(disposition.valence)|\(disposition.updatedAt.timeIntervalSince1970)"
     }
 
-    func recordDispositionUndo(what: String, previous: JSONValue, stamp: String, epoch: UInt64) async throws {
-        try requireMindEpoch(epoch)
-        dispositionUndo = .init(
-            key: "disposition", what: TextClipping.prefixOrWhole(what, maxCharacters: 160), previous: previous,
-            stamp: stamp, at: dependencies.now())
-        await notingPersistence("mind_ledger") { try await persistMindLedger(epoch: epoch) }
+    func dispositionArtifacts(at now: Date) -> [CognitiveArtifactWrite] {
+        [
+            CognitiveArtifactWrite(kind: "disposition", id: stableArtifactID("disposition"), status: "current",
+                score: (disposition.valence + 1) / 2, payload: dispositionArtifactPayload()),
+            CognitiveArtifactWrite(kind: "mind_ledger", id: stableArtifactID("mind_ledger"), status: "current",
+                score: 0, payload: mindLedgerArtifactPayload(at: now)),
+        ]
     }
 
-    public func undoSnapshot() -> [CognitiveUndoEntry] { dispositionUndo.map { [$0] } ?? [] }
+    private var currentUndo: CognitiveUndoEntry? {
+        guard let entry = dispositionUndo, entry.stamp == Self.undoStamp(disposition) else { return nil }
+        return entry
+    }
+
+    public func undoSnapshot() -> [CognitiveUndoEntry] { currentUndo.map { [$0] } ?? [] }
 
     public func undoUpdate(key: String, seat: StudioCanonTurnProvenance) async -> CognitiveUndoOutcome {
         guard seat.isComplete else {
@@ -133,7 +143,7 @@ extension CognitiveSubstrate {
         defer { endMaintenanceTransition() }
         let now = dependencies.now()
         let current = disposition
-        guard Self.undoStamp(current) == entry.stamp else {
+        guard currentUndo != nil else {
             return .refused(reason: "your undertone moved again since that update",
                             current: .object(["valence": .double(current.valence)]))
         }
@@ -153,25 +163,18 @@ extension CognitiveSubstrate {
         }
         dirtyRevision &+= 1
         let writtenTransitions = dispositionTransitions
-        let artifacts = [
-            CognitiveArtifactWrite(
-                kind: "disposition", id: stableArtifactID("disposition"), status: "current",
-                score: (valence + 1) / 2, payload: dispositionArtifactPayload()),
-            CognitiveArtifactWrite(
-                kind: "mind_ledger", id: stableArtifactID("mind_ledger"), status: "current", score: 0,
-                payload: mindLedgerArtifactPayload(at: now, undoEntry: nil)),
-        ]
+        dispositionUndo = nil
+        let artifacts = dispositionArtifacts(at: now)
         do {
             try await persistArtifactTransition(epoch: mindEpoch, artifacts: artifacts, at: now)
         } catch {
-            if disposition == restored { disposition = current }
+            if disposition == restored { disposition = current; dispositionUndo = entry }
             if dispositionTransitions == writtenTransitions { dispositionTransitions = previousTransitions }
             markDirty(at: dependencies.now())
             publishAttentionProjection(at: dependencies.now())
             return .refused(reason: "the undo was not saved; you can retry: \(error)",
                             current: .object(["valence": .double(current.valence)]))
         }
-        if dispositionUndo == entry { dispositionUndo = nil }
         await recordReceipt(kind: "mind.undo", payload: .object([
             "item": .string(key), "what": .string(entry.what),
         ]))
@@ -180,15 +183,7 @@ extension CognitiveSubstrate {
     }
 
 
-    func persistMindLedger(epoch: UInt64) async throws {
-        try requireMindEpoch(epoch)
-        try await persistArtifactChecked(
-            epoch: epoch,
-            kind: "mind_ledger", id: stableArtifactID("mind_ledger"), status: "current", score: 0,
-            payload: mindLedgerArtifactPayload(at: dependencies.now(), undoEntry: dispositionUndo))
-    }
-
-    func mindLedgerArtifactPayload(at now: Date, undoEntry: CognitiveUndoEntry?) -> JSONValue {
+    func mindLedgerArtifactPayload(at now: Date) -> JSONValue {
         let suppressions: [JSONValue] = associationSuppressions.map {
             .object([
                 "source": .string($0.source),
@@ -196,7 +191,7 @@ extension CognitiveSubstrate {
                 "at": .double($0.at.timeIntervalSince1970),
             ])
         }
-        let undo: [JSONValue] = (undoEntry.map { [$0] } ?? []).map {
+        let undo: [JSONValue] = (dispositionUndo.map { [$0] } ?? []).map {
             .object([
                 "key": .string($0.key),
                 "what": .string($0.what),

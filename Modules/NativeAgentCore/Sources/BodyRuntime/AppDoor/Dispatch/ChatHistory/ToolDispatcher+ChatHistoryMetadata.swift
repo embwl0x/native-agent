@@ -12,9 +12,7 @@ extension ToolDispatcher {
         """
 
     func readChatHistorySessionMetadata() throws -> [String: ChatHistorySessionMetadata] {
-        let path = dataRoot
-            .appendingPathComponent("chat", isDirectory: true)
-            .appendingPathComponent("sessions.json")
+        let path = DataRootPaths.chatSessionIndex(in: dataRoot)
         let rows = try ChatSessionIndexFile.loadObjectRowsForMutation(at: path)
         var out: [String: ChatHistorySessionMetadata] = [:]
         for row in rows {

@@ -20,7 +20,7 @@ extension FileSystemActions {
         let glob = pattern.precomposedStringWithCanonicalMapping
         return try walkDirectory(folder) { fd, name, type in
             guard type != UInt8(DT_DIR), !name.hasPrefix(".") || glob.hasPrefix("."),
-                  glob == "*" || fnmatch(glob, name.precomposedStringWithCanonicalMapping, FNM_CASEFOLD) == 0 else { return true }
+                  unsafe glob == "*" || fnmatch(glob, name.precomposedStringWithCanonicalMapping, FNM_CASEFOLD) == 0 else { return true }
             if picturesOnly, VerifiedImageRead.imageMIME(forExtension: (name as NSString).pathExtension) == nil { return true }
             if type == UInt8(DT_UNKNOWN) || type == UInt8(DT_LNK) {
                 var info = stat()
@@ -49,17 +49,20 @@ extension FileSystemActions {
     private struct FolderLine: Sendable {
         let name: String
         let line: FileReading.Line
+        let source: [String: JSONValue]
+
+        func sameRead(as other: Self) -> Bool {
+            name.utf8.elementsEqual(other.name.utf8) && source == other.source
+        }
     }
 
     private struct FolderSearch: Sendable {
         let folder: URL
         let pattern: String
         let query: String
-        let picturesOnly: Bool
         let session: String?
         var inventory: FolderInventory
         var reading: MeaningSearch.Reading<FolderLine>
-        var sources: [String: [String: JSONValue]] = [:]
         var index = 0
         var child: [String: JSONValue]?
         var left: Int { inventory.names.count - index }
@@ -81,7 +84,7 @@ extension FileSystemActions {
             guard info.st_dev == inventory.device, info.st_ino == inventory.generation.inode else { throw changed }
             guard PhysiologySelfWriteRegistry.FileGeneration.from(info) != inventory.generation else { return }
             guard !finishing else { throw changed }
-            let fresh = try folderInventory(folder, pattern: pattern, picturesOnly: picturesOnly)
+            let fresh = try folderInventory(folder, pattern: pattern)
             guard fresh.device == inventory.device, fresh.generation.inode == inventory.generation.inode else { throw changed }
             var current = Set(fresh.names.map { Data($0.utf8) })
             inventory.failures = fresh.failures
@@ -122,11 +125,9 @@ extension FileSystemActions {
         if after.isEmpty && !position.isEmpty {
             throw FileReadFailure(message: "Copy next unchanged to continue a folder search.", code: "bad_input")
         }
-        let sheet = input["sheet"] == .bool(true)
-        let picturesOnly = sheet && input["match"] == nil
-        if after.contains("/") || sheet && !after.isEmpty {
-            guard after.hasPrefix(sheet ? "sheet/" : "folder/"), var search = folderPages.withLock({ $0.object(forKey: after as NSString)?.search }),
-                  search.folder.path.utf8.elementsEqual(folder.path.utf8), search.session == session, search.picturesOnly == picturesOnly,
+        if after.contains("/") {
+            guard after.hasPrefix("folder/"), var search = folderPages.withLock({ $0.object(forKey: after as NSString)?.search }),
+                  search.folder.path.utf8.elementsEqual(folder.path.utf8), search.session == session,
                   search.pattern.utf8.elementsEqual(pattern.utf8), search.query.utf8.elementsEqual(query.utf8),
                   position.isEmpty else {
                 throw FileReadFailure(message: "I don't have that place in this search. Start again without after.", code: "continuation_unavailable")
@@ -134,8 +135,8 @@ extension FileSystemActions {
             try search.reconcile()
             return search
         }
-        var search = FolderSearch(folder: folder, pattern: pattern, query: query, picturesOnly: picturesOnly, session: session,
-            inventory: try folderInventory(folder, pattern: pattern, picturesOnly: picturesOnly), reading: .init([query]))
+        var search = FolderSearch(folder: folder, pattern: pattern, query: query, session: session,
+            inventory: try folderInventory(folder, pattern: pattern), reading: .init([query]))
         if !after.isEmpty {
             let names = search.inventory.names
             search.index = names.firstIndex(where: { precedes(after, $0) }) ?? names.count
@@ -152,24 +153,10 @@ extension FileSystemActions {
         return search
     }
 
-    private static func continuation(_ search: FolderSearch, sheet: Bool) -> JSONValue {
-        let key = (sheet ? "sheet/" : "folder/") + UUID().uuidString
+    private static func continuation(_ search: FolderSearch) -> JSONValue {
+        let key = "folder/" + UUID().uuidString
         folderPages.withLock { $0.setObject(SearchPage(search), forKey: key as NSString) }
         return .string(key)
-    }
-
-    static func picturePage(_ folder: URL, input: [String: JSONValue], session: String?, preview: Bool)
-        throws(FileReadFailure) -> (paths: [String], matched: Int, next: JSONValue?) {
-        var search = try openSearch(folder, pattern: input["match"]?.stringValue ?? "*", query: "", session: session, input: input)
-        let names = search.inventory.names.dropFirst(search.index).prefix(Sight.onSheet)
-        search.index += names.count
-        var next: JSONValue?
-        if search.left > 0, !preview {
-            var args = input
-            args["after"] = continuation(search, sheet: true)
-            next = .object(args)
-        }
-        return (names.map { folder.appendingPathComponent($0, isDirectory: false).path }, search.inventory.names.count, next)
     }
 
     static func searchFolder(_ folder: URL, pattern: String, input: [String: JSONValue], _ ctx: ConnectorActionContext, reader: VisionKitTextRecognizer) async -> JSONValue {
@@ -206,12 +193,13 @@ extension FileSystemActions {
             single["path"] = .string(folder.appendingPathComponent(name, isDirectory: false).path)
             if single["max_lines"] == nil { single["max_lines"] = .int(Int64(min(requestedMax, recordLimit - records))) }
             let room = min(reach.bytes(excerptPageBytes), max(1, characterLimit - used))
+            var candidates: MeaningSearch.Reading<FileReading.Line>?
             let result: JSONValue
             if !search.inventory.failures.isEmpty, let failure = search.inventory.failures[Data(name.utf8)] {
                 result = errResult(failure.message, code: failure.code)
             } else {
                 result = await fileExcerpt(single, ctx, pageBytes: room, reader: reader, within: folder) { lines in
-                    search.reading.take(lines) { FolderLine(name: name, line: $0) }
+                    candidates = lines
                 }
             }
             let fields = result.objectValue ?? [:]
@@ -235,10 +223,9 @@ extension FileSystemActions {
                 used += 512
             }
             if found.isEmpty {
-                if !search.reading.answered[0] { search.sources[name] = fields }
+                if let candidates { search.reading.take(candidates) { FolderLine(name: name, line: $0, source: fields) } }
             } else {
                 search.reading.settle()
-                search.sources = [:]
                 records += found.count
                 files.append(.init(name: name, result: result))
                 do { used += try result.serialize(pretty: false).utf8.count + name.utf8.count + 32 }
@@ -264,12 +251,14 @@ extension FileSystemActions {
         if search.left == 0, !search.reading.answered[0] {
             do {
                 let near = try await nearest(search.reading, ctx.readOptions.search, room: max(1, characterLimit - used)) { $0.line.text }
-                var names: [String] = []
-                for place in near.places where !names.contains(place.name) { names.append(place.name) }
-                for name in names {
+                var pending = near.places
+                while !pending.isEmpty {
+                    let first = pending.removeFirst()
+                    let name = first.name
                     var file = FileReading(folder.appendingPathComponent(name, isDirectory: false))
-                    file.nearest = near.places.filter { $0.name == name }.map(\.line)
-                    var source = search.sources[name] ?? [:]
+                    file.nearest = [first.line] + pending.filter { $0.sameRead(as: first) }.map(\.line)
+                    pending.removeAll { $0.sameRead(as: first) }
+                    var source = first.source
                     source["nearest"] = file.read.objectValue?["nearest"]
                     files.append(.init(name: name, result: .object(source)))
                 }
@@ -281,7 +270,7 @@ extension FileSystemActions {
         reading.hasMore = search.left > 0
         if search.left > 0 {
             reading.filesLeft = search.left
-            var next: [String: JSONValue] = ["after": continuation(search, sheet: false), "path": .string(folder.path), "match": .string(pattern), "query": .string(query)]
+            var next: [String: JSONValue] = ["after": continuation(search), "path": .string(folder.path), "match": .string(pattern), "query": .string(query)]
             next["max_lines"] = input["max_lines"]
             reading.next = .object(next)
         }

@@ -39,7 +39,7 @@ public enum ChatSessionRetention {
 
     @concurrent public static func archiveSession(id: String, past: Past? = nil, dataRoot: URL) async throws -> [String: JSONValue]? {
         guard NativeAgentChatSessionID.normalizedPathComponent(id) != nil else { return nil }
-        let index = dataRoot.appendingPathComponent("chat/sessions.json")
+        let index = DataRootPaths.chatSessionIndex(in: dataRoot)
         return try await DurableFiles.withFileLock(index) {
             var rows = try ChatSessionIndexFile.loadObjectRowsForMutation(at: index)
             guard let row = rows.first(where: { $0["id"] == .string(id) }), past == nil || past?.row == row else { return nil }
@@ -126,9 +126,7 @@ public enum ChatSessionRetention {
             return nil
         }
 
-        let messagesPath = DataRootPaths.chatDirectory(in: dataRoot)
-            .appendingPathComponent("messages", isDirectory: true)
-            .appendingPathComponent("\(safeSessionId).jsonl")
+        let messagesPath = DataRootPaths.liveTranscript(safeSessionId, in: dataRoot)
         let archiveIndex = DataRootPaths.chatDirectory(in: dataRoot)
             .appendingPathComponent("archive", isDirectory: true)
             .appendingPathComponent("sessions.jsonl")
@@ -235,7 +233,7 @@ public enum ChatSessionRetention {
                     if moving { try files.removeItem(at: still) }
                 } catch { ModuleLog.app("[retention] %@ keeps a view where it was: %@", session, error.localizedDescription) }
             }
-            if moving { rmdir(source.path) }
+            if moving { unsafe rmdir(source.path) }
         } catch { ModuleLog.app("[retention] %@ keeps its views where they were: %@", session, error.localizedDescription) }
     }
 

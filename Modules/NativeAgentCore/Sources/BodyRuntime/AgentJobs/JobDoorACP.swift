@@ -14,6 +14,7 @@ struct ACPJobDoor: JobRunner {
     func start(_ job: JobStart) async throws -> JobRun {
         let name = job.contact.name
         if let earlier = job.attempt.earlier, !earlier.interrupted {
+            if Self.isGrok(job.contact) { return JobDoors.recorded(job) }
             throw JobRefusal("session \(job.session ?? "") gives no proof of how its earlier turn ended.")
         }
         let (_, row) = try JobDoors.recipe(job.contact)
@@ -45,6 +46,7 @@ struct ACPJobDoor: JobRunner {
         let name = job.contact.name
         let resuming = job.attempt.earlier == nil ? nil : job.session
         let outcome: JobOutcome, said = Mutex("")
+        let grok = Self.isGrok(job.contact), tasks = Mutex(GrokTasks())
         do {
             let reply = try await client.turn(executable: command[0], arguments: Array(command.dropFirst()), directory: folder, environment: environment,
                 message: job.attempt.words, peerCredential: "", mcpServers: [], line: line,
@@ -55,6 +57,17 @@ struct ACPJobDoor: JobRunner {
                 },
                 update: { event in
                     out.send(.accepted)
+                    if grok, let fields = event.objectValue {
+                        let change = tasks.withLock { tasks -> AgentJob.Background? in
+                            let before = tasks.work
+                            tasks.observe(fields)
+                            return before != tasks.work ? tasks.work : nil
+                        }
+                        if let change {
+                            do { try change.record(job.job, attempt: job.attempt.id, store: job.attempt.store) }
+                            catch { AgentJobs.unkept(job.job, "record Grok background work", error) }
+                        }
+                    }
                     if let words = Self.said(event) { said.withLock { $0 = words } }
                     if let note = Self.note(event) { out.send(.working(note: note, theirs: true)) }
                 },
@@ -65,8 +78,25 @@ struct ACPJobDoor: JobRunner {
                 })
             out.send(.accepted)
             if reply.ending != .endTurn, let partial = JobDeliverable.partial(reply.text, model: reply.model) { out.send(.deliverable(partial)) }
+            var ending = AgentJobs.SendEnding(.finished, answer: reply.text.isEmpty ? nil : reply.text)
+            if grok, reply.ending == .endTurn {
+                var observed = tasks.withLock { $0 }
+                let result = observed.endTurn(reply.text)
+                try observed.work.record(job.job, attempt: job.attempt.id, store: job.attempt.store)
+                guard let result else {
+                    await JobDoors.finishRecord(job, out: out, close: { await client.close() })
+                    return
+                }
+                ending = result
+            }
             switch reply.ending {
-            case .endTurn: outcome = await JobDoors.deliver(job, report: reply.text.isEmpty ? nil : reply.text, model: reply.model, out: out)
+            case .endTurn:
+                if ending.outcome == .finished {
+                    outcome = await JobDoors.deliver(job, report: ending.answer, model: reply.model, out: out)
+                } else {
+                    if let partial = JobDeliverable.partial(ending.answer, model: reply.model) { out.send(.deliverable(partial)) }
+                    outcome = ending.outcome
+                }
             case .cancelled where !run.halted: outcome = .stopped("\(name) cancelled its turn")
             case .cancelled: outcome = .interrupted("\(name) confirmed its turn was cancelled.")
             case .permissionDenied where run.halted && reply.peerEnding == .cancelled:
@@ -82,7 +112,9 @@ struct ACPJobDoor: JobRunner {
                                        job: job, run: run, refused: refused)
         }
         await client.close()
-        out.send(.ended(outcome))
+        if grok, case .unknown = outcome, !run.halted {
+            await JobDoors.finishRecord(job, out: out)
+        } else { out.send(.ended(outcome)) }
     }
 
     static func ask(_ request: JSONValue) -> JobAsk {

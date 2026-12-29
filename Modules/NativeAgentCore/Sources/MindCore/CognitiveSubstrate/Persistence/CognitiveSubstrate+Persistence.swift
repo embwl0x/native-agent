@@ -45,7 +45,7 @@ extension CognitiveSubstrate {
         return artifacts
     }
 
-    public func recordReceiptChecked(kind: String, payload: JSONValue, id: UUID = UUID(), mindEpoch: UInt64? = nil) async throws {
+    public func recordReceiptChecked(kind: String, payload: JSONValue, id: UUID = UUID(), mindEpoch: UInt64) async throws {
         guard configuration.enabled, configuration.persistenceEnabled, let store else {
             throw CognitivePersistenceError.storeUnavailable
         }

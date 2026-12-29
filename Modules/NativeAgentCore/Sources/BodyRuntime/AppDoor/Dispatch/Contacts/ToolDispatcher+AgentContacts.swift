@@ -37,8 +37,7 @@ extension ToolDispatcher {
             if exact { return handle.lowercased() == reference }
             return handle.split(separator: ":").last.map(String.init) == reference || name.caseInsensitiveCompare(named) == .orderedSame
         }
-        var peers = allPeers.filter { peer in matches("peer:" + peer.id, peer.name)
-            || !exact && named.map { name in (peer.handles ?? []).contains { $0.caseInsensitiveCompare(name) == .orderedSame } } == true }
+        var peers = named.map { name in allPeers.filter { $0.isCalled(name) } } ?? allPeers
         let allBots = try peerID ? [] : BotDefinitionStore(dataRoot: dataRoot).list()
         var bots = allBots.filter { matches("bot:" + $0.id.uuidString.lowercased(), $0.name) }
         let savedMatch = named != nil && (!peers.isEmpty || !bots.isEmpty)
@@ -153,9 +152,7 @@ extension ToolDispatcher {
                                     records: [AgentConversationRecord], recipes: AgentRecipeStore.Snapshot,
                                     dot: ChatGPTDotIPCTransport.Snapshot, details: Bool) -> [JSONValue] {
         let identity = AgentContactIdentity(contacts: peers)
-        lazy var transcripts = Result {
-            try ChatSessionRetention.transcriptFiles(dataRoot: dataRoot, archived: ChatSessionRetention.archivedTranscripts(dataRoot: dataRoot))
-        }
+        let read = ContactTranscriptRead(dataRoot, doors: identity.doors)
         lazy var botHistory: Result<[UUID: [ShelfEntry]], Error> = Result {
             if bots.isEmpty { return [:] }
             return try ShelfStore(dataRoot: dataRoot).entriesByBot()
@@ -169,11 +166,12 @@ extension ToolDispatcher {
                 let answered: Date?
                 var undated = false
                 if let owner {
+                    let owners = identity.transcriptOwners(owner)
+                    let files = try read.entries(owners, archives: true).map(\.file)
                     let lines = if details {
-                        try ContactThread.mergedLines(dataRoot: dataRoot, owner: owner, identity: identity, transcripts: transcripts.get())
+                        try ContactThread.mergedTranscript(read: read, owners: owners, transcripts: files).lines
                     } else {
-                        try ContactThread.newestPage(of: 1, dataRoot: dataRoot, owner: owner, reaching: [], identity: identity,
-                            transcripts: transcripts.get(), counting: { !$0.mine }).lines
+                        try ContactThread.newestPage(of: 1, read: read, owners: owners, reaching: [], transcripts: files, counting: { !$0.mine }).lines
                     }
                     let answer = lines.last { !$0.mine }
                     answered = answer?.date
@@ -354,7 +352,7 @@ extension ToolDispatcher {
     }
 
     private func routeContact(_ name: String, ability: DoorStringOrBool, store: AgentPeerStore) throws -> JSONValue {
-        let matches = try store.list().filter { "peer:" + $0.id == name || $0.name.caseInsensitiveCompare(name) == .orderedSame }
+        let matches = try store.contacts(named: name)
         guard matches.count == 1, let peer = matches.first else {
             throw ToolFailureError("Name one saved contact from agent.contacts, by its name or peer:<id>, to move. Nothing changed.",
                                    argumentPath: "agent", effects: .none)

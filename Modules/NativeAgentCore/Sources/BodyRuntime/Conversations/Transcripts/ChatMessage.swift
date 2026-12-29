@@ -2,7 +2,8 @@ import Foundation
 @_exported import NativeAgentShared
 import PersistenceCore
 import MindCore
-// Blueprint: | `ChatMessage.swift` | Checked transcript codec and shared chat protocol conformances |
+import SenseCore
+// Blueprint: | `ChatMessage.swift` | Checked transcript codec and shared chat protocol conformances. Saved, live and drawn copies share the same metadata until edited |
 
 public struct ChatMessage: Identifiable, Codable, Hashable, Sendable {
     public var id: String = UUID().uuidString
@@ -12,10 +13,24 @@ public struct ChatMessage: Identifiable, Codable, Hashable, Sendable {
     public var createdAt: String = NativeTimestampFormat.plainZulu(Date())
     public var runId: String? = nil
     public var source: String? = nil
-    public var metadata: ChatMessageMetadata? = nil
+    private final class Details: Encodable, Equatable, Sendable {
+        let value: ChatMessageMetadata
+
+        init(_ value: ChatMessageMetadata) { self.value = value }
+
+        static func == (lhs: Details, rhs: Details) -> Bool { lhs === rhs || lhs.value == rhs.value }
+
+        func encode(to encoder: Encoder) throws { try value.encode(to: encoder) }
+    }
+    private var details: Details?
+    public var metadata: ChatMessageMetadata? {
+        get { details?.value }
+        set { details = newValue.map(Details.init) }
+    }
+    public private(set) var retryFacts: [String: JSONValue] = [:]
     public var inlineCards: [TranscriptReadout.Card] = []
     private enum CodingKeys: String, CodingKey {
-        case id, sessionId, role, content, createdAt, runId, source, metadata
+        case id, sessionId, role, content, createdAt, runId, source, details = "metadata"
     }
     public func hash(into hasher: inout Hasher) {
         hasher.combine(id); hasher.combine(sessionId); hasher.combine(role)
@@ -64,6 +79,9 @@ public struct ChatMessage: Identifiable, Codable, Hashable, Sendable {
         case nil, .null?:
             self.metadata = nil
         case .object(let fields)?:
+            for key in [ExchangeLineage.Receipt.key, "awaitingConsumption", "questionRunId", "earlierRunIds"] where fields[key] != nil {
+                retryFacts[key] = fields[key]
+            }
             self.metadata = try JSONValue.object(fields).decoded(as: ChatMessageMetadata.self)
         default:
             var unreadable = ChatMessageMetadata()

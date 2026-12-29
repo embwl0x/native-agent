@@ -95,9 +95,11 @@ extension AnthropicTransport {
         }
         let conversation = try AnthropicConversation(messages, system: systemBlocks ?? [], tools: wireTools,
             model: model, provider: replaysThinking ? providerId : nil, call: call)
+        lazy var descriptor = FirstPartyModelCatalog.descriptor(for: model, providerID: providerId, dataRoot: credentialRoot)
+        let maxTokens = try maxTokensOverride ?? FirstPartyExecutionControls.maxOutputTokens(model: model, providerID: providerId, descriptor: descriptor)
         var body: [String: Any] = [
             "model": model,
-            "max_tokens": try requestOutputTokens(model: model, call: call),
+            "max_tokens": maxTokens,
             "messages": conversation.messages,
         ]
         body["stream"] = true
@@ -107,9 +109,9 @@ extension AnthropicTransport {
             AnthropicOAuthTransport.cacheConversationPrefix(&body, sourceMessages: messages,
                 wireSourceIndices: conversation.sources,
                 usesPrefixShape: system.map { call.systemSegments?.reassembles(into: $0) == true } ?? false, call: call)
-            try FirstPartyExecutionControls.applyAnthropicControls(to: &body, model: model, call: call, providerID: providerId, dataRoot: credentialRoot)
+            try FirstPartyExecutionControls.applyAnthropicControls(to: &body, model: model, call: call, descriptor: descriptor)
         }
-        try applyThinkingControls(to: &body, model: model, call: call)
+        try applyThinkingControls(to: &body, model: model, call: call, descriptor: descriptor)
         return (body, conversation.thread)
     }
 

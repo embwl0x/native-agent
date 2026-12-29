@@ -13,18 +13,13 @@ extension CognitiveSubstrate {
         let currentAffect = configuration.replyFeelings ? projectedAffect(at: date, dynamics: dyn) : CognitiveAffectState()
         let mood = configuration.replyFeelings ? derivedMood(at: date, dynamics: dyn, affect: currentAffect) : CognitiveMoodReading(valence: 0, basis: 0)
         let hotItems = (configuration.replyAssociations ? field.peekDecayedNodes(at: date) : [])
-            .filter { workspaceEligible($0) }
-            .map { candidate in
-                (
-                    node: candidate,
-                    score: workspaceScore(
-                        for: candidate,
-                        mood: mood,
-                        affect: currentAffect
-                    )
-                )
+            .compactMap { node -> (node: CognitiveNode, score: Double)? in
+                guard workspaceEligible(node) else { return nil }
+                return (node, workspaceScore(for: node, mood: mood, affect: currentAffect))
             }
-            .sorted { $0.score > $1.score }
+            .sorted {
+                $0.score == $1.score ? ContinuityField.snapshotSort($0.node, $1.node) : $0.score > $1.score
+            }
             .prefix(max(1, configuration.maximumWorkspaceItems))
 
         let completion = unresolvedQuestionFromPendingCompletion(at: date)

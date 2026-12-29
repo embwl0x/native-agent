@@ -118,7 +118,7 @@ public enum ToolNameAliases {
         let declared = binding?.declaredArguments ?? []
         if case .object(var args)? = input["args"], binding != nil {
             var call = input
-            for key in ["preview", "expected_version", "because"] where call[key] == nil && !declared.contains(key) {
+            for key in ["preview", "expected_version", "because", "step"] where call[key] == nil && !declared.contains(key) {
                 if let value = args.removeValue(forKey: key) { call[key] = value }
             }
             guard args.count != input["args"]?.objectValue?.count else { return input }

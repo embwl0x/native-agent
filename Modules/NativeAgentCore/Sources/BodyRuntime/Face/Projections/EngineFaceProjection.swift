@@ -238,9 +238,6 @@ enum EngineFaceProjection {
            case .pageItem(page: "knowledge", item: let item) = request.subject {
             return .result(.string(try await resolveKnowledgeItem(item, engine: engine)))
         }
-        let text: String
-        let title: String
-        var reply: PartFace.Value?
         do {
             if let read = request.pageRead {
                 guard case .pageItem(let page, let item) = request.subject, read.id == request.id, read.key == item else {
@@ -255,109 +252,7 @@ enum EngineFaceProjection {
                 try Task.checkCancellation()
                 return .pageRead(face)
             }
-            switch request.subject {
-            case .pageItem(let page, let item):
-                if page == "memories", let target = MemoriesFaceTarget(row: item) {
-                    let subject: DocumentSubject
-                    switch target {
-                    case .memory(let id): subject = .memory(id: id, rejected: false)
-                    case .rejected(let id): subject = .memory(id: id, rejected: true)
-                    case .proposal(let id): subject = .proposal(id)
-                    case .graph, .upkeep:
-                        throw FaceActRouter.failure("not_a_document", "This memory destination is an interactive page, not a document.")
-                    }
-                    text = try await engine.readDocument(subject: subject, surface: surface, readUsing: readUsing)
-                } else {
-                    let pages = try engine.pageOwner(page, surface: surface)
-                    text = try await pages.body(page: page, item: item, expecting: request.expectedCall, readUsing: readUsing)
-                }
-                title = item
-            case .run(let id):
-                text = RunDocument.text(try await FaceActRouter.readRunRecord(id, root: engine.dataRoot)); title = "Run detail"
-            case .context(let session):
-                guard surface != "ios" else {
-                    throw FaceActRouter.failure("other_door", "The context receipt's disclosure opens on the Mac.")
-                }
-                switch ContextFedRecord.load(sessionId: session, dataRoot: engine.dataRoot) {
-                case .loaded(let record, let publicationIssue):
-                    let issue = publicationIssue.map { $0 + "\n\n" } ?? ""
-                    text = issue + "— Last saved context —\n" + record.fed + (record.brief.isEmpty ? "" : "\n\n— Turn brief —\n" + record.brief)
-                case .missing:
-                    throw FaceActRouter.failure("context_record_missing", "No saved context record exists for this conversation.")
-                case .unavailable(let cause):
-                    throw FaceActRouter.failure("context_record_unavailable", cause)
-                }
-                title = "What I was given"
-            case .dream(let date):
-                let entry = try await engine.cognitionView.dreamEntry(date: date)
-                guard let content = entry.content else { throw FaceActRouter.failure("dream_content_unavailable", "The dream entry contains no text.") }
-                text = content; title = date
-            case .archivedMessage(let passage):
-                guard surface != "ios" else { throw FaceActRouter.failure("other_door", "I can open the archive on the Mac.") }
-                text = try ChatHistoryIndex.shared(dataRoot: engine.dataRoot).archivedPassage(passage)
-                title = "Archived message"
-            case .message(let session, let id):
-                let message: ChatMessage
-                if session.hasPrefix("contact:") {
-                    message = try await engine.contactThreadMessage(String(session.dropFirst(8)), id: id)
-                } else {
-                    guard let found = try await engine.transcripts.savedMessage(id, in: session) else {
-                        throw FaceActRouter.failure("message_not_found", "That message is absent from the checked transcript.")
-                    }
-                    message = found
-                }
-                let safe = NativeAppSecretRedactor.redactArguments(try JSONValue.fromEncodable(message))
-                let encoder = JSONEncoder()
-                encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-                guard let json = String(data: try encoder.encode(safe), encoding: .utf8) else {
-                    throw CocoaError(.fileReadInapplicableStringEncoding)
-                }
-                text = json; title = "Message data"
-            case .memory(let id, let rejected):
-                if rejected {
-                    let storage = try await MemoryStore.resolvedStorage(dataRoot: engine.dataRoot)
-                    guard let proposal = try await storage.visibleProposal(id: id), proposal.status == "rejected" else {
-                        throw FaceActRouter.failure("rejected_memory_not_found", "That rejected proposal is unavailable.")
-                    }
-                    try requireDisclosure(proposal, surface: surface)
-                    text = proposal.content; title = "Rejected memory"
-                } else if PresentationChoice.isMemory(id) {
-                    guard PresentationMemory.permits(surface) else {
-                        throw FaceActRouter.failure("memory_not_disclosed", "This memory is not disclosed to this door.")
-                    }
-                    let storage = try await MemoryStore.resolvedStorage(dataRoot: engine.dataRoot)
-                    guard let choice = try await storage.presentationMemories().first(where: { $0.id == id }) else {
-                        throw FaceActRouter.failure("memory_not_found", "I no longer have that presentation memory.")
-                    }
-                    text = choice.document
-                    title = "What my hands learned"
-                } else {
-                    let memories = try await engine.memory.activeMemories(ids: [id])
-                    guard let memory = memories.first(where: { $0.id == id }) else {
-                        throw FaceActRouter.failure("memory_not_found", "That memory is absent from the checked memory store.")
-                    }
-                    if let surface, MemoryRecordDisclosurePolicy.classify(memory)?.permits(surface: surface, personaID: nil) != true {
-                        throw FaceActRouter.failure("memory_not_disclosed", "This memory is not disclosed to this door.")
-                    }
-                    text = memory.text; title = "Memory"
-                }
-            case .proposal(let id):
-                let storage = try await MemoryStore.resolvedStorage(dataRoot: engine.dataRoot)
-                guard let proposal = try await storage.visibleProposal(id: id) else {
-                    throw FaceActRouter.failure("proposal_not_found", "That proposal is unavailable.")
-                }
-                try requireDisclosure(proposal, surface: surface)
-                text = proposal.content; title = "Memory proposal"
-            case .helperEntry(let raw):
-                guard let id = UUID(uuidString: raw) else {
-                    throw FaceActRouter.failure("helper_entry_invalid", "Choose a saved helper result.")
-                }
-                let entry = try ShelfStore(dataRoot: engine.dataRoot).entry(id)
-                text = entry.told
-                title = entry.headline
-                reply = .object(["entry_id": .string(entry.id.uuidString), "bot_id": .string(entry.botId.uuidString),
-                    "session_id": entry.sessionID.map(PartFace.Value.string) ?? .null])
-            }
+            let (text, title, reply) = try await documentContents(request, engine: engine, surface: surface, readUsing: readUsing)
             try Task.checkCancellation()
             if request.presentation == true {
                 let safe = NativeAppSecretRedactor.redactText(text)
@@ -373,6 +268,117 @@ enum EngineFaceProjection {
             if let coded = PartCallError(coded: error) { throw FaceActRouter.failure(coded.code, said) }
             throw WireFailure(code: "document_unavailable", message: "The document could not be read.", cause: said, effects: .none)
         }
+    }
+
+    @concurrent private static func documentContents(_ request: DocumentRequest, engine: NativeAgentEngine, surface: String?,
+                                                    readUsing: PartFaces.DemandRead?) async throws -> (String, String, PartFace.Value?) {
+        let text: String
+        let title: String
+        var reply: PartFace.Value?
+        switch request.subject {
+        case .pageItem(let page, let item):
+            if page == "memories", let target = MemoriesFaceTarget(row: item) {
+                let subject: DocumentSubject
+                switch target {
+                case .memory(let id): subject = .memory(id: id, rejected: false)
+                case .rejected(let id): subject = .memory(id: id, rejected: true)
+                case .proposal(let id): subject = .proposal(id)
+                case .graph, .upkeep:
+                    throw FaceActRouter.failure("not_a_document", "This memory destination is an interactive page, not a document.")
+                }
+                text = try await engine.readDocument(subject: subject, surface: surface, readUsing: readUsing)
+            } else {
+                let pages = try engine.pageOwner(page, surface: surface)
+                text = try await pages.body(page: page, item: item, expecting: request.expectedCall, revision: request.revision, readUsing: readUsing)
+            }
+            title = item
+        case .run(let id):
+            text = RunDocument.text(try await FaceActRouter.readRunRecord(id, root: engine.dataRoot)); title = "Run detail"
+        case .context(let session):
+            guard surface != "ios" else {
+                throw FaceActRouter.failure("other_door", "The context receipt's disclosure opens on the Mac.")
+            }
+            switch ContextFedRecord.load(sessionId: session, dataRoot: engine.dataRoot) {
+            case .loaded(let record, let publicationIssue):
+                let issue = publicationIssue.map { $0 + "\n\n" } ?? ""
+                text = issue + "— Last saved context —\n" + record.fed + (record.brief.isEmpty ? "" : "\n\n— Turn brief —\n" + record.brief)
+            case .missing:
+                throw FaceActRouter.failure("context_record_missing", "No saved context record exists for this conversation.")
+            case .unavailable(let cause):
+                throw FaceActRouter.failure("context_record_unavailable", cause)
+            }
+            title = "What I was given"
+        case .dream(let date):
+            let entry = try await engine.cognitionView.dreamEntry(date: date)
+            guard let content = entry.content else { throw FaceActRouter.failure("dream_content_unavailable", "The dream entry contains no text.") }
+            text = content; title = date
+        case .archivedMessage(let passage):
+            guard surface != "ios" else { throw FaceActRouter.failure("other_door", "I can open the archive on the Mac.") }
+            text = try ChatHistoryIndex.shared(dataRoot: engine.dataRoot).archivedPassage(passage)
+            title = "Archived message"
+        case .message(let session, let id):
+            let message: ChatMessage
+            if session.hasPrefix("contact:") {
+                message = try await engine.contactThreadMessage(String(session.dropFirst(8)), id: id)
+            } else {
+                guard let found = try await engine.transcripts.savedMessage(id, in: session) else {
+                    throw FaceActRouter.failure("message_not_found", "That message is absent from the checked transcript.")
+                }
+                message = found
+            }
+            let safe = NativeAppSecretRedactor.redactArguments(try JSONValue.fromEncodable(message))
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+            guard let json = String(data: try encoder.encode(safe), encoding: .utf8) else {
+                throw CocoaError(.fileReadInapplicableStringEncoding)
+            }
+            text = json; title = "Message data"
+        case .memory(let id, let rejected):
+            if rejected {
+                let storage = try await MemoryStore.resolvedStorage(dataRoot: engine.dataRoot)
+                guard let proposal = try await storage.visibleProposal(id: id), proposal.status == "rejected" else {
+                    throw FaceActRouter.failure("rejected_memory_not_found", "That rejected proposal is unavailable.")
+                }
+                try requireDisclosure(proposal, surface: surface)
+                text = proposal.wording; title = "Rejected memory"
+            } else if PresentationChoice.isMemory(id) {
+                guard PresentationMemory.permits(surface) else {
+                    throw FaceActRouter.failure("memory_not_disclosed", "This memory is not disclosed to this door.")
+                }
+                let storage = try await MemoryStore.resolvedStorage(dataRoot: engine.dataRoot)
+                guard let choice = try await storage.presentationMemories().first(where: { $0.id == id }) else {
+                    throw FaceActRouter.failure("memory_not_found", "I no longer have that presentation memory.")
+                }
+                text = choice.document
+                title = "What my hands learned"
+            } else {
+                let memories = try await engine.memory.activeMemories(ids: [id])
+                guard let memory = memories.first(where: { $0.id == id }) else {
+                    throw FaceActRouter.failure("memory_not_found", "That memory is absent from the checked memory store.")
+                }
+                if let surface, MemoryRecordDisclosurePolicy.classify(memory)?.permits(surface: surface, personaID: nil) != true {
+                    throw FaceActRouter.failure("memory_not_disclosed", "This memory is not disclosed to this door.")
+                }
+                text = memory.wording; title = "Memory"
+            }
+        case .proposal(let id):
+            let storage = try await MemoryStore.resolvedStorage(dataRoot: engine.dataRoot)
+            guard let proposal = try await storage.visibleProposal(id: id) else {
+                throw FaceActRouter.failure("proposal_not_found", "That proposal is unavailable.")
+            }
+            try requireDisclosure(proposal, surface: surface)
+            text = proposal.wording; title = "Memory proposal"
+        case .helperEntry(let raw):
+            guard let id = UUID(uuidString: raw) else {
+                throw FaceActRouter.failure("helper_entry_invalid", "Choose a saved helper result.")
+            }
+            let entry = try ShelfStore(dataRoot: engine.dataRoot).entry(id)
+            text = entry.told
+            title = entry.headline
+            reply = .object(["entry_id": .string(entry.id.uuidString), "bot_id": .string(entry.botId.uuidString),
+                "session_id": entry.sessionID.map(PartFace.Value.string) ?? .null])
+        }
+        return (text, title, reply)
     }
 
     @concurrent private static func resolveKnowledgeItem(_ item: String, engine: NativeAgentEngine) async throws -> String {

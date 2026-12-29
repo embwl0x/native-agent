@@ -44,7 +44,7 @@ final class FaceVoiceInput {
         errorMessage = nil
         let value: VoiceFace
         do {
-            value = try voiceReply(await client.act(.voice(.beginDictation(id: id, session: session))), id: id)
+            value = try await client.act(.voice(.beginDictation(id: id, session: session))).checkedVoice(id)
         } catch {
             guard operation == id else { return nil }
             operation = nil
@@ -74,7 +74,7 @@ final class FaceVoiceInput {
         defer {
             if operation == id { operation = nil; self.client = nil }
         }
-        let value = try voiceReply(try await client.act(.voice(.finishDictation(id: id))), id: id, keepingWords: true)
+        let value = try await client.act(.voice(.finishDictation(id: id))).checkedVoice(id, keepingWords: true)
         try Task.checkCancellation()
         guard value.phase == .finished || value.phase == .cancelled else {
             throw WireFailure(code: "dictation_unsettled", message: "Dictation has not returned its final result.", cause: nil, effects: .unknown)
@@ -97,22 +97,11 @@ final class FaceVoiceInput {
 
     private func discard(_ id: UUID, client: any FaceClient, allowMissing: Bool) async {
         do {
-            _ = try voiceReply(await client.act(.voice(.discardDictation(id: id))), id: id)
+            _ = try await client.act(.voice(.discardDictation(id: id))).checkedVoice(id)
         } catch let failure as WireFailure where allowMissing && failure.code == "voice_operation_missing" {
             return
         } catch {
             if operation == nil { errorMessage = error.localizedDescription }
-        }
-    }
-
-    private func voiceReply(_ reply: FaceActReply, id: UUID, keepingWords: Bool = false) throws -> VoiceFace {
-        switch reply {
-        case .voice(let value) where value.operation == id:
-            if case .unavailable(let failure) = value.state, !(keepingWords && value.attachment != nil) { throw failure }
-            return value
-        case .refused(let failure), .failed(let failure): throw failure
-        default:
-            throw WireFailure(code: "voice_reply_mismatch", message: "I did not return this voice operation.", cause: nil, effects: .unknown)
         }
     }
 }

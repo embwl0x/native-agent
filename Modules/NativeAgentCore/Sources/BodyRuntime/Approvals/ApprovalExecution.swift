@@ -78,10 +78,10 @@ public struct ApprovalExecution: Sendable {
         guard let kind = try SessionConversation.checkedKind(sessionID, dataRoot: dataRoot),
               kind == .direct || (turn.envelope?.surface == "telegram" && kind == .channel),
               try !SessionConversation.checkedIsHelper(sessionID, dataRoot: dataRoot) else { return nil }
-        let saved = try await StandingTranscripts.saved(at: dataRoot.appendingPathComponent("chat/messages/\(sessionID).jsonl"))
+        let saved = try await StandingTranscripts.saved(at: DataRootPaths.liveTranscript(sessionID, in: dataRoot))
         guard saved.transcript?.replay.missing == nil else {
             throw ToolFailureError("Part of what was saved in this conversation can't be read, so the user's words here cannot be proven to be the "
-                + "ones deciding this. Nothing was answered. Ask the user to tap the card.", effects: .none, owner: "chat/messages/\(sessionID).jsonl",
+                + "ones deciding this. Nothing was answered. Ask the user to tap the card.", effects: .none, owner: DataRootPaths.transcriptSource(sessionID),
                 personDecides: true, code: "owners_call", status: .refused)
         }
         let messages = saved.rows.filter { $0.role == "user" && $0.savedRunID == turn.run }

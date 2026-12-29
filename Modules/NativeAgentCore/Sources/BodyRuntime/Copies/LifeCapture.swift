@@ -6,7 +6,7 @@ import MindCore
 import NativeAgentShared
 import PersistenceCore
 import SenseCore
-// Blueprint: | `LifeCapture.swift` | One reading of the whole life: owners' stores held at one instant, unchanged files in verified packs stay there and the profile is staged with memory, the contacts go as who they are, a folder its tools can make again stays, and what is left out is named with its reason |
+// Blueprint: | `LifeCapture.swift` | One reading of the whole life: the experience and cognition stores at one instant, selected files from the captured conversations, unchanged files in verified packs stay there and the profile is staged with memory, the contacts go as who they are, a folder its tools can make again stays, and what is left out is named with its reason |
 
 actor LifeCapture {
     let root: URL
@@ -17,6 +17,7 @@ actor LifeCapture {
     var withheld: [WithheldFile] = []
     var staged: [(path: String, stamp: String?, mode: Int)] = []
     var databases: [String] = []
+    private var selections: [String: [String]] = [:]
     var taken: Set<String> = []
 
     init(root: URL, stage: URL, held: [String: CopyRow]) {
@@ -48,7 +49,7 @@ actor LifeCapture {
         }
         try takePeople()
         try leaveJournals()
-        let memories = try countMemories()
+        let memories = try Self.countMemories(in: data)
         try settleStaged()
         let manifest = CopyManifest(
             id: id, kind: "offdisk_backup", createdAt: createdAt, reason: reason,
@@ -74,7 +75,10 @@ actor LifeCapture {
             try FileManager.default.createDirectory(at: copy.deletingLastPathComponent(), withIntermediateDirectories: true)
             try people.write(to: copy)
             staged.append((path, nil, 0o600))
-        } catch { withheld.append(WithheldFile(path: "agents/peers.json", reason: "my contacts could not be read: " + String(error.localizedDescription.prefix(200)))) }
+        } catch {
+            guard !DiskRoom.full(error) else { throw error }
+            withheld.append(WithheldFile(path: "agents/peers.json", reason: "my contacts could not be read: " + String(error.localizedDescription.prefix(200))))
+        }
     }
 
     private func takeConversations(_ chat: URL) async throws {
@@ -82,11 +86,30 @@ actor LifeCapture {
         try await DurableFiles.withFileLock(DataRootPaths.chatSessionIndex(in: root)) {
             for name in together { try await self.take(chat.appendingPathComponent(name), "chat/" + name) }
         }
+        try await take(chat.appendingPathComponent("session_state"), "chat/session_state")
         taken.formUnion(together.map { "chat/" + $0 })
+        taken.insert("chat/session_state")
+        let files = try MacChatFiles.heldIDs(root)
+        var ids = Set<String>()
+        for row in rows.values where Self.bearsFiles(row.path) { ids.formUnion(row.selections ?? []) }
+        for item in staged where Self.bearsFiles(item.path) {
+            try Task.checkCancellation()
+            let found = try MacChatFiles.named(files, in: data.appendingNativeRelativePath(item.path))
+            selections[item.path] = found.sorted()
+            ids.formUnion(found)
+        }
+        let pinned = try await MacChatFiles.shared.pin(ids, root: root, into: data)
+        withheld += pinned.excluded
+        staged += pinned.files
+    }
+
+    private static func bearsFiles(_ path: String) -> Bool {
+        if CopySummary.conversation(in: path) != nil { return true }
+        return path.hasPrefix("chat/session_state/") && path.hasSuffix(".json") && (path as NSString).lastPathComponent.hasPrefix("turn-")
     }
 
     private func take(_ url: URL, _ path: String) async throws {
-        guard !taken.contains(path) else { return }
+        guard path != MacChatFiles.held, !taken.contains(path) else { return }
         switch CopyLaw.standing(of: path) {
         case .stays, .rebuilt: return
         case .looksLikeKey:
@@ -99,7 +122,7 @@ actor LifeCapture {
             return
         }
         do { try await takeHeld(url, path) } catch is CancellationError { throw CancellationError() } catch {
-            guard Self.isExtra(path) else { throw error }
+            guard Self.isExtra(path), !DiskRoom.full(error) else { throw error }
             for item in [path, String(path.dropLast(".jsonl".count)) + "_base.json"] where item == path || path.hasSuffix(".jsonl") {
                 try discard(item)
             }
@@ -116,6 +139,7 @@ actor LifeCapture {
 
     private func takeHeld(_ url: URL, _ path: String) async throws {
         guard let info = try CopyFiles.entry(url) else { return }
+        if Self.bearsFiles(path), info.st_mode & S_IFMT != S_IFREG { throw CocoaError(.fileReadCorruptFile) }
         switch info.st_mode & S_IFMT {
         case S_IFLNK:
             links.append(CopyLink(path: path, target: try FileManager.default.destinationOfSymbolicLink(atPath: url.path)))
@@ -176,6 +200,7 @@ actor LifeCapture {
 
     private func unchanged(_ path: String, _ info: stat) -> CopyRow? {
         guard let row = held[path], let stamp = row.stamp, stamp == CopyStamp.of(info) else { return nil }
+        if Self.bearsFiles(path), row.selections == nil { return nil }
         return row
     }
 
@@ -211,7 +236,7 @@ actor LifeCapture {
         return header[18] == 2
     }
 
-    private func countMemories() throws -> Int? {
+    static func countMemories(in data: URL) throws -> Int? {
         let memory = data.appendingNativeRelativePath(MemoryStorage.databaseRelativePath)
         guard try CopyFiles.exists(memory) else {
             throw CopyFiles.error(422, "My memory is not where it should be, so there is no whole life to copy.")
@@ -227,8 +252,14 @@ actor LifeCapture {
         for item in staged {
             try Task.checkCancellation()
             let copy = data.appendingNativeRelativePath(item.path)
+            if let earlier = held[item.path], let stamp = item.stamp, stamp == earlier.stamp,
+               item.path.hasPrefix(MacChatFiles.held + "/") {
+                rows[item.path] = earlier
+                try FileManager.default.removeItem(at: copy)
+                continue
+            }
             let digest = try CopyFiles.digest(copy)
-            var row = CopyRow(path: item.path, sizeBytes: digest.sizeBytes, sha256: digest.sha256, stamp: item.stamp, mode: item.mode)
+            var row = CopyRow(path: item.path, sizeBytes: digest.sizeBytes, sha256: digest.sha256, stamp: item.stamp, mode: item.mode, selections: selections[item.path])
             if let earlier = held[item.path], earlier.sizeBytes == row.sizeBytes, earlier.sha256 == row.sha256 {
                 row.pack = earlier.pack
                 if item.path != MemoryStorage.databaseRelativePath { try FileManager.default.removeItem(at: copy) }

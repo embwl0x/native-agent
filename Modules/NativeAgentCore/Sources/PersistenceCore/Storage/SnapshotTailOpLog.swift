@@ -33,7 +33,7 @@ public enum SnapshotTailOpLog {
 
     package static func fileStamp(path: String) -> FileStamp? {
         var info = stat()
-        if stat(path, &info) == 0 {
+        if unsafe stat(path, &info) == 0 {
             return FileStamp(info)
         }
         return errno == ENOENT ? .absent : nil

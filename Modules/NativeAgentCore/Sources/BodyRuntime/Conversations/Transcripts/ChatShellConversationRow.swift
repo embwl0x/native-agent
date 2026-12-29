@@ -3,7 +3,7 @@ import NativeAgentCore
 import NativeAgentShared
 import PersistenceCore
 import SenseCore
-// Blueprint: | `ChatShellConversationRow.swift` | Project conversation titles, previews, sorting and room classification |
+// Blueprint: | `ChatShellConversationRow.swift` | Choose conversation titles, classify automated openings and prepare previews |
 
 public enum ChatShellConversationRow {
     public static func contact(for session: NativeAgentShared.ChatSession, doors: @autoclosure () -> [AgentContactRow]) -> AgentContactRow? {
@@ -44,24 +44,16 @@ public enum ChatShellConversationRow {
     }
 
     public static func isMachineTitle(_ title: String, session: NativeAgentShared.ChatSession) -> Bool {
+        guard session.titleFollows != false else { return false }
         let value = title.trimmingCharacters(in: .whitespacesAndNewlines)
         if value.isEmpty || value == NativeAgentShared.ChatSession.placeholderTitle { return true }
         if value == "Recovered Chat" || WordlessMessage.isStandIn(value) { return true }
         if session.source == "ios", value == "iOS chat \(session.id.prefix(8))" { return true }
-        let key = (session.sourceKey ?? "").split(separator: ":")
-        if session.source == "telegram", key.first == "telegram", key.count == 2 || key.count == 3 {
-            let generated = "Telegram \(key[1])" + (key.count == 3 ? " topic \(key[2])" : "")
-            return value == generated
+        switch session.source {
+        case "telegram": return TelegramSessionStore.isGeneratedTitle(value, sourceKey: session.sourceKey)
+        case "slack": return SlackSessionStore.isGeneratedTitle(value, sourceKey: session.sourceKey)
+        default: return false
         }
-        if session.source == "slack", key.count >= 3 {
-            if (key[0] == "conversation" || key[0] == "thread"), key[2].hasPrefix("D"),
-               value.hasPrefix("Slack DM "), !value.dropFirst("Slack DM ".count).isEmpty { return true }
-            if key[0] == "thread" { return value == "Slack Thread \(key[2])" }
-            if key[0] == "conversation" {
-                return value == "Slack \(key[2])" || value == "Slack MPIM \(key[2])"
-            }
-        }
-        return false
     }
 
     private static let codexTitleRegex: NSRegularExpression = {
@@ -71,14 +63,42 @@ public enum ChatShellConversationRow {
         catch { preconditionFailure("Invalid Codex title pattern: \(error)") }
     }()
 
-    public static func titleSource(for session: NativeAgentShared.ChatSession, openingLine: String?) -> (text: String, automated: Bool) {
-        let stored=stripBridgePrefix(session.title), opening=stripBridgePrefix(openingLine ?? "")
-        let candidate = !isMachineTitle(stored,session:session) ? stored : opening
-        if candidate.isEmpty { return ("New conversation",false) }
-        let text=candidate.trimmingCharacters(in:.whitespacesAndNewlines)
-        let automated = text.hasPrefix("[Woken by ") || text.hasPrefix("Current standing instructions for ")
-            || (text.hasPrefix("Codex ") && codexTitleRegex.firstMatch(in: text, range: NSRange(location: 0, length: text.utf16.count)) != nil)
-        return automated ? (text,true) : (clamp(plainText(candidate)),false)
+    struct TitleSource {
+        let text: String
+        var automated: Automation?
+
+        enum Automation {
+            case wake(String), codex, standing(String)
+
+            func input(key: String, opening: String) -> JSONValue {
+                var fields: [String: JSONValue] = ["key": .string(key), "opening": .string(opening)]
+                switch self {
+                case .wake(let reason): fields["wake"] = .string(reason)
+                case .codex: fields["codex"] = .bool(true)
+                case .standing(let name): fields["helper"] = .string(name)
+                }
+                return .object(fields)
+            }
+        }
+    }
+
+    static func titleSource(for session: ChatSession, openingLine: String?) -> TitleSource {
+        guard session.titleFollows != false else { return TitleSource(text: session.title) }
+        let stored = stripBridgePrefix(session.title)
+        let text = isMachineTitle(stored, session: session) ? stripBridgePrefix(openingLine ?? "") : stored
+        if text.isEmpty { return TitleSource(text: "New conversation") }
+        let wake = "[Woken by ", standing = "Current standing instructions for "
+        if text.hasPrefix(wake) {
+            return TitleSource(text: text, automated: .wake(String(text.dropFirst(wake.count))))
+        }
+        if text.hasPrefix(standing) {
+            let name = text.dropFirst(standing.count).prefix { $0 != ":" && !$0.isNewline }
+            return TitleSource(text: text, automated: .standing(name.trimmingCharacters(in: .whitespacesAndNewlines)))
+        }
+        if text.hasPrefix("Codex "), codexTitleRegex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)) != nil {
+            return TitleSource(text: text, automated: .codex)
+        }
+        return TitleSource(text: clamp(plainText(text)))
     }
 
     public static func preview(for session: NativeAgentShared.ChatSession) -> String {
@@ -135,8 +155,9 @@ public enum ChatShellConversationRow {
     static func clamp(_ value: String, limit: Int = titleLimit) -> String {
         let flat = value.replacingOccurrences(of: "\n", with: " ")
             .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard limit > 0 else { return "" }
         guard flat.count > limit else { return flat }
-        let word = TextBoundary.words(flat.prefix(limit))
+        let word = TextBoundary.words(flat.prefix(limit - 1))
         return word.trimmingCharacters(in: CharacterSet(charactersIn: " .,;:!?—-")) + "…"
     }
 }

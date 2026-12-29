@@ -39,7 +39,7 @@ enum NativeAgentMCPWire {
 
     typealias Held = (messages: [[String: String]], remaining: Int)
 
-    static func parse(_ body: Data, defaultSession: String? = nil) -> Action {
+    static func parse(_ body: Data, session: inout String, initialized: String?) -> Action {
         guard body.count <= 100_000, let json = try? JSONSerialization.jsonObject(with: body) as? [String: Any] else {
             return failure(.null, code: -32700, message: "Expected one bounded JSON-RPC request.")
         }
@@ -67,6 +67,7 @@ enum NativeAgentMCPWire {
                   params["capabilities"] is [String: Any], let client = params["clientInfo"] as? [String: Any] else {
                 return failure(id, code: -32602, message: "Initialization requires protocolVersion, capabilities and clientInfo.")
             }
+            session = ContactCaller.scoped(session, hint: ContactCaller.sessionHint(params), name: nil)
             let name = ["title", "name"].lazy.compactMap { client[$0] as? String }.first { !$0.isEmpty }
             return .opened(client: name, body: ["jsonrpc": "2.0", "id": id.value, "result": [
                 "protocolVersion": versions.contains(requested) ? requested : versions[0],
@@ -85,7 +86,19 @@ enum NativeAgentMCPWire {
             do { return success(id, result: ["tools": try tools()]) }
             catch { return failure(id, code: -32603, message: "The tool list could not be built: \(error.localizedDescription)") }
         case "tools/call":
-            return callTool(id, params: params, defaultSession: defaultSession)
+            let args = params["arguments"] as? [String: Any]
+            let name = params["name"] as? String == "agent_message" ? args?["as"].flatMap(callerName) : nil
+            let call = ContactCaller.sessionHint(params)
+            let hint: String?
+            if let call, let initialized, call != initialized { hint = initialized + ":" + call }
+            else { hint = call ?? initialized }
+            if let supplied = args?["session_id"] as? String, BridgeCore.validMCPSession(supplied),
+               supplied.hasPrefix(session + "-") || (name == nil && hint == nil && supplied == session) {
+                session = supplied
+            } else {
+                session = ContactCaller.scoped(session, hint: hint, name: name)
+            }
+            return callTool(id, params: params, defaultSession: session)
         default: return failure(id, code: -32601, message: "Method not supported.")
         }
     }
@@ -111,10 +124,8 @@ enum NativeAgentMCPWire {
 
     private static func parseMessage(_ id: ID, args: [String: Any], params: [String: Any], defaultSession: String?) -> Action {
         guard Set(args.keys).isSubset(of: ["text", "session_id", "request_id", "wait_seconds", "reply_to", "as"]),
-              let text = args["text"] as? String,
-              !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-              text.utf8.count <= 64000 else {
-            return failure(id, code: -32602, message: "Provide nonempty text up to 64000 UTF-8 bytes and optional session/request IDs.")
+              let text = args["text"] as? String, BridgeCore.validMCPMessage(text) else {
+            return failure(id, code: -32602, message: "Provide nonempty text up to \(BridgeCore.mcpMessageByteCap) UTF-8 bytes and optional session/request IDs.")
         }
         let name = args["as"].flatMap(callerName)
         guard args["as"] == nil || name != nil else {
@@ -122,13 +133,13 @@ enum NativeAgentMCPWire {
         }
         let session: String
         if let supplied = args["session_id"] {
-            guard let value = supplied as? String, validSession(value) else {
+            guard let value = supplied as? String, BridgeCore.validMCPSession(value) else {
                 return failure(id, code: -32602, message: "Continue only the exact MCP session ID previously returned.")
             }
             session = value
         } else { session = defaultSession ?? "mcp-" + UUID().uuidString.lowercased() }
         guard let supplied = args["request_id"], let request = supplied as? String,
-              exactUUID(request) else {
+              BridgeCore.exactUUID(request) else {
             return failure(id, code: -32602, message: """
                 request_id is required and must be a canonical UUID. It is this message's replay key: retry the same message under the same \
                 request_id, and use a new one only for new content.
@@ -140,7 +151,7 @@ enum NativeAgentMCPWire {
         let metadata = params["_meta"] as? [String: Any]
         let rawToken = metadata?["progressToken"]
         let reportedThread = (metadata?["threadId"] as? String).flatMap { value -> UUID? in
-            guard session == defaultSession, value.utf8.count == 36, exactUUID(value) else { return nil }
+            guard session == defaultSession, value.utf8.count == 36, BridgeCore.exactUUID(value) else { return nil }
             return UUID(uuidString: value)
         }
         var token: ID?
@@ -150,8 +161,8 @@ enum NativeAgentMCPWire {
         var message: [String: Any] = ["text": text, "sessionId": session, "request_id": request]
         if let supplied = args["reply_to"] {
             if let address = supplied as? String, address.hasPrefix("q.") || address.hasPrefix("r.") {
-                guard exactUUID(String(address.dropFirst(2))), session == defaultSession, name == nil else {
-                    return failure(id, code: -32602, message: "Use the relay's exact reply_to from its own session without as.")
+                guard BridgeCore.exactUUID(String(address.dropFirst(2))), name == nil else {
+                    return failure(id, code: -32602, message: "Use the relay's exact reply_to, without as.")
                 }
                 return .relay(address: address, request: request, text: text, project: { problem, held in
                     var fields: [String: Any] = ["status": problem == nil ? "completed" : "rejected", "request_id": request,
@@ -160,36 +171,41 @@ enum NativeAgentMCPWire {
                     return toolResult(id, fields: fields, failed: problem != nil, held: held)
                 })
             }
-            guard let named = supplied as? String, exactUUID(named) else {
+            guard let named = supplied as? String, BridgeCore.exactUUID(named) else {
                 return failure(id, code: -32602, message: "reply_to is the reply_to of a held message you were given.")
             }
             message["reply_to"] = named
         }
         var sent = message
-        if args["session_id"] == nil { sent.removeValue(forKey: "sessionId") }
+        let implicitSession = args["session_id"] == nil
+        if implicitSession { sent.removeValue(forKey: "sessionId") }
         if let name { sent["as"] = name }
         guard let data = try? JSONSerialization.data(withJSONObject: sent, options: .sortedKeys) else {
             return failure(id, code: -32603, message: "Could not encode message.")
         }
         let agent = PeerFacingIdentity.agentName
         return .message(body: message, replayBody: data, callerName: name, reportedThread: reportedThread,
-                        wait: (seconds, token), project: { status, receipt, held in
-            let matched = status == 200
-                && receipt["sessionId"] as? String == session
-                && receipt["requestId"] as? String == request
+                        wait: (seconds, token), project: { [requested = session] status, receipt, held in
+            let recorded = receipt["sessionId"] as? String
+            let matched = status == 200 && receipt["requestId"] as? String == request
+                && (recorded == requested || (implicitSession && recorded.map(BridgeCore.validMCPSession) == true))
+            let session = matched ? (recorded ?? requested) : requested
             if matched, receipt["ack"] as? String == "completed", let answered = receipt["reply_to"] as? String {
-                return toolResult(id, fields: ["status": "completed", "session_id": session, "request_id": request,
+                var fields: [String: Any] = ["status": "completed", "session_id": session, "request_id": request,
                     "reply_to": answered, "detail": receipt["detail"] ?? "The held send was answered.",
-                    "execution_terminal": true, "execution_result_class": "succeeded"], failed: false, held: held)
+                    "execution_terminal": true, "execution_result_class": "succeeded"]
+                fields["held_error"] = receipt["held_error"]
+                return toolResult(id, fields: fields, failed: false, held: held)
             }
             let accepted = matched && receipt["ack"] as? String == "enqueued"
             var result: [String: Any] = [
                 "status": accepted ? "enqueued" : "outcome_unknown",
                 "session_id": session, "request_id": request,
                 "read_with": ["tool": "agent_reply", "arguments": ["session_id": session, "request_id": request]],
-                "detail": accepted ? "Durably queued for \(agent)'s full chat turn. Read the reply separately."
+                "detail": accepted ? (receipt["detail"] ?? "Queued.")
                     : "No successful enqueue acknowledgement. Read retained evidence before considering another send."
             ]
+            result["held_error"] = receipt["held_error"]
             if status >= 400 && status < 500 { result["status"] = "rejected" }
             if !accepted, let detail = receipt["detail"] { result["detail"] = detail }
             var failed = !accepted
@@ -199,29 +215,18 @@ enum NativeAgentMCPWire {
                         "execution_terminal", "reply_recovery", "reply_payload_expired"] {
                     result[key] = receipt[key]
                 }
-                let more = receipt["has_more"] as? Bool == true
-                if more, let next = receipt["next_offset"] {
-                    result["read_with"] = ["tool": "agent_reply", "arguments": ["session_id": session, "request_id": request, "offset": next]]
-                }
                 let execution = ChatToolOutcome.ExactResultClass(rawValue: receipt["execution_result_class"] as? String ?? "")
                 if execution == .succeeded, let steered = receipt["result"] as? [String: Any], steered["status"] as? String == "steered" {
                     result["status"] = "steered"
                     result["detail"] = receipt["detail"]
-                    if let answer = steered["requestId"] as? String {
-                        result["read_with"] = ["tool": "agent_reply", "arguments": ["session_id": session, "request_id": answer]]
-                    }
+                    result["read_with"] = receipt["read_with"]
                 } else if execution == .succeeded {
                     result["status"] = "answered"
-                    result["detail"] = more ? "\(agent) answered. Follow read_with for the rest of the reply." : "\(agent) answered."
+                    result["detail"] = "\(agent) answered."
                 } else if execution?.isFailure == true {
                     result["status"] = state
                     result["detail"] = receipt["detail"] ?? "The turn did not finish. Do not resend automatically."
                     failed = true
-                } else {
-                    result["detail"] = """
-                        Queued and still in progress (\(state)); reply holds what is written so far. Read the rest with agent_reply. Do not \
-                        resend.
-                        """
                 }
             }
             if let retrieval = receipt["retrieval_result_class"] {
@@ -242,22 +247,21 @@ enum NativeAgentMCPWire {
 
     private static func parseReply(_ id: ID, args: [String: Any]) -> Action {
         guard Set(args.keys).isSubset(of: ["session_id", "request_id", "offset", "wait_seconds", "artifact_id"]),
-              let session = args["session_id"] as? String, validSession(session),
-              let request = args["request_id"] as? String, exactUUID(request) else {
-            return failure(id, code: -32602, message: "Use the exact returned MCP session and request IDs.")
+              let session = args["session_id"] as? String, BridgeCore.validReplyContext(session),
+              let request = args["request_id"] as? String, BridgeCore.exactUUID(request) else {
+            return failure(id, code: -32602, message: "Use the exact returned session and request IDs.")
         }
         let artifactID: String?
         if let raw = args["artifact_id"] {
-            guard let value = raw as? String, value.utf8.count == 64,
-                  value.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }) else {
+            guard let value = raw as? String, BridgeCore.validMCPArtifact(value) else {
                 return failure(id, code: -32602, message: "artifact_id must be the exact returned reply_artifact id.")
             }
             artifactID = value
         } else { artifactID = nil }
         var offset = 0
         if let raw = args["offset"] {
-            guard let value = wholeNumber(raw, in: 0...(artifactID == nil ? 1_048_576 : Int.max)) else {
-                return failure(id, code: -32602, message: "offset must be a nonnegative integer; prose offsets are at most 1048576.")
+            guard let value = wholeNumber(raw, in: BridgeCore.mcpOffsets(artifact: artifactID != nil)) else {
+                return failure(id, code: -32602, message: "offset must be a nonnegative integer; prose offsets are at most \(BridgeCore.mcpProseOffsetLimit).")
             }
             offset = value
         }
@@ -271,11 +275,11 @@ enum NativeAgentMCPWire {
         let readOffset = offset
         return .reply(requestID: request, sessionID: session, offset: readOffset, waitSeconds: waitSeconds, artifactID: artifactID,
                       project: { receipt, held in
-            if let artifactID {
+            if let artifactID, receipt["status"] as? String != "pending" {
                 let chunk = artifactChunk(receipt, id: artifactID, offset: readOffset, session: session, request: request)
                 return toolResult(id, fields: chunk, failed: chunk["retrieval_result_class"] as? String == "failed", held: held)
             }
-            let allowed: Set<String> = ["status", "reply", "attachments", "completionDelivery", "deliveryId", "request_id", "session_id",
+            let allowed: Set<String> = ["status", "read_with", "held_error", "reply", "attachments", "completionDelivery", "deliveryId", "request_id", "session_id",
                 "run_id", "offset", "next_offset", "has_more", "evidence", "coverage", "original_status", "original_outcome", "detail",
                     "provider_failure", "work", "delegated_completions", "wait_ignored", "retrieval_result_class", "execution_result_class",
                         "execution_terminal", "reply_recovery", "reply_payload_expired"]
@@ -304,14 +308,6 @@ enum NativeAgentMCPWire {
         return name.isEmpty || name.count > 120 ? nil : name
     }
 
-    static func validSession(_ value: String) -> Bool {
-        value.hasPrefix("mcp-") && exactUUID(String(value.dropFirst(4)))
-    }
-
-    private static func exactUUID(_ value: String) -> Bool {
-        UUID(uuidString: value)?.uuidString.lowercased() == value.lowercased()
-    }
-
     private static func failure(_ id: ID, code: Int, message: String) -> Action {
         .immediate(status: 200, body: ["jsonrpc": "2.0", "id": id.value,
                                       "error": ["code": code, "message": message]])
@@ -329,31 +325,40 @@ enum NativeAgentMCPWire {
         return inner.count + outer.count <= heldBudget
     }
 
-    private static func artifactBytes(_ fields: [String: Any]) throws -> Data {
-        try JSONSerialization.data(withJSONObject: fields.filter { ["attachments", "delegated_completions"].contains($0.key) },
-            options: [.sortedKeys])
+    private static func artifactPayload(_ fields: [String: Any]) throws -> [String: Any] {
+        var payload = fields.filter { ["attachments", "delegated_completions"].contains($0.key) }
+        if let reply = fields["reply"] as? String {
+            let data = try JSONSerialization.data(withJSONObject: [reply])
+            let quoted = try JSONSerialization.data(withJSONObject: [String(decoding: data, as: UTF8.self)])
+            if data.count + quoted.count > BridgeCore.mcpResponseByteCap - heldBudget - 16_384 {
+                payload["reply"] = reply
+            }
+        }
+        return payload
     }
 
     private static func artifactChunk(_ receipt: [String: Any], id: String, offset: Int, session: String, request: String) -> [String: Any] {
         do {
-            if receipt["retrieval_result_class"] as? String == "failed",
-               receipt["reply_payload_expired"] as? Bool != true || receipt["delegated_completions"] == nil { return receipt }
-            let bytes = try artifactBytes(receipt)
+            let payload = try artifactPayload(receipt)
+            if payload.isEmpty, receipt["retrieval_result_class"] as? String == "failed" { return receipt }
+            let bytes = try JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys])
             guard SHA256Hex.of(bytes) == id else {
                 return ["status": "unavailable", "retrieval_result_class": "failed", "detail":
-                    "This retained file payload no longer matches artifact_id. Read the reply's current evidence; no message was repeated."]
+                    "This retained payload no longer matches artifact_id. Read the reply's current evidence; no message was repeated."]
             }
             guard offset <= bytes.count else {
                 return ["status": "invalid_request", "retrieval_result_class": "failed", "detail": "Artifact offset exceeds its byte size."]
             }
             let end = offset + min(BridgeCore.mcpArtifactChunkByteCap, bytes.count - offset)
-            return ["status": "ok", "retrieval_result_class": "succeeded", "session_id": session, "request_id": request,
-                "artifact_id": id, "mime": "application/json", "byte_size": bytes.count,
+            var chunk: [String: Any] = ["status": "ok", "retrieval_result_class": "succeeded", "session_id": session, "request_id": request,
+                "artifact_id": id, "mime": "application/json", "byte_size": bytes.count, "contains": payload.keys.sorted(),
                 "offset": offset, "next_offset": end, "has_more": end < bytes.count,
                 "base64": bytes.subdata(in: offset..<end).base64EncodedString()]
+            chunk["reply_recovery"] = receipt["reply_recovery"]
+            return chunk
         } catch {
             return ["status": "unavailable", "retrieval_result_class": "failed",
-                "detail": "The retained file payload could not be encoded. Repair its projection; do not resend the message."]
+                "detail": "The retained payload could not be encoded. Repair its projection; do not resend the message."]
         }
     }
 
@@ -378,14 +383,19 @@ enum NativeAgentMCPWire {
         do {
             let full = try envelope(id, fields: fields, failed: failed, held: held)
             if try JSONSerialization.data(withJSONObject: full).count <= BridgeCore.mcpResponseByteCap { return full }
-            var bounded = fields.filter { !["attachments", "delegated_completions"].contains($0.key) }
-            if fields["attachments"] != nil || fields["delegated_completions"] != nil {
+            let payload = try artifactPayload(fields)
+            var bounded = fields.filter { payload[$0.key] == nil }
+            if !payload.isEmpty {
                 guard let session = fields["session_id"] as? String, let request = fields["request_id"] as? String else {
                     throw CocoaError(.fileReadCorruptFile)
                 }
-                let bytes = try artifactBytes(fields), digest = SHA256Hex.of(bytes)
+                let bytes = try JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys])
+                let digest = SHA256Hex.of(bytes)
+                if payload["reply"] != nil {
+                    bounded["detail"] = "The whole answer is in reply_artifact. Follow its read_with and join the decoded bytes."
+                }
                 bounded["reply_artifact"] = ["id": digest, "mime": "application/json", "byte_size": bytes.count,
-                    "contains": fields.keys.filter { ["attachments", "delegated_completions"].contains($0) }.sorted(),
+                    "contains": payload.keys.sorted(),
                     "read_with": ["tool": "agent_reply", "arguments": ["session_id": session, "request_id": request,
                         "artifact_id": digest, "offset": 0]]]
             }
@@ -409,7 +419,7 @@ enum NativeAgentMCPWire {
     static var heldNote: String {
         """
             Every agent_message, agent_reply and agent_desk result may also carry held_messages: what \(PeerFacingIdentity.agentName) wrote to \
-            you since your last call, oldest first, each {at, text, conversation_id, conversation_name, and reply_to when it awaits your answer}, \
+            you, oldest first, each {at, text, conversation_id, conversation_name, request_id for late answers, reply_to for questions}, \
             with held_remaining saying how many \
             more wait for your next call. Messages in your own conversation come only to you; one from a conversation whose caller has ended \
             comes to whoever calls next, named by its conversation_name, unless its caller named it: then it waits for whichever session holds \
@@ -436,17 +446,16 @@ enum NativeAgentMCPWire {
         table["properties"] = .object(properties)
         return [
             ["name": "agent_message", "description": """
-                Talk with \(agent). Each session has its own conversation and gets its mcp- session_id back. Relay replies go straight to the job. Give it a name with as, and \(agent) reaches you by that name, whichever session of \
-                yours holds it now. The call waits up to wait_seconds and returns the reply (status answered). If it is still \
-                in progress, the status is enqueued. Keep the returned IDs and read the reply with agent_reply. A reply_to that settles a \
-                held message returns completed. \(heldNote)
+                Talk with \(agent). Name your session with as. Relay replies reach the job. A held reply_to returns completed. \
+                wait_seconds returns answered with the whole reply or enqueued without drafts. Follow read_with or get the answer once \
+                in held_messages. \(heldNote)
                 """,
              "inputSchema": ["type": "object", "properties": [
-                "text": ["type": "string", "maxLength": 64000],
+                "text": ["type": "string", "maxLength": BridgeCore.mcpMessageByteCap,
+                         "description": "Nonblank, at most \(BridgeCore.mcpMessageByteCap) UTF-8 bytes."],
                 "session_id": ["type": "string",
                     "description": """
-                        Optional. Omit it to go on in your own conversation with \(agent); set it to a held message's conversation_id to answer \
-                        in that conversation.
+                        Repeat as or use the returned ID. Answer held messages with their conversation_id.
                         """],
                 "as": ["type": "string", "maxLength": 120, "description": """
                     Optional. A short name for your own conversation with \(agent), such as your name. Only you name your session, and one \
@@ -462,21 +471,19 @@ enum NativeAgentMCPWire {
                     """],
                 "wait_seconds": ["type": "integer", "minimum": 0, "maximum": maximumWaitSeconds, "default": defaultWaitSeconds,
                                  "description": """
-                                     How long this call waits for the reply. With 0, it returns when the input is queued or the held message is answered.
+                                     Reply wait in seconds. Zero returns on enqueue or when the held message is answered.
                                      """]
              ], "required": ["text", "request_id"], "additionalProperties": false],
              "annotations": ["readOnlyHint": false, "idempotentHint": false, "openWorldHint": true]],
             ["name": "agent_reply", "description": """
-                Read the retained reply to an exact \(agent) message. It only reads: nothing is sent, resent or started. wait_seconds holds the \
-                call until the reply settles, as agent_message's wait does, so one call replaces polling. Missing evidence does not prove failure \
-                or authorize replay. Follow next_offset when has_more is true. A reply_artifact holds file payload too large for one response: \
-                use its read_with, then pass artifact_id with each byte offset until has_more is false; concatenate decoded base64 chunks \
-                and decode the resulting JSON for attachments and delegated completions. \(heldNote)
+                Read \(agent)'s whole answer from the start. wait_seconds waits for settlement. Pending gives read_with and holds the \
+                answer for held_messages. Never resend for missing evidence. For reply_artifact follow read_with, then artifact_id and \
+                next_offset until has_more is false. Join decoded base64 chunks as JSON. \(heldNote)
                 """,
              "inputSchema": ["type": "object", "properties": [
                 "session_id": ["type": "string"], "request_id": ["type": "string"],
-                "offset": ["type": "integer", "minimum": 0, "description": "Prose character offset (at most 1048576), or byte offset with artifact_id."],
-                "artifact_id": ["type": "string", "description": "Optional exact reply_artifact id; reads bounded file-payload chunks instead of prose."],
+                "offset": ["type": "integer", "minimum": 0, "description": "Byte offset with artifact_id. Prose always starts at zero."],
+                "artifact_id": ["type": "string", "description": "Optional exact reply_artifact id; reads bounded chunks."],
                 "wait_seconds": ["type": "integer", "minimum": 0, "maximum": maximumWaitSeconds, "default": 0,
                                  "description": "How long this call waits for a reply still in progress; back the moment it settles. 0 reads it as it is now."]
              ], "required": ["session_id", "request_id"], "additionalProperties": false],

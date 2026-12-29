@@ -33,18 +33,18 @@ extension AgentContactThreads {
         })
     }
 
-    static func contactLines(_ contact: AgentContactPresentation, root: URL, identity: AgentContactIdentity, transcripts: [(String, URL)], to reach: Reach,
+    static func contactLines(_ contact: AgentContactPresentation, read: ContactTranscriptRead, owners: [String], transcripts: [(String, URL)], to reach: Reach,
                              reaching out: Set<String>, sends: ContactSends, heldAnswers: Set<String>) throws
         -> (lines: [AgentContactThreadLine], reach: Reach) {
-        let owner = String(contact.id.dropFirst(5)), said: [ContactThread.Line]
+        let said: [ContactThread.Line]
         var reached = reach
         switch reach {
-        case .last: said = try ContactThread.newestLines(dataRoot: root, owner: owner, reaching: out, identity: identity, transcripts: transcripts)
+        case .last: said = try ContactThread.newestLines(read: read, owners: owners, reaching: out, transcripts: transcripts)
         case .page:
-            let page = try ContactThread.newestPage(of: pageLines * 2, dataRoot: root, owner: owner, reaching: out, identity: identity, transcripts: transcripts)
+            let page = try ContactThread.newestPage(of: pageLines * 2, read: read, owners: owners, reaching: out, transcripts: transcripts)
             said = page.lines
             if page.isWhole { reached = .whole }
-        case .whole: said = try ContactThread.mergedLines(dataRoot: root, owner: owner, identity: identity, transcripts: transcripts)
+        case .whole: said = try ContactThread.mergedTranscript(read: read, owners: owners, transcripts: transcripts).lines
         }
         let answered = heldAnswers.union(said.compactMap(\.answers))
         let lines = once(said.enumerated().map { index, row in

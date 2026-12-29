@@ -77,9 +77,10 @@ extension TelegramPollLoop {
         guard let file = thing.kept else {
             return try await mediaDownloader.download(token: token, attachment: thing.media, maxBytes: limit)
         }
-        guard let bytes = KeptCopy.sendable(file) else { throw TelegramMediaDownloadError.missingFilePath }
-        guard bytes.count <= limit else { throw TelegramMediaDownloadError.oversized(reportedBytes: bytes.count, capBytes: limit) }
-        if let digest = thing.digest, SHA256Hex.of(bytes) != digest { throw TelegramMediaDownloadError.missingFilePath }
+        guard let (bytes, mark) = try? KeptCopy.verified(file) else { throw TelegramMediaDownloadError.missingFilePath }
+        let sentLimit = TelegramAssistantDeliveryDriver.largestFile
+        guard bytes.count <= sentLimit else { throw TelegramMediaDownloadError.oversized(reportedBytes: bytes.count, capBytes: sentLimit) }
+        if let digest = thing.digest, mark != digest { throw TelegramMediaDownloadError.missingFilePath }
         return TelegramMediaAttachment(kind: thing.media.kind, fileId: thing.media.fileId, sizeBytes: bytes.count, bytes: bytes,
                                        captureFilename: thing.media.captureFilename)
     }

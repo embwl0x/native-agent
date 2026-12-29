@@ -106,9 +106,7 @@ persona/*/*.lock
 data/
 !data/.gitkeep
 
-# Workspace drafts, scratch and generated files stay local; retain .gitkeep.
 workspace/*
-!workspace/.gitkeep
 
 .claude/
 iOS/NativeAgentMobile/build/

@@ -29,10 +29,10 @@ public enum ContextSecretContentPolicy {
         return result
     }
 
-    private static let fragmentMemo = TextMemo<String>(byteBound: 16 << 20)
+    private static let fragmentMemo = TextMemo<String?>(byteBound: 2 << 20)
 
     public static func redactedFragment(_ source: String) -> String {
-        fragmentMemo.value(for: source) { redactedFragment($0, memo: Memo()) }
+        fragmentMemo.redacted(source) { redactedFragment($0, memo: Memo()) }
     }
 
     package static func redactedUncachedFragment(_ source: String) -> String {

@@ -55,7 +55,7 @@ final class MacControlInFlightExecution: Sendable {
             return nil
         }
         if let completed { waiter.resume(completed.confirmation) }
-        defer { state.withLock { $0.waiters.removeValue(forKey: id) } }
+        defer { _ = state.withLock { $0.waiters.removeValue(forKey: id) } }
         try await waiter.wait(cancellingWith: .failure(CancellationError())).get()
     }
 

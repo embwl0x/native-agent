@@ -96,6 +96,10 @@ extension AppToolExecutor {
         var proof: [String: JSONValue] = ["before": .string(step.before), "version": .string(step.after)]
         if step.action == "agent.recipe_write" { proof["host"] = .string(step.subject) }
         if step.action == "setting.set" {
+            let saved = try step.settingEvidence().policy
+            proof["chat_access_after"] = saved?["chat_access_after"]
+            proof["saved_before"] = saved?["saved_before"]
+            proof["saved_after"] = saved?["saved_after"]
             proof["setting"] = .string(step.subject)
             proof["old_value"] = args["value"]
             proof["new_value"] = try JSONValue.parse(Data(step.after.utf8))

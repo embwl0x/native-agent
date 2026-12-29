@@ -11,6 +11,7 @@ extension BodyCommands {
         let paths: ActThings.Paths
         let began: Date
         var ended: Date?
+        var ending: ProcessRun?
 
         func names(_ file: URL) -> Bool { paths.files.contains(file.standardizedFileURL.path) }
 
@@ -30,11 +31,7 @@ extension BodyCommands {
 
     func began(_ command: Ran) {
         ran.append(command)
-        if ran.count > Self.most, let old = ran.firstIndex(where: { $0.ended != nil }) { ran.remove(at: old) }
-    }
-
-    func ended(_ id: String) {
-        if let index = ran.lastIndex(where: { $0.id == id }) { ran[index].ended = Date() }
+        if ran.count > Self.most, let old = ran.firstIndex(where: { $0.ending != nil }) { ran.remove(at: old) }
     }
 
     func making(_ file: URL, in session: String, dataRoot: URL) -> (isMade: Bool, by: Ran?) {

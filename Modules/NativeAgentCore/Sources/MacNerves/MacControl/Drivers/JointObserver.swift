@@ -122,7 +122,7 @@ final class JointObserver: @unchecked Sendable {
         do {
             var created: AXObserver?
             let status = unsafe AXObserverCreate(pid, { _, element, name, ref in
-                if let ref { unsafe Unmanaged<JointObserver>.fromOpaque(ref).takeUnretainedValue().edge(element, name as String) }
+                if let ref = unsafe ref { unsafe Unmanaged<JointObserver>.fromOpaque(ref).takeUnretainedValue().edge(element, name as String) }
             }, &created)
             guard status == .success, let created else { throw Failure(operation: "AXObserverCreate", code: status) }
             observer = created

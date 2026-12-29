@@ -1,3 +1,4 @@
+// Blueprint: | `sense.js` | JavaScript API for sandboxed senses |
 // The only JavaScript bridge: the app's plug and local redaction policy.
 // There is no filesystem, process, network or timer API.
 (function (call) {

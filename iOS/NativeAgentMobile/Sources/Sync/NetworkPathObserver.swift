@@ -19,14 +19,15 @@ final class NetworkPathObserver {
         self.monitor = monitor
     }
 
-    private struct Restored: NotificationCenter.MainActorMessage {
+    private struct Connected: NotificationCenter.MainActorMessage {
         typealias Subject = NetworkPathObserver
+        let restored: Bool
     }
 
-    func onRestoration(_ action: @escaping @MainActor () -> Void) -> NotificationCenter.ObservationToken {
-        let token = NotificationCenter.default.addObserver(of: self, for: Restored.self) { _ in action() }
+    func onConnection(_ action: @escaping @MainActor (Bool) -> Void) -> NotificationCenter.ObservationToken {
+        let token = NotificationCenter.default.addObserver(of: self, for: Connected.self) { action($0.restored) }
         start()
-        if isOffline == false { Task { action() } }
+        if isOffline == false { Task { action(false) } }
         return token
     }
 
@@ -37,8 +38,9 @@ final class NetworkPathObserver {
             let offline = path.status != .satisfied
             Task { @MainActor [weak self] in
                 guard let self, self.isOffline != offline else { return }
+                let restored = self.isOffline == true
                 self.isOffline = offline
-                if !offline { NotificationCenter.default.post(Restored(), subject: self) }
+                if !offline { NotificationCenter.default.post(Connected(restored: restored), subject: self) }
             }
         }
         monitor.start(queue: queue)

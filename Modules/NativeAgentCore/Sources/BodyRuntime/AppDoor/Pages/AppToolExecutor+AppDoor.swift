@@ -88,8 +88,16 @@ extension AppToolExecutor {
         return failure(reason, detail, extra: extra)
     }
 
+    private static func itemCorrection(_ item: AppAction) -> JSONValue {
+        doorRefusal("item_route", "\(item.id) is a page item. Nothing ran.",
+            remedy: "correct_route", "Read it with page and item.", next: item.input)
+    }
+
     @concurrent static func doorActionCorrection(_ name: String, input: [String: JSONValue], root: URL, turn: Turn) async throws -> JSONValue? {
         let key = name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if let item = AppActions.discoveryItem(key) {
+            return itemCorrection(item)
+        }
         let defaultRoot = PersistenceCore.defaultDataRoot()
         let isDefaultRoot = root == defaultRoot
         guard let action = try AppActions.namedAction(key, dataRoot: root, turn: turn) else {
@@ -169,6 +177,9 @@ extension AppToolExecutor {
            action.runsInPreview(args: input["args"]?.objectValue ?? [:]) {
             input.removeValue(forKey: "preview")
         }
+        if resolved == nil, let name = input["action"]?.trimmedString, let item = AppActions.discoveryItem(name.lowercased()) {
+            return Self.itemCorrection(item)
+        }
         let form: String?
         if let resolved {
             form = try resolved.action.arguments.projection(resolved.action).form.get()
@@ -205,7 +216,7 @@ extension AppToolExecutor {
     private func runAppDoorCall(input rawInput: [String: JSONValue], resolvedAction: AppActions.Resolution?,
         surface: String, inProcess: Bool, turn: Turn, execution: AppActionExecution) async throws -> JSONValue {
         var input = rawInput
-        let workspace = ChatWorkspaceBinding.operation(turn: turn, invocation: execution.invocation, jobs: agentJobs.store)
+        let workspace = ChatWorkspaceBinding.operation(turn: turn.unseeing, invocation: execution.invocation, jobs: agentJobs.store)
         if let saved = input.removeValue(forKey: "__undo_receipt") {
             return try await doorUndoReplay(saved, input: input, surface: surface, inProcess: inProcess, turn: turn, execution: execution)
         }
@@ -255,7 +266,7 @@ extension AppToolExecutor {
             let named = JSONValue.trimmedScalarTextOrEmpty(input["item"])
             let itemName = named.lowercased()
             var owners = Dictionary(uniqueKeysWithValues: Self.doorItemReads.filter {
-                $0.value[itemName] != nil && $0.key + "/" + itemName != AppActions.cognitionCapsuleRead?.id
+                $0.value[itemName] != nil && AppActions.canOpenBare(page: $0.key, item: itemName)
             }.map { ($0.key, itemName) })
             var inboxPrefix: JSONValue?
             if let host = quietHost() {
@@ -270,9 +281,13 @@ extension AppToolExecutor {
             }
             let conversations = try await Self.doorStoreRead { try HumanConversationIndex.rows(dataRoot: root) }
             let ids = conversations.filter { $0["id"]?.stringValue.flatMap({ $0.isEmpty ? nil : $0 })?.caseInsensitiveCompare(named) == .orderedSame }
-            let conversationID = !ids.isEmpty
-            let matches = conversationID ? ids : conversations.filter { $0["title"]?.stringValue.flatMap({ $0.isEmpty ? nil : $0 })?.caseInsensitiveCompare(
-                named) == .orderedSame }
+            var matches = ids.isEmpty ? SessionConversation.titled(named, in: conversations) : ids
+            var conversationID = !ids.isEmpty
+            if !conversationID, !matches.isEmpty,
+               let exact = try await Self.doorStoreRead({ try SessionConversation.checkedRow(named, dataRoot: root) }) {
+                matches = [exact]
+                conversationID = true
+            }
             guard matches.count <= 1 else {
                 return Self.doorRefusal("ambiguous_item", "More than one conversation has that name.",
                     remedy: "choose_item", "Read chat.list, then use an exact conversation id.", next: ["action": .string("chat.list")])
@@ -413,7 +428,7 @@ extension AppToolExecutor {
         do {
             var preflight = execution
             preflight.argumentPreflightOnly = true
-            result = try await runAppDoor(input: preview, surface: "chat", inProcess: true, turn: turn, execution: preflight)
+            result = try await runAppDoor(input: preview, surface: "chat", inProcess: true, turn: turn.unseeing, execution: preflight)
         } catch { return ChatToolOutcome.failure(error: error, tool: "app", effects: ToolFailureError.Effects.none) }
         let reply = ToolResult(result)
         guard case .object(var fields) = reply.payload else {

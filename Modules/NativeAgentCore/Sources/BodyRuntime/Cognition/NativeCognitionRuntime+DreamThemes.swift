@@ -245,7 +245,7 @@ extension NativeCognitionRuntime {
             }
         }
         let text = gist.joined(separator: " ")
-        return (themes.map { clipped($0, 160) }.filter { $0.count >= 8 }, clipped(text, 2_000))
+        return (themes.map { PartFace.oneLine($0, limit: 160) }.filter { $0.count >= 8 }, PartFace.oneLine(text, limit: 2_000))
     }
 
 }

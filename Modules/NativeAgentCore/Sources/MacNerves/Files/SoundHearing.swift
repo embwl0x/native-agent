@@ -127,5 +127,5 @@ enum SoundHearing {
         spans.map { clock($0.lowerBound) + "-" + clock($0.upperBound) }.joined(separator: ", ")
     }
 
-    private static func clock(_ seconds: Double) -> String { String(format: "%d:%04.1f", Int(seconds) / 60, seconds.truncatingRemainder(dividingBy: 60)) }
+    private static func clock(_ seconds: Double) -> String { unsafe String(format: "%d:%04.1f", Int(seconds) / 60, seconds.truncatingRemainder(dividingBy: 60)) }
 }

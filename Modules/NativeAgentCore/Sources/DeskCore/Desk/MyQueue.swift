@@ -3,12 +3,20 @@ import NativeAgentCore
 import SenseCore
 import PersistenceCore
 import NativeAgentShared
-// Blueprint: | `MyQueue.swift` | Read the queue and retain causal and Desk result identity |
+// Blueprint: | `MyQueue.swift` | Read the queue, file causal waits and retain Desk result identity |
 
 public enum MyQueue {
     public static let project = "my queue"
     package static let clockOwner = "moment"
     private static let causalMoment = "queue-cause:"
+    private static let roomMoment = causalMoment + "room:"
+
+    package static func roomPrefix(_ handle: String) -> String { roomMoment + handle + ":" }
+
+    package static func isRoomLoss(_ happening: Happening?) -> Bool {
+        happening?.kind == .moment && happening?.once.hasPrefix(roomMoment) == true
+    }
+
     private static let pursuitMoment = causalMoment + "lane:"
 
     package static func isCausalMoment(_ happening: Happening?) -> Bool {
@@ -17,7 +25,8 @@ public enum MyQueue {
     }
 
     package static func causalPrefix(_ handle: String, _ wait: DeskStep.CausalWait) -> String {
-        causalMoment + handle + ":" + SHA256Hex.of(utf8: wait.since) + ":"
+        let position = wait.since + (wait.sinceRow.map { ":\($0)" } ?? "")
+        return causalMoment + handle + ":" + SHA256Hex.of(utf8: position) + ":"
     }
 
     package static func causalEntry(_ item: DeskItem) -> Entry? {
@@ -70,6 +79,11 @@ public enum MyQueue {
     }
 
     package static func causalStep(_ item: DeskItem, in items: [DeskItem], for happening: Happening, at now: Date) -> DeskStep? {
+        if isRoomLoss(happening) {
+            guard let entry = DeskRoom.open([item], at: now).first, !item.waitsOnParty, entry.step.canRun,
+                  let loss = entry.step.room?.loss, happening.once == roomPrefix(item.handle) + loss else { return nil }
+            return entry.step
+        }
         if isPursuitReturn(happening) {
             guard let decision = PursuitReturn(item, in: items), happening.once == decision.once else { return nil }
             return decision.authority
@@ -80,8 +94,9 @@ public enum MyQueue {
     }
 
     package static func timeDeclaration(for entry: Entry) -> OneClock.Time? {
-        guard let wait = entry.step.causalWait, case .at(let date) = wait.trigger else { return nil }
-        return .init(id: clockOwner + ":causal:" + entry.item.handle, next: date, declarationStamp: wait.since)
+        guard let wait = entry.step.causalWait, let date = wait.trigger.time else { return nil }
+        let stamp = wait.sources.isEmpty || wait.trigger.choices.count == 1 ? wait.since : wait.since + ":" + DeskClock.nowISO(date)
+        return .init(id: clockOwner + ":causal:" + entry.item.handle, next: date, declarationStamp: stamp)
     }
 
     package static func firedTimeCause(_ entry: Entry, dataRoot: URL) async throws -> String? {
@@ -105,6 +120,8 @@ public enum MyQueue {
         fields["step"] = item.step.map { step in
             var value = step.fields
             value["filedAt"] = nil
+            value["filedRow"] = nil
+            value["room"] = nil
             return .object(value)
         }
         fields["notes"] = .array(item.notes.map { .object(["author": $0.author.map(JSONValue.string) ?? .null, "text": .string($0.text)]) })
@@ -115,99 +132,132 @@ public enum MyQueue {
         SHA256Hex.of(utf8: "terminal:" + status)
     }
 
-    package static func setCausalWait(_ trigger: DeskStep.CausalWait.Trigger?, sourceTime: DeskStep.SourceTime? = nil, since: String, on id: String?, peers: [String],
-                                      fileAccess: ICloudChatFileAccessPolicy.Ceiling, turn: String, store: DeskStore, checking expected: DeskItem?,
+    static func resolvedWait(_ requested: DeskStep.CausalWait, in state: DeskState, stamp: String) throws -> DeskStep.CausalWait {
+        var wait = requested
+        var all = wait.trigger.choices
+        for (index, cause) in all.enumerated() {
+            guard case .desk(let key) = cause else { continue }
+            guard let target = state.exactItem(key), !target.status.isTerminal else {
+                throw ToolFailureError("Name a different open Desk item.", argumentPath: "$.wait_for.desk", effects: .none)
+            }
+            all[index] = .desk(target.handle)
+            if all.count == 1 { wait.baseline = try deskResult(target) }
+            else { wait.baselines[target.handle] = try deskResult(target) }
+        }
+        wait.trigger = all.count == 1 ? all[0] : .first(all)
+        if all.count == 1, case .desk = wait.trigger { wait.since = stamp }
+        return wait
+    }
+
+    static func checkTime(_ wait: DeskStep.CausalWait?) throws {
+        if let date = wait?.trigger.time, date <= Date() {
+            throw ToolFailureError("That moment has already passed.", argumentPath: "$.wait_for.at", effects: .none)
+        }
+    }
+
+    package static func setCausalWait(_ requested: DeskStep.CausalWait?, on id: String?, peers: [String],
+                                      fileAccess: ICloudChatFileAccessPolicy.Ceiling, turn: String, met: Set<String> = [], store: DeskStore, checking expected: DeskItem?,
                                       edit: DeskStep? = nil)
-        async throws -> (Entry, Change) {
+        async throws -> Filing {
         try await DurableFiles.withFileLock(store.opsPath) {
             let held = try await store.readHeldUnlocked()
-            let feed = held.feed, state = held.now
-            let resolved: DeskStep.CausalWait.Trigger?
-            let dependency: DeskItem?
-            if case .desk(let key)? = trigger {
-                guard let target = state.exactItem(key) else {
-                    throw ToolFailureError("Name a different live Desk item by its exact id.", argumentPath: "$.wait_for.desk", effects: .none)
-                }
-                resolved = .desk(target.handle)
-                dependency = target
-            } else {
-                resolved = trigger
-                dependency = nil
+            switch try causalWait(requested, on: id, peers: peers, fileAccess: fileAccess, turn: turn, met: met, store: store, held: held,
+                                  checking: expected, edit: edit) {
+            case .new(let step): return try await store.addQueueStep(step)
+            case .kept(let entry): return Filing(entry, .reused, in: held.now, root: store.dataRoot)
+            case .change(let item, let ops):
+                let written = try await store.commitUnlocked(ops, feed: held.feed)
+                guard let saved = written.state.items.first(where: { $0.handle == item.handle }),
+                      let savedStep = saved.step else { throw Superseded() }
+                return Filing(Entry(item: saved, step: savedStep), .updated, in: written.state, root: store.dataRoot, previous: item.step?.best)
+                    .markingChoice(in: store.dataRoot)
             }
-            let stamp: String
-            switch resolved {
-            case .row?, .happening?: stamp = since
-            default: stamp = DeskClock.commitStamp(notBefore: feed.maxCommittedTs)
-            }
-            func declaration() throws -> DeskStep.CausalWait? {
-                guard let resolved else { return nil }
-                if case .at(let date) = resolved, date <= Date() {
-                    throw ToolFailureError("Declare a future ISO 8601 instant.", argumentPath: "$.wait_for.at", effects: .none)
-                }
-                var wait = DeskStep.CausalWait(trigger: resolved, since: stamp, baseline: try dependency.map(deskResult))
-                wait.sourceTime = sourceTime
-                return wait
-            }
-            guard let id else {
-                guard var step = edit, step.action == nil, step.say == nil, step.rhythm == nil, let wait = try declaration() else {
-                    throw ToolFailureError("Give a work step and one wait.", argumentPath: "$.wait_for", effects: .none)
-                }
-                step.causalWait = wait
-                let added = try await store.addQueueStep(step)
-                return (added.entry, added.change)
-            }
-            let target = state.exactItem(id)
-            if trigger == nil || edit != nil, target != expected { throw Superseded() }
-            guard let item = target, !item.status.isTerminal, carries(item) else {
-                throw ToolFailureError("Name an open pursuit, queue step, or Desk item assigned to the agent or to no one, by its exact id.",
-                                       argumentPath: "$.id", effects: .none)
-            }
-            let previous = item.step
-            guard previous?.status != .stopped else { throw Superseded() }
-            guard trigger == nil || !item.isStopped else {
-                throw ToolFailureError("The user stopped this, so nothing it waits for would bring it back. When they say to go on, hand it back "
-                    + "with desk.wait {handle, on:\"agent\"}; a wait can follow that.", effects: .none, status: .refused)
-            }
-            var step = edit ?? previous ?? DeskStep(words: item.pursuit?.aim.met ?? "", when: "own_turn", origin: "self", turn: turn)
-            if dependency?.handle == item.handle {
-                throw ToolFailureError("Name a different live Desk item by its exact id.", argumentPath: "$.wait_for.desk", effects: .none)
-            }
-            if resolved != nil, step.action != nil || step.say != nil || step.rhythm != nil {
-                throw ToolFailureError("Use a carried work step without a habit, fixed speech or repeating rhythm.", argumentPath: "$.wait_for", effects: .none)
-            }
-            if edit != nil, let previous { step.preserveOrigin(of: previous) }
-            let unchanged = step.waitsFor(resolved, sourceTime: sourceTime)
-            let keepWait = unchanged && previous != nil && (resolved == nil || !item.waitsOnParty)
-            if keepWait, step == previous { return (Entry(item: item, step: step), .reused) }
-            guard trigger != nil || previous != nil else {
-                throw ToolFailureError("This item has no declared wait.", argumentPath: "$.wait_for", effects: .none)
-            }
-            if let conflict = try await store.runHold(item.handle) { throw conflict }
-            if !keepWait {
-                step.causalWait = try declaration()
-                if previous == nil || resolved == nil { step.filedAt = stamp }
-            }
-            step.lifeID = try DataRootLife.current(in: store.dataRoot)
-            step.peers = Array(Set(step.peers + peers)).sorted()
-            step.fileAccessCeiling = step.fileAccessCeiling.map { $0.intersecting(fileAccess) } ?? fileAccess
-            var ops = [DeskOp(handle: item.handle, body: .addRef(ref: DeskRef(kind: .step(step))))]
-            if edit != nil, !item.isPursuit {
-                let title = step.title(dataRoot: store.dataRoot)
-                if title != item.title { ops.append(DeskOp(handle: item.handle, body: .updateTitle(title: title, summary: nil))) }
-            }
-            if !keepWait, resolved != nil, let kept = feed.reduction.item(item.handle), kept.status == .blocked || kept.waitingOn != nil {
-                ops.append(DeskOp(handle: item.handle, body: .setStatus(status: .next, blockedReason: nil, waitingOn: nil,
-                    progress: item.progress, assignee: item.assignee, laneOf: item.laneOf)))
-            }
-            for op in ops {
-                try DeskStore.validateHierarchyTransition(op, in: state)
-                try DeskStore.validatePursuitInvariants(op, in: state, viaGenericPath: false)
-            }
-            let written = try await store.commitUnlocked(ops, feed: feed, atomicBatch: ops.count > 1)
-            guard let saved = written.state.items.first(where: { $0.handle == item.handle }),
-                  let savedStep = saved.step else { throw Superseded() }
-            return (Entry(item: saved, step: savedStep), .updated)
         }
+    }
+
+    package static func checkCausalWait(_ requested: DeskStep.CausalWait?, on id: String?, fileAccess: ICloudChatFileAccessPolicy.Ceiling,
+                                        turn: String, store: DeskStore, checking expected: DeskItem? = nil, edit: DeskStep? = nil) async throws {
+        try await DurableFiles.withFileLock(store.opsPath) {
+            _ = try causalWait(requested, on: id, peers: [], fileAccess: fileAccess, turn: turn, met: [], store: store,
+                               held: try await store.readHeldUnlocked(), checking: expected, edit: edit)
+        }
+    }
+
+    private enum WaitFiling {
+        case new(DeskStep)
+        case kept(Entry)
+        case change(DeskItem, [DeskOp])
+    }
+
+    private static func causalWait(_ requested: DeskStep.CausalWait?, on id: String?, peers: [String],
+                                   fileAccess: ICloudChatFileAccessPolicy.Ceiling, turn: String, met: Set<String>, store: DeskStore,
+                                   held: DeskHeld.Value, checking expected: DeskItem?, edit: DeskStep?) throws -> WaitFiling {
+        let feed = held.feed, state = held.now
+        let stamp = DeskClock.commitStamp(notBefore: feed.maxCommittedTs)
+        let wait = try requested.map { try resolvedWait($0, in: state, stamp: stamp) }
+        let resolved = wait?.trigger
+        guard let id else {
+            guard var step = edit, let wait else {
+                throw ToolFailureError("Give a work step and one wait.", argumentPath: "$.wait_for", effects: .none)
+            }
+            try checkTime(wait)
+            step.causalWait = wait
+            return .new(step)
+        }
+        let target = state.exactItem(id)
+        if resolved == nil || edit != nil, target != expected { throw Superseded() }
+        guard let item = target, !item.status.isTerminal, carries(item) else {
+            throw ToolFailureError("Name an open pursuit, queue step, or Desk item assigned to the agent or to no one, by its exact id.",
+                                   argumentPath: "$.id", effects: .none)
+        }
+        let previous = item.step
+        guard previous?.status != .stopped else { throw Superseded() }
+        guard resolved == nil || !item.isStopped else {
+            throw ToolFailureError("The user stopped this, so nothing it waits for would bring it back. When they say to go on, hand it back "
+                + "with desk.wait {handle, on:\"agent\"}; a wait can follow that.", effects: .none, status: .refused)
+        }
+        var step = edit ?? previous ?? DeskStep(words: item.pursuit?.aim.met ?? "", when: "own_turn", origin: "self", turn: turn)
+        if resolved?.targets.contains(item.handle) == true {
+            throw ToolFailureError("Name a different live Desk item by its exact id.", argumentPath: "$.wait_for.desk", effects: .none)
+        }
+        if edit != nil, let previous {
+            step.preserveOrigin(of: previous)
+            if step.when != previous.when || step.card != previous.card || step.rhythm != previous.rhythm || step.sourceTime != previous.sourceTime {
+                if step.status?.isCardRelease == true { step.status = nil }
+                step.filedAt = stamp
+                step.filedRow = nil
+            }
+        }
+        let answered = resolved != nil && previous?.causalWait.map { met.contains(causalPrefix(item.handle, $0)) } == true
+        let unchanged = (resolved == nil || step.declaredWait != nil) && step.waitsFor(wait) && !answered
+        let keepWait = unchanged && previous != nil && (resolved == nil || !item.waitsOnParty)
+        if keepWait, step == previous { return .kept(Entry(item: item, step: step)) }
+        guard resolved != nil || previous != nil else {
+            throw ToolFailureError("This item has no declared wait.", argumentPath: "$.wait_for", effects: .none)
+        }
+        try store.checkHoldsUnlocked([item], in: state)
+        if !keepWait {
+            try checkTime(wait)
+            step.causalWait = wait
+            if previous == nil || resolved == nil && step.userRow == nil { step.filedAt = wait?.since ?? stamp }
+        }
+        step.lifeID = try DataRootLife.current(in: store.dataRoot)
+        step.peers = Array(Set(step.peers + peers)).sorted()
+        step.fileAccessCeiling = step.fileAccessCeiling.map { $0.intersecting(fileAccess) } ?? fileAccess
+        var ops = [DeskOp(handle: item.handle, body: .addRef(ref: DeskRef(kind: .step(step))))]
+        if edit != nil, !item.isPursuit {
+            let title = step.title(dataRoot: store.dataRoot)
+            if title != item.title { ops.append(DeskOp(handle: item.handle, body: .updateTitle(title: title, summary: nil))) }
+        }
+        if !keepWait, resolved != nil, let kept = feed.reduction.item(item.handle), kept.status == .blocked || kept.waitingOn != nil {
+            ops.append(DeskOp(handle: item.handle, body: .setStatus(status: .next, blockedReason: nil, waitingOn: nil,
+                progress: item.progress, assignee: item.assignee, laneOf: item.laneOf)))
+        }
+        for op in ops {
+            try DeskStore.validateHierarchyTransition(op, in: state)
+            try DeskStore.validatePursuitInvariants(op, in: state, viaGenericPath: false)
+        }
+        return .change(item, ops)
     }
 
     package static func isSettled(_ now: DeskItem?, openedOn before: DeskItem) -> Bool {

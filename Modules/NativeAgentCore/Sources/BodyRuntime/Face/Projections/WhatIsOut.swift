@@ -60,8 +60,8 @@ public struct WhatIsOut: Sendable {
             let waits = WorkOverviewRead.needsUser(job)
             let id = WorkOverviewRead.executionID(job)
             out.items.append(Item(id: id, link: "page:desk/" + id, title: "A job with " + job.name,
-                                  stands: waits ? "Waiting on you" : job.state == .working ? "\(job.name) is on it" : job.label,
-                                  quote: job.name, session: job.commission.session, turn: job.commission.turn, waits: waits, under: DeskMovementPresentation.handle(of: job, on: board.deskState)))
+                                  stands: waits ? "Waiting on you" : job.label,
+                                  quote: job.name, session: job.commission.session, turn: job.commission.turn, waits: waits, under: job.desk.flatMap { board.movement.handles[$0] }))
         }
         if let desk = board.deskState, let piece = WorkInHand.read(desk, plan: plan, dataRoot: dataRoot, at: now) {
             out.inHand = Item(id: piece.handle, link: "page:desk/" + piece.handle, title: line(piece.title), stands: line(piece.line))
@@ -107,16 +107,18 @@ public struct WhatIsOut: Sendable {
         case .owner: return "Waiting on you"
         case .other(let name, _): return DeskWaitReading.Handoff(name, dataRoot: dataRoot).issue ?? "Waiting on " + line(name)
         case .agent, .event(.lastStep): return "I'm on it next"
+        case .event(.change): return "I’m waiting for a change"
         case .event(.liveStep): return "A step of it is still open"
         case .event(.conditions): return item.blockedReason.trimmedNonEmpty.map { "Held: " + line($0) } ?? "Held until something else is done"
         case .event(.stopped): return "Stopped"
         case .event(.unavailable): return "I can't tell when I'm back to it"
         case .event(.cause(.at)), .event(.moment(.at)): return "Its time has come"
+        case .event(.cause(let trigger)) where trigger.userWords != nil: return "Waiting for " + line(trigger.userWords ?? trigger.words)
         case .event(.cause): return "I go on when what it waits for comes"
         case .event(.moment(.userWrites)): return "I go on when you write"
         case .event(.moment(.userHere)): return "I go on when you're back"
         case .event(.moment(.userAway)): return "I go on when you step away"
-        case .event(.moment(.news(let words))): return "I'm waiting for news about " + line(words)
+        case .event(.moment(.news(let words))): return "I'm waiting for " + MyQueue.news(line(words))
         case .event(.moment(.afterCard)): return "I go on once its card is answered"
         case .event(.moment(.signal)): return "I go on when what it waits for comes"
         case .event(.moment): return "I'm back to it in my own time"
@@ -133,6 +135,6 @@ public struct WhatIsOut: Sendable {
     }
 
     private static func line(_ text: String) -> String {
-        WorkOverviewRead.safe(text).split(whereSeparator: \.isWhitespace).joined(separator: " ").truncated(to: 120, suffix: "…")
+        TextClipping.ellipsized(WorkOverviewRead.safe(text).split(whereSeparator: \.isWhitespace).joined(separator: " "), 121)
     }
 }

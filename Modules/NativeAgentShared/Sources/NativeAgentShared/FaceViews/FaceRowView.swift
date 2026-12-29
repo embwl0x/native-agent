@@ -34,6 +34,7 @@ struct FaceRowView: View, Equatable {
     @Environment(\.facePageKit) private var pageKit
     @Environment(\.facePage) private var page
     @Environment(\.pieceExposure) private var pieceExposure
+    @Environment(\.readingNews) private var readingNews
     @State private var confirmationSource = UUID()
     @State private var hovering = false
 
@@ -66,7 +67,7 @@ struct FaceRowView: View, Equatable {
         .onChange(of: row.control == nil) { _, gone in
             if gone { act.dismiss(.control(confirmationSource)) }
         }
-        .reportingPiece(row, to: pieceExposure)
+        .reportingPiece(row, includingNews: readingNews, to: pieceExposure)
         .layoutValue(key: FaceFlowLine.self, value: cellOf == nil && sectionStyle == .flow && !plan.inList && !plan.pill)
         .environment(\.facePageKit, plan.look)
         .environment(\.faceStaysPut, plan.look && !plan.moves)

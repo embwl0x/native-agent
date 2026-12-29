@@ -50,13 +50,14 @@ struct HTTPStreamTransport<Wire: ProviderWireCodec>: LLMTransport {
     private func answer(_ input: ProviderStreamInput, _ continuation: ReplyStream.Continuation, started: UInt64) async throws -> Bool {
         let call = input.call
         try Task.checkCancellation()
+        call.sentCredential?.reset()
         let wire = try await prepare(input)
         let outgoing = try profile.outgoing(wire.request)
         let root = profile.telemetry.diagnosticDataRoot(call: call)
         PlanUse.sending(outgoing, provider: providerId, root: root, call: call)
         let (bytes, response): (ProviderHTTPBytes, URLResponse)
         do {
-            (bytes, response) = try await ProviderWire.open(profile.session, outgoing, call: call, authorize: wire.authorize)
+            (bytes, response) = try await ProviderWire.open(profile.session, outgoing, call: call, owner: wire.owner, authorize: wire.authorize)
         } catch {
             throw mapTransportError(error, fallback: profile.connectionError(error, request: wire.request))
         }

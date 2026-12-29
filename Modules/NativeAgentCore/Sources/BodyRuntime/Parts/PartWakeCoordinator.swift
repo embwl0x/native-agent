@@ -465,12 +465,11 @@ actor PartWakeCoordinator {
                 let state = try await DeskStore(dataRoot: dataRoot).liveState()
                 let now = Date()
                 var signals = Set<String>()
-                for entry in MyQueue.entries(state) {
-                    if let name = MyQueue.fileWatchSignal(entry.step, at: now) {
+                for item in state.items {
+                    for signal in MyQueue.readSignals(item, at: now) { signals.insert(Self.indexedSignal(signal, dataRoot: dataRoot)) }
+                    guard let entry = MyQueue.entry(item) ?? MyQueue.causalEntry(item) else { continue }
+                    for name in MyQueue.signals(entry.step, at: now) where entry.step.watch != nil || name.hasPrefix("file.changed:") {
                         signals.insert(Self.indexedSignal(name, dataRoot: dataRoot))
-                    } else if entry.step.watch != nil, entry.step.canRun, !MyQueue.isOver(entry, at: now),
-                              case .signal(let name)? = MyQueue.when(entry) {
-                        signals.insert(name)
                     }
                 }
                 return .success(signals)

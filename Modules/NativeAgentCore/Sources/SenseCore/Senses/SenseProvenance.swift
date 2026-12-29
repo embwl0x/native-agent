@@ -17,6 +17,11 @@ public struct SenseProvenance: Codable, Sendable, Hashable {
         origin = record.origin
     }
 
+    mutating func counted(_ count: Int?) {
+        if let count { uses = count }
+        useCountUnconfirmed = count == nil ? true : nil
+    }
+
     public func line(now: Date, readContent: OwnedProgramRunner.ReadContent? = nil) -> String {
         let seconds = grownAt.map { now.timeIntervalSince($0) } ?? .nan
         let whole = seconds.isFinite ? Int(exactly: seconds.rounded(.towardZero)) : nil

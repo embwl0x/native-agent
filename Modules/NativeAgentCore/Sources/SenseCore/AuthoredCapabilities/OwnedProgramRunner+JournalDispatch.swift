@@ -66,7 +66,9 @@ extension OwnedProgramRunner.Journal {
 
         func answer(_ fields: [String: JSONValue]) -> String {
             var frame = fields
-            if !journal.strict { journal.decorate(&frame, kind: kind, id: id, given: given, row: journal.ledger.last) }
+            if !journal.strict, journal.canDecorate(kind, row: journal.ledger.last) {
+                journal.decorate(&frame, kind: kind, id: id, given: given, row: journal.ledger.last)
+            }
             return journal.encode(frame, line: line, n: n)
         }
         func refuse(_ reason: String, _ detail: String, stop: Bool) -> String {
@@ -132,33 +134,6 @@ extension OwnedProgramRunner.Journal {
                 + (expectFailOther.map { "; it failed with \($0)." } ?? "."))
         }
         return job.answer(["ok": .bool(true), "value": .null])
-    }
-
-    func notebookListAfterWrites(_ saved: JSONValue?, prefix: String) -> JSONValue? {
-        guard var listing = saved?.objectValue, let rows = listing["keys"]?.arrayValue,
-              case .int(var bytes)? = listing["total_bytes"] else { return nil }
-        var keys: [String: JSONValue] = [:]
-        for row in rows {
-            guard let key = row.objectValue?["key"]?.stringValue else { return nil }
-            keys[key] = row
-        }
-        for entry in replay.dropFirst(replayed) {
-            let fields = entry.objectValue
-            guard let effects = fields?["notebook_effects"], effects != .string("none") else { continue }
-            guard effects == .string("occurred"), let change = fields?["notebook_list_change"]?.objectValue,
-                  let key = change["key"]?.stringValue, let before = change["before"], let after = change["after"],
-                  case .int(let delta)? = change["bytes"] else { return nil }
-            let (total, overflow) = bytes.addingReportingOverflow(delta)
-            guard !overflow else { return nil }
-            bytes = total
-            if key.hasPrefix(prefix) {
-                guard (keys[key] ?? .null) == before else { return nil }
-                keys[key] = after == .null ? nil : after
-            }
-        }
-        listing["keys"] = .array(keys.keys.sorted().compactMap { keys[$0] })
-        listing["total_bytes"] = .int(bytes)
-        return .object(listing)
     }
 
     private func notebook(_ job: DispatchedCall, call: AbilityStore.NotebookCall) -> String {
@@ -318,35 +293,11 @@ extension OwnedProgramRunner.Journal {
         } else { receipt }
         let effects = envelope.objectValue.flatMap(OwnedProgramRunner.effects)
         if let effects { job.row["effects"] = .string(effects.rawValue) }
-        var readIdentityFailure: String?
-        if strict, !write {
-            do {
-                self.readContent = .string(try readContent.digest(receipt))
-                readProjections = readContent.projections
-            } catch {
-                let detail = """
-                    The call returned data that cannot have a JSON identity: \(error.localizedDescription). Its returned effects are retained; repair \
-                    the producing action before resuming.
-                    """
-                readIdentityFailure = detail
-                stopped = ["line": .int(Int64(line)), "reason": .string("read_identity_unavailable"), "detail": .string(detail)]
-            }
-        }
-        let receipted = if kind == "primitive", case .object(let fields) = receipt {
-            fields["status"]?.scalarText != nil
-                && ToolFailureError.Effects(rawValue: JSONValue.trimmedScalarTextOrEmpty(fields["effects"])) != nil
-                && (fields["result"] != nil || !host.evidence(envelope).successful)
-        } else { false }
-        let (outcome, reason, detail): (OwnedProgramRunner.Outcome, String, String)
-        if let readIdentityFailure {
-            (outcome, reason, detail) = (.unclear, "read_identity_unavailable", readIdentityFailure)
-        } else if kind == "primitive", !receipted {
-            (outcome, reason, detail) = (.unclear, "not_a_receipt", "The primitive returned no terminal status, effects or result.")
-        } else {
-            (outcome, reason, detail) = OwnedProgramRunner.classify(envelope, strict: strict || kind == "primitive", write: write, host: host)
-        }
+        let (outcome, reason, detail, readIdentityFailure) = classify(receipt, envelope: envelope, kind: kind,
+            line: line, write: write, readContent: readContent)
         func hand(_ receipt: JSONValue) -> JSONValue {
-            guard kind == "action" || kind == "primitive", case .object(var fields) = host.answer(receipt) else { return receipt }
+            guard kind == "action" || kind == "primitive" else { return host.answer(receipt, read: true) }
+            guard case .object(var fields) = host.answer(receipt, read: false) else { return receipt }
             if kind == "primitive" { return fields["result"] ?? .null }
             fields["call"] = .string(name)
             fields["effects"] = job.row["effects"] ?? .string(write ? "occurred" : "none")
@@ -451,5 +402,37 @@ extension OwnedProgramRunner.Journal {
             return job.answer(["ok": .bool(false), "reason": .string(reason), "detail": .string(detail.isEmpty ? reason : detail),
                            "stopped": .bool(!catchable), "receipt": receipt, "call": .string(name), "effects": job.row["effects"] ?? .string("none")])
         }
+    }
+
+    private func classify(_ receipt: JSONValue, envelope: JSONValue, kind: String, line: Int, write: Bool,
+                          readContent: OwnedProgramRunner.ReadContent) -> (OwnedProgramRunner.Outcome, String, String, String?) {
+        var readIdentityFailure: String?
+        if strict, !write {
+            do {
+                self.readContent = .string(try readContent.digest(receipt))
+                readProjections = readContent.projections
+            } catch {
+                let detail = """
+                    The call returned data that cannot have a JSON identity: \(error.localizedDescription). Its returned effects are retained; repair \
+                    the producing action before resuming.
+                    """
+                readIdentityFailure = detail
+                stopped = ["line": .int(Int64(line)), "reason": .string("read_identity_unavailable"), "detail": .string(detail)]
+            }
+        }
+        let receipted = if kind == "primitive", case .object(let fields) = receipt {
+            fields["status"]?.scalarText != nil
+                && ToolFailureError.Effects(rawValue: JSONValue.trimmedScalarTextOrEmpty(fields["effects"])) != nil
+                && (fields["result"] != nil || !host.evidence(envelope).successful)
+        } else { false }
+        let (outcome, reason, detail): (OwnedProgramRunner.Outcome, String, String)
+        if let readIdentityFailure {
+            (outcome, reason, detail) = (.unclear, "read_identity_unavailable", readIdentityFailure)
+        } else if kind == "primitive", !receipted {
+            (outcome, reason, detail) = (.unclear, "not_a_receipt", "The primitive returned no terminal status, effects or result.")
+        } else {
+            (outcome, reason, detail) = OwnedProgramRunner.classify(envelope, strict: strict || kind == "primitive", write: write, host: host)
+        }
+        return (outcome, reason, detail, readIdentityFailure)
     }
 }

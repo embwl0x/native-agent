@@ -53,17 +53,18 @@ public struct CopyShelf: Sendable {
 
         var words: String {
             guard let copy, let standing else { return unsound.isEmpty ? "no copy off this Mac yet" : "no copy off this Mac I can use: " + unsound.joined(separator: "; ") }
-            return "newest copy off this Mac \(copy.id), " + standing.evidence
+            return "newest copy \(copy.id), " + standing.evidence
                 + (unsound.isEmpty ? "" : "; newer ones I cannot use: " + unsound.prefix(3).joined(separator: "; "))
         }
     }
 
     static func newest(in place: CopyPlace) throws -> Newest {
         var unsound: [String] = []
-        for folder in try place.copyFolders() {
+        for folder in try CopyPlace.dated(place.entries()).sorted(by: { $0.date > $1.date }) {
             let copy = read(folder.url, at: folder.date, in: place)
+            if copy.summary?.emptyHistory == true { continue }
             let answer = standing(of: copy)
-            if answer.isSound { return Newest(copy: copy, standing: answer, unsound: unsound) }
+            if answer.isSound || answer.isUnknown { return Newest(copy: copy, standing: answer, unsound: unsound) }
             unsound.append("\(copy.id) \(answer.words)")
         }
         return Newest(copy: nil, standing: nil, unsound: unsound)
@@ -114,15 +115,14 @@ public struct CopyShelf: Sendable {
     }
 
     static func copies(in place: CopyPlace) throws -> [LifeCopy] {
-        var found = try place.copyFolders().map { folder in
-            read(folder.url, at: folder.date, in: place)
-        }
-        if !place.cloud, try CopyFiles.exists(place.folder) {
-            for url in try FileManager.default.contentsOfDirectory(at: place.folder, includingPropertiesForKeys: nil) {
-                let name = url.lastPathComponent
-                guard UUID(uuidString: name)?.uuidString.lowercased() == name, try CopyFiles.isFolder(url) else { continue }
-                found.append(point(url, in: place))
-            }
+        let entries = try place.entries()
+        let dated = try CopyPlace.dated(entries)
+        if place.cloud { return dated.sorted { $0.date > $1.date }.map { read($0.url, at: $0.date, in: place) } }
+        var found = dated.map { read($0.url, at: $0.date, in: place) }
+        for url in entries {
+            let name = url.lastPathComponent
+            guard UUID(uuidString: name)?.uuidString.lowercased() == name, try CopyFiles.isFolder(url) else { continue }
+            found.append(point(url, in: place))
         }
         return found.sorted { $0.at > $1.at }
     }

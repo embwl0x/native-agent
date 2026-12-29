@@ -4,6 +4,11 @@ import PersistenceCore
 
 public enum SenseScreenThings {
     public static let accessibilityReadLine = "raw view · accessibility · Read directly from the app's accessibility tree."
+
+    package static func goesOn(_ fields: [String: JSONValue]) -> Bool {
+        fields["sense_more"]?.nonblankString != nil || fields["folded"]?.arrayValue?.isEmpty == false
+    }
+
     public static func isNativeScreenPage(_ page: NativePage) -> Bool {
         guard case .app = page.corner, page.address.hasPrefix("{"),
               let value = try? JSONValue.parse(Data(page.address.utf8)) else { return false }

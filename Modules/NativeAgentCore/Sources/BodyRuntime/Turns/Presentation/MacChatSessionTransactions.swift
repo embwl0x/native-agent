@@ -11,7 +11,7 @@ public protocol MacChatSessionStore: AnyObject {
     func publishSessionIndexRead(_ sessions: [NativeAgentShared.ChatSession])
     func hasCachedTranscript(for sessionID: String) -> Bool
     func list() async throws -> [NativeAgentShared.ChatSession]
-    func create(id: String, title: String, sourceKey: String?) async throws -> NativeAgentShared.ChatSession
+    func create(id: String, title: String?, sourceKey: String?) async throws -> NativeAgentShared.ChatSession
     func update(id: String, title: String?) async throws -> NativeAgentShared.ChatSession
 }
 
@@ -84,7 +84,7 @@ public final class MacChatSessionTransactions {
             ?? direct.first
     }
 
-    public func create(store: any MacChatSessionStore, id: String = UUID().uuidString, title: String = "New Chat") async throws -> NativeAgentShared.ChatSession {
+    public func create(store: any MacChatSessionStore, id: String = UUID().uuidString, title: String? = nil) async throws -> NativeAgentShared.ChatSession {
         let session = try await store.create(id: id, title: title, sourceKey: "app")
         publishOpenedSession(session, store: store)
         return session

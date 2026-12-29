@@ -103,6 +103,8 @@ public final class ProviderLLMClient: LLMClient {
             tries: normalized?.tries ?? 1, retryAfter: normalized?.retryAfter)
     }
 
+    private struct DispatchChanged: Error {}
+
     private struct AdapterResolution: Sendable {
         let model: String
         let providerId: String
@@ -122,24 +124,13 @@ public final class ProviderLLMClient: LLMClient {
 
     private func resolveAdapter(_ admission: TurnRouteAdmission, call: LLMCall) throws -> AdapterResolution {
         let activeProvider = try providerID(for: admission)
-        let model: String
-        let listedModel: Bool
-        let modelName: String?
-        if FirstPartyModelDiscovery.isLiveRoute(activeProvider) {
-            let list = FirstPartyModelDiscovery.currentList(route: activeProvider, dataRoot: moonshotCatalogDataRoot)
-            let requested = activeProvider == "deepseek" ? FirstPartyModelCatalog.deepSeekModelID(admission.modelId) : admission.modelId
-            model = list.isLive ? (list.row(for: requested)?.id ?? requested) : requested
-            let row = list.models.first { $0.id.caseInsensitiveCompare(model) == .orderedSame }
-            listedModel = row != nil
-            modelName = row?.name
-        } else {
-            model = admission.modelId
-            let catalog = ProviderRouter(dataRoot: moonshotCatalogDataRoot).catalogRows(activeProvider, preview: call.preview)
-            let row = ProviderRouter.listed(model, provider: activeProvider, in: catalog.rows)
-            listedModel = catalog.fault == nil && row != nil
-            modelName = row?.name
-        }
-        let inferred = listedModel ? nil : ProviderRouter.inferredProviderID(forModel: model, dataRoot: moonshotCatalogDataRoot)
+        let catalog = ProviderRouter(dataRoot: moonshotCatalogDataRoot).catalogRows(activeProvider, preview: call.preview)
+        let row = catalog.row(admission.modelId)
+        let listedModel = catalog.fault == nil && row != nil
+        let requested = activeProvider == "deepseek" ? FirstPartyModelCatalog.deepSeekModelID(admission.modelId) : admission.modelId
+        let model = catalog.list?.isLive == true ? row?.id ?? requested : requested
+        let modelName = row?.name
+        let inferred = listedModel || activeProvider == "openrouter" ? nil : ProviderRouter.inferredProviderID(forModel: model, dataRoot: moonshotCatalogDataRoot)
         let mismatch = inferred.map { !ProviderRouter.providerCanServeModel(activeProvider, inferredProvider: $0) } ?? false
         return AdapterResolution(model: model, providerId: activeProvider, modelDisplayName: modelName ?? model,
             familyMismatch: mismatch, catalogListsModel: listedModel)
@@ -262,135 +253,8 @@ public final class ProviderLLMClient: LLMClient {
                         $0.task = nil
                     }
                 }
-                var lifecycle: LLMCallLifecycleEvent?
-                var streamKind: LLMMessagesStreamKind?
-                let sent = call.sentCredential == nil ? SentCredential() : nil
-                let recorded = LLMCallTraceRecorder.Tally(LLMCallTraceRecorder.Receipt())
-                let recovery = call.providerRecovery ?? ProviderRecovery()
-                let holds = ProviderHolds.at(self.router.dataRoot), seat = holds.enter(call.asker)
-                defer { holds.leave(seat) }
-                do {
-                    let measure = call.conversationRequest && !call.requestShapeUnmeasured
-                    if measure {
-                        let characters = call.measured?.characters ?? LLMMessage.inputCharacters(messages, system: system, tools: tools ?? [],
-                            toolResultContent: providerToolResultContent)
-                        recorded.withLock {
-                            $0.requestCharacters = characters
-                            $0.recordsSessionUsage = call.recordsSessionUsage
-                        }
-                    }
-                    recovery.held(false)
-                    asking: while true {
-                        let admission = try await self.routeAdmission(model: model, call: call)
-                        if call.replyWork?.isStopped == true { throw CancellationError() }
-                        var routedCall = call
-                        if call.admission == nil { routedCall.admission = try admission.modelAdmission }
-                        if routedCall.traceDataRoot == nil { routedCall.traceDataRoot = self.diagnosticDataRoot }
-                        if let sent { routedCall.sentCredential = sent }
-                        routedCall.providerRecovery = recovery
-                        let held = routedCall
-                        let asked = try self.resolveAdapter(admission, call: call)
-                        let admit: @Sendable (AdapterResolution) async throws -> Void = { route in
-                            if recovery.once || call.preview {
-                                return holds.asks(seat, provider: route.providerId, model: route.model)
-                            }
-                            try await holds.pass(seat, provider: route.providerId, model: route.model, call: held) {
-                                try await self.requireStanding(admission, model: model, call: call)
-                            }
-                        }
-                        do { try await admit(asked) }
-                        catch is ProviderHold.Moved where call.admission == nil { continue asking }
-                        let resolution = asked.catalogListsModel ? asked : try self.resolveAdapter(admission, call: call)
-                        if measure {
-                            let pictures = call.measured?.pictureTokens ?? LLMMessage.pictureTokens(messages, model: resolution.model)
-                            recorded.withLock { $0.pictureTokens = pictures }
-                        }
-                        let started = await self.providerLifecycleStart(resolution: resolution, surface: held.surface,
-                            streaming: true, reasoningEffort: admission.reasoningEffort, call: held)
-                        lifecycle = started
-                        streamKind = nil
-                        var produced = false
-                        do {
-                            try self.validateCatalogAvailability(resolution)
-                            let adapter = try self.adapter(for: resolution, tools: tools, call: held)
-                            let kind = LLMMessagesStreamKind.incremental
-                            streamKind = kind
-                            try await LLMMessagesStreamKind.$current.withValue(kind) {
-                                let stream = ProviderStreamGuard.wrap(providerId: resolution.providerId, model: resolution.model,
-                                    request: recorded.withLock { $0 }, call: held, requiresNetworkPath: adapter.requiresNetworkPath,
-                                    readmit: { try await admit(resolution) },
-                                    presentAttempt: self.attemptPresentation(resolution, call: held)) { wire in
-                                    var wireMessages = messages
-                                    if wire.asker != nil, let note = wire.turn?[HeldNote.self]?.current { wireMessages.appendUserText(note) }
-                                    return adapter.streamMessages(messages: wireMessages, system: system, model: resolution.model, tools: tools, call: wire)
-                                }
-                                try Task.checkCancellation()
-                                held.lifetime.dispatched?()
-                                for try await event in stream {
-                                    try Task.checkCancellation()
-                                    held.turn?.enclosingCall?.moved()
-                                    if !produced, event.producesOutput {
-                                        produced = true
-                                        holds.answered(seat, provider: resolution.providerId, model: resolution.model)
-                                    }
-                                    continuation.yield(event)
-                                }
-                            }
-                        } catch let moved as ProviderHold.Moved {
-                            await self.providerLifecycleFinish(started, phase: .cancelled, streamKind: streamKind, call: held)
-                            lifecycle = nil
-                            if call.admission == nil { continue asking }
-                            throw moved
-                        } catch {
-                            if streamKind == nil {
-                                await LLMCallTraceRecorder().recordEnd(call: held, provider: resolution.providerId, model: resolution.model,
-                                    receipt: recorded, error: error)
-                            }
-                            if !recovery.once, !call.preview, !Task.isCancelled, call.replyWork?.isStopped != true, let cause = ProviderHold.cause(error) {
-                                await self.providerLifecycleFinish(started, phase: .failed, streamKind: streamKind, call: held)
-                                await self.recordAnswer(sent, of: started, failure: error, answeredAt: Date(), call: held)
-                                holds.refused(seat, provider: resolution.providerId, model: resolution.model, cause: cause,
-                                    retryAfter: ProviderFailure.retryDelay(after: error))
-                                lifecycle = nil
-                                if !produced { continue asking }
-                                recovery.held(true)
-                            }
-                            throw error
-                        }
-                        try Task.checkCancellation()
-                        if held.replyWork?.isStopped == true { throw CancellationError() }
-                        if !produced { holds.answered(seat, provider: resolution.providerId, model: resolution.model) }
-                        let answeredAt = Date()
-                        await self.providerLifecycleFinish(started, phase: .succeeded,
-                            streamKind: streamKind, call: held)
-                        allowStopCancel()
-                        await self.recordAnswer(sent, of: started, failure: nil, answeredAt: answeredAt, call: held)
-                        break asking
-                    }
-                    continuation.finish()
-                } catch let error as TurnTokenBudget.Spent {
-                    if let lifecycle {
-                        await self.providerLifecycleFinish(lifecycle, phase: .failed, streamKind: streamKind, call: call)
-                    }
-                    continuation.finish(throwing: error)
-                } catch let moved as ProviderHold.Moved {
-                    continuation.finish(throwing: moved)
-                } catch is CancellationError {
-                    if let lifecycle { await self.providerLifecycleFinish(lifecycle, phase: .cancelled, call: call) }
-                    continuation.finish(throwing: CancellationError())
-                } catch {
-                    if let lifecycle {
-                        let answeredAt = Date()
-                        await self.providerLifecycleFinish(lifecycle, phase: .failed,
-                            streamKind: streamKind, call: call)
-                        let owned = self.explainFailedCall(lifecycle, error: error, call: call)
-                        allowStopCancel()
-                        await self.recordAnswer(sent, of: lifecycle, failure: error, answeredAt: answeredAt, call: call)
-                        continuation.finish(throwing: owned)
-                        return
-                    }
-                    continuation.finish(throwing: ProviderFailure.normalize(error))
-                }
+                await self.serve(messages: messages, system: system, model: model, tools: tools, call: call,
+                                 continuation: continuation, allowStopCancel: allowStopCancel)
             }
             stopTarget.withLock { state -> Task<Void, Never>? in
                 guard !state.finished else { return nil }
@@ -407,4 +271,157 @@ public final class ProviderLLMClient: LLMClient {
         }
     }
 
+    private func serve(
+        messages: [LLMMessage], system: String?, model: String?, tools: [LLMToolSchema]?, call: LLMCall,
+        continuation: ReplyStream.Continuation, allowStopCancel: @Sendable () -> Void
+    ) async {
+        var lifecycle: LLMCallLifecycleEvent?
+        var streamKind: LLMMessagesStreamKind?
+        let sent = call.sentCredential == nil ? SentCredential() : nil
+        let recorded = LLMCallTraceRecorder.Tally(LLMCallTraceRecorder.Receipt())
+        let recovery = call.providerRecovery ?? ProviderRecovery()
+        let holds = ProviderHolds.at(self.router.dataRoot), seat = holds.enter(call.asker)
+        defer { holds.leave(seat) }
+        do {
+            let measure = call.conversationRequest && !call.requestShapeUnmeasured
+            if measure {
+                let characters = call.measured?.characters ?? LLMMessage.inputCharacters(messages, system: system, tools: tools ?? [],
+                    toolResultContent: providerToolResultContent)
+                recorded.withLock {
+                    $0.requestCharacters = characters
+                    $0.recordsSessionUsage = call.recordsSessionUsage
+                }
+            }
+            recovery.held(false)
+            asking: while true {
+                let admission = try await self.routeAdmission(model: model, call: call)
+                if call.replyWork?.isStopped == true { throw CancellationError() }
+                var routedCall = call
+                if call.admission == nil { routedCall.admission = try admission.modelAdmission }
+                if routedCall.traceDataRoot == nil { routedCall.traceDataRoot = self.diagnosticDataRoot }
+                if let sent { routedCall.sentCredential = sent }
+                routedCall.providerRecovery = recovery
+                let held = routedCall
+                held.sentCredential?.reset()
+                let admit: @Sendable (AdapterResolution) async throws -> AdapterResolution = { route in
+                    if recovery.once || call.preview {
+                        holds.asks(seat, provider: route.providerId, model: route.model)
+                        return route
+                    }
+                    let waited = try await holds.pass(seat, provider: route.providerId, model: route.model, call: held) {
+                        try await self.requireStanding(admission, model: model, call: call)
+                    }
+                    guard waited else { return route }
+                    let current = try self.resolveAdapter(admission, call: call)
+                    guard current.model == route.model else { throw DispatchChanged() }
+                    return current
+                }
+                let resolution: AdapterResolution
+                do { resolution = try await admit(self.resolveAdapter(admission, call: call)) }
+                catch is DispatchChanged { continue asking }
+                catch is ProviderHold.Moved where call.admission == nil { continue asking }
+                if measure {
+                    let pictures = call.measured?.pictureTokens ?? LLMMessage.pictureTokens(messages, model: resolution.model)
+                    recorded.withLock { $0.pictureTokens = pictures }
+                }
+                let started = await self.providerLifecycleStart(resolution: resolution, surface: held.surface,
+                    streaming: true, reasoningEffort: admission.reasoningEffort, call: held)
+                lifecycle = started
+                streamKind = nil
+                var produced = false
+                do {
+                    try self.validateCatalogAvailability(resolution)
+                    let adapter = try self.adapter(for: resolution, tools: tools, call: held)
+                    let kind = LLMMessagesStreamKind.incremental
+                    streamKind = kind
+                    try await LLMMessagesStreamKind.$current.withValue(kind) {
+                        let input = ProviderStreamInput(messages: messages, system: system, model: resolution.model, tools: tools, call: held)
+                        try await self.forward(input, via: adapter, resolution: resolution, receipt: recorded.withLock { $0 },
+                                               readmit: { try self.validateCatalogAvailability(await admit(resolution)) },
+                                               holds: holds, seat: seat,
+                                               continuation: continuation, produced: &produced)
+                    }
+                } catch where error is DispatchChanged || error is ProviderHold.Moved {
+                    await self.providerLifecycleFinish(started, phase: .cancelled, streamKind: streamKind, call: held)
+                    lifecycle = nil
+                    if error is DispatchChanged || call.admission == nil { continue asking }
+                    throw error
+                } catch {
+                    if streamKind == nil {
+                        await LLMCallTraceRecorder().recordEnd(call: held, provider: resolution.providerId, model: resolution.model,
+                            receipt: recorded, error: error)
+                    }
+                    if !recovery.once, !call.preview, !Task.isCancelled, call.replyWork?.isStopped != true, let cause = ProviderHold.cause(error) {
+                        await self.providerLifecycleFinish(started, phase: .failed, streamKind: streamKind, call: held)
+                        await self.recordAnswer(sent, of: started, failure: error, answeredAt: Date(), call: held)
+                        holds.refused(seat, sent: held.sentCredential, provider: resolution.providerId, model: resolution.model, cause: cause,
+                            retryAfter: ProviderFailure.retryDelay(after: error))
+                        lifecycle = nil
+                        if !produced { continue asking }
+                        recovery.held(true)
+                    }
+                    throw error
+                }
+                try Task.checkCancellation()
+                if held.replyWork?.isStopped == true { throw CancellationError() }
+                if !produced { holds.answered(seat, sent: held.sentCredential, provider: resolution.providerId, model: resolution.model) }
+                let answeredAt = Date()
+                await self.providerLifecycleFinish(started, phase: .succeeded,
+                    streamKind: streamKind, call: held)
+                allowStopCancel()
+                await self.recordAnswer(sent, of: started, failure: nil, answeredAt: answeredAt, call: held)
+                break asking
+            }
+            continuation.finish()
+        } catch let error as TurnTokenBudget.Spent {
+            if let lifecycle {
+                await self.providerLifecycleFinish(lifecycle, phase: .failed, streamKind: streamKind, call: call)
+            }
+            continuation.finish(throwing: error)
+        } catch let moved as ProviderHold.Moved {
+            continuation.finish(throwing: moved)
+        } catch is CancellationError {
+            if let lifecycle { await self.providerLifecycleFinish(lifecycle, phase: .cancelled, call: call) }
+            continuation.finish(throwing: CancellationError())
+        } catch {
+            if let lifecycle {
+                let answeredAt = Date()
+                await self.providerLifecycleFinish(lifecycle, phase: .failed,
+                    streamKind: streamKind, call: call)
+                let owned = self.explainFailedCall(lifecycle, error: error, call: call)
+                allowStopCancel()
+                await self.recordAnswer(sent, of: lifecycle, failure: error, answeredAt: answeredAt, call: call)
+                continuation.finish(throwing: owned)
+                return
+            }
+            continuation.finish(throwing: ProviderFailure.normalize(error))
+        }
+    }
+
+    private func forward(
+        _ input: ProviderStreamInput, via adapter: any LLMTransport, resolution: AdapterResolution,
+        receipt: LLMCallTraceRecorder.Receipt, readmit: @escaping @Sendable () async throws -> Void,
+        holds: ProviderHolds, seat: UUID, continuation: ReplyStream.Continuation, produced: inout Bool
+    ) async throws {
+        let held = input.call
+        let stream = ProviderStreamGuard.wrap(providerId: resolution.providerId, model: resolution.model,
+            request: receipt, call: held, requiresNetworkPath: adapter.requiresNetworkPath,
+            readmit: readmit,
+            presentAttempt: self.attemptPresentation(resolution, call: held)) { wire in
+            var wireMessages = input.messages
+            if wire.asker != nil, let note = wire.turn?[HeldNote.self]?.current { wireMessages.appendUserText(note) }
+            return adapter.streamMessages(messages: wireMessages, system: input.system, model: resolution.model, tools: input.tools, call: wire)
+        }
+        try Task.checkCancellation()
+        held.lifetime.dispatched?()
+        for try await event in stream {
+            try Task.checkCancellation()
+            held.turn?.enclosingCall?.moved()
+            if !produced, event.producesOutput {
+                produced = true
+                holds.answered(seat, sent: held.sentCredential, provider: resolution.providerId, model: resolution.model)
+            }
+            continuation.yield(event)
+        }
+    }
 }

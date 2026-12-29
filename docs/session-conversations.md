@@ -64,21 +64,20 @@ jobs, see [Agent conversations](agent-communication.md).
 
 ### The notebook
 
-A helper also keeps a notebook: whole dated notes, each asked to stay within 600 characters (a longer one is kept and its answer says so), on
-its saved definition, the newest kept within 4,000 rendered characters. The
-helper writes it while it works (`bot.learn`); only the agent writes or clears
-it with `bot.update` `fields.notebook`; a turn an untrusted agent steers
-writes none. Every note records the run and conversation that wrote it; one the
-helper keeps is refused, saying why, once the helper is deleted or its assignment
-rewritten since that turn began. A settings change and a note are one write with one audit row,
-and the notebook stays out of the audit and the brief version.
-The helper sees its notebook access at admission. A run an untrusted agent steers sees
-read-only guidance. The action checks the current steering again before
-writing. `BotChatContract.instructions` puts it in the helper's system instructions as
-"What you have learned doing this work:"; on the chat path the standing
-instructions ride with the message, in a line commissioned `as` the helper they
-stand in place of the persona, and on both the notebook rides in the system
-context, so it never enters the saved transcript.
+`BotChatContract` puts a present helper's notes in system context on a helper run
+and on [a line commissioned as that helper](agent-communication.md#the-agents-own-lines).
+They stay out of the saved transcript. Untrusted steering makes the notebook read-only.
+The model still receives the notes and read-only guidance. Listing is separate.
+`bot.list` includes notes only with `details:true` and no untrusted steering.
+
+Both writes recheck steering. Only a working helper can use `bot.learn`, and deletion
+or reassignment since admission prevents that write. Only the agent can add a note
+with `bot.update` `fields.notebook` or clear it with an empty string. A settings edit
+and note share one write and audit row. Notes stay out of the audit and brief version.
+
+`BotDefinition` keeps the newest whole dated notes within 4,000 rendered characters,
+each with its run and conversation. A trimmed note can take 3,988 characters.
+Above the suggested 600 the receipt says the longer note was kept.
 
 ### Its budget and its runs
 
@@ -174,8 +173,9 @@ Acknowledgement checks just the named entries and leaves the agent’s
 own read cursor independent. The run identifies automatic reporting
 separately from the history of direct messages. A missed scheduled
 check has its own occurrence key while unattended work is allowed. An edit that keeps the
-same cadence leaves the next check in place. Direct questions and Run once
-keep their existing return addresses.
+same cadence leaves the next check in place. Run once joins a pending check only in the same conversation
+with the same question, assignment revision, permissions and reply address. Otherwise a busy helper says
+the new question was never queued.
 
 A requested check can finish while its asking turn is still working. When
 that turn has queued the run, received its whole text through an exact
@@ -198,9 +198,9 @@ person conversations for the anchor, the remembered conversation, a main
 app conversation and then the first available conversation, in that order.
 It creates a chat if none qualify. The window asks for the opening rows
 only after it has the selected identity.
-`TranscriptsFacade` supplies saved and live transcript readings to the
-[Face](../Modules/NativeAgentCore/FACE_LINK.md); the live turn and the durable
-row share their message identity.
+`TranscriptsFacade` refreshes the [Face](../Modules/NativeAgentCore/FACE_LINK.md)
+to its requested depth. Live and saved rows share their identity. An export reads
+the whole chat without changing the display.
 
 ## Recent reads and reply routes
 
@@ -239,10 +239,10 @@ with unreadable routing can prevent use of an older destination. The total
 transcript size does not decide reply eligibility.
 
 On Today and in Chat navigation, `ChatShellOpeningLine` uses the checked
-transcript decoder and bounds the opening-speech read to 200 rows or 1 MiB.
-A missing transcript, a read that fails or reaches its bound, and a conversation indexed
-with messages whose transcript shows none carry an issue; a damaged row is passed over. An otherwise eligible
-conversation stays visible and cannot be moved to Briefs on that evidence.
+transcript decoder, streaming to opening speech or EOF regardless of row size or count.
+Damaged rows are skipped. A failed read, missing transcript or indexed conversation with
+no readable messages goes to Diagnostics. An eligible conversation stays visible and
+cannot move to Briefs on that evidence.
 
 A saved-route reply requires a reply-eligible index row, an intact checked tail,
 its last message ID and a readable route. Archived sessions stay readable
@@ -251,12 +251,10 @@ older gap prevents reply eligibility.
 
 ## What a conversation is called
 
-A new conversation is called by its opening words. From then on its title is what it is about now: the
-[after-turn judgment](COGNITION_WIRING.md#shared-after-turn-interpretation), which already reads the latest
-exchanges, is shown the title and says a new one only when they are about something else (`ConversationSubject`).
-No model is called for it. A title someone gave stays: a rename marks the row (`titleFollows: false`), and a row
-without that mark follows its subject only while its title is still its opening words or a stand-in such as
-"New Chat". Conversations with agents, helpers and bots keep the names they were given.
+Opening words name a new conversation. The [after-turn judgment](COGNITION_WIRING.md#shared-after-turn-interpretation)
+can name a changed subject without another call. `ConversationSubject` accepts the verified title even if other parts remain owed.
+Naming at creation or renaming sets `titleFollows: false`, even for “New Chat”.
+True follows the subject. Only unmarked rows infer that from opening words or a stand-in. Conversations with agents, helpers and bots keep the names they were given.
 
 [Canonical data paths](canonical_data_paths.md#conversation-transcripts) owns
 the files and transactions. [Conversation context history](conversation-context-history.md)

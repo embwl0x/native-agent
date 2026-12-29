@@ -7,56 +7,47 @@ extension CodexSessions {
         row.objectValue?["turn"]?.objectValue ?? row.objectValue
     }
 
-    static func confirmedCompletion(_ turn: Fields) -> Bool {
-        turn["status"] == .string("completed") && turn["completedAt"]?.exactIntegerValue != nil
+    struct TurnEvidence: Sendable {
+        var children = Children()
+        var words: String?
+        var changes = SessionStory.Changed()
+
+        var final: String?
+
+        mutating func observe(_ items: [Fields]) {
+            children.observe(items)
+            words = CodexSessions.said(items) ?? words
+            final = items.reversed().lazy.compactMap(CodexSessions.finalAnswer).first
+            changes = CodexSessions.changes(items, addingTo: changes)
+        }
+
+        func ending(_ end: End, turn: String) -> AgentJobs.SendEnding {
+            let outcome: JobOutcome = switch end {
+            case .completed: .finished
+            case .failed: .failed("The Codex turn failed.")
+            case .interrupted: .stopped("The Codex turn was interrupted.")
+            }
+            return .init(outcome, answer: end == .completed ? final : words, called: turn, changed: changes.recorded)
+        }
     }
 
-    enum Earlier: Sendable {
-        case ended(AgentJobs.SendEnding)
-        case running(String)
+    enum End: Equatable { case completed, failed, interrupted }
+
+    enum SavedState: Equatable {
+        case running, interruptRequested, incomplete, unknown
+        case ended(End)
+
+        var watching: Bool { self == .running || self == .interruptRequested }
     }
 
-    static func earlier(_ attempt: AgentJob.Attempt, thread: String, rpc: JobRPC) async throws -> Earlier {
-        func open(_ why: String, _ lost: AgentJob.Sight.Why) -> Earlier {
-            .ended(AgentJobs.SendEnding(.unknown(why + " in thread \(thread), so how it ended is not confirmed.", lost: lost)))
-        }
-        func standing(_ row: Fields, _ turn: String) -> Earlier {
-            let items = (row["items"]?.arrayValue ?? []).compactMap(\.objectValue)
-            if confirmedCompletion(row) {
-                return .ended(AgentJobs.SendEnding(.finished, answer: items.reversed().lazy.compactMap(finalAnswer).first, called: turn, changed: changes(items).recorded))
-            }
-            switch row["status"]?.stringValue {
-            case "failed"?: return .ended(AgentJobs.SendEnding(.failed("the Codex turn failed"), answer: said(items), called: turn, changed: changes(items).recorded))
-            case "inProgress"?: return .running(turn)
-            case "interrupted"? where !awaitingEnd(row):
-                return .ended(AgentJobs.SendEnding(.stopped("its Codex turn was interrupted"), answer: said(items), called: turn, changed: changes(items).recorded))
-            default: return open("Turn \(turn) has no confirmed end", .unreadable)
-            }
-        }
-        var params: Fields = ["threadId": .string(thread), "limit": .int(10), "sortDirection": .string("desc"), "itemsView": .string("summary")]
-        var cursors = Set<String>()
-        var found: (row: Fields, turn: String)?
-        while true {
-            let page = try await rpc.request("thread/turns/list", params)
-            guard let rows = page.objectValue?["data"]?.arrayValue else { throw JobDoorFailure("Unreadable Codex turns.") }
-            var reached = false
-            for row in rows.compactMap(historyTurn) {
-                guard let turn = row["id"]?.nonblankString else { throw JobDoorFailure("Incomplete Codex turn.") }
-                if let called = attempt.called {
-                    if turn == called { return standing(row, turn) }
-                    continue
-                }
-                if sent(attempt.id, in: (row["items"]?.arrayValue ?? []).compactMap(\.objectValue)) {
-                    guard found == nil else { return open("Its message is in more than one turn", .ambiguous) }
-                    found = (row, turn)
-                }
-                if turn == attempt.after { reached = true; break }
-            }
-            guard !reached, let next = page.objectValue?["nextCursor"]?.nonblankString else {
-                return found.map { standing($0.row, $0.turn) } ?? open("Its message is not among the saved turns", .unmatched)
-            }
-            guard cursors.insert(next).inserted else { throw JobDoorFailure("Codex repeated a turn cursor.") }
-            params["cursor"] = .string(next)
+    static func savedState(_ turn: Fields) -> SavedState {
+        let timed = turn["completedAt"]?.exactIntegerValue != nil
+        switch turn["status"]?.stringValue {
+        case "completed": return timed ? .ended(.completed) : .incomplete
+        case "interrupted": return timed ? .ended(.interrupted) : .interruptRequested
+        case "failed": return .ended(.failed)
+        case "inProgress": return .running
+        default: return .unknown
         }
     }
 
@@ -85,14 +76,8 @@ extension CodexSessions {
     }
 
     static func catalog(archived: Bool) -> Fields {
-        ["currentAccountOnly": .bool(true), "archived": .bool(archived), "modelProviders": .array([]),
+        ["currentAccountOnly": .bool(true), "archived": .bool(archived), "useStateDbOnly": .bool(true), "modelProviders": .array([]),
          "sortKey": .string("updated_at"), "sourceKinds": .array(["cli", "vscode", "exec", "appServer"].map(JSONValue.string))]
-    }
-
-    static func shortID(_ value: JSONValue?) -> String? {
-        guard let id = value?.nonblankString, id.utf8.count < 36, id.first?.isHexDigit == true,
-              id.allSatisfy({ $0.isHexDigit || $0 == "-" }) else { return nil }
-        return id.lowercased()
     }
 
     static func thread(startingWith prefix: String, archived: Bool, rpc: JobRPC) async throws -> Fields {
@@ -106,11 +91,11 @@ extension CodexSessions {
                 throw JobDoorFailure("I couldn't read the Codex session list.")
             }
             for row in rows {
-                guard let fields = row.objectValue, let id = identifier(fields["id"]) else {
+                guard let fields = row.objectValue, let id = SessionStory.identifier(fields["id"]) else {
                     throw JobDoorFailure("A Codex session has no readable ID.")
                 }
                 guard id.hasPrefix(prefix) else { continue }
-                if let match, identifier(match["id"]) != id {
+                if let match, SessionStory.identifier(match["id"]) != id {
                     throw JobRefusal("Several threads start that way. Use a longer ID from codex.sessions.")
                 }
                 match = fields
@@ -181,11 +166,11 @@ extension CodexSessions {
 
     struct Observed: Sendable {
         let id: String
-        let turn: Fields
+        var turn: Fields
         let status: String
         let watches: [SessionExchange.Watch]
 
-        var unconfirmed: Bool { status == "completed" && !CodexSessions.confirmedCompletion(turn) }
+        var unconfirmed: Bool { CodexSessions.savedState(turn) == .incomplete }
         var answer: String? {
             status == "completed" ? JSONValue.objectArray(turn["items"]).reversed().lazy.compactMap(CodexSessions.finalAnswer).first : nil
         }
@@ -202,25 +187,32 @@ extension CodexSessions {
             let messages = items.compactMap(\.objectValue).filter { $0["type"] == .string("userMessage") }
             if let client, !messages.contains(where: { $0["clientId"] == .string(client) }) { continue }
             if client != nil, !turns.isEmpty { throw JobRefusal("Multiple Codex turns match that client ID. No answer selected.") }
-            let complete = confirmedCompletion(turn)
+            let state = savedState(turn)
             let watching = watches.compactMap { job -> SessionExchange.Watch? in
                 guard case .codex? = job.send, let sent = job.attempt?.id else { return nil }
                 let exact = messages.contains { $0["clientId"] == .string(sent) }
                 let unique = exact && seen.insert(job.id).inserted
                 if exact && !unique { refresh.remove(job.id) }
                 guard job.codexTurn.map({ $0 == turnID }) ?? exact else { return nil }
-                if let source, complete || job.codexTurn == nil, unique, identifier(turn["id"]) != nil,
+                if let source, state == .ended(.completed) || job.codexTurn == nil, unique, SessionStory.identifier(turn["id"]) != nil,
                    (try? DataRootLife.isCurrent(job.lifeID, in: source.root)) == true {
                     refresh.insert(job.id)
                 }
-                let state = job.codexTurn == nil ? "turn_observed" : job.progressState
-                return .init(job: job.id, state: state, clientID: sent, readWith: job.readWith,
-                             stop: status == "interrupted" && awaitingEnd(turn) ? "unconfirmed" : nil)
+                let progress = job.codexTurn == nil ? "turn_observed" : job.progressState
+                return .init(job: job.id, state: progress, clientID: sent, readWith: job.readWith,
+                             stop: state == .interruptRequested ? "unconfirmed" : nil)
             }
             turns.append(Observed(id: turnID, turn: turn, status: status, watches: watching))
         }
         if let source {
-            for job in refresh where !Task.isCancelled { await AgentJobFlights.shared.refreshCodex(job, source: source) }
+            for job in watches where refresh.contains(job.id) && !Task.isCancelled {
+                if await AgentJobFlights.shared.refreshCodex(job.id, source: source) { continue }
+                guard job.state == .working, job.attempt?.sight != nil, job.attempt?.stop == nil,
+                      job.ending == nil, job.restored != true, job.contact == source.peer else { continue }
+                await AgentJobs.watchSend(job, root: source.root, close: {}) {
+                    try await AgentJobs.observe(job, watching: true, dataRoot: source.root)
+                }
+            }
         }
         return turns
     }

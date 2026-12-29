@@ -1,5 +1,4 @@
 import Synchronization
-import CryptoKit
 import Foundation
 import NativeAgentCore
 import PersistenceCore
@@ -108,19 +107,22 @@ public enum LLMProviderStatusFeed {
     }
 
     public static func credentialFingerprint(providerID: String, dataRoot: URL) throws -> String? {
-        let key: String?
+        let account = try credential(providerID: providerID, dataRoot: dataRoot)
+        return account.credential.isEmpty ? nil : account.credential
+    }
+
+    static func credential(providerID: String, dataRoot: URL) throws -> ProviderHold.Account {
         switch ProviderRouter.connectionProbe(providerID, authMode: nil) {
         case .oauth, .unsupported:
-            key = try ProviderRouter.signedInAccessToken(providerID: providerID, dataRoot: dataRoot)
+            return try ProviderRouter.signedInCredential(providerID: providerID, dataRoot: dataRoot)
         case .apiKey:
-            key = try LLMCredentialResolver.checkedAPIKey(providerConfigFile: "\(providerID).json", dataRoot: dataRoot)
+            let key = try LLMCredentialResolver.checkedAPIKey(providerConfigFile: "\(providerID).json", dataRoot: dataRoot)
+            return ProviderHold.Account(token: key)
         }
-        guard let key, !key.isEmpty else { return nil }
-        return fingerprint(key)
     }
 
     public static func fingerprint(_ key: String) -> String {
-        SHA256Hex.encode(SHA256.hash(data: Data(key.utf8)).prefix(8))
+        SHA256Hex.of(utf8: key, prefixBytes: 8)
     }
 
     public struct Receipts: Sendable {

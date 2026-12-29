@@ -12,8 +12,12 @@ extension MakeStudio {
     }
 
     public func takes(_ reel: Reel) -> [String: URL] {
-        var stand: [String: URL] = [:]
-        for take in reel.takes { stand[take.address] = (try? pointed(take.address))?.file }
+        resolvedTakes(reel).mapValues { $0.file }
+    }
+
+    private func resolvedTakes(_ reel: Reel) -> [String: (version: Version, file: URL)] {
+        var stand: [String: (version: Version, file: URL)] = [:]
+        for take in reel.takes { stand[take.address] = try? pointed(take.address) }
         return stand
     }
 
@@ -41,7 +45,8 @@ extension MakeStudio {
     }
 
     @concurrent package func film(_ meta: Meta, _ version: Version) async throws -> URL {
-        let reel = try Reel(String(contentsOf: checkedFile(meta.ref, version), encoding: .utf8)), takes = self.takes(reel)
+        let reel = try Reel(String(contentsOf: checkedFile(meta.ref, version), encoding: .utf8))
+        let resolved = resolvedTakes(reel), takes = resolved.mapValues { $0.file }
         let stand = takes.sorted { $0.key < $1.key }.map { address, file in
             let facts = try? file.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
             return "\(address) \(file.path) \(facts?.fileSize ?? 0) \(facts?.contentModificationDate?.timeIntervalSince1970 ?? 0)"
@@ -52,7 +57,7 @@ extension MakeStudio {
         if FileManager.default.fileExists(atPath: file.path) { return file }
         let coming = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + "." + Reel.leavesAs)
         defer { try? FileManager.default.removeItem(at: coming) }
-        do { try await ReelFilm.made(reel, takes: takes).write(to: coming) }
+        do { try await ReelFilm.made(reel, takes: takes, names: resolved.compactMapValues { $0.version.filename }).write(to: coming) }
         catch let empty as ReelFilm.Empty { throw Refusal(reason: "no_places", message: empty.localizedDescription + " Nothing was written.") }
         catch let unheard as ReelFilm.Unheard { throw Refusal(reason: "sound_missing", message: unheard.localizedDescription + " Nothing was written.") }
         try FileManager.default.createDirectory(at: place, withIntermediateDirectories: true)

@@ -15,8 +15,7 @@ extension MacControl {
                            identityLimits: MacAXLimits, identityRead: MacAXRead, identityScoped: MacAXRead,
                            identityPercept: MacLookPercept, entries: [String: MacLookFrameEntry]) -> (effectAffordanceCap: Int, effectBefore: MacLookFrame) {
         let effectAffordanceCap = body["max_affordances"]?.integerValue.flatMap(Int.init(exactly:)) ?? MacPerceptionCompiler.maxAffordances
-        let effectPercept = frame.completeWindow ? identityPercept : MacPerceptionCompiler.compile(snapshot: identityScoped.snapshot,
-            secretContext: MacScreenViewTextRedaction.nodeSecretContext(identityScoped.snapshot.nodes),
+        let effectPercept = frame.completeWindow ? identityPercept : MacPerceptionCompiler.compile(.init(identityScoped.snapshot),
             app: identityScoped.app, windowTitle: identityScoped.rootTitle, focusPath: identityScoped.focusPath,
             maxAffordances: effectAffordanceCap)
         let effectBefore = MacLookFrame(frameId: frame.frameId, capturedAt: started,
@@ -206,8 +205,7 @@ extension MacControl {
             let surface = loop.surface.flatMap { MacWindowSurface($0.window, context: context) }
             if let read = loop.read, loop.seam["window_minimized"] != .bool(true),
                let native = loop.actWindow.identity.nativeWindow, read.windowIdentity?.nativeWindow == native {
-                let percept = MacPerceptionCompiler.compile(snapshot: read.snapshot,
-                    secretContext: MacScreenViewTextRedaction.nodeSecretContext(read.snapshot.nodes),
+                let percept = MacPerceptionCompiler.compile(.init(read.snapshot),
                     app: read.app, windowTitle: read.rootTitle, focusPath: read.focusPath,
                     maxAffordances: loop.effectAffordanceCap, uncapped: loop.frame.completeWindow)
                 let caps = MacPerceptionCompiler.comparisonCaps(for: percept,
@@ -268,7 +266,8 @@ extension MacControl {
     }
 
     static func textIsReadable(_ value: String, at node: MacAXNode, in nodes: [MacAXNode], valueChars: Int = MacAXLimits.hardValueChars) -> Bool {
-        !node.attributes.labelUnreadable && valueIsVisible(value, at: node, in: nodes, valueChars: valueChars)
+        !node.attributes.labelUnreadable && valueIsVisible(value, at: node, valueChars: valueChars,
+            captions: MacScreenViewTextRedaction.nodeSecretContext(nodes))
     }
 
     static func descriptionOnlyGap(_ attributes: MacAXAttributes) -> Bool {
@@ -277,28 +276,28 @@ extension MacControl {
 
     static func declaredText(_ value: String, at node: MacAXNode, in nodes: [MacAXNode], native: MacAXNativeElementIdentity?,
                              valueChars: Int = .max, context: MacOperationContext) -> (value: String, shown: Bool)? {
-        if valueIsVisible(value, at: node, in: nodes, valueChars: valueChars) { return (value, true) }
+        lazy var captions = MacScreenViewTextRedaction.nodeSecretContext(nodes)
+        if valueIsVisible(value, at: node, valueChars: valueChars, captions: captions) { return (value, true) }
         let attributes = node.attributes
-        let captions = MacScreenViewTextRedaction.nodeSecretContext(nodes)
         guard let native, context.textRestore == nil, descriptionOnlyGap(attributes),
-              valueIsVisible(value, at: node, in: nodes, valueChars: valueChars, despiteDescription: true),
+              valueIsVisible(value, at: node, valueChars: valueChars, captions: captions, despiteDescription: true),
               !captions.caption(at: node.path).any,
               MacAXExecutionLane.sync({ MacAXAttributeRead.labelNamesNoSecret(native.element, role: attributes.role,
                   frame: attributes.frame, context: context) }) else { return nil }
         return (value, false)
     }
 
-    private static func valueIsVisible(_ value: String, at node: MacAXNode, in nodes: [MacAXNode], valueChars: Int,
+    private static func valueIsVisible(_ value: String, at node: MacAXNode, valueChars: Int,
+                                       captions: @autoclosure () -> MacScreenViewTextRedaction.NodeSecretContext,
                                        despiteDescription: Bool = false) -> Bool {
         let attributes = node.attributes
         guard !attributes.attributeGaps.contains(where: { $0.hasPrefix("AXValue:") }),
               !MacScreenViewBuilder.isSecretField(role: attributes.role, subrole: attributes.subrole, label: attributes.title, value: value) else { return false }
         let gaps = despiteDescription ? attributes.attributeGaps.filter { !$0.hasPrefix("AXDescription:") } : attributes.attributeGaps
-        let candidate = MacAXNode(attributes: MacAXAttributes(role: attributes.role, subrole: attributes.subrole,
-            title: attributes.title, value: value, frame: attributes.frame, attributeGaps: gaps), path: node.path)
-        let captions = MacScreenViewTextRedaction.nodeSecretContext(nodes)
-        let redacted = MacScreenViewTextRedaction.redactedNodeFields(candidate, valueChars: valueChars, context: captions)
-        guard case .string(let visible)? = redacted["value"] else { return value.isEmpty && redacted["value"] == nil }
+        let candidate = MacAXAttributes(role: attributes.role, subrole: attributes.subrole,
+            title: attributes.title, value: value, frame: attributes.frame, attributeGaps: gaps)
+        let redacted = MacScreenViewTextRedaction.redactedNodeValue(candidate, valueChars: valueChars, caption: captions().caption(at: node.path))
+        guard case .string(let visible)? = redacted else { return value.isEmpty && redacted == nil }
         return visible.utf8.elementsEqual(value.utf8)
     }
 
@@ -645,7 +644,8 @@ extension MacControl {
         loop.output["frame_id"] = .string(newFrameId)
         loop.output["captured_at"] = .string(NativeTimestampFormat.plainZulu(capturedAt))
         loop.output["frame_ttl_seconds"] = .int(Int64(MacLookFrameStore.ttlSeconds))
-        loop.output["glance"] = .string(after.glanceLine(leading: MacActReceiptRendering.actedReadout(diff: diff, after: after)))
+        let leading = MacActReceiptRendering.actedReadout(diff: diff, after: after) ?? after.displayReadouts().rows.first
+        loop.output["glance"] = .string(after.glanceLine(leading: leading))
         return actResult(loop, performed: performed)
     }
 

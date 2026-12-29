@@ -67,7 +67,13 @@ public struct DeskItem: Sendable, Equatable {
     public var refs: [DeskRef]
     public var step: DeskStep? {
         refs.reversed().lazy.compactMap { ref -> DeskStep? in
-            if case .step(let step) = ref.kind { return step }; return nil
+            guard case .step(var step) = ref.kind else { return nil }
+            if step.filedAt == nil, step.userRow != nil { step.filedAt = openedAt }
+            if step.peers.isEmpty, step.elevated.isEmpty, let origin = step.origin, origin.hasPrefix("agent:"),
+               step.causalWait?.trigger.rows.contains(where: { $0.who == DeskWaitRow.user || $0.hearsWords }) == true {
+                step.peers = [String(origin.dropFirst(6))]
+            }
+            return step
         }.first
     }
     public func displayTitle(dataRoot: URL, peerName: (String) -> String?) -> String {
@@ -96,6 +102,19 @@ public struct DeskItem: Sendable, Equatable {
     public var aim: DeskAim? { step?.aim ?? pursuit?.aim }
     package var workSession: String { Self.workPrefix + handle }
     package static let workPrefix = "work-"
+    package var waitsForChange: Bool {
+        guard round?.quietTurn != nil, let handled = handledThrough.flatMap(DeskClock.parseISO),
+              let updated = DeskClock.parseISO(updatedAt), updated <= handled else { return false }
+        if let step {
+            guard step.action == nil, step.say == nil, step.causalWait == nil else { return false }
+            switch MyQueue.When(step.when, card: step.card) {
+            case .ownTurn?: break
+            case .at(let date)? where date <= handled: break
+            default: return false
+            }
+        }
+        return true
+    }
     package var goesOn: Bool { takesRounds && [.made, .looked].contains(round?.outcome) }
     package var opensLook: Bool { takesRounds && round?.outcome == .made }
     package var takesRounds: Bool {
@@ -108,6 +127,11 @@ public struct DeskItem: Sendable, Equatable {
         guard isStopped else { return rests }
         guard let directed else { return false }
         return round.flatMap { DeskClock.parseISO($0.at) }.map { directed > $0 } ?? true
+    }
+    func hasHeard(_ words: DeskStep, saidIn turn: String?) -> Bool {
+        guard let turn, let step, step.turn == turn, let handledThrough, handledThrough >= updatedAt else { return false }
+        return words.when == step.when && words.sourceTime == step.sourceTime && words.card == step.card && words.aim == step.aim
+            && words.prove == step.prove && words.proofOf == step.proofOf && words.declaredWait == step.declaredWait
     }
     var rests: Bool { takesRounds && [.nothing, .stopped].contains(round?.outcome) }
     var handBack: DeskOpBody { .markHandled(through: handledThrough ?? openedAt, round: DeskRound(.resumed)) }
@@ -130,6 +154,25 @@ public struct DeskItem: Sendable, Equatable {
     package var nextMove: DeskNextMove { DeskNextMove(self) }
     package var waitsOnParty: Bool { DeskNextMove.party(self) != nil }
     public var requiresOwnerInput: Bool { OwnerAttentionPolicy.waitsOnOwner(self) }
+
+    package func changedForWatch(since old: DeskItem) -> Bool {
+        if round?.outcome != old.round?.outcome || nextMove != old.nextMove { return true }
+        guard updatedAt != old.updatedAt else { return false }
+        var prior = old, fresh = self
+        fresh.updatedAt = old.updatedAt
+        fresh.handledThrough = old.handledThrough
+        fresh.round = old.round
+        fresh.notify.lastNotifiedAt = old.notify.lastNotifiedAt
+        fresh.workAttempts = old.workAttempts
+        if let previous = old.step, let step, previous.room != step.room, previous.sameFiling(as: step),
+           let index = fresh.refs.lastIndex(where: { $0.kind.token == "step" }) {
+            fresh.refs[index].kind = .step(previous)
+        }
+        fresh.notes.removeAll { $0.releaseCondition != nil || $0.carriedOccurrence != nil }
+        prior.notes.removeAll { $0.releaseCondition != nil || $0.carriedOccurrence != nil }
+        prior.notes = Array(prior.notes.suffix(fresh.notes.count))
+        return fresh != prior
+    }
 
     public init(
         handle: String,
@@ -194,10 +237,6 @@ public struct DeskItem: Sendable, Equatable {
     package var currentRefs: [DeskRef] {
         let newestStep = refs.lastIndex { $0.kind.token == "step" }
         return refs.indices.filter { refs[$0].kind.token != "step" || $0 == newestStep }.map { refs[$0] }
-    }
-
-    public func liveRefs(limit: Int = 3) -> [DeskRef] {
-        Array(currentRefs.sorted { $0.priority < $1.priority }.prefix(limit))
     }
 
     public func toJSON() -> JSONValue {

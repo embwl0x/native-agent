@@ -4,7 +4,7 @@ import CryptoKit
 import NativeAgentCore
 import PersistenceCore
 import ProviderRouting
-// Blueprint: | `SessionHistoryMessages.swift` | Project the held slice into adjacent roles and shared delivered identities. Add each row's held width; the text is never walked again to size it |
+// Blueprint: | `SessionHistoryMessages.swift` | Project the held slice by room and role and shared delivered identities. Add each row's held width; the text is never walked again to size it |
 
 package enum SessionHistoryMessages {
     package struct Result: Sendable {
@@ -19,16 +19,22 @@ package enum SessionHistoryMessages {
         )
     }
 
-    static func project(_ admitted: ArraySlice<SessionHistoryPromptRenderer.Renderable>) -> Result {
+    static func project(_ admitted: ArraySlice<SessionHistoryPromptRenderer.Renderable>, destination: String?) -> Result {
         guard let first = admitted.first else { return .empty }
         var messages: [LLMMessage] = []
         var groupRole: LLMMessage.Role?
+        var room: String?
         var groupText = "", characters = 0
         var historyIdentities = Set<String>()
         var replayedRunIds = Set<String>()
 
         func finishGroup() {
             if let groupRole { messages.append(LLMMessage(role: groupRole, content: [.text(groupText)])) }
+        }
+
+        func separate(_ role: LLMMessage.Role) {
+            messages.append(.separating(role))
+            characters += LLMMessage.roomBreak.count
         }
 
         for row in admitted where !row.replayed.isEmpty {
@@ -38,19 +44,23 @@ package enum SessionHistoryMessages {
                 messages.append(.user(opening))
                 characters += opening.count
             }
-            characters += row.width + (role == groupRole ? 2 : 0)
+            characters += row.width
             if !row.isTool, row.role == "user", let runId = row.runId { replayedRunIds.insert(runId) }
             historyIdentities.insert(row.historyIdentity)
-            if role == groupRole {
+            if role == groupRole, room == row.conversation {
+                characters += 2
                 groupText.append("\n\n")
                 groupText.append(text)
             } else {
                 finishGroup()
+                if role == groupRole { separate(role) }
+                room = row.conversation
                 groupRole = role
                 groupText = text
             }
         }
         finishGroup()
+        if groupRole == .user, let destination, room != destination { separate(.user) }
 
         return Result(
             messages: messages, characters: characters,

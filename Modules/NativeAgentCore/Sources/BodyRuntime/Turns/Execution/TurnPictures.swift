@@ -65,7 +65,7 @@ struct TurnPictures: Sendable {
     }
 
     mutating func releaseOldest() -> Bool {
-        guard let answered = messages.lastIndex(where: { $0.role == .assistant }) else { return false }
+        guard let answered = messages.lastIndex(where: \.isAssistantReply) else { return false }
         for index in messages.indices where index < answered {
             var content = messages[index].content
             for at in content.indices {

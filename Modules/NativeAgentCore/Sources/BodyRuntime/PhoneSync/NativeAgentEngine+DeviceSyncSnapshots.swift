@@ -22,12 +22,16 @@ extension NativeAgentEngine {
         }
         let sources = await phoneSources(sends: read.messages.contains(where: AgentMessageStanding.mentionsSend),
                                          views: read.messages.flatMap { $0.metadata?.views ?? [] }, cards: read.messages, files: files, in: session)
-        let messages = await TranscriptReadout(messages: read.messages).attachmentPreviews().messages
+        let messages = read.messages
         let deliveries = Set(messages.compactMap(\.metadata?.answersDelivery)).filter { $0.hasPrefix("return:") }
         let asks = await asksAnswered(by: deliveries).compactMapValues { $0 }
         return messages.map { message in
             let ask = message.metadata?.answersDelivery.flatMap { asks[$0] }
-            return PhoneRow.draw(message, as: Self.phoneMessageID(message.id), root: dataRoot, from: sources, answering: ask)
+            var drawn = PhoneRow.draw(message, as: Self.phoneMessageID(message.id), root: dataRoot, from: sources, answering: ask)
+            if let retry = reading.positions.retry, message.id == retry.answer, drawn.read != nil {
+                drawn.row.retryQuestion = Self.phoneMessageID(retry.question)
+            }
+            return drawn
         }
     }
 

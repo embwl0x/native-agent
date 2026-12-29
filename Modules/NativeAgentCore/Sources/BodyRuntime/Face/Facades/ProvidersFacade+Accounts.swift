@@ -55,13 +55,7 @@ extension ProvidersFacade {
     private func readSettings(refreshCatalog: Bool, cause: (Error, String) -> String) async -> SettingsRefreshOutcome {
         do {
             try Task.checkCancellation()
-            let facade = self
-            var catalog: ModelCatalogResponse?
-            var catalogError: String?
-            do { catalog = try await facade.modelCatalog(refresh: refreshCatalog) }
-            catch { catalogError = cause(error, refreshCatalog ? "refresh the model list" : "load the model list") }
-            try Task.checkCancellation()
-            let snapshot = try await facade.routing.checkedProviderSnapshot()
+            let (snapshot, catalog) = try await readCatalog(refresh: refreshCatalog)
             let asking = askingModelRoutes
             let providers = try await Task.detached(priority: .userInitiated) {
                 try ProvidersFacade.connections(from: snapshot)
@@ -76,7 +70,7 @@ extension ProvidersFacade {
                 routing: snapshot.routing,
                 providers: providers,
                 catalog: catalog,
-                catalogError: catalogError,
+                catalogError: nil,
                 rowSet: snapshot.rowSet
             ))
         } catch {
@@ -88,16 +82,7 @@ extension ProvidersFacade {
         routing: ProviderRoutingSnapshot, providers: [ProviderInfo], catalog: ModelCatalogResponse?,
         catalogError: String?, rowSet: ProviderSurfaceRowSet
     ) async -> ProviderSettingsSnapshot {
-        var choices: [String: [String: Bool]] = [:]
-        var unavailableModels: [String: Bool] = [:]
-        for (surface, preference) in routing.preferences {
-            let providerID = routing.activeProviders[surface] ?? ""
-            if choices[providerID]?[preference.model] == nil {
-                choices[providerID, default: [:]][preference.model] = Self.savedModelIsKnownAbsent(
-                    providerId: providerID, model: preference.model, providers: providers, dataRoot: dataRoot)
-            }
-            unavailableModels[surface] = choices[providerID]?[preference.model]
-        }
+        let unavailableModels = Dictionary(uniqueKeysWithValues: routing.preferences.keys.map { ($0, routing.catalogIssues[$0] == .missing) })
         return ProviderSettingsSnapshot(
             routing: routing, providers: providers, catalog: catalog, catalogError: catalogError,
             rowSet: rowSet,
@@ -132,29 +117,6 @@ extension ProvidersFacade {
     }
 
     public var chatCanBegin: Bool { settings?.chatCanBegin == true }
-
-}
-
-extension ProvidersFacade {
-    private nonisolated static let dynamicCatalogProviders: Set<String> = ["openrouter", "moonshot"]
-
-    private nonisolated static func savedModelIsKnownAbsent(providerId: String, model: String, providers: [ProviderInfo], dataRoot: URL) -> Bool {
-        if providerId == "openrouter" {
-            return OpenRouterModelCatalog.cachedAvailability(
-                of: model,
-                dataRoot: dataRoot
-            ) == .unavailable
-        }
-        guard !Self.dynamicCatalogProviders.contains(providerId) else { return false }
-        guard let provider = providers.first(where: { $0.provider_id == providerId }),
-              !provider.models.isEmpty else {
-            return false
-        }
-        if FirstPartyModelDiscovery.isLiveRoute(providerId) {
-            return !FirstPartyModelCatalog.routeCarries(model, providerID: providerId, dataRoot: dataRoot)
-        }
-        return !provider.models.contains(where: { $0.id == model })
-    }
 
 }
 

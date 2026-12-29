@@ -146,7 +146,7 @@ public enum MacScreenPreviewFrame {
         let targetW = max(1, Int((Double(image.width) * scale).rounded()))
         let targetH = max(1, Int((Double(image.height) * scale).rounded()))
 
-        guard let context = CGContext(
+        guard let context = unsafe CGContext(
             data: nil,
             width: targetW,
             height: targetH,

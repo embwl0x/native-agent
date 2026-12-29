@@ -153,8 +153,7 @@ public struct MemoryCuration: Sendable {
         let trust = MemoryDataProvenance.reading(dataRoot: dataRoot, page.map(\.extras))
         var spent = 0
         let rows: [MemoryEntry] = try reach.told(page, spent: &spent) { record in
-            var row = MemoryEntry(record, trust: trust, includeRoots: includeRoots)
-            row.text = record.text
+            var row = MemoryEntry(record, trust: trust, includeRoots: includeRoots, includeText: true)
             row.source = record.sourceRunId
             if record.pinned == true { row.pinned = true }
             if status == .archived {
@@ -311,8 +310,7 @@ public struct MemoryCuration: Sendable {
             return ToolDispatcher.memoryFailure(error)
         }
         let resultTrust = MemoryDataProvenance.reading(dataRoot: dataRoot, [updated.extras])
-        var entry = MemoryEntry(updated, trust: resultTrust)
-        entry.text = updated.text
+        var entry = MemoryEntry(updated, trust: resultTrust, includeText: true)
         entry.changed = changed
         entry.pinned = updated.pinned == true
         entry.memoryStatus = updated.status ?? "active"

@@ -89,26 +89,18 @@ public final class DeskFacade {
         return page
     }
 
-    private nonisolated func readBoard() async -> (read: DeskBoardRead, circulation: DeskCirculation?) {
-        var read = DeskBoardRead()
-        read.revision = DeskStore.currentRevision
-        let circulation: DeskCirculation?
-        async let deskCirculation = store.readCirculation(at: Date())
-        do {
-            let loaded = try await deskCirculation
-            read.deskState = loaded.state
-            circulation = loaded
-        } catch {
-            circulation = nil
-            read.deskError = Self.loadFailure(error)
-        }
-        do { read.agentJobs = .rows(try AgentJobStore(dataRoot: dataRoot).jobs()) }
-        catch { read.agentJobs = .failed(error) }
-        return (await overviewed(read), circulation)
+    private nonisolated func readBoard() async -> DeskBoardRead {
+        let revision = DeskStore.currentRevision
+        let circulation: DeskCirculation?, jobs: DeskLaneState<AgentJob>
+        var failure: String?
+        do { circulation = try await store.readCirculation(at: Date()) }
+        catch { circulation = nil; failure = Self.loadFailure(error) }
+        do { jobs = .rows(try AgentJobStore(dataRoot: dataRoot).jobs()) }
+        catch { jobs = .failed(error) }
+        return await overviewed(DeskBoardRead(revision: revision, circulation: circulation, deskError: failure, agentJobs: jobs))
     }
 
     @concurrent private nonisolated func overviewed(_ board: DeskBoardRead) async -> DeskBoardRead {
-        var board = board
         let waiting = await self.waiting.current()
         var unavailable: [String] = []
         if let reason = board.deskError { unavailable.append("Desk: \(reason)") }
@@ -118,9 +110,7 @@ public final class DeskFacade {
         catch { unavailable.append("Experiences: \(Self.loadFailure(error))") }
         let named = unavailable.map { $0.prefix { $0 != ":" } }
         unavailable += waiting.face.unavailable.filter { gap in !named.contains(gap.prefix { $0 != ":" }) }
-        board.waiting = waiting
-        board.overview = WorkOverviewRead.project(board: board, waiting: waiting, experiences: experiences, unavailable: unavailable, now: Date())
-        return board
+        return board.reading(waiting, experiences: experiences, unavailable: unavailable)
     }
 
     private func overviewChanged() async {
@@ -161,9 +151,7 @@ public final class DeskFacade {
 
     private nonisolated func readTimes() async -> ClockFeedState {
         do {
-            var rows: [OneClock.Time] = []
-            for owner in NativeAgentEngine.mindClockOwners { rows += try await OneClock.at(dataRoot).times(owner: owner) }
-            return .current(rows.filter { !$0.isSourceDriven }.sorted { $0.next < $1.next })
+            return .current(try await OneClock.at(dataRoot).scheduled(owners: NativeAgentEngine.mindClockOwners))
         } catch {
             return .unavailable(error.localizedDescription)
         }
@@ -314,14 +302,14 @@ extension DeskFacade {
     @concurrent nonisolated private func buildRevision() async -> DeskPageSnapshot {
         let bound = await bindLiveUpdates()
         let loaded = await readBoard()
-        var snapshot = DeskPageSnapshot(read: loaded.read, boardItems: loaded.circulation?.boardItems)
+        var snapshot = DeskPageSnapshot(read: loaded)
         if !bound { _ = await bindLiveUpdates() }
         _ = await timesFeed()
         snapshot.times = await times
         do {
             let timing = try await bots.effectiveSchedule()
-            snapshot.missedBots = try DeskMissedBot.load(root: dataRoot, timing: timing)
-            if timing.unattended { snapshot.timedBots = try DeskTimedBot.load(root: dataRoot, timing: timing) }
+            snapshot.missedBots = DeskMissedBot.load(timing: timing)
+            if timing.unattended { snapshot.timedBots = DeskTimedBot.load(timing: timing) }
         } catch {
             snapshot.botScheduleError = "Helper schedules could not be read: \(error.localizedDescription). Repair the saved helper definitions and schedules."
         }
@@ -331,11 +319,9 @@ extension DeskFacade {
             snapshot.nagConfigError = "Reminder settings are unavailable: \(error.localizedDescription). "
                 + "Repair the saved reminder settings before changing them."
         }
-        if let circulation = loaded.circulation {
-            snapshot.plan = circulation.sequencingPlan(at: snapshot.now)
-        }
-        snapshot.rows = DeskPageContent.project(snapshot: snapshot, now: snapshot.now)
-        snapshot.out = await whatIsOut(loaded.read, plan: snapshot.plan)
+        snapshot.plan = loaded.circulation?.sequencingPlan(at: snapshot.now) ?? .init()
+        snapshot.rows = DeskPageContent.project(snapshot)
+        snapshot.out = await whatIsOut(loaded, plan: snapshot.plan)
         return snapshot
     }
 

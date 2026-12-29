@@ -6,7 +6,7 @@ import NativeAgentCore
 import NativeAgentShared
 import PersistenceCore
 import DeskCore
-// Blueprint: | `NativeCognitionRuntime+StudioWander.swift` | An hour of the agent's own: offered while the user is away, to the own thing in hand or, with empty hands, for one care, and over when they are back |
+// Blueprint: | `NativeCognitionRuntime+StudioWander.swift` | An hour of the agent's own: offered while the user is away, to the own thing in hand or, with empty hands, only if the turn chooses a care, and over when they are back |
 
 extension NativeCognitionRuntime {
     private static let hourTouchLift = 0.15
@@ -45,9 +45,9 @@ extension NativeCognitionRuntime {
             for id in inHand?.cares ?? [] where from == nil {
                 if let care = await substrate.liveCare(id), care.isHeldAlone { from = care.id }
             }
-            let taken = try await StudioWanderLane.taken(dataRoot: dataRoot, now: at)
-            guard taken.today < OwnWork.current.hours,
-                  let (selected, touch) = try await hourChoice(holding: named ?? from, opened: taken.opened, free: inHand == nil) else { return }
+            let taken = try await StudioWanderLane.taken(dataRoot: dataRoot, now: at, checking: offered?.id)
+            guard !taken.claimed, taken.today < OwnWork.current.hours,
+                  let (selected, touch, again) = try await hourChoice(holding: named ?? from, opened: taken.opened, free: inHand == nil) else { return }
             guard var needs = try await restReading(at: at).objectValue else { throw CocoaError(.coderReadCorrupt) }
             needs["hoursSinceHour"] = taken.hour.map { JSONValue.double(max(0, at.timeIntervalSince($0)) / 3600) } ?? JSONValue.null
             let rest = JSONValue.object(needs)
@@ -56,6 +56,10 @@ extension NativeCognitionRuntime {
                 ? .double(min(1, body.chemicalState.curiosity + Self.hourTouchLift * touch)) : .null
             let away = Int64(presence.since.timeIntervalSince1970.rounded(.down))
             var facts: [String: JSONValue] = ["rest": rest, "curiosity": curiosity, "touch": .double(touch), "awaySince": .int(away)]
+            if let again {
+                let move = JSONValue.string(again.move.uuidString)
+                if offered == nil || Self.offeredTry(offered?.happening) == move { facts["again"] = move }
+            }
             if let edge { facts["edge"] = .string(edge.id) }
             if let offered, try !Self.hourMatures(offered, rest: rest, curiosity: curiosity, awaySince: away) { return }
             let shows = try JSONValue.object(facts).serialize(pretty: false)
@@ -81,29 +85,40 @@ extension NativeCognitionRuntime {
         }
     }
 
-    private func hourChoice(holding held: UUID?, opened: [String: Date], free: Bool) async throws -> (UUID, Double)? {
+    static func offeredTry(_ hour: Happening?) -> JSONValue? {
+        guard let shows = hour?.shows else { return nil }
+        return try? JSONValue.parse(Data(shows.utf8)).objectValue?["again"]
+    }
+
+    private func hourChoice(holding held: UUID?, opened: [String: Date], free: Bool) async throws -> (UUID, Double, CognitiveCare.NextTry?)? {
         let eligible = try await substrate.caresForHour(holding: held, opened: opened)
         guard let first = eligible.first else { return nil }
-        if held != nil { return (first.care.id, first.touch ?? 0) }
+        if held != nil { return (first.care.id, first.touch ?? 0, free ? first.care.again : nil) }
         let uses = try await usage(on: eligible.map(\.care))
         let choices = eligible.map { candidate -> JSONValue in
             let care = candidate.care
             let (hits, passed) = uses[care.id] ?? (0, 0)
+            let changes = care.hourChanges
             let magnitude = care.story.reduce(0.0) { $0 + abs($1.moved) }
-            return .object([
+            var fields: [String: JSONValue] = [
                 "id": .string(care.id.uuidString), "about": .string(care.about),
                 "questions": .array(care.questions.map { .string($0.id.uuidString) }),
                 "touch": candidate.touch.map(JSONValue.double) ?? .null,
+                "freshAt": changes.freshAt.map { .double($0.timeIntervalSince1970) } ?? .null,
+                "changed": .bool(changes.changed), "inHand": .bool(!free),
                 "elapsed": .double(candidate.elapsed), "magnitude": .double(magnitude),
                 "folded": .double(care.folded?.magnitude ?? 0),
                 "hits": .int(Int64(hits)), "tries": .int(Int64(hits + passed))
-            ])
+            ]
+            if free, let again = care.again { fields["again"] = .string(again.question.uuidString) }
+            return .object(fields)
         }
-        let id = try await TurnWeigh.chooseHour(choices, free: free, dataRoot: dataRoot)
+        let epoch = await substrate.forgettingEpochs().mind
+        guard let id = try await TurnWeigh.chooseHour(choices, free: free, dataRoot: dataRoot, epoch: epoch) else { return nil }
         guard let chosen = eligible.first(where: { $0.care.id == id }) else {
             throw PersistenceCoreError.ioFailure("chooseHour returned a care outside the offer.")
         }
-        return (id, chosen.touch ?? 0)
+        return (id, chosen.touch ?? 0, free ? chosen.care.again : nil)
     }
 
     static func hourMatures(_ offered: Experience, rest: JSONValue, curiosity: JSONValue, awaySince: Int64) throws -> Bool {

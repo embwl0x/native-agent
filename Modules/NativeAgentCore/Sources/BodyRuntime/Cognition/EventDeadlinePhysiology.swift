@@ -31,14 +31,14 @@ extension NotificationCenter {
 
 public enum EventDeadlinePhysiology {
     private static func observeStores(paths: Set<URL>, stores: Set<StoreChange.Store>,
-                                      receive: @escaping @Sendable (StoreChange.Store?) async -> Void) -> Task<Void, Never>? {
+                                      receive: @escaping @Sendable (StoreChange.Store?, URL) async -> Void) -> Task<Void, Never>? {
         guard !paths.isEmpty || !stores.isEmpty else { return nil }
         let changes = StoreChangeBus.shared.changes()
         return Task {
             for await change in changes {
                 guard !Task.isCancelled else { return }
-                if stores.contains(change.store) { await receive(change.store) }
-                else if !paths.isEmpty, paths.contains(change.path.standardizedFileURL) { await receive(nil) }
+                if stores.contains(change.store) { await receive(change.store, change.path) }
+                else if !paths.isEmpty, paths.contains(change.path.standardizedFileURL) { await receive(nil, change.path.standardizedFileURL) }
             }
         }
     }
@@ -47,19 +47,20 @@ public enum EventDeadlinePhysiology {
         paths: [URL],
         stores: Set<StoreChange.Store> = [],
         notifications: [Notification.Name] = [],
-        loopId: String? = nil
+        loopId: String? = nil, changed: (@Sendable (URL) -> Void)? = nil
     ) -> AsyncStream<Void> {
         let normalized = Set(paths.map(\.standardizedFileURL))
         if let loopId {
             PhysiologySelfWriteRegistry.shared.register(loopId: loopId, paths: Array(normalized))
         }
         let pair = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
-        let deliver: @Sendable () -> Void = { [continuation = pair.continuation] in
+        let deliver: @Sendable (URL) -> Void = { [continuation = pair.continuation] path in
             if let loopId, PhysiologySelfWriteRegistry.shared.isSelfWriteEcho(loopId: loopId) { return }
+            changed?(path)
             continuation.yield(())
         }
-        let watcher = normalized.isEmpty ? nil : FileChangeWatcher(paths: Array(normalized)) { _ in deliver() }
-        let busTask = observeStores(paths: normalized, stores: stores) { _ in deliver() }
+        let watcher = normalized.isEmpty ? nil : FileChangeWatcher(paths: Array(normalized), handler: deliver)
+        let busTask = observeStores(paths: normalized, stores: stores) { _, path in deliver(path) }
         let notificationTokens = ObservationNotifications(
             center: .default, names: notifications
         ) { [continuation = pair.continuation] in
@@ -132,7 +133,7 @@ public enum EventDeadlinePhysiology {
         let normalized = Set(paths.map(\.standardizedFileURL))
         let pair = AsyncStream<String>.makeStream(bufferingPolicy: .bufferingNewest(1))
         let files = ReadFiles(paths: normalized, directoryFiles: directoryFiles, fileReading: fileReading, changed: pair.continuation)
-        let bus = observeStores(paths: normalized, stores: stores) { store in
+        let bus = observeStores(paths: normalized, stores: stores) { store, _ in
             if let store { pair.continuation.yield("store:" + store.rawValue) }
             else { await files.receive() }
         }
@@ -338,7 +339,7 @@ public enum EventDeadlinePhysiology {
 
         private static func identity(_ url: URL) throws -> Identity {
             var info = stat()
-            if stat(url.path, &info) != 0 {
+            if unsafe stat(url.path, &info) != 0 {
                 let code = errno
                 if code == ENOENT { return .missing }
                 throw NSError(domain: NSPOSIXErrorDomain, code: Int(code))

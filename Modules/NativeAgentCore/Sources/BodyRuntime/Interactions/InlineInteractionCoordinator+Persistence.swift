@@ -10,12 +10,7 @@ import DeskCore
 // Blueprint: | `InlineInteractionCoordinator+Persistence.swift` | Checked same-row persistence and originating envelopes |
 extension InlineInteractionCoordinator {
     nonisolated static func path(_ sessionID: String, _ dataRoot: URL) -> URL {
-        dataRoot
-            .appendingPathComponent("chat", isDirectory: true)
-            .appendingPathComponent("messages", isDirectory: true)
-            .appendingPathComponent(
-                "\(NativeAgentChatSessionID.normalizedPathComponent(sessionID) ?? sessionID).jsonl"
-            )
+        DataRootPaths.liveTranscript(NativeAgentChatSessionID.normalizedPathComponent(sessionID) ?? sessionID, in: dataRoot)
     }
     public func originEnvelope(
         of id: String, sessionID: String) async throws -> TurnEnvelope? {

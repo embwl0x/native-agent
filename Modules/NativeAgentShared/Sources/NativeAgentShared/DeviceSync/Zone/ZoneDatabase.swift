@@ -32,16 +32,31 @@ import Synchronization
     private let turn = Mutex(())
     private var handle: OpaquePointer?
 
-    init(_ url: URL) throws {
-        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-        let flags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX
+    let protectWrite: (@Sendable () throws -> @Sendable () -> Void)?
+
+    init(_ url: URL, prepared: Bool = false, borrowing: Bool = false,
+         protectWrite: (@Sendable () throws -> @Sendable () -> Void)? = nil) throws {
+        self.protectWrite = protectWrite
+        if !prepared {
+            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        }
+        let flags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_FULLMUTEX | (prepared ? 0 : SQLITE_OPEN_CREATE)
         guard unsafe sqlite3_open_v2(url.path, &handle, flags, nil) == SQLITE_OK else { throw failure() }
-        unsafe sqlite3_busy_timeout(handle, 5000)
-        _ = try step("PRAGMA journal_mode=WAL", [])
+        if !borrowing { unsafe sqlite3_busy_timeout(handle, 5000) }
+        if !prepared { _ = try step("PRAGMA journal_mode=WAL", []) }
         _ = try step("PRAGMA synchronous=NORMAL", [])
     }
 
-    deinit { unsafe sqlite3_close_v2(handle) }
+    deinit { close() }
+
+    func close() {
+        turn.withLock { _ in
+            if let handle = unsafe handle {
+                unsafe sqlite3_close_v2(handle)
+                unsafe self.handle = nil
+            }
+        }
+    }
 
     func read(_ sql: String, _ values: [Value] = []) throws -> [[Value]] {
         try turn.withLock { _ in try step(sql, values) }
@@ -49,6 +64,9 @@ import Synchronization
 
     func write<Result: Sendable>(_ work: (_ run: (String, [Value]) throws -> [[Value]]) throws -> Result) throws -> Result {
         try turn.withLock { _ in
+            if protectWrite != nil { try Task.checkCancellation() }
+            let end = try protectWrite?()
+            defer { end?() }
             _ = try step("BEGIN IMMEDIATE", [])
             do {
                 let result = try work(step)
@@ -62,6 +80,7 @@ import Synchronization
     }
 
     private func step(_ sql: String, _ values: [Value]) throws -> [[Value]] {
+        guard unsafe handle != nil else { throw CancellationError() }
         var statement: OpaquePointer?
         defer { unsafe sqlite3_finalize(statement) }
         guard unsafe sqlite3_prepare_v2(handle, sql, -1, &statement, nil) == SQLITE_OK else { throw failure() }
@@ -83,7 +102,7 @@ import Synchronization
             switch unsafe sqlite3_step(statement) {
             case SQLITE_DONE: return rows
             case SQLITE_ROW:
-                rows.append((0..<(unsafe sqlite3_column_count(statement))).map { cell(statement, $0) })
+                rows.append((0..<(unsafe sqlite3_column_count(statement))).map { unsafe cell(statement, $0) })
             default: throw failure()
             }
         }

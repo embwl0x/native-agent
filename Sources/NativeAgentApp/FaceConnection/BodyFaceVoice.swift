@@ -35,7 +35,7 @@ final class BodyFaceVoice {
         await engine.readAloud.close()
     }
 
-    func handle(_ act: FaceAct) async throws -> FaceActReply? {
+    func handle(_ act: FaceAct) async throws -> FaceActReply {
         switch act {
         case .voice(let command): return try await voice(command)
         case .ingestAttachment(let transfer):
@@ -53,7 +53,7 @@ final class BodyFaceVoice {
         case .captureScreen:
             let png = try await NativeScreenCapture.captureScreen()
             return Self.receipt(try await MacChatFiles.shared.keepScreen(png, root: engine.dataRoot))
-        default: return nil
+        default: throw FaceWireError.invalidFeedOrder
         }
     }
 

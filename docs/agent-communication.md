@@ -17,7 +17,8 @@ byte for byte. A shortened reply or one changed by quoting stays with the exchan
 `agent.read` read that range once as `ReplyText`. On older rows the recorded origin and a complete matching header must
 identify the framing. Doubtful lines stay. The model still gets the trust notice and lines imitating the bridge stay quoted.
 What a contact is doing with an open message is shown from memory; its first sign of life is saved.
-A contact's thread opens at its newest page, and the whole of it is read when someone goes further back.
+A contact opens at its newest page. A host relink on one unambiguous saved route keeps both sides of the thread.
+Earlier IDs identify transcripts only. They cannot receive messages or answer new sends.
 `AgentConversationContinuation` brings an answer back to the conversation that asked, with its origin and steering on the
 admitted `Turn`. [Session conversations](session-conversations.md) owns the kinds of session, and the
 [experience record](EXPERIENCE.md) what happened and what is still owed.
@@ -38,9 +39,12 @@ could not examine.
 - Each section with more rows offers its next page, which keeps the order and checks the owners again. Reading never judges
   or releases a return, and only rows delivered to the model advance the seen marks.
 - The turn's glance opens with what is moving now, commissions and the other agents' own sessions alike: who has it, what it is
-  and since when, up to four and a count. A trusted agent's turn carries that line too. `agent.jobs {detail:"now"}` lists the same
-  work right after what waits on the user.
-- Home's four opening lines make room for the oldest user decision, a new or changed return, an agent decision and a risk.
+  and since when, up to four and a count, each place once. A commission whose answer can no longer be confirmed is not moving. What a session was last asked is said once. In a conversation with the user the glance then names only what is new or
+  changed since the agent looked. A Desk item as the agent itself last left it is no news to it. What the glance has told is not
+  told again until it changes, and stays new on Home until the agent looks there. The rest stays a call away. A trusted agent's turn carries that line too. `agent.jobs {detail:"now"}` lists the same
+  work right after what waits on the user. A heading never marks session progress seen. Only the delivered detail does.
+- Home opens with at most four lines: the oldest user decision, a new or changed return, an agent decision, a risk and what else changed.
+  With none of these it names no work, only how much there is.
   Unchanged returns still waiting for judgment are counted. A verified peer sees only the work linked to its conversation.
 - The Desk shows one state per item, made of all its jobs: one that needs someone, then one moving, then one waiting to
   start, then an ending not judged. The needs-you list and the phone's badge count what the user has to decide or answer, here
@@ -78,8 +82,9 @@ A return stays **not yet judged** until the act that decides what happens next, 
   item. A commission's `desk` must resolve to one item before dispatch. A bad link returns `desk_not_linked` on
   `agent.job` or a refusal from the live session action.
 - **`agent.accept`** the exact `ending` with an optional `basis` naming the observation the agent relied on, or
-  **`agent.release`** it without accepting. The act and any formal check stay separate from that stated basis.
-  A judgment with no basis says “not recorded”. Stopping never judges.
+  **`agent.release`** it without accepting, with a `basis` too if there is one. The act and any formal check stay separate from that stated basis.
+  A judgment with no basis says “not recorded”. Work the agent stopped itself reads
+  `released` and waits for no judgment; the user's stop judges nothing.
 
 ## Agent-facing actions
 
@@ -89,10 +94,11 @@ A return stays **not yet judged** until the act that decides what happens next, 
 |---|---|
 | `agent.contacts` | Reads saved contacts and reuses the last discovery. `details:true` adds reach, saved Trust settings and reply health. Add `discover:"peer:<id>"` for the connections and last exchange. A name checks saved matches first and an unrecognized host can come back with a `recipe_draft`. |
 | `agent.message` | `wait_seconds` 0 to 120, a longer one taken as 120 and `wait_detail` says so; left out, [the default wait](#the-default-wait) applies. |
-| `agent.read` | A conversation, one exchange or a job. Use `job` with `wait_seconds` or `await_jobs` for [work given out here](#jobs). Explicit waits take 1 to 300 seconds, longer requests take 300, and task filters stay separate. |
-| `agent.cancel` | Stops a job on the observed `attempt`. With `exchange` the agent takes back just that waiting send or its pending card. Stopping the current answer in a conversation lets follow-ups proceed unless `clear_queue:true` withdraws them. A refused stop names the target and a read to check it. |
+| `agent.read` | Read conversations, exchanges or [jobs](#jobs). `wait_seconds` (1–300, capped) waits before filtering. `await_jobs` waits for work given out here. `since` keeps a conversation's exchanges with something said since then. |
+| `agent.cancel` | Stops the observed job `attempt`. Preview names the choice. Stopping a watch leaves the session alone. `exchange` withdraws one waiting send or pending card. Stopping an answer keeps follow-ups unless `clear_queue:true`. A refusal names the target and a read. |
 | `agent.reply` | A connecting ability answers in its contact's conversation. Without `exchange` it answers the one send still awaiting; when there are several it names them and lands nothing. |
-| `agent.jobs` | [Current work](#ongoing-work) with `detail:"now"` or a project. Otherwise jobs and reply deliveries, each newest first. Counts cover all matching records before paging. Follow `next_offset` until `jobs_has_more` and `deliveries_has_more` are false. |
+| `agent.jobs` | [Current work](#ongoing-work) with `detail:"now"` or a project. A job ID in `detail` opens that job. Omit it for jobs open or not yet judged, newest first, and the replies still owed or unconfirmed; `compact` or `full` adds the rest. Counts precede paging. Follow `next_offset` until both lists end. |
+| `agent.rename` | Changes a contact's name, or keeps every nickname the user has for it in `also_called` (the whole list; empty clears it). A nickname finds the contact wherever its name does, in sends, reads, waits and the glance. It is no handle: it carries no route, thread or trust. One that already names another contact or a helper, or holds a colon, is refused. |
 | `agent.repair_jobs` | Recovers the readable jobs, keeps the original file and names what was set aside. |
 
 The detailed roster counts each peer’s connections in `connection_count`. Opening the peer gives the primary connection once,
@@ -100,15 +106,16 @@ with additional connections in `doors`. `connection_state` and `connection_detai
 when it differs from the thread. `trust_enabled` and `at_table` describe saved settings. A missing `peer:` or `bot:` ID
 returns `not_found` without starting discovery.
 
-**The contact glance** of a turn names every contact, and gives the full row (reach, limits, grants, where its sessions stand)
+**The contact glance** of a turn gives the full row (reach, limits, grants, where its sessions stand)
 for the sender, contacts named in the message and those the turn's work concerns. Who is trusted is what `agents/peers.json`
 says at that moment; a recipe grants no trust, but a contact reached over MCP or ACP is checked against its host's recipe,
 and one failed check refuses the whole roster. A past answer never proves a route works now.
 
-A contact with one conversation shows `supports_new_conversation:false`, and a request for another is refused before sending.
+`supports_new_conversation:false` refuses another conversation before sending.
+Reads and Desk waits accept unique short names and host aliases. Ties show names and IDs. Sends and stops require exact matches.
 
-A bare `conversation_id` that fits two records of one contact is refused with the record IDs; use `conversation` with the one
-meant. An ID wins over a label, and a label that names two threads is refused.
+Reads and waits resolve a lone `conversation_id` by record or transport ID before label. Ambiguous labels fail.
+If IDs collide for one contact, use `conversation` with the intended record ID.
 
 ### Reading a conversation
 
@@ -118,8 +125,8 @@ beside what came of it: `asked`, `asked_by`, `answer`, `ended`, `took_seconds`, 
 and `standing`. A contact's words carry `untrusted_remote_data`, `agent_id` and `trusted`; `steered_by` names everyone else
 whose words went into it, and `trusted` is true only when all of them are.
 
-- A full `exchange` ID alone identifies the contact for a read or wait when held or uniquely recorded in the saved exchanges
-  or queue. Supply `agent` for an ambiguous ID or a send kept only in the transcript.
+- `exchange` (or `id`) opens a saved message, hold, queue entry, exchange, return or job without a contact.
+  Unique short IDs work. Relay addresses (`q.`, `r.`) open their job. A refusal stays a refusal.
 - Without `conversation` it holds everything with that contact; `unplaced` counts older messages whose record no longer says
   where they were. An unused name answers `no_history` with the names there are. A conversation or protocol ID named beside an
   `exchange` it does not hold is `contact_conversation_mismatch`.
@@ -149,25 +156,30 @@ A message to a contact that calls in is held until it does. `HeldSends` keeps on
 - **A send that waits on the user's card was never sent.** Cancelling it
   [takes the card back](approval-schema.md#an-ask-taken-back) and lets what was queued behind it go on. A card that is another
   agent's ask, or already answered, is refused.
-- The agent withdraws its own send from any of its conversations; a send the user made only from its original chat.
+- Withdrawal checks the exact held entry. After arrival only the wait ends. Missing evidence changes nothing.
+  A user's send can be withdrawn only from its original chat.
 
 A held report to the calling agent goes in send order on its next check-in, and none is taken twice while a response is being
 written. A proposed continuation that another chat overtook is `conversation_advanced`.
 
 ### The default wait
 
-A send the user made from the Mac waits 20 seconds. The agent's own send waits 20 seconds unless the contact's three newest
-counted sends were all late (`AgentConversationSession.lateToAnswer`); then 2, enough for its own receipt, and `wait_detail`
-says why. A send counts when it expected a reply and was neither refused, failed, stopped, withdrawn nor held on a card; late is
-an answer after 20 seconds or none. One answer in time restores it. `expects_reply:false` never waits for a reply.
+The default is 20 seconds, including the user's own Mac sends. `expects_reply:false` skips the reply wait.
+For the agent’s own send to a live-answer peer, expecting a reply with no explicit wait or reservation,
+`AgentConversationSession.lateToAnswer` shortens the wait to 2 seconds if the three newest
+counted sends were late. `wait_detail` explains the choice.
+
+Count reply-seeking sends with valid times. Skip approval-bound, withdrawn, stopped,
+interrupted, failed and refused sends. A reply after the default wait is late.
+An unanswered send counts only while still open and older than that wait. A timely answer breaks the streak.
 
 ### What a receipt knows
 
 `message_facts` separates `accepted` (saved here), `departure` (an outgoing row), `reached` (evidence from the other side)
-and `read` (a correlated answer). An outgoing row alone leaves reach unknown. A held send says `kept` and `not done`.
-Its `standing` comes from the same exchange as the contact thread. `read_with` inspects that exchange without sending anything.
-Receipts in `trace.recent` and `trace.receipts` join later evidence by exchange id as `later_facts`. The receipt line and transcript
-show a changed standing beside the original. A standing marked `now` describes the exchange at read time.
+and `read` (a correlated answer), each written only when there is evidence for it. An outgoing row alone leaves reach out. A held send says `kept` and `not done`.
+The contact thread, Desk and send read `standing` from the exchange or job attempt. `delivered_at` dates arrival or its first
+confirmation. `read_with` reads without sending. The original conversation shows the latest standing in place.
+`trace.recent` and `trace.receipts` keep the original beside `later_facts`, joined by message id.
 An exact `agent.read` contributes its single exchange’s redacted facts, the observation time and the witnessing receipt id.
 A long send result keeps the exchange id and original standing when the transcript shortens its preview.
 
@@ -180,15 +192,14 @@ a script branches on the code and never on the sentence.
 
 `AgentMessageStanding` is the one reading of a sent message: whether it left, whether the contact acknowledged it, whether an
 answer can still come. Whether the contact is connected now is none of them. The Mac, the agent's own screens and the iPhone
-show its words: **Sent**, **Heard**, **Answered**, **Sent · I can’t tell whether it was answered**, **Not sent**. **Not sent
+show **Sent**, **Heard**, **Being answered**, **Answered**, refusals and gaps in observation. **Not sent
 yet** holds only while its contact's next call can take it; one held for a named conversation whose session ended says **Not
 picked up**, and the next session to take that name receives it. The facts stay with the exchange and go to its transcript row
 when the record lets it go. A held answer belongs to its exact send and contact, including after archival. Saving the answer
-refreshes the originating chat. The agent’s Chat page, the Mac and the phone read the same session standings.
-What an old record cannot settle stays unknown.
+refreshes the originating chat. A contact read includes recent job receipts from this chat. What an old record cannot settle stays unknown.
 
-A delayed contact or helper return follows the delivery receipt for the same operation. Recovery updates the
-waiting conversation when delivery completes, stops or fails. An unconfirmed send stays unconfirmed until
+A queued send, held question, helper check or job keeps its own reply address, including the Slack requester.
+Recovery follows that operation’s delivery receipt and updates the waiting conversation when delivery completes, stops or fails. An unconfirmed send stays unconfirmed until
 the delivery owner knows more. Recovery never repeats the original request.
 
 `AgentContactThreads` reads one contact alone. A line without a readable time keeps its place and shows none; a conversation that
@@ -210,11 +221,12 @@ a chat. When the conversation index confirms the chat, the entry offers **Open c
 
 ### Outgoing files
 
-`files:[{path}]` goes only to saved A2A contacts (`AgentMessageFiles`): up to four regular files, 8 MiB in all. A missing or
+`AgentMessageFiles` admits `files:[{path}]` only for saved A2A contacts.
+The sender allows up to four regular files totaling 8 MiB before base64 encoding. The [receiver's request limit](#remote-interoperability) can be smaller. A missing or
 refused file can stop the whole send before text leaves. Any other contact refuses files as `contact_takes_text_only`.
 
-An answer to another agent keeps the order the reply has (`AgentContactPart.placed`): a shown file stands after the paragraph that
-held its last word. The text parts joined by newlines are the exact words.
+Only the settled answer travels as reply text. `AgentContactPart.placed` keeps each file after its paragraph.
+Join text parts with newlines for the exact words.
 
 ## Codex sessions
 
@@ -227,18 +239,30 @@ closes.
 **The shape of a session read**, for both Codex and Claude Code. The head holds `title`, `folder`, `model`, `began`, `last_moved`
 and `standing`: `working`, `waiting on the user`, `idle`, `out of usage for now`, `not open`, `in an error state` or `unknown`.
 Both session lists include a short `latest` when the newest exchange is available.
-An exchange is what was asked and everything until the next ask: `at`, `asked`, `also_asked`, `answer` (else `last_said`), `ended`,
-`took_seconds` and `changed` (files, commits, pushed branches). `ended` is `answered`, `stopped`, `failed`, `still going`,
+An exchange is what was asked and everything until the next ask: `at`, `asked`, `also_asked`, `answer` (else `last_said` and
+`during`), `ended`, `took_seconds` and `changed` (files, commits, pushed branches). `ended` is `answered`, `stopped`, `failed`, `still going`,
 `waiting on the user` with its `question`, or `no ending recorded`.
 
 - Only the user's own words stand as `asked` (`SessionWords`). A task notice or another agent's message during a turn is counted in
   `also_heard`; one that opens a turn has `asked_by`. A brief sent by NativeAgent is known by its job.
+- A turn with no answer yet is told whole, each line once: what the user added in `also_asked`, with the words said next as its
+  `said_next` (none when they are the `answer` or `last_said`), and everything else said to the user in `during`. The newest lines
+  that fit come first; `also_asked_more` and `during_more` count the older ones and `earlier_cursor` opens them, in Claude Code. A
+  read of one exchange gives them the whole room. With a time in `since`, the lines begin there. A Codex read opens the items of
+  the first turn on its page; the turns after it come as Codex sums them up, the opening ask and the answer.
+- What Claude Code shows the user while it works counts as said, whether the transcript keeps it as text or as a narration
+  block; its private thinking is never read.
 - Every text is redacted whole before it is cut. A cut text has its `_clipped` mark, and a shortened exchange its own `cursor`.
+- A head read holds the peer and the opening UUID (Claude Code) or turn ID (Codex). On return, `earlier_ask` gives that
+  exchange if the head changed, even on a one-row page. Only the head takes live standing. A missing match leaves a gap.
+  Automatic reads give the matched outcome and available `ended_at` before `during` (four recent public remarks, the older ones counted and
+  opened the same way).
 
-A read from the head can return `through`. Pass it as `since` to the same read for short updates newest first, keeping the
+`since` takes a time, as every read does: a local day, an ISO time or a length like `2h`, and gives the exchanges that ended after
+it, with one still going or waiting on the user. A read from the head can return `through`. Pass that as `since` to the same read for short updates newest first, keeping the
 same `since` alongside `next_cursor` when paging. Save the new head's `through` for the next look. Omit `since` to open full
 exchanges. A delivery check (`after` or `client_id`) is separate. Claude Code verifies the file and the bytes at the saved
-line boundary, reads onward and marks a continuation `began_earlier`. An unfinished last row supplies no new position.
+line boundary, reads back to a held opener and marks a fragment `began_earlier`. An unfinished last row supplies no new position.
 A replaced or shortened transcript that no longer matches refuses the position. Codex stops at the saved turn, including
 that turn if it changed. If the saved turn is missing at the end of history, the read says so. The position belongs to the
 head of the page, even when the page has more to read.
@@ -247,12 +271,16 @@ head of the page, even when the page has more to read.
 A short ID checks every page in the requested archive scope before choosing. Queue uses current threads only.
 The full UUID identifies the job, the client request and the receipt. Stop and `agent.job` still require exact IDs.
 
-`codex.sessions` lists 10 at a time, 25 at most. Browsing puts interactive threads before `exec` pages.
+`codex.sessions` lists 10 at a time, 25 at most. The list comes from Codex's own index. Browsing puts interactive threads before `exec` pages.
 Search and ID resolution cover both. When no process holds a thread's file, it is `not open`; a turn with no end is
-`still going` only while one does. `codex.read` with `client_id` looks through up to four pages for that exact message and
-otherwise checks the queue. A first page of the current thread's story also checks `pickup` for this conversation's
-open sends without a known turn or a match on the page. One queue read covers them all. Only a unique client ID
-with the saved queue ID confirms `queued`. A missing, ambiguous or unreadable entry leaves pickup `unconfirmed`.
+`still going` only while one does. `codex.read` with `client_id` searches up to four pages.
+On a current thread it checks the queue immediately after the first missed page and returns
+on a unique client ID with a queue ID. An ambiguous match is refused. Archived reads skip the queue.
+
+A first story page for a current thread also checks `pickup` for this conversation's open sends
+without a known turn or a match on the page. One queue read covers them all. Each queue lookup
+asks for up to 100 rows. Pickup also requires the saved queue ID to match. Missing, ambiguous
+or unreadable evidence leaves pickup `unconfirmed`.
 An exchange's `nativeagent_watches` can show `turn_observed` before the job records the turn. An exact match can
 wake the existing watch. The watch owns the job update.
 
@@ -265,12 +293,11 @@ to be opened first. The receipt says `queued` and proves storage only. Until a t
 confirmed receipt. With no file to watch it returns the unknown outcome at once (`return_watch: "unavailable"`). `pickup_by` asks
 for one notice if the message is still queued then; it starts nothing and sends nothing.
 
-`codex.stop` withdraws pending input by `client_id`, or asks for the end of an exact `turn` that the running local server owns; only
-`stopped:true` is a confirmed stop. Queue and stop need Full Mac and a contact with elevation, and neither touches a thread that
-`agent.job` runs.
+`codex.stop` withdraws only a matching queue entry. A known turn or missing entry leaves it alone. Interrupt names an exact
+active `turn`. Only `stopped:true` confirms a stop. Both actions need Full Mac and elevation and exclude `agent.job` threads.
 
-A saved Codex host may report a thread ID with a message (`reported_codex_thread`). It is the caller's claim: it binds nothing,
-selects nothing and grants nothing.
+A saved Codex host may report a thread ID with a message (`reported_codex_thread`). It separates conversations.
+It grants no authority over a Codex thread.
 
 ## Where the other agents stand
 
@@ -280,7 +307,7 @@ reader carries the latest exchange from the transcript tail. A job accounts for 
 peer, session and turn evidence, such as the Codex turn or client ID or the Claude Code message ID or relay and body.
 A later ask in that window stands on its own. An uncertain job link leaves the ask visible. Codex request and progress come
 from the message items the rollout reader passes on its way to the turn marks. The session lists and reads, Ongoing work, the contact glance, what
-waits on the user and whether a session [an answer stood on](EXPERIENCE.md#what-an-answer-stood-on) has ended all read from here.
+waits on the user and the quiet lines [under an answer](EXPERIENCE.md#what-an-answer-stood-on) read from here. An interrupted Codex turn shows as stopped.
 
 - **From Claude Code:** its running records in `~/.claude/sessions`, the end of the transcript, and the desktop index for title and
   `needs_action`.
@@ -310,12 +337,13 @@ value is still the one NativeAgent wrote. An Anthropic-signed update replaces th
   `skipped_index_files`. Two sessions with the same title are both listed and neither is picked.
 - Search matches IDs as well as titles, names and folders. The list cursor and `claude.read` accept an ID prefix
   unique across the live and saved listings, including archives. Incomplete listings require the full ID.
+  With unreadable live records, folders or index files, a unique search pick is unique only among readable sessions.
 - `claude.read` reads the transcript from its end, passing over a row above 16 MiB. An exchange that began before the page says
-  `began_earlier`. `after` keeps the story to what followed a transcript row or a sent message; `answered:true` says a turn finished
-  after it, not which prompt it answered.
+  `began_earlier`. `after` browses what followed a row. Only a matched send ties `answered` to a question.
+  A send’s `read_with` opens its own job in `agent.read`, including an answer to a relay question.
 - `claude.send` goes through a restricted headless relay to the inbox of that exact live session, under the session's own
-  permissions, and needs Full Mac and a contact with elevation. A verified tool result is the delivery evidence. A `held` message
-  expires unless it is accepted there. An unloaded session has to be opened in Claude Code first.
+  permissions, with Full Mac and elevation. A verified delivery result or matching transcript row confirms arrival.
+  A `held` message needs acceptance there. Open an unloaded session in Claude Code first.
 
 ### Live session jobs
 
@@ -323,7 +351,7 @@ Before a commission leaves for Codex or Claude Code, the job records the contact
 the conversation that asked and the redacted brief. Up to 16 can be open.
 
 Both `codex.queue` and `claude.send` can link the job to an existing `desk` item and give the job a local `done` check.
-Use an absolute path or expand `~`. On a finished turn, `{file}` checks for a file modified since the job began.
+Use an absolute path or expand `~`. After the work ends, `{file}` checks for a file modified since the job began.
 `{grep,in}` checks for a regular expression match, which may predate the send. Only a pass earns `done`.
 `agent.read {job}` gives the verdict. Claims beyond that check still need evidence from the source.
 Command checks need `agent.job` with `where`. A continuation inherits the Desk link and takes a fresh check if given.
@@ -333,34 +361,41 @@ An exact match to a commission with a destination in the asking conversation car
 Claude Code can record the request as an incoming message or a queued command. Both the story and the live return check
 the transcript identity and saved boundary before linking the exchange by message ID or by relay and body.
 
-- **The session's own turn does the work.** The job finds that exact turn by the message's identity and takes its ending, never the
-  next answer because it is near. Claude Code's is the first `end_turn` after the delivered message,
-  however often the session compacts on the way; Codex's is the turn matched by
-  `client_id`, and an interruption without an ending time is not confirmed.
-- With a live NativeAgent connector, the Claude relay includes `reply_to` addresses for successive questions and one final report.
-  `agent_message` goes straight to that attempt. The contact, caller process and session inbox must still match.
+- **A turn can finish before its work.** Claude Code follows task IDs to the notice opening each report.
+  Codex follows `client_id`, helper turns, descendants and commands. Saved Codex completions and interruptions
+  need an end time. Failures and matching live interruptions stand without one. A failed Codex helper or Grok task
+  fails the job. Only the lead supplies the answer. The return counts helpers and failures and says if the lead gave
+  no answer. `agent.read` keeps each helper’s redacted report in `background` with its name when known, thread, turn and outcome.
+- A Claude relay carries its own `reply_to` addresses for successive questions and one final report. The address is the proof:
+  `agent_message` with it goes straight to that attempt, whichever connector carries it. The turn's own last words are the answer
+  when no work is left; a report that comes later and says something else comes back as a new ending.
   Each new question needs a new request ID. Replaying an answered question only acknowledges the original receipt.
 - When one job for that contact awaits a relay answer in the session, `claude.send` answers on the same job and attempt
-  with the same addresses. Several pending questions make the send ambiguous. A held, refused or unconfirmed answer
-  leaves the question open. Delivery resumes observation from the answer's message and transcript boundary.
-  The previous transcript ending alone cannot close an open relay question. Stop clears the request.
-- A lost transcript can still receive a report until judgment or Stop. The transcript and direct report share one ending.
-  A different account stays alongside it in `other_report`. Neither source verifies the work.
-- **The job returns once** to the commissioning conversation or the linked work conversation when that work owes the answer,
-  with the session, the job and up to 2,600 characters of the redacted answer as `untrusted_remote_data`.
+  with the same addresses. Several questions are ambiguous. Before dispatch it saves the answer's identity and transcript
+  boundary. Refusal restores the question. Held and unconfirmed answers stay under observation across restart.
+  A matching row confirms arrival without another send. Stop clears the request.
+- **Only commands left.** When a turn ends and nothing but background commands still runs, its words come back
+  once and the job stays open. With a report address, only commands that turn left are the job's: what a later turn
+  of that session starts is its own work, and its report comes by the address. **Take it as finished** (`agent.cancel`) makes those words the answer.
+  Its return leads with any command that failed, its exit and the end of its output. One that ended well is told
+  when the words came back before it. `agent.read {job}` lists command endings in `background`. Each `read_with` opens its redacted text.
+- The relay's report is the job's ending the moment it comes, during the turn or after it, whatever still runs there.
+  The files are those changed before it. When it follows the turn's end and says something else, the turn's own words stay in `other_report`. Neither verifies the work.
+- **Every ending is recorded once.** Unless already told, the commissioning or linked work conversation receives
+  the session, the job and up to 2,600 characters of the redacted answer as `untrusted_remote_data`.
   `agent.read {job}` has it whole. An observed question comes back through the same job as `needs_you`. For a relay question, `how` names the session to answer.
 - **Two ways to stop** stand under `choices` with their exact calls: stop watching, which leaves the message and the session alone,
   and for Codex, take the message back or ask for the turn to be interrupted.
-- **Ending unknown** says why in `lost_sight`: `gone`, `unmatched`, `unreadable` or `ambiguous`. Words already given are
-  kept as a `partial` report. `look_again_with` reads the same session once more, sends nothing, and replaces the unknown only when
-  that exact turn's ending can be told.
+- **Lost sight** leaves jobs open. `lost_sight` gives cause and last evidence. Each gap wakes waiters.
+  The first per attempt alerts the conversation. `look_again_with` only reads until it confirms an ending.
 
 ## Jobs
 
 The agent's `delegations` room uses the same read as `agent.jobs`. A `job.N` opens the question,
 result, check and judgment through the job read in the current conversation. The room keeps the
-same visibility limits as ongoing work. Replies appear separately by destination and delivery
-standing. Both owed and unconfirmed replies count toward `open_count`.
+same visibility limits as ongoing work. Replies still owed or unconfirmed appear separately by destination and delivery
+standing; the settled ones are counted, and listed on `compact` or `full`. `open_count` counts uncarried owed and unconfirmed replies to others.
+Attention settles its own returns. A failed route shows its cause on the finding.
 
 `AgentJobs` commissions and `AgentJobStore` owns the state. A job keeps the file-access ceiling and peer steering of the turn that
 gave it. Reads and cancellations go through the conversation that handles the contact, else `conversation_required`.
@@ -394,15 +429,17 @@ session for any follow-up under its usual permissions. These observations never 
   `shared` shows recorded usage once per commissioning turn across all attempts and jobs in the answer,
   including unrelated work in that turn. Untrusted steering from any entry withholds usage from every entry.
   Missing measurements stay unknown.
-- **At launch** each open attempt is read before anything is sent; only a turn this app's own record says a restart cut short is
-  continued. What cannot be told comes back as `failed` with `outcome: "unknown"` and the read that shows it.
+- **At launch** sent jobs follow the same Claude transcript, Codex thread or Grok CLI session updates.
+  Only a confirmed interruption allows continuation. A task needs its own completion evidence.
+  Checks and returns wait for the last outstanding work and report.
 - **Every act names the attempt it saw.** If the job has moved on, the act does nothing and returns `unchanged` with the present
   reading. `choices` lists what can be done now with the exact calls.
 - **What is sent** is the brief, what comes back and how it will be judged (`AgentJobs+Assignment.swift`). A continuation in a fresh
   session also carries what was asked before and how it ended. `words_sent` is exactly what left.
-- **Stopping** asks the other side once and says what it answered: `stopped`, `already_finished` or `stop_unconfirmed`. A local
+- **Stopping** asks the other side once and says what it answered: `completed` with `stopped: true`, `already_finished` or `stop_unconfirmed`. A local
   process that does not confirm is closed. Settling joins what has begun; its files, patch, check and report are each kept once. A
   failed or stopped job keeps its text as `partial` and names what is in its worktree in `left_in_folder`.
+  Its ending reaches waiting work even when the conversation already heard it and gets no separate message.
 - **A finished job is not a satisfied request.** `done` is checked on this Mac after the answer (**Checking its work**). A file check
   passes only for a regular file changed since the job began; one that was already there is `unchanged`, delivered and unchecked. A
   check that was stopped or cut off passes nothing and fails nothing, and `agent.check` runs it again.
@@ -415,8 +452,8 @@ session for any follow-up under its usual permissions. These observations never 
 A plain `agent.read {job}` reads immediately. With `wait_seconds` it waits for that attempt.
 `agent.read {await_jobs:[ids]}` waits for the first change that needs attention, indefinitely unless given
 `wait_seconds`. Both listen to jobs this conversation gave out, including peer work and live sends. A line cannot wait on itself.
-A question releases the wait even while the runner lives. An ending, a changed attempt, a missing runner,
-the user's word or the requested time also releases it. Stop cancels the read. None of these waits stops or resends the job.
+A question, ending, changed attempt, new gap in evidence, unavailable watch, the user's word or the
+requested time releases the wait. A pending relay report can arrive without a local runner. Stop cancels the read. None of these waits stops or resends the job.
 `wait_detail` says why the wait ended. The list groups jobs under `ended`, `waiting`, `working` and `unavailable`.
 Peer entries keep the ordinary reading's trust marks, pending Stop and uncertainty.
 
@@ -425,7 +462,8 @@ Peer entries keep the ordinary reading's trust marks, pending Stop and uncertain
 `agent:"self"` is a separate piece of the agent's own work: a whole turn of the agent, with its memory, door and senses, in a
 conversation of its own (`OwnLineDoor`). Several run side by side. What it is born with stays with it (`AgentJobs+Shape.swift`):
 
-- `as` names a saved helper: its present standing words stand in place of the agent's persona and its notebook comes to mind.
+- `as` names a saved helper. Its current instructions replace the agent's persona.
+  See [the notebook](session-conversations.md#the-notebook) for read and write access.
   `ran_as` says what each attempt ran with, and `helper_since` what changed after.
 - `model` and `effort` pin the line's mind. Without `provider`, exactly one connected provider must offer that model.
 - `from:"here"` has it know the visible conversation it came from, up to the moment of the commission. Not from the mind stream, nor
@@ -455,7 +493,8 @@ connecting part, `ability:false` its built-in route. [Grok Bot](grok-bot-connect
 
 If a disconnect leaves cleanup pending, finish it before connecting again.
 
-`agent.verify` checks a route without sending. Proof of messages going out and coming in is kept separately: a checked configuration
+`agent.verify` checks a route without sending. For Dot it checks the environment file’s contents and mode 0600.
+Connect repairs a mismatch. Proof of messages going out and coming in is kept separately: a checked configuration
 is setup, only a returned answer is reply evidence.
 
 ### Honest states
@@ -492,9 +531,10 @@ linked contact or the addressee: the relay is known and the speaker unknown.
 
 `AgentContactRoutes` authenticates and routes local contacts; the [threat model](threat-model.md#trust-boundaries) states the
 credential boundaries. `NativeAgentMCPWire` serves `agent_message`, `agent_reply` and `agent_desk`, `AgentContactA2AEndpoint` the A2A
-tasks of admitted contacts, their retained ones included. A2A bodies are at most 4 MiB, files included.
-Tasks survive an app restart. To resume a queued message, the agent reads the saved attachments
-through the same file checks as chat. A missing or unreadable attachment prevents that message from running.
+tasks of admitted contacts, their retained ones included. `NativeAgentA2AWire` accepts incoming A2A request bodies
+up to 4 MiB including encoded files.
+Tasks survive restart. New callbacks receive current state even after completion. Queued messages resume only if saved attachments
+pass chat’s file checks. Live and recovered jobs return `reply.attach` selections and files directly in the job folder under one size limit.
 
 `POST /agent/mcp` takes the contact's bearer in `Authorization`, `Accept: application/json, text/event-stream`,
 `Content-Type: application/json` and one JSON-RPC 2.0 object with an ID, up to 100,000 bytes. A supplied `Origin` must be
@@ -513,10 +553,14 @@ nativeagent-link mcp
 nativeagent-link contacts
 ```
 
-`message` waits up to 25 seconds, then answers that the work is still pending. MCP's `agent_message` needs a canonical UUID
-`request_id`; the optional `as` name is part of its replay identity and takes effect only on a new request, and messages held for that
-name come with the next call. For a [Claude relay](#live-session-jobs), pass the relay's `ask` or `report` address
-as `reply_to` from the receiving session without `as`. An exact replay acknowledges the same receipt.
+Follow `read_with` using the answering turn’s session and request IDs. Keep any `--contact`. A2A streams status.
+After waiting, the next eligible call carries the answer once in `held_messages` unless read first. A failed hold
+keeps the task and read call. Prose starts at zero. Only `--artifact` uses byte offsets. All bytes of one digest
+count as a read, even when an attachment failed recovery.
+MCP's `agent_message` requires a UUID `request_id`. Replay returns the original session. Explicit `session_id` continues it.
+Within a caller, call or initialize session, conversation and thread IDs and `as` separate conversations. The name
+titles the conversation unless the user renamed it, and the agent sees it on the message as `speaking_as`. Repeat the name
+for its held messages. For a [Claude relay](#live-session-jobs) use `reply_to` without `as`.
 `mcp` relays JSON-RPC lines over stdio. With a revoked credential, `contacts` opens the app's
 Connections page.
 

@@ -2,7 +2,7 @@ import NativeAgentShared
 import Foundation
 import NativeAgentCore
 import PersistenceCore
-// Blueprint: | `CognitiveSubstrate+Maintenance.swift` | `CognitiveSubstrate`: microcycle settlement, maintenance deadlines and emotional consolidation |
+// Blueprint: | `CognitiveSubstrate+Maintenance.swift` | `CognitiveSubstrate`: microcycle settlement, maintenance deadlines and disposition during emotional consolidation |
 
 public struct CognitiveMaintenanceOpportunity: Sendable, Equatable {
     public var generatedAt: Date
@@ -178,13 +178,7 @@ extension CognitiveSubstrate {
             integrateDispositionInMemory(tone: hit.tone, at: now, source: "resolution_pattern")
             resolutionPatternNudgeDay[hit.claimKey] = dayKey
             resolutionPatternNudgeDay = resolutionPatternNudgeDay.filter { $0.value == dayKey }
-            artifacts.append(CognitiveArtifactWrite(
-                kind: "disposition",
-                id: stableArtifactID("disposition"),
-                status: "current",
-                score: (disposition.valence + 1) / 2,
-                payload: dispositionArtifactPayload()
-            ))
+            artifacts += dispositionArtifacts(at: now)
         }
         artifacts.append(CognitiveArtifactWrite(
             kind: "emotional_consolidation",

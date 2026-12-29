@@ -38,7 +38,7 @@ extension ChatActions {
                         searchHits: context.invocation[SessionHistoryReader.SearchHits.self], reach: context.turn.reach)
                 }, toolClass: .read,
                 description: """
-                    Search saved messages by words, speaker or delivery. full:true gives text and recorded answer turn_id. Otherwise previews \
+                    Search by query, speaker or delivery. No query reads newest. full:true gives text and turn_id. Otherwise previews \
                     (preview_is_text marks complete ones), time alone gives digests. Titles match separately. Pass hits to chat.message. \
                     mode "quotes" gives earlier drafts. A quote alone cannot prove posting. Disclose gaps.
                     """

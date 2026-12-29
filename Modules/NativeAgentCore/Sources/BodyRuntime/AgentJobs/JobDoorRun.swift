@@ -14,6 +14,7 @@ final class JobDoorRun: Sendable {
 
     private let held = Mutex(Held())
     private let cut: @Sendable () async -> Void
+    private let driver = Mutex<Task<Void, Never>?>(nil)
     private let over = ScopedWaiter()
     private let asks = Mutex((live: [JSONValue: UUID](), tasks: [UUID: Task<Void, Never>]()))
 
@@ -50,9 +51,12 @@ final class JobDoorRun: Sendable {
     }
 
     func drive(_ body: @escaping @Sendable () async -> Void) {
-        Task.detached(priority: .utility) { [self] in
-            await body()
-            over.resume()
+        driver.withLock { task in
+            task = Task.detached(priority: .utility) { [self] in
+                await body()
+                driver.withLock { $0 = nil }
+                over.resume()
+            }
         }
     }
 
@@ -83,6 +87,8 @@ final class JobDoorRun: Sendable {
             if wait {
                 await over.park(budget: OperationWaitBudget().capped(seconds: 10))
             }
+            let current = driver.withLock { $0 }
+            current?.cancel()
             await cut()
         }
     }

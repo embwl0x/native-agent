@@ -131,7 +131,8 @@ extension MemoryStorage {
             let rowStart = row.validFrom.flatMap(MemoryRecallScoring.parseTimestamp)
             let rowEnd = row.validTo.flatMap(MemoryRecallScoring.parseTimestamp)
             let rowExplicit = metadataFlag(row.metadata, explicitValidityKey)
-            return rowEnd == end && (historical || MemoryRecordDisclosurePolicy.isTemporallyEligible(validTo: row.validTo, at: now))
+            let keepsLimit = !explicitValidity && end == nil && row.metadata?.objectValue?[MemoryLimit.key]?.objectValue?["through"] != nil
+            return (rowEnd == end || keepsLimit) && (historical || MemoryRecordDisclosurePolicy.isTemporallyEligible(validTo: row.validTo, at: now))
                 && (rowStart.map { $0 <= now } ?? true) == started
                 && (!(explicitValidity || rowExplicit) || rowStart == start)
                 && disclosureScopeKey(personaId: row.personaId, metadata: row.metadata) == scope
@@ -227,6 +228,7 @@ extension MemoryStorage {
             metadata["kind"] = .string(kind)
             metadata.removeValue(forKey: "kind_source")
         }
+        MemoryLimit.carry(from: declared, into: &metadata)
         MemoryDueDateStamp.carry(from: declared, into: &metadata)
         if Self.metadataFlag(memory.metadata, Self.explicitValidityKey) {
             patch[Self.explicitValidityKey] = .bool(true)

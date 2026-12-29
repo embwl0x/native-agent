@@ -21,7 +21,7 @@ struct ChatComposerSettings: View {
     @Environment(AppModel.self) var appModel
     @Environment(\.chatStage) private var chatStage
     private var chatPageIsVisible: Bool { chatStage.shown }
-    @State private var windowPresence = WindowPresence()
+    @State private var windowPresence = (ordered: false, seen: false)
     #if DEBUG
     @State private var capturedCard = false
     #endif
@@ -97,7 +97,7 @@ struct ChatComposerSettings: View {
         let request = cardState?.controlCommands.first
         let issue = cardState?.controlIssues.first
         FacePreferences(keys: [ShotgunController.enabledKey]) { preferenceContent }
-            .background { AgentMarkWindowWatch { windowPresence = $0 } }
+            .background { FaceWindowWatch { windowPresence = ($0, $1) } }
             .modifier(FaceObservation(demand: windowPresence.seen ? .key(.macControl) : nil))
             .modifier(ComposerSessionRefresh(sessionID: appModel.activeChatSessionId, live: chatPageIsVisible && windowPresence.seen))
             .task(id: ControlTask(scope: scope, request: request?.id)) {

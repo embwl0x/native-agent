@@ -113,9 +113,43 @@ public struct OwnedProgramRunner: OwnedProgramRunning {
             throw error
         }
     }
+    package struct Input: Sendable {
+        package let value: JSONValue
+        let supplied: JSONValue
+        package let bytes: Result<Data, Error>
+
+        package init(_ supplied: JSONValue, wake: JSONValue? = nil) {
+            self.supplied = supplied
+            var value = supplied
+            if let wake {
+                var fields = supplied.objectValue ?? [:]
+                fields["wake"] = wake
+                value = .object(fields)
+            }
+            self.value = value
+            bytes = Result { try value.serializedData(pretty: false) }
+        }
+
+        fileprivate enum Source: Sendable {
+            case supplied(JSONValue?)
+            case admitted(Input)
+
+            func prepare(_ program: OwnedProgram, _ execution: OwnedProgramExecution) -> Input? {
+                let wake = program.isPart ? execution.wake : nil
+                switch self {
+                case .supplied(let value):
+                    guard value != nil || wake != nil else { return nil }
+                    return Input(value ?? .object([:]), wake: wake)
+                case .admitted(let input):
+                    return wake == nil ? input : Input(input.value, wake: wake)
+                }
+            }
+        }
+    }
+
     public func run(_ program: OwnedProgram, input: JSONValue? = nil, preview: Bool = false,
                     replay: Replay? = nil, host: any OwnedProgramHostProfile, execution: OwnedProgramExecution) async -> JSONValue {
-        await run(.request(program), input: input, preview: preview, replay: replay, host: host, execution: execution)
+        await run(.request(program), input: .supplied(input), preview: preview, replay: replay, host: host, execution: execution).receipt
     }
     fileprivate enum Target: Sendable {
         case request(OwnedProgram)
@@ -147,14 +181,14 @@ public struct OwnedProgramRunner: OwnedProgramRunning {
                     held = bound.held
                 } else {
                     bound = nil
-                    guard replay == nil else {
+                    guard replay == nil || replay?.comparing == true else {
                         throw SenseFailure(code: "crashed", message: "The fixture lost its rehearsal helper before replay.")
                     }
                     let selected = try await runner.prepared(program)
                     held = try Held(runner, channel: Channel(runner, program: selected))
                     bound = (program, held)
                 }
-                return await runner.run(.held(held), input: input, preview: preview, replay: replay, host: host, execution: execution)
+                return await runner.run(.held(held), input: .supplied(input), preview: preview, replay: replay, host: host, execution: execution).receipt
             } catch {
                 let failure = error as? SenseFailure
                 return .object(["status": .string("failed"), "effects": .string("none"), "error": .object([
@@ -167,32 +201,33 @@ public struct OwnedProgramRunner: OwnedProgramRunning {
         guard case .object(let fields) = receipt, case .object(let error)? = fields["error"] else { return false }
         return error["reason"] == .string("busy") && error["origin"] == .string("runtime")
     }
-    @concurrent fileprivate func run(_ target: Target, input: JSONValue?, preview: Bool, replay: Replay?,
-                                     host: any OwnedProgramHostProfile, execution: OwnedProgramExecution) async -> JSONValue {
+    package func run(_ program: OwnedProgram, admitted: Input, preview: Bool, replay: Replay?,
+                     host: any OwnedProgramHostProfile, execution: OwnedProgramExecution) async -> (receipt: JSONValue, input: Input?) {
+        await run(.request(program), input: .admitted(admitted), preview: preview, replay: replay, host: host, execution: execution)
+    }
+
+    @concurrent fileprivate func run(_ target: Target, input source: Input.Source, preview: Bool, replay: Replay?,
+                                     host: any OwnedProgramHostProfile, execution: OwnedProgramExecution) async -> (receipt: JSONValue, input: Input?) {
         let program = target.program
-        if let wake = execution.wake, program.isPart {
-            var fields: [String: JSONValue] = if case .object(let fields)? = input { fields } else { [:] }
-            fields["wake"] = wake
-            var next = execution
-            next.wake = nil
-            let receipt = await run(target, input: .object(fields), preview: preview, replay: replay, host: host, execution: next)
-            if replay == nil, Self.turnedAway(receipt) {
-                Self.residents.turnAway(AbilityStore(dataRoot: dataRoot).root.appendingPathComponent(program.id).path)
-            }
-            return receipt
-        }
+        let input = source.prepare(program, execution)
+        var execution = execution
+        let woke = execution.wake != nil && program.isPart
+        if woke { execution.wake = nil }
         let startedAt = Date()
         var receipt = await execute(target, input: input, preview: preview, replay: replay, host: host, execution: execution)
-        if !preview, !program.isPart, program.kind != .script, program.entry != .face, !(host is OwnedProgramFixtures) {
+        if woke, replay == nil, Self.turnedAway(receipt) {
+            Self.residents.turnAway(AbilityStore(dataRoot: dataRoot).root.appendingPathComponent(program.id).path)
+        }
+        if replay?.comparing != true, !preview, !program.isPart, program.kind != .script, program.entry != .face, !(host is OwnedProgramFixtures) {
             let observed = execution.dependencySnapshot
             receipt = await AbilityStore(dataRoot: dataRoot).settleRun(id: program.id, version: program.version,
                 receipt: receipt, input: replay == nil ? input : nil,
                 dependencySnapshot: observed?.id == program.id && observed?.version == program.version ? observed?.shapes : nil,
                 turn: execution.turn, at: startedAt)
         }
-        return receipt
+        return (receipt, input)
     }
-    private func execute(_ target: Target, input: JSONValue?, preview: Bool,
+    private func execute(_ target: Target, input: Input?, preview: Bool,
                          replay: Replay?, host: any OwnedProgramHostProfile, execution: OwnedProgramExecution) async -> JSONValue {
         let actions = ActionTasks()
         let receipt = await executeEffect(target, input: input, preview: preview, replay: replay, host: host, execution: execution,
@@ -200,13 +235,13 @@ public struct OwnedProgramRunner: OwnedProgramRunning {
         await settle { await actions.finish() }
         return receipt
     }
-    private func executeEffect(_ target: Target, input: JSONValue?, preview: Bool,
+    private func executeEffect(_ target: Target, input: Input?, preview: Bool,
                                replay: Replay?, host: any OwnedProgramHostProfile, execution: OwnedProgramExecution,
                                actions: ActionTasks) async -> JSONValue {
         let selected = target.program
         let execution: OwnedProgramExecution = {
             var held = execution
-            held.input = input; held.preview = preview
+            held.input = input?.value; held.preview = preview
             if var turn = held.turn {
                 turn.partID = selected.id; turn.abilityID = selected.isPart ? selected.id : nil
                 held.turn = turn
@@ -218,7 +253,7 @@ public struct OwnedProgramRunner: OwnedProgramRunning {
         do {
             let payload: Data?
             if let input {
-                guard case .object = input, case let bytes = try input.serializedData(pretty: false), bytes.count <= selected.inputLimit else {
+                guard case .object = input.value, case let bytes = try input.bytes.get(), bytes.count <= selected.inputLimit else {
                     throw SenseFailure(code: "invalid_input", message: "A program's input must be a JSON object of at most \(selected.inputLimit) bytes.")
                 }
                 payload = bytes
@@ -245,7 +280,7 @@ public struct OwnedProgramRunner: OwnedProgramRunning {
             return await withTaskCancellationHandler {
                 do {
                     try Task.checkCancellation()
-                    try channel.send(first: first, input: payload, dataRoot: dataRoot, actions: actions)
+                    try channel.send(first: first, input: payload, dataRoot: dataRoot, actions: actions, comparing: journal.comparing)
                     var lastCallID: Int64 = 0
                     var bindingNames: (@Sendable (String) -> [String])?
                     for await event in process.events {
@@ -282,17 +317,28 @@ public struct OwnedProgramRunner: OwnedProgramRunning {
                             }
                             lastCallID = callID
                             if type == "binding_names", case .string(let space)? = fields["space"] {
-                                let started = try process.suspend(1)
-                                let names = try bindingNames ?? host.bindingNames()
-                                bindingNames = names
-                                let selected = names(space)
-                                try process.resume(1, since: started)
+                                let started = journal.comparing ? nil : try process.suspend(1)
+                                let selected: [String]
+                                if journal.comparing {
+                                    let reply = try journal.answerFromHistory("bindings", space, args: Data("[]".utf8))
+                                    selected = try JSONDecoder().decode([String].self, from: Data(reply.utf8))
+                                } else {
+                                    let names = try bindingNames ?? host.bindingNames()
+                                    bindingNames = names
+                                    selected = names(space)
+                                    if execution.capture != nil,
+                                       let encoded = try? JSONValue.array(selected.map(JSONValue.string)).serialize(pretty: false) {
+                                        journal.remember("bindings", space, args: Data("[]".utf8), arguments: .array([]), out: encoded)
+                                    }
+                                }
+                                if let started { try process.resume(1, since: started) }
                                 try process.send(.object(["id": .int(1), "type": .string("binding_reply"),
                                     "callID": .int(callID), "names": .array(selected.map(JSONValue.string))]))
                                 continue
                             }
                             if type == "script_log", case .string(let text)? = fields["text"] {
-                                journal.say(text); continue
+                                if !journal.comparing { journal.say(text) }
+                                continue
                             }
                             var reply: String
                             if type == "app_call", case .string(let kind)? = fields["kind"],
@@ -301,16 +347,20 @@ public struct OwnedProgramRunner: OwnedProgramRunning {
                                 guard !["primitive", "state"].contains(kind) || program.isPart else {
                                     throw SenseFailure(code: "bad_output", message: "Only an ability reaches host primitives and host.state.")
                                 }
-                                let waitStarted = try process.suspend(1)
-                                if program.kind == .turn, kind == "turn" {
+                                let waitStarted = journal.comparing ? nil : try process.suspend(1)
+                                if journal.comparing {
+                                    reply = try journal.answerFromHistory(kind, id, args: frame.payload)
+                                } else if program.kind == .turn, kind == "turn" {
                                     reply = try JSONValue.object(["ok": .bool(true), "value": try await host.reach(id, execution: execution)])
                                         .serialize(pretty: false)
                                 } else {
-                                    reply = await journal.call(kind: kind, id: id, args: frame.payload, line: Int(line))
+                                    let arguments = try? JSONValue.parse(frame.payload)
+                                    reply = await journal.call(kind: kind, id: id, arguments: arguments, line: Int(line))
+                                    journal.remember(kind, id, args: frame.payload, arguments: arguments, out: reply)
                                 }
-                                try process.resume(1, since: waitStarted)
+                                if let waitStarted { try process.resume(1, since: waitStarted) }
                             } else { throw SenseFailure(code: "bad_output", message: "Program called an API outside its host profile.") }
-                            if fields["kind"] != .string("state") { try process.renewProgress(1) }
+                            if !journal.comparing, fields["kind"] != .string("state") { try process.renewProgress(1) }
                             try process.send(.object(["type": .string("host_reply"), "id": .int(1),
                                                       "callID": .int(callID)]), flags: 2, payload: Data(reply.utf8))
                         }
@@ -498,8 +548,15 @@ public struct OwnedProgramRunner: OwnedProgramRunning {
         public let journal: [JSONValue]
         public let answer: JSONValue
         public let recheckReads: Bool
+        let comparing: Bool
+        package init(history: [JSONValue]) {
+            journal = history
+            answer = .null
+            recheckReads = false
+            comparing = true
+        }
         public init(journal: [JSONValue], answer: JSONValue, recheckReads: Bool = true) {
-            self.journal = journal; self.answer = answer; self.recheckReads = recheckReads
+            self.journal = journal; self.answer = answer; self.recheckReads = recheckReads; comparing = false
         }
     }
     static func readValue(_ out: String) -> JSONValue {
@@ -538,6 +595,6 @@ public struct OwnedProgramRunner: OwnedProgramRunning {
 
 extension OwnedProgramRunner.Held {
     public func step(input: JSONValue, host: any OwnedProgramHostProfile, execution: OwnedProgramExecution) async -> JSONValue {
-        await runner.run(.held(self), input: input, preview: false, replay: nil, host: host, execution: execution)
+        await runner.run(.held(self), input: .supplied(input), preview: false, replay: nil, host: host, execution: execution).receipt
     }
 }

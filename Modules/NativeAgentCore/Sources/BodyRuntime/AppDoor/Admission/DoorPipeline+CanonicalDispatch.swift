@@ -7,7 +7,7 @@ import SenseCore
 import DeskCore
 import MindCore
 import ProviderRouting
-// Blueprint: | `DoorPipeline+CanonicalDispatch.swift` | Route normalized calls through the originating door and distinguish unbound job requests from contact lookups |
+// Blueprint: | `DoorPipeline+CanonicalDispatch.swift` | Bind and route calls through the originating door to the workspace, conversations or traced admission |
 
 extension DoorPipeline {
     private func namingSavedContact(invocation: ChatToolInvocation, _ tool: String, _ input: [String: JSONValue]) throws -> [String: JSONValue] {
@@ -22,7 +22,8 @@ extension DoorPipeline {
             call["args"] = .object(input.filter { !$0.key.hasPrefix("__") })
             return try await dispatch(tool: "app", input: call, surface: surface, turn: turn, invocation: invocation)
         }
-        if turn.doorPreview == nil, try !CanonicalToolNameDispatcher.readsInboxOrAnswersApproval(tool: tool, input: input, turn: turn) {
+        if turn.doorPreview == nil, TurnTraceContext.automaticOrigin != WorkLooks.origin,
+           try !CanonicalToolNameDispatcher.readsInboxOrAnswersApproval(tool: tool, input: input, turn: turn) {
             turn.messageDecisionCalls?.noteOtherCallStarted()
         }
         var invocation = invocation
@@ -57,7 +58,7 @@ extension DoorPipeline {
                 if invocation[Hand.Run.self] != nil {
                     invocation[BoundDoorAction.self] = .init(submitted: submitted, requested: id, actionID: resolved.action.id, tool: resolved.action.tool,
                         understood: [], plural: nil, previewRead: nil)
-                    return try await dispatchNormalized(turn: turn, invocation: invocation, tool: tool, input: input, surface: surface)
+                    return try await routeNormalized(turn: turn, invocation: invocation, tool: tool, input: input, surface: surface)
                 }
                 let schema = resolved.schema
                 guard case .object = schema else {
@@ -84,7 +85,7 @@ extension DoorPipeline {
                 invocation[BoundDoorAction.self] = .init(submitted: submitted, requested: id, actionID: resolved.action.id, tool: resolved.action.tool,
                     understood: binding.understood, plural: plural, previewRead: previewRead)
             }
-            return try await dispatchNormalized(turn: turn, invocation: invocation, tool: tool, input: input, surface: surface)
+            return try await routeNormalized(turn: turn, invocation: invocation, tool: tool, input: input, surface: surface)
         }
         if case .object(let fields) = result,
            fields["tab_closed"] == .bool(true), case .int(let tab)? = fields["tab_id"],
@@ -102,53 +103,32 @@ extension DoorPipeline {
         return .object(fields)
     }
 
-    private func dispatchNormalized(turn: Turn, invocation: ChatToolInvocation, tool: String, input: [String: JSONValue],
+    private func routeNormalized(turn: Turn, invocation: ChatToolInvocation, tool: String, input: [String: JSONValue],
         surface: String) async throws -> JSONValue {
-        if let refusal = try PermissionLaw.requestFileAccessRefusal(tool: tool, input: input, turn: turn) { throw refusal }
+        if let refusal = try await fileCeilingRefusal(tool: tool, input: input, surface: surface, turn: turn) { return refusal }
         if CanonicalToolNameDispatcher.canonical(tool) == "app" {
             let perform: AppDoorReentry.Perform = { name, arguments, turn, invocation in
                 guard let name else {
-                    guard let scope = turn.verifiedSessionID ?? self.policy.verifiedSessionId, !scope.isEmpty else {
-                        throw ToolFailureError("""
-                            Home needs a runtime-bound originating door. No action was performed. Call app {} through a verified turn or native \
-                            owner's door; creating a transcript or supplying __session_id cannot bind this caller.
-                            """,
-                            argumentPath: "context", accepted: "a verified turn or native owner's door", effects: .none,
-                            nextCall: ToolFailureError.call("app"))
-                    }
-                    let invocation = invocation.with(\.frameSource, "app").with(\.insideWorkspace, true)
-                    let answered = ToolDispatcher.authoredTools(dataRoot: dataRoot).compactMap { tool -> LLMToolSchema? in
-                        guard tool.answer != nil, let verb = tool.action else { return nil }
-                        return LLMToolSchema(name: verb, toolClass: tool.schema.toolClass, reach: tool.schema.reach, capabilities: tool.schema.capabilities,
-                                             macIntegration: tool.schema.macIntegration, description: tool.schema.description,
-                                             parametersJSON: tool.schema.parametersJSON)
-                    }
-                    let verbs = Set(answered.map(\.name))
-                    let operation = ChatWorkspaceBinding.operation(turn: turn, invocation: invocation, jobs: self.jobStore)
-                    let result = try await AgentWorkspaceReadiness.withSnapshot(workspace: operation,
-                        dataRoot: dataRoot) { workspace in
-                      try await AgentWorkspace.dispatch(workspace: workspace, input: arguments, scope: scope, dataRoot: dataRoot,
-                        catalog: { try await self.endpoint.listAvailableToolSchemas(turn: turn, surface: surface) + answered }) { name, arguments in
-                        if let refusal = await AgentScreen.ownAppRefusal(tool: name, input: arguments) { return refusal }
-                        let scoped = ChatToolSessionInjection.apply(toolName: name, input: arguments, sessionId: scope)
-                        guard verbs.contains(name) else {
-                            return try await self.dispatch(tool: name, input: scoped, surface: surface, turn: turn, invocation: invocation)
-                        }
-                        var call = scoped.filter { $0.key.hasPrefix("__") }
-                        call["action"] = .string(name)
-                        call["args"] = .object(scoped.filter { !$0.key.hasPrefix("__") })
-                        return CanonicalToolNameDispatcher.actionResult(try await self.dispatch(tool: "app", input: call, surface: surface, turn: turn, invocation: invocation),
-                            action: name)
-                      }
-                    }
-                    return result
+                    return try await self.workspace(arguments, surface: surface, turn: turn, invocation: invocation)
                 }
                 return try await AppDoorReentry.call(name, input: arguments, surface: surface, turn: turn, invocation: invocation, tools: self)
             }
             let door = AppDoorReentry(perform: perform, validate: { name, arguments, turn, invocation in
                 await self.preApprovalRefusal(turn: turn, invocation: invocation, tool: name, input: arguments, surface: surface)
             })
-            return try await dispatchExact(turn: turn, invocation: invocation.with(\.appDoor, door), tool: tool, input: input, surface: surface)
+            let check: (@Sendable (JSONValue) -> JSONValue?)?
+            if let bound = invocation[BoundDoorAction.self], bound.plural == nil,
+               ["files.read", "chat.message", "trace.receipts"].contains(bound.actionID),
+               input[AppToolExecutor.doorScriptKey] != .bool(true), !invocation.internalRead, !invocation.argumentPreflightOnly,
+               invocation[Hand.Run.self] == nil {
+                let verified = turn.with(\.verifiedSessionID, policy.verifiedSessionId ?? turn.verifiedSessionID)
+                check = ScriptObservations.checking(bound.actionID, args: input["args"], turn: verified, surface: surface)
+            } else { check = nil }
+            let result = try await dispatchExact(turn: turn, invocation: invocation.with(\.appDoor, door), tool: tool, input: input, surface: surface)
+            guard let check, case .object(var fields) = result, fields["dispatch_receipt_id"] != nil,
+                  let keys = check(result) else { return result }
+            fields["checked"] = keys
+            return .object(fields)
         }
         if CanonicalToolNameDispatcher.canonical(tool) == "context_expand" {
             switch try ContextExpandRoute.translate(input: input) {
@@ -171,7 +151,7 @@ extension DoorPipeline {
         if tool == "agent_message", !HelperContact.matches(conversation: invocation.conversation, input), turn.userInitiatedSend == nil, !invocation.dryRun,
            case .string(let name)? = input["agent"], !name.contains(":"),
            let row = AgentHostDirectory.row(named: name),
-           !(try AgentPeerStore(dataRoot: dataRoot).list()).contains(where: { $0.name.localizedCaseInsensitiveContains(name) }) {
+           !(try AgentPeerStore(dataRoot: dataRoot).list()).contains(where: { $0.names.contains { $0.localizedCaseInsensitiveContains(name) } }) {
             return try await connectThenMessage(turn: turn, invocation: invocation, row: row, input: input, surface: surface)
         }
         if CanonicalToolNameDispatcher.canonical(tool) == "bot_run_once",
@@ -190,6 +170,51 @@ extension DoorPipeline {
                 try await self.dispatchExact(turn: turn, invocation: invocation, tool: tool, input: callInput, surface: surface)
             }
         }
+        return try await routeConversation(tool: tool, input: input, surface: surface, turn: turn, invocation: invocation)
+    }
+
+    private func workspace(_ arguments: [String: JSONValue], surface: String, turn: Turn, invocation: ChatToolInvocation) async throws -> JSONValue {
+        guard let scope = turn.verifiedSessionID ?? self.policy.verifiedSessionId, !scope.isEmpty else {
+            throw ToolFailureError("""
+                Home needs a runtime-bound originating door. No action was performed. Call app {} through a verified turn or native \
+                owner's door; creating a transcript or supplying __session_id cannot bind this caller.
+                """,
+                argumentPath: "context", accepted: "a verified turn or native owner's door", effects: .none,
+                nextCall: ToolFailureError.call("app"))
+        }
+        let invocation = invocation.with(\.frameSource, "app").with(\.insideWorkspace, true)
+        let answered = ToolDispatcher.checkedAuthoredCatalog(dataRoot: dataRoot).map { catalog in
+            catalog.tools.compactMap { tool -> LLMToolSchema? in
+                guard tool.answer != nil, let verb = tool.action else { return nil }
+                return LLMToolSchema(name: verb, toolClass: tool.schema.toolClass, reach: tool.schema.reach, capabilities: tool.schema.capabilities,
+                                     macIntegration: tool.schema.macIntegration, description: tool.schema.description,
+                                     parametersJSON: tool.schema.parametersJSON)
+            }
+        }
+        let verbs = answered.map { Set($0.map(\.name)) }
+        let operation = ChatWorkspaceBinding.operation(turn: turn, invocation: invocation, jobs: self.jobStore)
+        return try await AgentWorkspaceReadiness.withSnapshot(workspace: operation, dataRoot: dataRoot) { workspace in
+            try await AgentWorkspace.dispatch(workspace: workspace, input: arguments, scope: scope, dataRoot: dataRoot, catalog: {
+                let schemas = try answered.get()
+                return try await self.endpoint.listAvailableToolSchemas(turn: turn, surface: surface) + schemas
+            }) { name, arguments in
+                if let refusal = await AgentScreen.ownAppRefusal(tool: name, input: arguments) { return refusal }
+                let scoped = ChatToolSessionInjection.apply(toolName: name, input: arguments, sessionId: scope)
+                guard try verbs.get().contains(name) else {
+                    return try await self.dispatch(tool: name, input: scoped, surface: surface, turn: turn, invocation: invocation)
+                }
+                var call = scoped.filter { $0.key.hasPrefix("__") }
+                call["action"] = .string(name)
+                call["args"] = .object(scoped.filter { !$0.key.hasPrefix("__") })
+                return CanonicalToolNameDispatcher.actionResult(try await self.dispatch(tool: "app", input: call, surface: surface, turn: turn, invocation: invocation),
+                    action: name)
+            }
+        }
+    }
+
+    private func routeConversation(tool: String, input: [String: JSONValue], surface: String, turn: Turn,
+        invocation: ChatToolInvocation) async throws -> JSONValue {
+        var input = input
         func blank(_ value: JSONValue) -> Bool {
             if case .string(let text) = value { return text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
             return value == .null
@@ -197,22 +222,15 @@ extension DoorPipeline {
         if CanonicalToolNameDispatcher.canonical(tool) == "wait" {
             for key in ["agent", "conversation"] where input[key].map(blank) == true { input.removeValue(forKey: key) }
         }
+        if tool == "agent_read", !invocation.internalRead, !invocation.dryRun {
+            input = try AgentConversationSession.readAddress(input, root: dataRoot)
+        }
         let awaitsJobs = tool == "agent_read" && (input["await_jobs"].map(blank) == false
             || input["job"].map(blank) == false && input["wait_seconds"].map(blank) == false)
         let readWait = tool == "agent_read" && !awaitsJobs ? input.removeValue(forKey: "wait_seconds") : nil
         let asked = AskedWait(readWait, least: 1, longest: 300), waitsOnRead = asked != nil
         if let readWait, readWait != .null, !waitsOnRead {
             throw ToolFailureError("wait_seconds must be an integer from 1 to 300.", argumentPath: "wait_seconds",
-                                   accepted: "app {action:\"agent.read\",args:{agent:\"<contact>\",wait_seconds:60}}", effects: .none)
-        }
-        if waitsOnRead, AgentReadArgs.hasListingFilters(input) || input.contains(where: {
-            !blank($0.value) && !["agent", "conversation", "conversation_id", "message_id", "task_id", "exchange", "details",
-            "session_id", "__session_id"].contains($0.key) }) {
-            throw ToolFailureError("""
-                wait_seconds accepts only agent, conversation, conversation_id, message_id, task_id, exchange and details. Use max_chars or history/listing \
-                filters in a separate read without wait_seconds.
-                """,
-                                   argumentPath: "wait_seconds",
                                    accepted: "app {action:\"agent.read\",args:{agent:\"<contact>\",wait_seconds:60}}", effects: .none)
         }
         if (CanonicalToolNameDispatcher.canonical(tool) == "wait" && input["agent"] != nil) || waitsOnRead {
@@ -227,7 +245,7 @@ extension DoorPipeline {
             if let asked { named["seconds"] = .int(Int64(asked.seconds)) }
             let answer = try await AgentConversationSession.waitForReply(turn: turn, mac: invocation.macContext(dataRoot: dataRoot),
                 conversation: invocation.conversation, input: named, scope: scope, dataRoot: dataRoot, admit: waitsOnRead) { tool, input, turn, conversation, mac in
-                try await self.dispatchNormalized(turn: turn, invocation: invocation.serving(conversation: conversation).serving(mac: mac),
+                try await self.routeNormalized(turn: turn, invocation: invocation.serving(conversation: conversation).serving(mac: mac),
                     tool: tool, input: input, surface: surface)
             }
             return asked?.telling(answer) ?? answer
@@ -287,7 +305,7 @@ extension DoorPipeline {
             return .object(connect)
         }
         named["agent"] = .string(handle)
-        var result = try await dispatchNormalized(turn: turn, invocation: invocation, tool: "agent_message", input: named, surface: surface)
+        var result = try await routeNormalized(turn: turn, invocation: invocation, tool: "agent_message", input: named, surface: surface)
         if case .object(var fields) = result {
             fields["connected_first"] = .object(["status": connect["status"] ?? .string("unknown"),
                                                  "detail": connect["detail"] ?? connect["state_detail"] ?? .null])

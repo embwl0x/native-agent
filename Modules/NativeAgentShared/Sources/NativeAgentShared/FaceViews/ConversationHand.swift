@@ -40,7 +40,6 @@ extension FaceEscapeHolder {
     @ObservationIgnored private weak var face: FaceAttention?
     @ObservationIgnored private weak var last: HandTake?
     @ObservationIgnored private var reserved: UUID?
-    @ObservationIgnored public var cameWith: (pictures: [String], asking: String?) = ([], nil)
 
     public init() {}
 
@@ -90,7 +89,6 @@ extension FaceEscapeHolder {
         letGo()
         guard other.thing == nil else { return }
         other.take(thing)
-        (other.cameWith, cameWith) = (cameWith, ([], nil))
     }
 }
 

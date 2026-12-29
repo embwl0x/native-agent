@@ -39,7 +39,7 @@ extension FacePageSession {
         guard let outcome = operation.outcome, !operation.checking else { return Given(value: value, state: .asked) }
         if outcome.unresolved { return Given(value: value, state: .unsure) }
         guard let failure = outcome.failure else { return awaited(outcome) ? Given(value: value, state: .asked) : nil }
-        guard failure.effects == .none, value != control.saved, control.settingCall(value) == operation.submission.expectedCall else { return nil }
+        guard failure.effects == .none, value != control.saved, operation.submission.expectedCall.matches(control.settingCall(value)) else { return nil }
         return Given(value: value, state: .refused)
     }
 

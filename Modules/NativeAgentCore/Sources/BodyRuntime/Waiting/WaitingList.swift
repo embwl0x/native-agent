@@ -26,6 +26,7 @@ public actor WaitingList {
 
     struct Held: Sendable {
         var approvals: [ApprovalRecord]?
+        var notUserAnswers: Set<String> = []
         var matters: [Experience] = []
         var items: [InboxItemRecord] = []
         var desk: [DeskItem] = []
@@ -58,6 +59,7 @@ public actor WaitingList {
     private var reading: Task<Void, Never>?
     private var published = Reading()
     private var mended: Set<String> = []
+    private var questions = Questions()
     private var watches: [Task<Void, Never>] = []
     private var observers: [UUID: AsyncStream<Void>.Continuation] = [:]
 
@@ -108,11 +110,14 @@ public actor WaitingList {
 
     private func read() async {
         while !pending.isEmpty {
-            let sources = pending
+            var sources = pending
             pending = []
+            if sources.contains(.jobs) { sources.insert(.agents) }
+            let previous = held.notUserAnswers
             for source in Source.allCases where sources.contains(source) {
                 do {
                     try await read(source)
+                    if source == .approvals, held.notUserAnswers != previous { sources.insert(.desk) }
                     held.failures[source] = nil
                 } catch { held.failures[source] = error }
             }
@@ -123,20 +128,30 @@ public actor WaitingList {
 
     private func read(_ source: Source) async throws {
         switch source {
-        case .approvals: held.approvals = try await approvals.list()
+        case .approvals:
+            let filed = try await approvals.list()
+            held.approvals = filed
+            held.notUserAnswers = Set(filed.lazy.filter(\.excludesUserAnswer).map(\.id))
         case .inbox: (held.matters, held.items) = try await ForPerson.at(dataRoot).inboxReading()
         case .desk:
             held.desk = try await DeskStore(dataRoot: dataRoot).liveState().items
-            await deviceSync?.evaluateNeedsUser(items: held.desk)
+            await deviceSync?.evaluateNeedsUser(items: held.desk, excluding: held.notUserAnswers)
         case .jobs: held.jobs = try AgentJobStore(dataRoot: dataRoot).jobs()
         case .phone:
             held.pairedElsewhere = await deviceSync?.bridge.phonePairedElsewhere == true
             held.phones = try PairedPhoneAuthority.read(at: phonesURL)
         case .agents:
             let reading = await Presences.at(dataRoot).known()
-            held.presences = reading.presences
+            held.presences = questions.waiting(reading, jobs: held.jobs, root: dataRoot) { [weak self] in
+                Task { await self?.chatChanged() }
+            }
             if let why = reading.unread.values.first { throw JobDoorFailure(why) }
         }
+    }
+
+    private func chatChanged() async {
+        questions.chatChanged()
+        await changed(.agents)
     }
 
     private func publish() async {
@@ -190,7 +205,7 @@ public actor WaitingList {
         }
         return waiting.filter { handle in
             guard let questions = asked[handle], let latest = questions.max(by: { ($0.at, $0.id) < ($1.at, $1.id) }) else { return false }
-            return !questions.contains(where: DeskNeedsUser.isOpen) && DeskNeedsUser.answerHolds(latest)
+            return !questions.contains(where: DeskNeedsUser.isOpen) && DeskNeedsUser.answerHolds(latest, excluding: held.notUserAnswers)
         }
     }
 

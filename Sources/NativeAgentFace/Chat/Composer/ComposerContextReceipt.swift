@@ -37,7 +37,7 @@ struct ComposerContextReceiptBody: View {
             Text("Last request").font(ShellType.caption).foregroundStyle(ShellInk.quiet)
             HStack(alignment: .firstTextBaseline) {
                 if let total = receipt.totalTokens {
-                    (Text(exact(total)).font(ShellType.title) + Text(" tokens").font(ShellType.label))
+                    Text("\(Text(exact(total)).font(ShellType.title))\(Text(" tokens").font(ShellType.label))")
                         .monospacedDigit()
                 } else {
                     Text("Token count unknown").font(ShellType.labelSemibold)

@@ -1,7 +1,7 @@
 import Foundation
 import NativeAgentShared
 import PersistenceCore
-// Blueprint: | `MacImageCapture.swift` | Immutable captured image provenance and point targets, and the Dock's items a whole-screen picture showed; a picture of a window may hold the app's own pop-ups in front of it, and its targets belong to the window behind them. A pressable control's native reference stays in memory only |
+// Blueprint: | `MacImageCapture.swift` | Immutable captured image provenance and point targets, and the Dock's items a whole-screen picture showed; a picture of a window may hold the app's own pop-ups in front of it, and its targets belong to the window behind them. A control's native reference stays in memory only |
 
 public struct MacImageCapture: Sendable, Equatable, Codable {
     struct Window: Sendable, Equatable, Codable {
@@ -17,6 +17,7 @@ public struct MacImageCapture: Sendable, Equatable, Codable {
         struct Control: Sendable, Equatable {
             let element: MacAXNativeElementIdentity
             let window: MacAXWindowIdentity
+            let pressable: Bool
         }
         private enum CodingKeys: String, CodingKey { case pid, role, labelDigest, x, y, w, h, path, windowNumber, identity }
         var control: Control? = nil

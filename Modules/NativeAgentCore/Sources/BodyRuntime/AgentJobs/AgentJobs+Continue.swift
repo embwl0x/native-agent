@@ -8,7 +8,7 @@ import PersistenceCore
 extension AgentJobs {
     static let bornWith = lineOnly + ["done", "desk", "where", "reach", "destination"]
 
-    static func carryOn(_ input: [String: JSONValue], brief: String, verified: String?, turn: Turn?,
+    static func carryOn(_ input: [String: JSONValue], brief: String, verified: String?, surface: String, turn: Turn?,
                         limits: (peers: [String], elevated: [String], fileAccess: ICloudChatFileAccessPolicy.Ceiling),
                         service: AgentJobService, register: @escaping AgentJobRegistrar) async throws -> JSONValue {
         let id = (input["continue"]?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -74,6 +74,8 @@ extension AgentJobs {
                     job.attempt = next
                     job.commission.turn = turn?.id
                     job.commission.ownWork = turn?.ownWork
+                    job.commission.surface = surface
+                    job.commission.reply = Happening.replyAddress(turn?.replyRoute?.stringFields, surface: surface)
                     job.deliverables.removeAll { $0.ref == nil }
                     job.say(.detail, "Continued in its own conversation with what you gave it next.")
                     return true

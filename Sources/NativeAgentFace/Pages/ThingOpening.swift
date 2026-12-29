@@ -25,7 +25,7 @@ extension InHand {
 
 extension EnvironmentValues {
     @Entry var transcriptSession: String? = nil
-    @Entry var pressesThing: @MainActor (Int) -> Void = { _ in }
+    @Entry var pressesThing: FaceAction<Int>? = nil
 }
 
 private struct OpensThing: ViewModifier {
@@ -52,7 +52,7 @@ private struct OpensThing: ViewModifier {
         VStack(alignment: .leading, spacing: NativeAgentSpacing.xs) {
             content
                 .background { MadePerchView(perch: perch) }
-                .environment(\.pressesThing, { act($0 == 1 ? look : .app) })
+                .faceAction(\.pressesThing, { act($0 == 1 ? look : .app) })
                 .contentShape(Rectangle())
                 .pointerStyle(.link)
                 .focusable(interactions: .activate)
@@ -119,7 +119,7 @@ enum ThingOpening {
                 } else if case .attachments(let files) = reply, let thing = files.first {
                     let simple = appModel.facePreference(SimpleViewMode.key, as: String.self) == SimpleViewMode.simple
                     try await perform(.look(session, shown: session == appModel.activeChatSessionId, simple: simple), thing, among: [thing])
-                } else { try FaceWindowReply.check(reply) }
+                } else { throw reply.unexpected("the marked piece or attachment") }
             } catch { appModel.systemToasts.push(error: error.localizedDescription) }
         }
     }
@@ -128,8 +128,7 @@ enum ThingOpening {
         guard let file = thing.resource else { return nil }
         let reply = try await client.act(.findMade(file, made: thing.made))
         if case .found(let made) = reply { return made }
-        try FaceWindowReply.check(reply)
-        return nil
+        throw reply.unexpected("the piece lookup")
     }
 
     static func perform(_ act: Act, _ thing: FaceResolvedAttachment, among row: [FaceResolvedAttachment] = []) async throws {

@@ -192,6 +192,36 @@ extension PartFace {
     public func text(lineLimit: Int? = nil, door: Bool = false, page: String? = nil, item: String? = nil, overview: Bool = false,
                      tableReadings: [String: TableReading] = [:], includeTableBoundaries: Bool = true, includeAccountBalance: Bool = false) -> String {
         let limit = max(1, lineLimit ?? (door ? 1_200 : 240))
+        let reading = PageText(limit: limit, door: door, page: page, item: item, overview: overview, includeAccountBalance: includeAccountBalance)
+        var lines: [String] = []
+        if let title, !title.isEmpty { lines.append(title) }
+        if let line, !line.isEmpty { lines.append(reading.bounded(line)) }
+        if let opened { lines.append(reading.bounded("Open now: " + opened.link + " · " + Self.oneLine(opened.title, limit: 80))) }
+        for section in sections {
+            if !lines.isEmpty { lines.append("") }
+            if let title = section.title, !title.isEmpty {
+                let heading = title + (section.folded == true ? " (folded)" : "") + ":"
+                lines.append(section.block?.isTableSlice == true ? reading.bounded(heading) : heading)
+            }
+            if let block = section.block {
+                reading.append(block, in: section, table: tableReadings[section.id], to: &lines)
+            } else {
+                reading.appendRows(in: section, to: &lines)
+            }
+        }
+        if let detail { lines.append("Read an item from " + detail.of + " through its page link.") }
+        if includeTableBoundaries, !tableReadings.isEmpty { lines.insert(contentsOf: tableBoundaries(tableReadings), at: 0) }
+        return lines.joined(separator: "\n")
+    }
+
+    private struct PageText {
+        let limit: Int
+        let door: Bool
+        let page: String?
+        let item: String?
+        let overview: Bool
+        let includeAccountBalance: Bool
+
         func bounded(_ line: String) -> String {
             let flat = line.split(whereSeparator: \.isNewline).joined(separator: " ")
             guard flat.count > limit else { return flat }
@@ -199,66 +229,58 @@ extension PartFace {
             let word = TextBoundary.words(head)
             return String(word.count > limit / 2 ? word : head) + "…"
         }
-        var lines: [String] = []
-        if let title, !title.isEmpty { lines.append(title) }
-        if let line, !line.isEmpty { lines.append(bounded(line)) }
-        if let opened { lines.append(bounded("Open now: " + opened.link + " · " + Self.oneLine(opened.title, limit: 80))) }
-        for section in sections {
-            if !lines.isEmpty { lines.append("") }
-            if let title = section.title, !title.isEmpty {
-                let heading = title + (section.folded == true ? " (folded)" : "") + ":"
-                lines.append(section.block?.isTableSlice == true ? bounded(heading) : heading)
-            }
-            if let block = section.block {
-                if block.kind == "document" {
-                    if let text = block.text {
-                        lines.append(bounded(text))
-                        lines.append("Document: \(text.utf8.count) UTF-8 bytes")
-                    } else { lines.append("Document: read on demand") }
-                    if door, let read = block.read { lines.append("Read \(block.key) → " + read.text) }
-                    if let page { lines.append("page:" + page + "/" + block.key) }
-                } else if block.kind == "form" {
-                    if block.protected == true || block.fields?.contains(where: { $0.kind == "secret" }) == true {
-                        for field in block.fields ?? [] {
-                            if field.kind == "secret" {
-                                lines.append("- " + field.label + ": " + (block.secretSet.map { $0 ? "set" : "not set" } ?? "status not read"))
-                            } else { lines.append("- " + field.label) }
-                        }
-                        lines.append("Protected entry opens on the Mac; no secret is carried by a page call.")
-                    } else {
-                        for field in block.fields ?? [] {
-                            let value = field.value.map { value -> String in
-                                if case .string(let text) = value { return text.isEmpty ? "(empty)" : bounded(text) }
-                                return value.text
-                            } ?? "(not supplied)"
-                            lines.append("- " + field.label + ": " + value + (field.required == true ? " (required)" : ""))
-                        }
-                        for submit in block.submit ?? [] {
-                            var words = submit.label + (submit.doorWords.map { " (" + $0 + ")" } ?? "")
-                            if let reason = submit.unavailable { words += " (unavailable: " + reason + ")" }
-                            if door, let call = submit.call { words += " → " + call.text + " with form values" }
-                            lines.append("[" + words + "]")
-                        }
+
+        func append(_ block: Block, in section: Section, table: TableReading?, to lines: inout [String]) {
+            if block.kind == "document" {
+                if let text = block.text {
+                    lines.append(bounded(text))
+                    lines.append("Document: \(text.utf8.count) UTF-8 bytes")
+                } else { lines.append("Document: read on demand") }
+                if door, let read = block.read { lines.append("Read \(block.key) → " + read.text) }
+                if let page { lines.append("page:" + page + "/" + block.key) }
+            } else if block.kind == "form" {
+                if block.protected == true || block.fields?.contains(where: { $0.kind == "secret" }) == true {
+                    for field in block.fields ?? [] {
+                        if field.kind == "secret" {
+                            lines.append("- " + field.label + ": " + (block.secretSet.map { $0 ? "set" : "not set" } ?? "status not read"))
+                        } else { lines.append("- " + field.label) }
                     }
-                } else if block.kind == "chart", let chart = block.chart {
-                    lines.append(contentsOf: chart.reading(limit: limit) + block.unresolvedReading)
-                } else if block.kind == "canvas", let canvas = block.canvas {
-                    lines.append(contentsOf: canvas.reading(limit: limit))
-                } else if let composed = block.composedReading {
-                    lines.append(contentsOf: composed.map(bounded))
-                } else if block.isTableSlice || tableReadings[section.id] != nil {
-                    let words = (tableReadings[section.id]?.words ?? block.alt ?? Block.updateNote)
-                        .split(omittingEmptySubsequences: false, whereSeparator: \.isNewline)
-                    lines.append(contentsOf: words.map { bounded(String($0)) })
-                    if block.isTableSlice { lines.append("page:desk · Open the table") }
-                } else if block.kind == "leaf", let words = block.leafWords {
-                    lines.append(words)
-                    if door, !block.isMade, let ref = block.ref { lines.append("In Make as " + ref + "; make.read gives what it holds.") }
+                    lines.append("Protected entry opens on the Mac; no secret is carried by a page call.")
+                } else {
+                    for field in block.fields ?? [] {
+                        let value = field.value.map { value -> String in
+                            if case .string(let text) = value { return text.isEmpty ? "(empty)" : bounded(text) }
+                            return value.text
+                        } ?? "(not supplied)"
+                        lines.append("- " + field.label + ": " + value + (field.required == true ? " (required)" : ""))
+                    }
+                    for submit in block.submit ?? [] {
+                        var words = submit.label + (submit.doorWords.map { " (" + $0 + ")" } ?? "")
+                        if let reason = submit.unavailable { words += " (unavailable: " + reason + ")" }
+                        if door, let call = submit.call { words += " → " + call.text + " with form values" }
+                        lines.append("[" + words + "]")
+                    }
                 }
-                else { lines.append(PartFace.Block.updateNote) }
-                if let footer = section.footer { lines.append(bounded(footer)) }
-                continue
+            } else if block.kind == "chart", let chart = block.chart {
+                lines.append(contentsOf: chart.reading(limit: limit) + block.unresolvedReading)
+            } else if block.kind == "canvas", let canvas = block.canvas {
+                lines.append(contentsOf: canvas.reading(limit: limit))
+            } else if let composed = block.composedReading {
+                lines.append(contentsOf: composed.map(bounded))
+            } else if block.isTableSlice || table != nil {
+                let words = (table?.words ?? block.alt ?? Block.updateNote)
+                    .split(omittingEmptySubsequences: false, whereSeparator: \.isNewline)
+                lines.append(contentsOf: words.map { bounded(String($0)) })
+                if block.isTableSlice { lines.append("page:desk · Open the table") }
+            } else if block.kind == "leaf", let words = block.leafWords {
+                lines.append(words)
+                if door, !block.isMade, let ref = block.ref { lines.append("In Make as " + ref + "; make.read gives what it holds.") }
             }
+            else { lines.append(PartFace.Block.updateNote) }
+            if let footer = section.footer { lines.append(bounded(footer)) }
+        }
+
+        func appendRows(in section: Section, to lines: inout [String]) {
             let summary = overview && door && page != nil && section.id != "actions"
             let compact = section.folded == true && door && page != nil && section.id != "actions"
             var nested = 0
@@ -277,7 +299,7 @@ extension PartFace {
             func callable(_ row: Row) -> Bool { row.control != nil || row.actions?.isEmpty == false || row.ask != nil }
             func reachable(_ row: Row) -> Bool { callable(row) || row.group.contains(where: callable) }
             let callables = section.folded != true ? listed : door ? listed.filter(reachable) : []
-            let rows = compact ? Array(callables.prefix(Self.foldedRowsTold)) : callables
+            let rows = compact ? Array(callables.prefix(PartFace.foldedRowsTold)) : callables
             if let page, compact || nested > 0 {
                 let count = compact ? "\(rows.count) of \(listed.count) rows without detail" : "\(nested) nested rows"
                 let whole = section.rows.flatMap(\.lineRows).map { [$0.id, $0.title, $0.detail ?? "", $0.value ?? ""].joined(separator: "\u{1f}") }
@@ -288,66 +310,11 @@ extension PartFace {
                     : "\(quiet) folded rows carry nothing to call and are not listed.")
             }
             var forms: [String: Call] = [:]
-            func reading(_ row: Row) -> (parts: [String], reference: String) {
-                if !includeAccountBalance, row.id.hasPrefix("plan.balance.") { return ([], "") }
-                let time = row.at.flatMap(FaceTime.short).map { $0 + " " } ?? ""
-                let value = row.value ?? row.meter.map { Self.amount($0.value) + " of " + Self.amount($0.max) }
-                var parts = [time + row.title, compact ? "" : row.detail ?? "", value ?? ""]
-                    .filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
-                if let control = row.control {
-                    if let on = control.on { parts.append(on ? "on" : "off") }
-                    if let text = control.text { parts.append(text.isEmpty ? "(empty)" : "\u{201C}" + text + "\u{201D}") }
-                    if let number = control.number {
-                        var words = Self.amount(number.value)
-                        if let min = number.min, let max = number.max {
-                            words += " (slider " + Self.amount(min) + " to " + Self.amount(max) + (number.step.map { " by " + Self.amount($0) } ?? "") + ")"
-                        }
-                        parts.append(words)
-                    }
-                    if let date = control.date { parts.append(date) }
-                    if let selected = control.selected, let option = control.options?.first(where: { $0.id == selected }) {
-                        parts.append(option.label)
-                    }
-                }
-                if let ask = row.ask {
-                    parts.append("[asks: " + (ask.label ?? row.title) + (ask.held.map { " (held: " + $0 + ")" } ?? "") + "]")
-                }
-                let actions = row.actions.map { "[" + $0.map { action in
-                    var words = action.label + (action.doorWords.map { " (" + $0 + ")" } ?? "")
-                    if let reason = action.unavailable { words += " (unavailable: " + reason + ")" }
-                    if door, let call = action.call {
-                        if summary, action.aside == true, call.args["id"] == .string(row.id) {
-                            var args = call.args
-                            args["id"] = .string("<row id>")
-                            let form = Call(call.action, args)
-                            if forms[call.action] == nil { forms[call.action] = form }
-                            words += " → " + (forms[call.action] == form ? call.action : call.text)
-                        } else { words += " → " + call.text }
-                    }
-                    if door, let open = action.open { words += " → opens " + open }
-                    return words
-                }.joined(separator: " | ") + "]" }
-                if !door, let actions, row.actions?.isEmpty == false { parts.append(actions) }
-                var reference = ""
-                if door, row.actions?.isEmpty == false || row.control != nil || row.open != nil {
-                    let opens = row.open.map { ", opens " + $0 } ?? ""
-                    if let call = row.control?.call, call.args.count == 1, call.args.values.first == .string(row.id) {
-                        reference = " (" + call.text + " with value" + opens + ")"
-                    } else if row.control == nil, let open = row.open, case .page(_, let item?)? = FaceLink(open), item == row.id {
-                        reference = " (opens " + open + ")"
-                    } else {
-                        let set = row.control.map { control in control.call.map { ", set → " + $0.text + " with value" } ?? ", set" } ?? ""
-                        reference = " (row " + row.id + set + opens + ")"
-                    }
-                    if let actions, row.actions?.isEmpty == false { reference += " " + actions }
-                }
-                return (parts, reference)
-            }
             for row in rows {
-                let (parts, reference) = reading(row)
+                let (parts, reference) = reading(row, compact: compact, summary: summary, forms: &forms)
                 guard !parts.isEmpty else { continue }
                 let group = row.group.map { child -> String in
-                    let (words, reference) = reading(child)
+                    let (words, reference) = reading(child, compact: compact, summary: summary, forms: &forms)
                     return " · " + bounded(words.joined(separator: " ")) + reference
                 }.joined()
                 lines.append(bounded("- " + parts.joined(separator: " · ")) + reference + group)
@@ -366,14 +333,68 @@ extension PartFace {
             }
             if !compact, let footer = section.footer, !footer.isEmpty { lines.append(bounded(footer)) }
         }
-        if let detail { lines.append("Read an item from " + detail.of + " through its page link.") }
-        if includeTableBoundaries, !tableReadings.isEmpty { lines.insert(contentsOf: tableBoundaries(tableReadings), at: 0) }
-        return lines.joined(separator: "\n")
+
+        private func reading(_ row: Row, compact: Bool, summary: Bool, forms: inout [String: Call]) -> (parts: [String], reference: String) {
+            if !includeAccountBalance, row.id.hasPrefix("plan.balance.") { return ([], "") }
+            let time = row.at.flatMap(FaceTime.short).map { $0 + " " } ?? ""
+            let value = row.value ?? row.meter.map { PartFace.amount($0.value) + " of " + PartFace.amount($0.max) }
+            var parts = [time + row.title, compact ? "" : row.detail ?? "", value ?? ""]
+                .filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
+            if let control = row.control {
+                if let on = control.on { parts.append(on ? "on" : "off") }
+                if let text = control.text { parts.append(text.isEmpty ? "(empty)" : "\u{201C}" + text + "\u{201D}") }
+                if let number = control.number {
+                    var words = PartFace.amount(number.value)
+                    if let min = number.min, let max = number.max {
+                        words += " (slider " + PartFace.amount(min) + " to " + PartFace.amount(max) + (number.step.map { " by " + PartFace.amount($0) } ?? "") + ")"
+                    }
+                    parts.append(words)
+                }
+                if let date = control.date { parts.append(date) }
+                if let selected = control.selected, let option = control.options?.first(where: { $0.id == selected }) {
+                    parts.append(option.label)
+                }
+            }
+            if let ask = row.ask {
+                parts.append("[asks: " + (ask.label ?? row.title) + (ask.held.map { " (held: " + $0 + ")" } ?? "") + "]")
+            }
+            let actions = row.actions.map { "[" + $0.map { action in
+                var words = action.label + (action.doorWords.map { " (" + $0 + ")" } ?? "")
+                if let reason = action.unavailable { words += " (unavailable: " + reason + ")" }
+                if door, let call = action.call {
+                    if summary, action.aside == true, call.args["id"] == .string(row.id) {
+                        var args = call.args
+                        args["id"] = .string("<row id>")
+                        let form = Call(call.action, args)
+                        if forms[call.action] == nil { forms[call.action] = form }
+                        words += " → " + (forms[call.action] == form ? call.action : call.text)
+                    } else { words += " → " + call.text }
+                }
+                if door, let open = action.open { words += " → opens " + open }
+                return words
+            }.joined(separator: " | ") + "]" }
+            if !door, let actions, row.actions?.isEmpty == false { parts.append(actions) }
+            var reference = ""
+            if door, row.actions?.isEmpty == false || row.control != nil || row.open != nil {
+                let opens = row.open.map { ", opens " + $0 } ?? ""
+                if let call = row.control?.call, call.actionArguments.count == 1, call.actionArguments.values.first == .string(row.id) {
+                    reference = " (" + call.text + " with value" + opens + ")"
+                } else if row.control == nil, let open = row.open, case .page(_, let item?)? = FaceLink(open), item == row.id {
+                    reference = " (opens " + open + ")"
+                } else {
+                    let set = row.control.map { control in control.call.map { ", set → " + $0.text + " with value" } ?? ", set" } ?? ""
+                    reference = " (row " + row.id + set + opens + ")"
+                }
+                if let actions, row.actions?.isEmpty == false { reference += " " + actions }
+            }
+            return (parts, reference)
+        }
     }
 
-    public static func oneLine(_ text: String, limit: Int) -> String {
+    public static func oneLine(_ text: String, limit: Int? = nil) -> String {
         let flat = text.split(whereSeparator: \.isWhitespace).joined(separator: " ")
-        guard flat.count > limit, limit > 1 else { return flat }
+        guard let limit, flat.count > limit else { return flat }
+        guard limit > 0 else { return "" }
         let head = flat.prefix(limit - 1)
         let word = TextBoundary.words(head)
         return String(word) + "…"

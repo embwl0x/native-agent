@@ -1,6 +1,6 @@
 import AppIntents
 import Foundation
-// Blueprint: | `VoicePressIntent.swift` | One press of the voice line from the Action button, a control or the Lock Screen: a Live Activity before the microphone, a second press finishes talking, and a foreground continuation belongs to the press that asked for it |
+// Blueprint: | `VoicePressIntent.swift` | One press of the voice line from the Action button, a control or the Lock Screen: a Live Activity before the microphone, a second press finishes talking or turns the answer off, and a foreground continuation belongs to the press that asked for it |
 
 @MainActor
 enum VoicePress {
@@ -12,7 +12,7 @@ enum VoicePress {
 
 struct VoicePressIntent: AudioRecordingIntent {
     static let title: LocalizedStringResource = "Talk to Your Agent"
-    static let description = IntentDescription("Speak to your agent and hear the answer. Press again when you are done.")
+    static let description = IntentDescription("Press to talk, again to finish or during the answer to turn voice off.")
     static let supportedModes: IntentModes = [.background, .foreground(.dynamic)]
     static let authenticationPolicy: IntentAuthenticationPolicy = .requiresAuthentication
     @available(iOS 27, *)

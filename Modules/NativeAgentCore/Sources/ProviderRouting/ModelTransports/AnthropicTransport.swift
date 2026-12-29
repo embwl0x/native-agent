@@ -124,12 +124,12 @@ public final class AnthropicTransport: HTTPProviderProfile {
         providerId == "meta" ? ["type": "ephemeral", "ttl": "5m"] : AnthropicOAuthTransport.ephemeralCacheControl
     }
 
-    func applyThinkingControls(to body: inout [String: Any], model: String, call: LLMCall) throws {
+    func applyThinkingControls(to body: inout [String: Any], model: String, call: LLMCall,
+                               descriptor: @autoclosure () -> FirstPartyModelDescriptor?) throws {
         guard providerId == "kimi-code" || providerId == "meta",
               let requested = call.admission?.reasoningEffort else { return }
         let effort = requested.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard let row = FirstPartyModelCatalog.descriptor(for: model, providerID: providerId, dataRoot: credentialRoot),
-              row.supportedReasoningEfforts.contains(effort) else {
+        guard descriptor()?.supportedReasoningEfforts.contains(effort) == true else {
             throw LLMError.providerError(message: "Think level '\(requested)' is unsupported for \(model) on \(providerId). Choose a supported level in Providers.")
         }
         guard effort != "default" else { return }

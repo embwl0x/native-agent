@@ -43,19 +43,23 @@ extension TranscriptDocumentController {
 
     func reveal(_ asked: TranscriptReveal) {
         guard asked.session == sessionID else { return }
+        chooseDestination(findingSpot: asked.spot != nil)
+        landReveal(asked)
+    }
+
+    func landReveal(_ asked: TranscriptReveal) {
         var asked = asked
         if asked.readAnswer {
-            guard holdsConversation else { pendingReveal = nil; return }
+            guard holdsConversation else { forgetReveal(); return }
             if let turn = asked.answerTurn, let said = held?.notice?.said, said.id == turn { asked.message = said.message }
-            guard isActive, isDrawn else { pendingReveal = asked; return }
+            guard isExposed else { pendingReveal = asked; return }
         }
-        pendingPlace = nil
         guard !pendingOpen, holdsWhole(asked.message) else {
             pendingReveal = asked
             reachHistory()
             return
         }
-        pendingReveal = nil
+        forgetReveal()
         let sought = self.block(of: asked)
         guard sought.map({ holdBlock($0) }) ?? holdMessage(asked.message, saying: asked.passage) else {
             if knowsMessage(asked.message) {
@@ -159,37 +163,22 @@ extension TranscriptDocumentController {
         return TranscriptPlace(message: message, line: line, openingMessageID: first?.messageID ?? message)
     }
 
-    func revealMissing() {
-        if let asked = pendingReveal, asked.readAnswer { Aloud.answers.dismiss(asked.message, in: sessionID) }
-        pendingReveal = nil
-        handle?.above.stay()
-        showToast("That message is no longer in this conversation.")
-    }
-
-    func revealIfAsked() {
-        guard let asked = pendingReveal else { return }
-        if let turn = asked.answerTurn, let said = held?.notice?.said, turn == said.id, said.message != asked.message {
-            reveal(asked)
-        } else if !pendingOpen, knowsMessage(asked.message) { reveal(asked) } else { reachHistory() }
-    }
+    func goToLatest() { standAtNewest(on: nil) }
 
     func standAtNewest(on message: String?) {
-        pendingPlace = nil
-        seeksUnread = false
-        following = true
-        goToLatest()
-        answer = message
-        guard message != nil, !pendingOpen else { return }
-        landAtEnd()
-        didMove()
-    }
-
-    func goToLatest() {
-        guard !pendingOpen, reaches(holdLatest(), or: "The newest message couldn’t be shown") else { return }
+        chooseDestination()
         following = true
         answer = nil
+        if pendingOpen {
+            model.history.destination = .latest(message)
+            return
+        }
+        guard reaches(holdLatest(), or: "The newest message couldn’t be shown") else { return }
         readerMove { landAtEnd() }
+        if pageRows == nil && !completeDocument { model.history.destination = .latest(message) }
         handle?.above.land()
+        answer = message
+        if message != nil { landAtEnd(); didMove() }
     }
 
     func reaches(_ held: Bool, or failure: String) -> Bool {
@@ -202,34 +191,6 @@ extension TranscriptDocumentController {
         speechChanges?.cancel()
         speechChanges = nil
         model.take(session)
-    }
-
-    func withCompleteDocument(_ action: @escaping @MainActor () -> Void) {
-        if completeDocument { action(); return }
-        completeActions.append(action)
-        model.waitingForCompleteDocument = true
-        reachAll()
-    }
-
-    func withStart(_ action: @escaping @MainActor () -> Void) {
-        if isDrawnWhole, !missesStart { action(); return }
-        startActions.append(action)
-        model.waitingForCompleteDocument = true
-        held?.reach(.row(0))
-    }
-
-    var hasPendingDocumentCommand: Bool { !completeActions.isEmpty }
-    var asksForMore: Bool { hasPendingDocumentCommand || !startActions.isEmpty || unreadRow != nil }
-    var asksForHistory: Bool { asksForMore || pendingReveal != nil }
-
-    func cancelHistoryCommands() {
-        openingActions.removeAll()
-        startActions.removeAll()
-        completeActions.removeAll()
-        pendingReveal = nil
-        unreadRow = nil
-        handle?.above.stay()
-        model.waitingForCompleteDocument = false
     }
 
     func hover(atViewPoint point: NSPoint?) {
@@ -303,24 +264,19 @@ extension TranscriptDocumentController {
     func canRegenerate(_ message: TranscriptMessageReference) -> Bool { data.retries.contains(message.id) }
 
     func isReading(_ message: TranscriptMessageReference) -> Bool {
-        model.speechStarting == message.id || speechOperations(message.id).contains { operation in
-            appModel?.face.slot(.voice(operation)).select("speaking", as: VoiceFace.self) {
-                $0?.message == message.id && $0?.phase == .speaking
-            } == true
-        }
+        message.session == sessionID && readingOperation(message.id) != nil
     }
 
-    private var spokenReply: String? {
-        for operation in [model.speechOperation, held?.rows.last.flatMap { UUID(uuidString: $0.id) }].compactMap(\.self) {
-            if let message = appModel?.face.slot(.voice(operation)).select("spoken", as: VoiceFace.self, {
-                $0?.phase == .speaking ? $0?.message : nil
-            }) { return message }
-        }
-        return nil
+    private var speaking: VoiceFace? {
+        guard let voice = appModel?.face.slot(.readAloud).value(as: VoiceFace.self),
+              voice.session == sessionID, voice.phase == .speaking else { return nil }
+        return voice
     }
 
-    private func speechOperations(_ message: String) -> [UUID] {
-        [UUID(uuidString: message), model.speechOperation].compactMap(\.self)
+    private func readingOperation(_ message: String) -> UUID? {
+        if model.speechStarting == message { return model.speechOperation }
+        guard let speaking, speaking.message == message else { return nil }
+        return speaking.operation
     }
 
     func stepThings(_ message: String) async throws -> [FaceResolvedAttachment] {
@@ -334,7 +290,7 @@ extension TranscriptDocumentController {
         switch try await client.act(act) {
         case .attachments(let things): return things
         case .failed(let failure), .refused(let failure): throw failure
-        default: throw TranscriptFaceReply.unexpected
+        default: throw FaceActReply.unexpectedTranscript
         }
     }
 
@@ -350,18 +306,21 @@ extension TranscriptDocumentController {
     }
 
     func copyMessage(_ id: String) {
-        guard holdsWhole(id) else { openingActions.append { [weak self] in self?.copyMessage(id) }; return }
+        cancelSelection()
+        guard holdsWhole(id) else { model.history.openingCopy = { [weak self] in self?.copyMessage(id) }; return }
         guard let text = messageText(id, markdown: false, to: "copy") else { return }
         showToast(MacClipboard.copy(text) ? "Copied" : MacClipboard.copyFailure)
     }
 
     func copyMarkdown(_ id: String) {
-        guard holdsWhole(id) else { openingActions.append { [weak self] in self?.copyMarkdown(id) }; return }
+        cancelSelection()
+        guard holdsWhole(id) else { model.history.openingCopy = { [weak self] in self?.copyMarkdown(id) }; return }
         guard let text = messageText(id, markdown: true, to: "copy") else { return }
         showToast(MacClipboard.copy(text) ? "Copied as Markdown" : MacClipboard.copyFailure)
     }
 
     func copyCode(_ blockID: String) {
+        cancelSelection()
         guard let position = index[blockID], case .code(_, let text) = shown.blocks[position].kind else { return }
         showToast(MacClipboard.copy(text.replacingOccurrences(of: "\u{2028}", with: "\n")) ? "Copied" : MacClipboard.copyFailure)
     }
@@ -381,16 +340,16 @@ extension TranscriptDocumentController {
 
     func replyReadingActions() -> [NSAccessibilityCustomAction] {
         let session = sessionID
-        guard isActive, let held else { return [] }
-        var targets = readingActions(above: readingBottom) { id in
+        guard isExposed, let bottom = revealBottom, let held else { return [] }
+        var targets = readingActions(above: bottom) { id in
             id != held.live?.id && held.rows.last(where: { $0.id == id })?.content.trimmedNonEmpty != nil
         }
-        if let spoken = model.speechStarting ?? spokenReply, !targets.contains(where: { $0.id == spoken }) { targets.append((spoken, "Stop reading")) }
+        if let spoken = model.speechStarting ?? speaking?.message, !targets.contains(where: { $0.id == spoken }) { targets.append((spoken, "Stop reading")) }
         return targets.map { id, name in
             let message = TranscriptMessageReference(session: session, id: id, role: "assistant")
             let reading = isReading(message)
             return NSAccessibilityCustomAction(name: reading ? "Stop reading" : name) { [weak self] in
-                guard let self, sessionID == session, isActive, isReading(message) == reading else { return false }
+                guard let self, sessionID == session, isExposed, isReading(message) == reading else { return false }
                 if reading { stopReading(id) } else { readAloud(id) }
                 return true
             }
@@ -399,38 +358,40 @@ extension TranscriptDocumentController {
 
     func readAloud(_ id: String) {
         guard let client = appModel?.client else { return }
-        let operation = UUID(uuidString: id) ?? UUID(), session = sessionID
+        let operation = UUID(), session = sessionID
         model.speechOperation = operation
         model.speechStarting = id
         observeSpeech(operation)
         Task {
-            defer { if model.speechStarting == id { model.speechStarting = nil } }
+            defer { if model.speechOperation == operation { model.speechStarting = nil } }
             do {
-                try TranscriptFaceReply.success(try await client.act(.voice(.speak(
-                    id: operation, session: session, message: id, text: ""))))
+                try await client.act(.voice(.speak(
+                    id: operation, session: session, message: id, text: ""))).checkedVoice(operation)
             } catch { showToast(error.localizedDescription, from: session) }
         }
     }
 
     func stopReading(_ id: String) {
-        guard let client = appModel?.client, let operation = speechOperations(id).first else { return }
+        guard let client = appModel?.client, let operation = readingOperation(id) else { return }
         let session = sessionID
         model.speechStarting = nil
         Task {
-            do { try TranscriptFaceReply.success(try await client.act(.voice(.stopSpeech(id: operation)))) }
+            do { try await client.act(.voice(.stopSpeech(id: operation))).checkedVoice(operation) }
             catch { showToast(error.localizedDescription, from: session) }
         }
     }
 
     private func observeSpeech(_ operation: UUID) {
         guard let appModel else { return }
-        let selection = appModel.face.slot(.voice(operation)).selection("state", as: VoiceFace.self) { $0?.state }
+        let slot = appModel.face.slot(.readAloud)
         speechChanges?.cancel()
-        let changes = Observations { selection.part }
+        let changes = Observations { slot.value(as: VoiceFace.self) }
         speechChanges = Task { [weak self] in
-            for await state in changes {
+            for await voice in changes {
                 guard !Task.isCancelled, let self, model.speechOperation == operation, model.controller === self else { return }
-                if case .unavailable(let failure)? = state { showToast(failure.localizedDescription) }
+                guard let voice, voice.operation == operation else { continue }
+                if case .unavailable(let failure) = voice.state { showToast(failure.localizedDescription) }
+                if voice.phase != .speaking { return }
             }
         }
     }
@@ -444,27 +405,33 @@ extension TranscriptDocumentController {
         guard let client = appModel?.client else { return }
         let session = sessionID
         Task {
-            do { try TranscriptFaceReply.success(try await client.act(.regenerate(session: session, message: id, choice: choice))) }
+            do { try await client.act(.regenerate(session: session, message: id, choice: choice)).checkedRegeneration(in: session, choice: choice) }
             catch { showToast(error.localizedDescription, from: session) }
         }
     }
 
-    func remember(_ id: String) {
-        guard holdsWhole(id) else { openingActions.append { [weak self] in self?.remember(id) }; return }
-        guard let client = appModel?.client, let text = messageText(id, markdown: false, to: "remember") else { return }
+    func selectedWords(_ ranges: [NSRange], in id: String) -> String? {
+        for range in ranges {
+            guard let edges = edges(of: range), shown.blocks[edges.first...edges.last].allSatisfy({ $0.messageID == id }) else { return nil }
+        }
+        guard let words = text(for: ranges, markdown: false), words.contains(where: { !$0.isWhitespace }) else { return nil }
+        return words
+    }
+
+    func remember(_ id: String, selection: String? = nil) {
+        guard selection != nil || holdsWhole(id) else { model.history.openingActions.append { [weak self] in self?.remember(id) }; return }
+        guard let client = appModel?.client, let text = selection ?? messageText(id, markdown: false, to: "remember") else { return }
         let session = sessionID
         Task {
             do {
-                let reply = try await client.act(.remember(text: text))
-                try TranscriptFaceReply.success(reply)
-                guard case .acknowledged = reply else { throw TranscriptFaceReply.unexpected }
-                showToast("Remembered", from: session)
+                let message = try await client.act(.remember(text: text, reply: true)).checkedMemorySave()
+                showToast(message, from: session)
             } catch { showToast(error.localizedDescription, from: session) }
         }
     }
 
     func revise(_ id: String) {
-        guard holdsWhole(id) else { openingActions.append { [weak self] in self?.revise(id) }; return }
+        guard holdsWhole(id) else { model.history.openingActions.append { [weak self] in self?.revise(id) }; return }
         guard let text = messageText(id, markdown: true, to: "revise") else { return }
         model.revising = TranscriptRevision(session: sessionID, id: id, text: text)
     }

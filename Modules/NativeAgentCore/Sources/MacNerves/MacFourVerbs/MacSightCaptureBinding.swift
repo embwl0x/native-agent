@@ -40,7 +40,11 @@ final class MacSightCaptureBinding: Sendable {
             return session
         }
     }
-    init(frameID: String) { self.frameID = frameID }
+    let file: MacFourVerbs.FileLanding?
+    init(frameID: String, file: MacFourVerbs.FileLanding? = nil) {
+        self.frameID = frameID
+        self.file = file
+    }
     var walked: (read: MacAXRead, seam: [String: JSONValue])? {
         get { state.withLock { $0.read } }
         set { state.withLock { $0.read = newValue; $0.compiledPercept = nil } }

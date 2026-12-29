@@ -99,7 +99,7 @@ enum ThingArgument {
     }
 
     static func joined(_ id: JSONValue, _ beside: [String: JSONValue], schema: JSONValue) -> [String: JSONValue]? {
-        guard kind(schema) != nil, let form = schema.objectValue?["anyOf"]?.arrayValue?.last?.objectValue,
+        guard let form = schema.objectValue?["anyOf"]?.arrayValue?.last?.objectValue,
               let identity = form["required"]?.arrayValue?.first?.stringValue else { return nil }
         let seen = beside.filter { form["properties"]?.objectValue?[$0.key] != nil }
         return seen.isEmpty ? nil : seen.merging([identity: id]) { _, id in id }

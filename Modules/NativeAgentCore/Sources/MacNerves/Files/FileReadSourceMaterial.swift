@@ -19,7 +19,7 @@ public enum FileReadSourceMaterial {
     public static func isBinary(path: String) -> Bool {
         let path = (path as NSString).expandingTildeInPath
         var isDirectory: ObjCBool = false
-        if FileManager.default.fileExists(atPath: path, isDirectory: &isDirectory), isDirectory.boolValue { return true }
+        if unsafe FileManager.default.fileExists(atPath: path, isDirectory: &isDirectory), isDirectory.boolValue { return true }
         guard let handle = try? FileSystemActions.openRegularReadHandle(URL(fileURLWithPath: path)) else { return false }
         defer { try? handle.close() }
         return (try? isBinary(handle: handle)) ?? false

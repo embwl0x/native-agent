@@ -82,7 +82,7 @@ public struct SessionContextMeasurement: Sendable {
             ]), turn: call.turn)
         guard fits else {
             throw ToolFailureError("I didn’t send this request. " + ProviderFailure.contextTooLong.localizedDescription,
-                effects: .none, owner: "chat/messages/\(sessionId).jsonl", code: "context_window_exceeded", status: .refused,
+                effects: .none, owner: DataRootPaths.transcriptSource(sessionId), code: "context_window_exceeded", status: .refused,
                 instruction: "Measured \(tokens) input tokens, \(physicalInputLimit) available after reserving \(outputTokens) of \(windowTokens) for output.",
                 recovery: .repair)
         }

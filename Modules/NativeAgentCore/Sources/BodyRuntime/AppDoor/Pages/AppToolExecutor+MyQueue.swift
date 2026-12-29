@@ -1,3 +1,4 @@
+import MacNerves
 import MindCore
 import DeskCore
 import SenseCore
@@ -5,27 +6,40 @@ import Foundation
 import NativeAgentCore
 import NativeAgentShared
 import PersistenceCore
-// Blueprint: | `AppToolExecutor+MyQueue.swift` | `runMyQueue`; Exact-id intentions, watch reporting, schedules, habits and closure receipts, with the version a step chose marked on its piece in Make |
+// Blueprint: | `AppToolExecutor+MyQueue.swift` | `runMyQueue`; Exact-id intentions, watch reporting, schedules, habits and closure receipts, with the saved Make choice and any marking failure |
 
 extension AppToolExecutor {
     static func relativeSeconds(_ text: String) -> TimeInterval? {
-        let words = text.lowercased().trimmingCharacters(in: .whitespacesAndNewlines).split(separator: " ")
-        if words.count == 3, words[0] == "in", let count = Double(words[1]),
-           let unit = ["second": 1.0, "seconds": 1, "sec": 1, "secs": 1, "minute": 60, "minutes": 60, "min": 60, "mins": 60,
-                       "hour": 3600, "hours": 3600, "day": 86400, "days": 86400][String(words[2])] {
-            return count * unit
-        }
-        return nil
+        length(text.lowercased().trimmingCharacters(in: .whitespacesAndNewlines).replacing(/^(?:in|after)\s+|\s+(?:from now|later)$/, with: ""))
     }
 
-    private static func queueTiming(_ raw: JSONValue?, field: String, now: Date) throws -> (text: String?, rhythm: JSONValue?) {
+    static func lookBack(_ text: String) -> TimeInterval? {
+        length(text.lowercased().trimmingCharacters(in: .whitespacesAndNewlines).replacing(/^(?:the\s+)?(?:last|past)\s+|\s+ago$/, with: ""))
+            .flatMap { $0 > 0 ? $0 : nil }
+    }
+
+    private static func length(_ text: String) -> TimeInterval? {
+        var rest = text[...]
+        guard !rest.isEmpty else { return nil }
+        var total = 0.0
+        while !rest.isEmpty {
+            guard let part = rest.prefixMatch(of: /(-?\d+(?:\.\d+)?|an?(?=\s))\s*(seconds?|secs?|s|minutes?|mins?|m|hours?|hrs?|h|days?|d|weeks?|w)(?![a-z])\s*(?:,|and\s)?\s*/),
+                  let unit = ["s": 1.0, "m": 60, "h": 3600, "d": 86400, "w": 604800][String(part.2.prefix(1))] else { return nil }
+            total += (Double(part.1) ?? 1) * unit
+            rest = rest[part.range.upperBound...]
+        }
+        return total
+    }
+
+    static func queueTiming(_ raw: JSONValue?, field: String, now: Date) throws -> (text: String?, rhythm: JSONValue?) {
         guard let raw, raw != .null else { return (nil, nil) }
         func invalid(_ words: String) -> ToolFailureError { ToolFailureError("\(field): \(words)", argumentPath: "$.\(field)", effects: .none) }
         func dateWord(_ text: String) -> Date? {
             NativeTimestampFormat.dateWordWindow(text, now: now)?.start
         }
         func relative(_ seconds: Double) throws -> String {
-            let epoch = now.timeIntervalSince1970 + seconds
+            let epoch = (now.timeIntervalSince1970 + seconds).rounded(.up)
+            if seconds <= 0 { throw invalid("That moment has already passed.") }
             guard seconds > 0, (try? SchedulerJobNormalizer.checkedEpoch(epoch)) != nil else {
                 throw invalid("Use a positive amount within the supported calendar range.")
             }
@@ -34,7 +48,7 @@ extension AppToolExecutor {
         if case .object(let fields) = raw {
             let kind = try SchedulerJobNormalizer.admittedKind(fields, field: field)
             if kind.map(SchedulerJobNormalizer.rhythmKinds.contains) ?? (fields["cron"] != nil || fields["expression"] != nil) {
-                guard field == "when", let rhythm = SchedulerJobNormalizer.rhythm(raw) else {
+                guard field == "when", let rhythm = try SchedulerJobNormalizer.rhythm(raw) else {
                     throw invalid("Supply a valid recurring schedule for when and a single ending condition for until.")
                 }
                 return (nil, rhythm)
@@ -54,9 +68,10 @@ extension AppToolExecutor {
             }
             var total = 0.0
             for (key, value) in values {
-                guard let unit = units[key], let count = value.scalarText.flatMap(Double.init), count.isFinite, count >= 0 else {
+                guard let unit = units[key], let count = value.scalarText.flatMap(Double.init), count.isFinite else {
                     throw invalid("Expected a relative amount in seconds, minutes, hours or days.")
                 }
+                if count < 0 { throw invalid("A duration from now cannot run into the past.") }
                 total += count * unit
             }
             return (try relative(total), nil)
@@ -66,7 +81,7 @@ extension AppToolExecutor {
         let word = dateText.lowercased().hasPrefix("at ") ? String(dateText.dropFirst(3)) : dateText
         if let date = dateWord(word) { return (MyQueue.When.at(date).stored, nil) }
         if let seconds = relativeSeconds(text) { return (try relative(seconds), nil) }
-        return (text.trimmedNonEmpty, field == "when" ? SchedulerJobNormalizer.rhythm(raw) : nil)
+        return (text.trimmedNonEmpty, field == "when" ? try SchedulerJobNormalizer.rhythm(raw) : nil)
     }
 
     private enum EndEdit {
@@ -82,19 +97,23 @@ extension AppToolExecutor {
     }
 
     @MainActor
-    func runMyQueue(verb: String, input: [String: JSONValue], surface: String, turn: Turn) async -> JSONValue {
+    func runMyQueue(verb: String, input: [String: JSONValue], surface: String, turn: Turn, checking: Bool = false) async -> JSONValue {
         let store = DeskStore(dataRoot: quietHost()?.dataRootOverride ?? PersistenceCore.defaultDataRoot())
         let named = Set(input.keys).subtracting(["verb", "__session_id", "__sense_address"])
         do {
             if verb == "add" || verb == "update" {
-                return try await addOrUpdateQueueStep(verb: verb, input: input, named: named, surface: surface, turn: turn, store: store)
+                return try await addOrUpdateQueueStep(verb: verb, input: input, named: named, surface: surface, turn: turn, store: store, checking: checking)
             }
             return try await dropQueueStep(input: input, store: store, turn: turn,
                                            sources: turn.steeringStamp(sources: PeerDataTaint.carried(turn: turn, surface: surface).sources))
+        } catch let refusal as QueueRefusal {
+            return refusal.answer
+        } catch let error as ToolFailureError where error.effects == .none {
+            return ChatToolOutcome.failure(error: error, tool: "app")
         } catch let conflict as DeskHoldConflict {
             return conflict.refusal()
         } catch let error as MyQueue.RunCleanupFailure {
-            let kept = (try? queueReceipt(error.entry, error.dropped ? "dropped" : "done").answer(status: "ok"))?.objectValue ?? [:]
+            let kept = (try? queueReceipt(error.entry, error.dropped ? "dropped" : "done", move: .closed).answer(status: "ok"))?.objectValue ?? [:]
             return .object(Self.partSettlementFailure(kept,
                 error: error.underlying, operation: "ability.queue_checkpoint_cleanup",
                 id: error.runID, root: store.dataRoot))
@@ -121,7 +140,17 @@ extension AppToolExecutor {
         }
     }
 
-    private static func queueRefusal(_ why: String, _ outcome: String = "Nothing changed.") -> JSONValue {
+    static func wouldWait(_ words: String) -> JSONValue {
+        .object(["status": .string("would"), "detail": .string("The wait would be: " + words + ".")])
+    }
+
+    private static func wouldWait(_ moment: DeskWaitReading.Moment, now: Date) -> JSONValue {
+        guard moment.when != .ownTurn else { return .null }
+        let next = moment.rhythm.flatMap { SchedulerJobNormalizer.nextOccurrence($0, after: now) }
+        return DeskNextMove.event(.moment(moment.when)).comesBack(next: next, at: now, handoff: { $0 }).map(wouldWait) ?? .null
+    }
+
+    static func queueRefusal(_ why: String, _ outcome: String = "Nothing changed.") -> JSONValue {
         doorRefusal("invalid_input", why + " " + outcome, remedy: "fix_args", why)
     }
 
@@ -132,24 +161,33 @@ extension AppToolExecutor {
 
     @MainActor
     private func addOrUpdateQueueStep(verb: String, input: [String: JSONValue], named: Set<String>, surface: String,
-                                      turn: Turn, store: DeskStore) async throws -> JSONValue {
+                                      turn: Turn, store: DeskStore, checking: Bool) async throws -> JSONValue {
         var input = input
         var editing: MyQueue.Entry?
-        if verb == "add", let wait = input["wait_for"], wait == .null || !named.isSubset(of: ["text", "aim", "best", "wait_for"]) {
-            return Self.queueRefusal("Give wait_for with text and optional aim or best.", "Nothing was queued.")
+        let now = Date()
+        var named = named
+        if let until = input["until"], let aim = try Self.endingAim(until, now: now) {
+            var fields = input["aim"]?.objectValue ?? [:]
+            guard input["aim"] == nil || input["aim"]?.objectValue != nil,
+                  let goal = aim.json.objectValue, goal.allSatisfy({ fields[$0.key] == nil || fields[$0.key] == $0.value }) else {
+                throw DeskWaitReading.invalid("until", "The two endings disagree, so I need one aim.")
+            }
+            fields.merge(goal) { old, _ in old }
+            input["aim"] = .object(fields)
+            named.insert("aim")
+            named.remove("until")
+            input["until"] = nil
         }
+        let parts = ["when", "wait_for"].compactMap { key in input[key].map { (key, $0) } }
         if verb == "update" {
             guard let id = queueText("id", in: input) else {
                 return Self.queueRefusal("Pass id: the step's desk.N.")
             }
             let item = try await store.liveState().exactItem(id)
-            if let wait = input["wait_for"] {
-                guard named.isSubset(of: ["id", "wait_for", "text", "aim", "best"]) else {
-                    return Self.queueRefusal("With wait_for I can change text, aim or best. Change timing, speech or a habit separately.")
-                }
-                if named == ["id", "wait_for"] {
-                    return try await fileQueueWait(wait, on: id, checking: item, surface: surface, turn: turn, store: store)
-                }
+            if named == ["id", "wait_for"], item.flatMap(MyQueue.entry) == nil {
+                let moment = try await DeskWaitReading.moment(parts, now: now, store: store, turn: turn)
+                guard moment.wait != nil || input["wait_for"] == .null else { throw DeskWaitReading.refusal("wait_for") }
+                return try await fileQueueWait(moment.wait, on: id, checking: item, surface: surface, turn: turn, store: store, previewing: checking)
             }
             guard let entry = item.flatMap(MyQueue.entry) else {
                 return try await missingQueueStep(id, item: item, verb: verb, store: store)
@@ -159,166 +197,174 @@ extension AppToolExecutor {
             if input["say"] == nil { input["say"] = entry.step.say.map(JSONValue.string) ?? .null }
             if input["action"] == nil { input["action"] = entry.step.action ?? .null }
         }
-        var sourceTime: DeskStep.SourceTime?
-        if let fields = input["when"]?.objectValue, DeskStep.SourceTime.Edge.allCases.contains(where: { fields[$0.rawValue] != nil }) {
-            guard let request = DeskStep.SourceTime.Request(input["when"]) else { return Self.queueRefusal(DeskStep.SourceTime.form) }
-            do {
-                let bound = try await QueueSourceTime.bind(request, field: "when", dataRoot: store.dataRoot)
-                input["when"] = .string(MyQueue.When.at(bound.date).stored)
-                sourceTime = bound.source
-            } catch { return Self.queueRefusal(error.localizedDescription) }
+        let scheduled = input["say"]?.nonblankString != nil || DeskStep.plannedAction(input["action"]) != nil
+        let watch = input["action"]?.objectValue?["watch"] != nil
+        let moment = try await DeskWaitReading.moment(parts, now: now, store: store, turn: turn, scheduled: scheduled, watch: watch)
+        if input["wait_for"] != nil, input["wait_for"] != .null, moment.wait == nil { named.insert("when") }
+        if moment.wait != nil { named.insert("wait_for") }
+        if named.contains("when"), editing?.step.declaredWait != nil { named.insert("wait_for") }
+        let taken = try await queuePursuit(verb, input: &input, moment: moment, turn: turn, store: store)
+        let draft = try await queueProposal(input, named: named, editing: editing, moment: moment,
+            surface: surface, turn: turn, store: store, now: now)
+        var proposed = draft.step
+        if named.contains("needs") {
+            guard let audience = QueueSourceTime.Audience(turn, root: store.dataRoot), audience.sees(proposed),
+                  editing.map({ audience.sees($0.step) }) != false else {
+                return Self.queueRefusal("I can take needs in the user’s own conversation.")
+            }
         }
+        if let raw = input["needs"], raw != .null {
+            let declaration = DeskRoom.Declaration(raw)
+            guard declaration != nil || DeskRoom.Declaration.exceedsBound(raw) else { return Self.queueRefusal(DeskRoom.form) }
+            proposed.needs = raw
+            if let declaration {
+                do { proposed.needSources = try await QueueSourceTime.sources(declaration, root: store.dataRoot) }
+                catch is CancellationError { throw CancellationError() }
+                catch { proposed.needSourceIssue = error.localizedDescription }
+            }
+        }
+        let end = draft.end
+        if let editing {
+            return try await editQueueStep(editing, proposed: proposed, end: end, named: named, wait: moment.wait,
+                now: now, surface: surface, turn: turn, store: store, previewing: checking)
+        }
+        end.apply(to: &proposed)
+        try Self.checkEnd(proposed, wait: moment.wait)
+        if let refusal = OwnWork.filingRefusal(proposed) { return refusal }
+        if checking {
+            if let wait = moment.wait {
+                try await MyQueue.checkCausalWait(wait, on: nil, fileAccess: turn.fileAccessCeiling, turn: turn.id, store: store, edit: proposed)
+                return Self.wouldWait(wait.trigger.words)
+            }
+            return Self.wouldWait(moment, now: now)
+        }
+        if let taken {
+            proposed.declaredWait = moment.wait
+            let firstStep = proposed
+            let opened: (pursuit: DeskItem, filing: MyQueue.Filing?)
+            let watches: Result<[JSONValue], SenseFailure>
+            do {
+                (opened, watches) = try await PartWakeCoordinator.withFileWatches(Array(MyQueue.signals(firstStep, at: now)),
+                    dataRoot: store.dataRoot, declaration: .queue, isDeclared: { $0.filing?.change == .added }) {
+                    try await store.openPursuit(project: DeskItem.workshopProject, title: taken.title, pursuit: taken.pursuit, firstStep: firstStep)
+                }
+            } catch let refusal as DeskError {
+                guard case .pursuitCareCanceled = refusal else { throw refusal }
+                return Self.doorRefusal("pursuit_refused", "No pursuit was opened: " + refusal.localizedDescription + ".",
+                    remedy: "none", "Take up another care.")
+            }
+            let pursuit = QueueReceipt.Pursuit(id: "desk." + opened.pursuit.alias, handle: opened.pursuit.handle, title: opened.pursuit.title)
+            let reused: String? = proposed.causalWait == nil ? nil
+                : "I kept the existing pursuit's timing. To change it, use queue.update with id \(pursuit.id) and wait_for."
+            guard let filing = opened.filing else {
+                return .object(try Self.queueFields(QueueReceipt(queue: MyQueue.Change.reused.rawValue, timing: reused, pursuit: pursuit)))
+            }
+            if filing.change == .added { turn.execution?.noteFiledPromise() }
+            let receipt = try await queueFilingReceipt(filing, turn: turn, store: store) {
+                $0.pursuit = pursuit
+                if filing.change == .reused { $0.timing = reused }
+            }
+            return .object(PartWakeCoordinator.fileWatchReceipt(watches, in: receipt))
+        }
+        if let wait = moment.wait {
+            return try await fileQueueWait(wait, on: nil, checking: nil, edit: proposed, surface: surface, turn: turn, store: store)
+        }
+        let signals = Array(MyQueue.signals(proposed, at: now))
+        let (receipt, watches) = try await PartWakeCoordinator.withFileWatches(signals, dataRoot: store.dataRoot, declaration: .queue) {
+            let queued = try await MyQueue.add(proposed, store: store)
+            turn.execution?.noteFiledPromise()
+            return try await queueFilingReceipt(queued, turn: turn, store: store)
+        }
+        return .object(PartWakeCoordinator.fileWatchReceipt(watches, in: receipt))
+    }
+
+    struct QueueRefusal: Error {
+        let answer: JSONValue
+    }
+
+    @MainActor
+    private func queuePursuit(_ verb: String, input: inout [String: JSONValue], moment: DeskWaitReading.Moment, turn: Turn, store: DeskStore) async throws
+        -> (title: String, pursuit: Pursuit)? {
         var taken: (title: String, pursuit: Pursuit)?
         if verb == "add", let raw = input["pursuit"], raw != .null {
             let fields = raw.objectValue ?? [:]
             guard let title = fields["title"]?.stringValue?.trimmedNonEmpty, let why = fields["why"]?.stringValue?.trimmedNonEmpty,
-                  let aim = DeskAim(input["aim"]), aim.unless != nil else {
+                  let aim = DeskAim(input["aim"]) else {
                 let given = input["aim"]?.objectValue ?? [:]
-                let missing = [("pursuit.title", fields["title"]), ("pursuit.why", fields["why"]), ("aim.met", given["met"]), ("aim.unless", given["unless"])]
-                    .filter { $0.1?.stringValue?.trimmedNonEmpty == nil }.map(\.0)
-                return Self.doorRefusal("invalid_input", "No pursuit was opened: "
-                    + (missing.isEmpty ? "it needs pursuit {title, why} and aim {met, unless}." : "\(missing.joined(separator: " and ")) still needs words."),
-                    remedy: "fix_args", "Give both in your own words: aim.met is what finished looks like, aim.unless when you would let it go; "
-                        + "text is its first step.")
+                let needed = [("pursuit.title", fields["title"]), ("pursuit.why", fields["why"]), ("aim.met", given["met"])]
+                let missing = needed.first { $0.1?.nonblankString == nil }?.0 ?? "aim"
+                let words = missing == "aim.met" ? "What would finish this pursuit?" : "I need \(missing) in words."
+                throw QueueRefusal(answer: Self.failure("invalid_input", words, extra: ["argument_path": .string("args." + missing)]))
             }
             input["aim"] = nil
             guard MindStream.boundThoughtID(turn) != nil, !turn.careWakes.isEmpty else {
-                return Self.doorRefusal("not_a_care_thought",
+                throw QueueRefusal(answer: Self.doorRefusal("not_a_care_thought",
                     "No pursuit was opened: a pursuit opens only from your own thought about that care, and this turn is not one.",
-                    remedy: "none", "Take the care up when a thought about it comes.")
+                    remedy: "none", "Take the care up when a thought about it comes."))
             }
             guard !turn.untrustedSteering else {
-                return Self.doorRefusal("steered_thought",
+                throw QueueRefusal(answer: Self.doorRefusal("steered_thought",
                     "No pursuit was opened: this thought holds the words of an agent the user has not trusted.",
-                    remedy: "none", "Take the care up from a thought of your own that holds none.")
+                    remedy: "none", "Take the care up from a thought of your own that holds none."))
             }
-            let timing: (text: String?, rhythm: JSONValue?)
-            do { timing = try Self.queueTiming(input["when"], field: "when", now: Date()) } catch {
-                return Self.queueRefusal(error.localizedDescription, "No pursuit was opened.")
-            }
-            let first = MyQueue.When(timing.text ?? MyQueue.When.ownTurn.stored)
-            let timed = if case .at? = first { true } else { false }
-            guard timing.rhythm == nil, timed || first == .ownTurn else {
-                return Self.doorRefusal("invalid_input", "No pursuit was opened: its first step waits for your own turn or for one time.",
-                    remedy: "fix_args", "Leave when out for your own turn, or give one date/time.")
+            guard moment.rhythm == nil else {
+                throw DeskWaitReading.invalid("when", "A pursuit starts with a step, so I need a single moment or a cause.")
             }
             if let refusal = await UnattendedWork.refusal(dataRoot: store.dataRoot)?.objectValue {
-                return ChatToolOutcome.refusedBeforeRunning(code: refusal["reason"]?.stringValue ?? "unattended_work",
+                throw QueueRefusal(answer: ChatToolOutcome.refusedBeforeRunning(code: refusal["reason"]?.stringValue ?? "unattended_work",
                     detail: "No pursuit was opened: a pursuit is unattended work, and "
                         + (refusal["detail"]?.stringValue ?? "the user's Autonomy setting could not be read") + ".",
-                    extra: ["remedy": refusal["remedy"] ?? .null])
+                    extra: ["remedy": refusal["remedy"] ?? .null]))
             }
             taken = (title, Pursuit(why: why, evidence: PromotionDossier(citations: turn.careWakes.map { DossierSource.care(id: $0.careID.uuidString) }),
                                     aim: aim))
-            input["when"] = .string(timing.text ?? MyQueue.When.ownTurn.stored)
         }
+        return taken
+    }
+
+    @MainActor
+    private func queueProposal(_ input: [String: JSONValue], named: Set<String>, editing: MyQueue.Entry?, moment: DeskWaitReading.Moment,
+                               surface: String, turn: Turn, store: DeskStore, now: Date) async throws -> (step: DeskStep, end: EndEdit) {
         var action = DeskStep.plannedAction(input["action"])
         if let value = input["action"], value != .null, action == nil {
-            return Self.queueRefusal(
-                "A habit is action:{action:\"authored.<id>\",args:{…}} (or an action id string). A read can add watch with a nonempty list of answer fields. action:null drops it.")
+            throw QueueRefusal(answer: Self.queueRefusal(
+                "A habit is action:{action:\"authored.<id>\",args:{…}} (or an action id string). Use watch:[fields] on a read or watch:{reads,code}. action:null drops it."))
         }
         if let value = input["say"], value != .null, value.stringValue == nil {
-            return Self.queueRefusal("say is fixed words or null.")
+            throw QueueRefusal(answer: Self.queueRefusal("say is fixed words or null."))
         }
         if let value = input["aim"], value != .null, DeskAim(value) == nil {
-            return Self.queueRefusal(
-                "aim is {met, against, unless}: met is what the user would call finished, in their words; the other two may be left out.")
+            throw QueueRefusal(answer: Self.queueRefusal(
+                "aim is {met, against, unless}: met is what the user would call finished, in their words; the other two may be left out."))
         }
         let best: DeskChoice? = input["best"].flatMap { value -> DeskChoice? in value.stringValue.map { $0.trimmedNonEmpty.map(DeskChoice.words) } ?? DeskChoice(value) }
-        if let refusal = Self.choiceRefusal(best, given: input["best"], dataRoot: store.dataRoot) { return refusal }
+        if let refusal = Self.choiceRefusal(best, given: input["best"], dataRoot: store.dataRoot) { throw QueueRefusal(answer: refusal) }
         guard let words = queueText("text", in: input) else {
-            return Self.queueRefusal("Pass text: the step in your own words.", "Nothing was queued.")
+            throw QueueRefusal(answer: Self.failure("invalid_input", "What step should I take?", extra: ["argument_path": .string("args.text")]))
         }
-        let now = Date()
-        let start: (text: String?, rhythm: JSONValue?)
-        let end: EndEdit
-        do {
-            start = try Self.queueTiming(input["when"], field: "when", now: now)
-            if let text = try Self.queueTiming(input["until"], field: "until", now: now).text {
-                guard let until = MyQueue.Until(text) else {
-                    return Self.queueRefusal("until takes a time, once or standing. Use aim.met for the goal.")
-                }
-                if case .time(let ends) = until, ends <= now {
-                    return Self.queueRefusal(
-                        "until \(text) has already passed. Give a time ahead or standing.", "Nothing was queued.")
-                }
-                end = .set(until)
-            } else {
-                end = editing != nil && !named.contains("until") ? .keep : .reset
-            }
-        } catch {
-            return Self.queueRefusal(error.localizedDescription)
+        let when = moment.when, rhythm = moment.rhythm
+        let end = try queueEnding(input, named: named, editing: editing, now: now)
+        if case .userWrites(let about?) = when, DeskWaitRow.userBinding(about) != nil, let row = when.row {
+            _ = try await DeskWaitReading.checked(.row(row), field: "when", dataRoot: store.dataRoot, turn: turn)
         }
-        let (whenText, rhythm) = start
-        let condition = rhythm == nil ? MyQueue.When(whenText ?? MyQueue.When.ownTurn.stored) : .every
-        if condition == .every, rhythm == nil {
-            return Self.queueRefusal(
-                "Use every N minutes, hours or days, a five-field cron expression, or a recurring schedule object such as {type:\"weekly\", …}.",
-                "Nothing was queued.")
-        }
-        guard var when = condition else {
-            let supplied = whenText ?? ""
-            let words = supplied.trimmingCharacters(in: .whitespacesAndNewlines).split(maxSplits: 1, whereSeparator: { $0 == " " || $0 == ":" })
-            if words.first?.lowercased() == "when_user_messages", words.count > 1 {
-                return Self.queueRefusal(
-                    "No door \"\(words[1])\". A door is where the user writes from: \(MyQueue.Door.listed); omit it for any door.",
-                    "Nothing was queued.")
-            }
-            let moment = supplied.lowercased().hasPrefix("at ") ? String(supplied.dropFirst(3)) : supplied
-            return Self.queueRefusal(
-                """
-                    Read when \"\(supplied)\": \(MyQueue.When.timeReading(moment).interpretation). Use a complete local date/time (e.g. Sun Nov 1 at \
-                    06:00) or at <ISO time with offset>. Other moments: when_user_messages [\(MyQueue.Door.listed)], \
-                    when_user_here, when_user_away, \
-                    on_news <words>, on <signal>, after_card <id>, in N seconds|minutes|hours|days, an amount such as {seconds:120}, or a rhythm \
-                    (every N hours, every <cron>, or a schedule object).
-                    """, "Nothing was queued.")
-        }
-        if case .signal(let signal) = when, signal.hasPrefix("project.changed:") {
-            guard let name = String(signal.dropFirst("project.changed:".count)).trimmedNonEmpty else {
-                return Self.queueRefusal("Name the project or give its absolute path.")
-            }
-            do {
-                let places = try await Projects.read(dataRoot: store.dataRoot, turn: turn, name: name)
-                guard places.count == 1, let place = places.first else {
-                    return Self.queueRefusal("I found \(places.count) matching projects. Give one known absolute path.")
-                }
-                when = .signal("file.changed:" + place.path)
-            } catch { return Self.queueRefusal(error.localizedDescription) }
-        }
-        let timing = named.contains("when") ? when : (editing.flatMap { MyQueue.when($0) } ?? when)
-        if case .signal(let signal) = timing, signal.hasPrefix("session.changed:") || signal.hasPrefix("source.changed:") {
-            guard action?.objectValue?["watch"] != nil else {
-                return Self.queueRefusal("Give a read with watch fields for changes to a session or granted source.")
-            }
-            if signal.hasPrefix("session.changed:"), String(signal.dropFirst("session.changed:".count)).trimmedNonEmpty == nil {
-                return Self.queueRefusal("Give the full session or thread id.")
-            }
-            if signal.hasPrefix("source.changed:"), GrantedSenses.Source(rawValue: String(signal.dropFirst("source.changed:".count))) == nil {
-                return Self.queueRefusal("Choose a granted source from " + GrantedSenses.Source.allCases.map(\.rawValue).joined(separator: ", ") + ".")
-            }
-        }
+        let timing = named.contains("when") ? when : (editing.flatMap { MyQueue.When($0.step.when, card: $0.step.card) } ?? when)
+        if case .signal(let signal) = timing { try checkSignal(signal, watching: action?.objectValue?["watch"] != nil) }
         if let call = action?.objectValue, call["watch"] != nil {
             if call["news"] == .bool(true), queueText("say", in: input) != nil {
-                return Self.queueRefusal("Choose news for my next turn or say for fixed words.")
+                throw QueueRefusal(answer: Self.queueRefusal("Choose news for my next turn or say for fixed words."))
             }
             switch timing {
             case .every, .signal: break
-            default: return Self.queueRefusal("A watch needs a rhythm or on <signal>.")
+            default: throw QueueRefusal(answer: Self.queueRefusal("A watch needs a rhythm or on <signal>."))
             }
-            if named.contains("action"), call["action"] == .string("github.read") {
-                do { action = try await GitHub.watched(call, root: store.dataRoot, turn: turn, surface: surface) }
-                catch { return Self.queueRefusal(error.localizedDescription) }
-            }
-            if let refusal = SchedulerJobNormalizer.watchRefusal(action: call["action"]?.stringValue ?? "",
-                input: call["args"]?.objectValue ?? [:], turn: turn) {
-                return Self.queueRefusal(refusal)
-            }
+            do { action = try await watchedAction(call, binding: named.contains("action"), store: store, turn: turn, surface: surface) }
+            catch let refusal as QueueRefusal { throw refusal }
+            catch { throw QueueRefusal(answer: Self.queueRefusal(error.localizedDescription)) }
         }
         if let card = when.card, editing == nil || named.contains("when") {
             guard try await AgentScreen.queueCard(card, dataRoot: store.dataRoot) != nil else {
-                return Self.doorRefusal("not_found", "No card \(card); nothing was queued.", remedy: "fix_args",
-                    "after_card takes the id of a card: the approvalId or card_id a carded call returned.")
+                throw QueueRefusal(answer: Self.doorRefusal("not_found", "No card \(card); nothing was queued.", remedy: "fix_args",
+                    "after_card takes the id of a card: the approvalId or card_id a carded call returned."))
             }
         }
         let steer = PeerDataTaint.carried(turn: turn, surface: surface)
@@ -334,127 +380,132 @@ extension AppToolExecutor {
             if proposed.action != nil { proposed.actionRequested = requested }
             if proposed.say != nil { proposed.sayRequested = requested }
         }
-        proposed.sourceTime = sourceTime
+        proposed.sourceTime = moment.source
         proposed.run = turn.run
         proposed.ownWork = turn.ownWork
         proposed.best = best
-        let watchSignals: [String] = if case .signal(let signal) = when { [signal] } else { [] }
-        if let editing {
-            if editing.step.causalWait != nil, !named.isDisjoint(with: ["action", "say", "when"]) {
-                return Self.queueRefusal(
-                    "Clear wait_for before changing this step's habit, speech or timing.")
-            }
-            if let conflict = try await store.runHold(editing.item.handle) { return conflict.refusal(editing.name) }
-            var step = editing.step
-            if named.contains("text") { step.words = proposed.words }
-            if named.contains("action"), step.action != proposed.action {
-                step.action = proposed.action
-                step.actionRequested = proposed.actionRequested
-            }
-            if named.contains("say"), step.say != proposed.say {
-                step.say = proposed.say
-                step.sayRequested = proposed.sayRequested
-            }
-            if step.say != nil { step.quietReport = false }
-            if named.contains("when") {
-                step.when = proposed.when
-                step.sourceTime = proposed.sourceTime
-                step.card = proposed.card
-                step.rhythm = proposed.rhythm
-                step.clockStart = nil
-            }
-            end.apply(to: &step)
-            if named.contains("aim") { step.aim = proposed.aim }
-            if named.contains("best") { step.best = proposed.best }
-            step.narrow(peers: steer.sources, elevated: steer.elevated, access: turn.fileAccessCeiling)
-            if let wait = input["wait_for"] {
-                return try await fileQueueWait(wait, on: editing.item.handle, checking: editing.item, edit: step,
-                                                 surface: surface, turn: turn, store: store)
-            }
-            let signals: [String]
-            if named.contains("when") { signals = watchSignals }
-            else if named.contains("until"), MyQueue.isOver(editing, at: now),
-                    let signal = MyQueue.fileWatchSignal(step, at: now) {
-                signals = [signal]
-            } else { signals = [] }
-            let (receipt, watches) = try await PartWakeCoordinator.withFileWatches(signals, dataRoot: store.dataRoot, declaration: .queue) {
-                let updated = try await MyQueue.update(editing, step: step, store: store)
-                if named.contains("best") { Self.choose(best, over: editing.step.best, dataRoot: store.dataRoot) }
-                let change: MyQueue.Change = updated.item.updatedAt == editing.item.updatedAt ? .reused : .updated
-                return try await queueFilingReceipt(updated, change: change, store: store) { receipt in
-                    guard change == .updated, named.contains("when"), receipt.nextMove == "other" else { return }
-                    receipt.timing = "New timing saved (\(step.when)). The existing wait still holds this step; the timing takes effect once the step is handed back to you."
+        return (proposed, end)
+    }
+
+    private static func checkEnd(_ step: DeskStep, wait: DeskStep.CausalWait?) throws {
+        guard let end = step.ends.endsAt else { return }
+        let date: Date
+        if let wait {
+            guard wait.trigger.choices.allSatisfy({ $0.time != nil }), let first = wait.trigger.time else { return }
+            date = first
+        } else if case .at(let at)? = MyQueue.When(step.when) { date = at }
+        else { return }
+        if end <= date { throw DeskWaitReading.invalid("until", "The step ends before it can come back.") }
+    }
+
+    static func endingAim(_ value: JSONValue, now: Date) throws -> DeskAim? {
+        if let aim = DeskAim(value) { return aim }
+        guard let words = value.nonblankString, MyQueue.Until(words) == nil,
+              NativeTimestampFormat.dateWordWindow(words, now: now) == nil, relativeSeconds(words) == nil else { return nil }
+        let lower = words.lowercased()
+        guard lower.range(of: #"^(?:cron\s|(?:in|at|every)\s+[-+.\d]|\d{4}-\d\d-|[0-9]+:)"#, options: .regularExpression) == nil,
+              words.contains(where: \.isLetter) else {
+            throw DeskWaitReading.invalid("until", "I need one unambiguous ending time.")
+        }
+        return DeskAim(met: words)
+    }
+
+    private func queueEnding(_ input: [String: JSONValue], named: Set<String>, editing: MyQueue.Entry?, now: Date) throws -> EndEdit {
+        let end: EndEdit
+        do {
+            if let text = try Self.queueTiming(input["until"], field: "until", now: now).text {
+                guard let until = MyQueue.Until(text) else {
+                    throw QueueRefusal(answer: Self.failure("invalid_input", "I need an ending time, once, standing or words for the aim.",
+                        extra: ["argument_path": .string("args.until")]))
                 }
+                if case .time(let ends) = until, ends <= now {
+                    throw DeskWaitReading.invalid("until", "That ending has already passed.")
+                }
+                end = .set(until)
+            } else {
+                end = editing != nil && !named.contains("until") ? .keep : .reset
             }
-            return .object(PartWakeCoordinator.fileWatchReceipt(watches, in: receipt))
+        } catch let refusal as QueueRefusal { throw refusal }
+        catch let error as ToolFailureError where error.effects == .none {
+            throw QueueRefusal(answer: ChatToolOutcome.failure(error: error, tool: "app"))
+        } catch {
+            throw QueueRefusal(answer: Self.queueRefusal(error.localizedDescription))
         }
-        end.apply(to: &proposed)
-        if let refusal = OwnWork.filingRefusal(proposed) { return refusal }
-        if let wait = input["wait_for"] {
-            return try await fileQueueWait(wait, on: nil, checking: nil, edit: proposed, surface: surface, turn: turn, store: store)
+        return end
+    }
+
+    @MainActor
+    private func editQueueStep(_ editing: MyQueue.Entry, proposed: DeskStep, end: EndEdit, named: Set<String>, wait: DeskStep.CausalWait?,
+                               now: Date, surface: String, turn: Turn, store: DeskStore, previewing: Bool) async throws -> JSONValue {
+        var step = editing.step
+        if named.contains("text") { step.words = proposed.words }
+        if named.contains("action"), step.action != proposed.action {
+            step.action = proposed.action
+            step.actionRequested = proposed.actionRequested
         }
-        if let taken {
-            let opened: (pursuit: DeskItem, step: MyQueue.Entry?, reused: Bool)
-            do {
-                opened = try await store.openPursuit(project: DeskItem.workshopProject, title: taken.title, pursuit: taken.pursuit,
-                    firstStep: proposed)
-            } catch let refusal as DeskError {
-                guard case .pursuitCareCanceled = refusal else { throw refusal }
-                return Self.doorRefusal("pursuit_refused", "No pursuit was opened: " + refusal.localizedDescription + ".",
-                    remedy: "none", "Take up another care.")
+        if named.contains("say"), step.say != proposed.say {
+            step.say = proposed.say
+            step.sayRequested = proposed.sayRequested
+        }
+        if step.say != nil { step.quietReport = false }
+        if named.contains("when") {
+            step.when = proposed.when
+            step.sourceTime = proposed.sourceTime
+            step.card = proposed.card
+            step.rhythm = proposed.rhythm
+            step.clockStart = nil
+        }
+        end.apply(to: &step)
+        if named.contains("aim") { step.aim = proposed.aim }
+        if named.contains("best") { step.best = proposed.best }
+        if named.contains("needs") {
+            step.needs = proposed.needs
+            step.needSources = proposed.needSources
+            step.needSourceIssue = proposed.needSourceIssue
+            if step.needs != editing.step.needs { step.room = nil }
+        }
+        step.narrow(peers: proposed.peers, elevated: proposed.elevated, access: turn.fileAccessCeiling)
+        if !named.isDisjoint(with: ["wait_for", "when", "until"]) {
+            try Self.checkEnd(step, wait: named.contains("wait_for") ? wait : step.declaredWait)
+        }
+        if named.contains("wait_for"), wait != nil || editing.step.declaredWait != nil || !named.contains("when") {
+            return try await fileQueueWait(wait, on: editing.item.handle, checking: editing.item, edit: step,
+                                             surface: surface, turn: turn, store: store, previewing: previewing)
+        }
+        if previewing {
+            guard named.contains("when"), let when = MyQueue.When(step.when, card: step.card) else { return .null }
+            return Self.wouldWait(DeskWaitReading.Moment(when: when, rhythm: step.rhythm), now: now)
+        }
+        let check = named.contains("when") || named.contains("action") || named.contains("until") && MyQueue.isOver(editing, at: now)
+        let signals = check ? Array(MyQueue.signals(step, at: now)) : []
+        let (receipt, watches) = try await PartWakeCoordinator.withFileWatches(signals, dataRoot: store.dataRoot, declaration: .queue) {
+            let updated = try await MyQueue.update(editing, step: step, store: store)
+            return try await queueFilingReceipt(updated, turn: turn, store: store) { receipt in
+                guard updated.change == .updated, named.contains("when"), receipt.nextMove == "other" || receipt.nextMove == "owner" else { return }
+                receipt.timing = "New timing saved (\(updated.entry.step.when)). The existing wait still holds this step; the timing takes effect once the step is handed back to you."
             }
-            Self.choose(best, over: nil, dataRoot: store.dataRoot)
-            if !opened.reused { turn.execution?.noteFiledPromise() }
-            let change: MyQueue.Change = opened.reused ? .reused : .added
-            let pursuit = QueueReceipt.Pursuit(id: "desk." + opened.pursuit.alias, handle: opened.pursuit.handle, title: opened.pursuit.title)
-            guard let step = opened.step else { return .object(try Self.queueFields(QueueReceipt(queue: change.rawValue, pursuit: pursuit))) }
-            return .object(try await queueFilingReceipt(step, change: change, store: store) { $0.pursuit = pursuit })
-        }
-        let (receipt, watches) = try await PartWakeCoordinator.withFileWatches(watchSignals, dataRoot: store.dataRoot, declaration: .queue) {
-            let queued = try await MyQueue.add(proposed, store: store)
-            Self.choose(best, over: nil, dataRoot: store.dataRoot)
-            turn.execution?.noteFiledPromise()
-            return try await queueFilingReceipt(queued.entry, change: queued.change, store: store)
         }
         return .object(PartWakeCoordinator.fileWatchReceipt(watches, in: receipt))
     }
 
     @MainActor
-    private func fileQueueWait(_ value: JSONValue, on id: String?, checking expected: DeskItem?, edit: DeskStep? = nil,
-                                 surface: String, turn: Turn, store: DeskStore) async throws -> JSONValue {
-        let since = DeskClock.nowISO(Date())
-        let declared = DeskStep.CausalWait.Trigger(declared: value)
-        let request = DeskStep.SourceTime.Request(value)
-        guard value == .null || declared != nil || request != nil else {
-            let misfit = DeskStep.CausalWait.Trigger.misfit(value).map { "wait_for.\($0.field) must be \($0.takes)." }
-            return Self.queueRefusal(misfit ?? "Use one of \(DeskStep.CausalWait.Trigger.forms), or null.")
-        }
-        let sourceTime: DeskStep.SourceTime?, trigger: DeskStep.CausalWait.Trigger?
-        if let request {
-            do {
-                let bound = try await QueueSourceTime.bind(request, field: "wait_for", dataRoot: store.dataRoot)
-                sourceTime = bound.source
-                trigger = .at(bound.date)
-            } catch { return Self.queueRefusal(error.localizedDescription) }
-        } else {
-            sourceTime = nil
-            if let declared { trigger = try await DeskWaitReading.checked(declared, field: "wait_for", dataRoot: store.dataRoot, turn: turn) }
-            else { trigger = nil }
+    private func fileQueueWait(_ wait: DeskStep.CausalWait?, on id: String?, checking expected: DeskItem?, edit: DeskStep? = nil,
+                                 surface: String, turn: Turn, store: DeskStore, previewing: Bool = false) async throws -> JSONValue {
+        if previewing {
+            try await MyQueue.checkCausalWait(wait, on: id, fileAccess: turn.fileAccessCeiling, turn: turn.id, store: store, checking: expected, edit: edit)
+            return wait.map { Self.wouldWait($0.trigger.words) } ?? .null
         }
         let steer = PeerDataTaint.carried(turn: turn, surface: surface)
-        let signal: String?
-        if trigger == nil, let entry = expected.flatMap(MyQueue.entry), entry.step.causalWait != nil {
-            signal = MyQueue.fileWatchSignal(entry.step, at: Date(), clearingWait: true)
-        } else { signal = nil }
-        let (receipt, watches) = try await PartWakeCoordinator.withFileWatches(signal.map { [$0] } ?? [], dataRoot: store.dataRoot,
+        let signals: [String]
+        if wait == nil, let entry = expected.flatMap(MyQueue.entry), entry.step.causalWait != nil {
+            signals = Array(MyQueue.signals(edit ?? entry.step, at: Date(), clearingWait: true))
+        } else { signals = wait?.trigger.signals ?? [] }
+        let (receipt, watches) = try await PartWakeCoordinator.withFileWatches(signals, dataRoot: store.dataRoot,
             declaration: .queue) {
-            let (entry, change) = try await MyQueue.setCausalWait(trigger, sourceTime: sourceTime, since: since, on: id, peers: steer.sources,
-                fileAccess: turn.fileAccessCeiling, turn: turn.id, store: store, checking: expected, edit: edit)
+            let filing = try await MyQueue.setCausalWait(wait, on: id, peers: steer.sources,
+                fileAccess: turn.fileAccessCeiling, turn: turn.id, met: turn.metWaits, store: store, checking: expected, edit: edit)
             if id == nil { turn.execution?.noteFiledPromise() }
-            if let edit { Self.choose(edit.best, over: expected?.step?.best, dataRoot: store.dataRoot) }
-            var receipt = queueReceipt(entry, change.rawValue, move: await Self.standingMove(entry, store: store))
-            receipt.waitFor = entry.step.causalWait?.trigger.json
-            return try Self.queueFields(receipt)
+            return try await queueFilingReceipt(filing, turn: turn, store: store)
         }
         return .object(PartWakeCoordinator.fileWatchReceipt(watches, in: receipt))
     }
@@ -475,25 +526,21 @@ extension AppToolExecutor {
         }
     }
 
-    private static func choose(_ best: DeskChoice?, over last: DeskChoice?, dataRoot: URL) {
-        guard best != last else { return }
-        do {
-            let studio = MakeStudio(dataRoot: dataRoot)
-            if case .made(let ref, let version)? = last, try studio.readMeta(ref)?.chosen == version { try studio.choose(ref, nil) }
-            if case .made(let ref, let version)? = best { try studio.choose(ref, version) }
-        } catch { nativeLog("The version chosen for a piece in Make was not marked on it: %@", error.localizedDescription) }
-    }
-
-    private static func standingMove(_ entry: MyQueue.Entry, store: DeskStore) async -> DeskNextMove? {
-        guard let state = try? await store.liveState() else { return nil }
-        return DeskNextMove(entry.item, in: state, plan: DeskSequencing.compute(state).byHandle[entry.item.handle], dataRoot: store.dataRoot)
+    @MainActor
+    private func filingReceipt(_ filing: MyQueue.Filing) -> QueueReceipt {
+        var receipt = queueReceipt(filing.entry, filing.change.rawValue, move: filing.move)
+        receipt.makeMarkFailure = filing.makeMarkFailure
+        receipt.waitFor = filing.entry.step.causalWait?.trigger.json
+        return receipt
     }
 
     @MainActor
-    private func queueFilingReceipt(_ entry: MyQueue.Entry, change: MyQueue.Change,
-                                    store: DeskStore, telling: (inout QueueReceipt) -> Void = { _ in }) async throws -> [String: JSONValue] {
-        var receipt = queueReceipt(entry, change.rawValue, move: await Self.standingMove(entry, store: store))
+    private func queueFilingReceipt(_ filing: MyQueue.Filing, turn: Turn, store: DeskStore,
+                                    telling: (inout QueueReceipt) -> Void = { _ in }) async throws -> [String: JSONValue] {
+        let entry = filing.entry
+        var receipt = filingReceipt(filing)
         telling(&receipt)
+        if entry.step.needs != nil { receipt.room = await QueueSourceTime.report(turn: turn, root: store.dataRoot, filing: entry) }
         guard case .afterCard? = MyQueue.when(entry) else { return try Self.queueFields(receipt) }
         do {
             let followUp = try await settle { try await AgentScreen.reconcileFiledCard(entry, store: store) }
@@ -501,7 +548,7 @@ extension AppToolExecutor {
         } catch {
             let failure = Self.ownedFailure(error, code: "queue_card_settlement_failed", owner: "MY QUEUE",
                 instruction: "Read the saved step and card outcome, then resolve the reported settlement error.",
-                next: ["page": .string("desk")], effects: change == .reused ? .unknown : .occurred)
+                next: ["page": .string("desk")], effects: filing.change == .reused ? .unknown : .occurred)
             return try Self.queueFields(receipt).merging(JSONValue.objectOrEmpty(failure)) { _, value in value }
         }
         return try Self.queueFields(receipt)
@@ -517,15 +564,12 @@ extension AppToolExecutor {
         guard let entry = item.flatMap(MyQueue.entry) else {
             return try await missingQueueStep(id, item: item, verb: "drop", store: store)
         }
-        if let conflict = try await store.runHold(entry.item.handle) {
-            return conflict.refusal(entry.name)
-        }
         let closed = try await MyQueue.finishCommitted(entry, dropped: true, why: queueText("reason", in: input) ?? "dropped", store: store, sources: sources)
         let unjudged = await settle { [root = store.dataRoot, op = closed.op] in
             await AgentJobStore(dataRoot: root).deskJudgment([op], started: started, turn: turn)
         }
         try closed.settlement.get()
-        var receipt = queueReceipt(entry, closed.closure == .requested ? "dropped" : "done")
+        var receipt = queueReceipt(entry, closed.closure == .requested ? "dropped" : "done", move: .closed)
         if closed.closure == .finishedHabit { receipt.outcomeSummary = "habit finished" }
         receipt.linkedReturnsUnjudged = unjudged.map { $0 + " Read the linked returns and decide their endings directly." }
         return try receipt.answer(status: "ok", ["effects": .string("occurred")])
@@ -600,9 +644,8 @@ extension AppToolExecutor {
     }
 
     @MainActor
-    private func queueReceipt(_ entry: MyQueue.Entry, _ change: String, move standing: DeskNextMove? = nil) -> QueueReceipt {
+    private func queueReceipt(_ entry: MyQueue.Entry, _ change: String, move: DeskNextMove) -> QueueReceipt {
         let closed = change == "done" || change == "dropped"
-        let move: DeskNextMove = closed ? .closed : standing ?? entry.item.nextMove
         let rest = closed ? nil : OwnWork.rest(entry.item)
         var receipt = QueueReceipt(id: entry.name,
             confirmation: "\(entry.name) \(change): \(entry.step.words.trimmedNonEmpty ?? entry.item.title)", queue: change,
@@ -624,10 +667,14 @@ extension AppToolExecutor {
         }
         receipt.habit = entry.step.action
         receipt.say = entry.step.say
-        if entry.step.watch != nil, !closed {
+        if entry.step.declaredWait != nil, !closed, entry.step.action != nil || entry.step.say != nil {
+            receipt.atItsMoment = "I’ll review what came before acting or speaking."
+        } else if entry.step.watch != nil, !closed {
             let destination = entry.step.keepsNews && entry.step.aim == nil ? "keep news for my next turn" :
                 MyQueue.spoken(entry) == nil ? "wake with the difference" : "deliver the fixed words"
-            receipt.atItsMoment = "I compare from the first successful read and " + destination + " on change."
+            if entry.step.question == nil { receipt.atItsMoment = "I compare from the first successful read and " + destination + " on change." }
+            else if MyQueue.spoken(entry) != nil { receipt.atItsMoment = "I deliver the fixed words on yes and review other changes." }
+            else { receipt.atItsMoment = "I " + destination + " when the answer first stands or changes." }
         } else if entry.step.say != nil, entry.step.action == nil, !closed {
             receipt.atItsMoment = MyQueue.spoken(entry) == nil ? "comes back to you with these words to say" : "said to the user, then it comes back to you"
         }
@@ -639,6 +686,9 @@ extension AppToolExecutor {
     }
 
     private static func queueFields(_ receipt: QueueReceipt) throws -> [String: JSONValue] {
+        if receipt.makeMarkFailure != nil {
+            return try receipt.answer(status: "ok", ["effects": .string("partial")]).objectValue ?? [:]
+        }
         let effects: [String: JSONValue] = switch MyQueue.Change(rawValue: receipt.queue) {
         case .reused?: ["effects": .string("none")]
         case .added?, .updated?: ["effects": .string("occurred")]

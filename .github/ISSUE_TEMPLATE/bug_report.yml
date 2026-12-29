@@ -15,9 +15,13 @@ body:
     attributes:
       label: NativeAgent version
       description: Include the Mac version and iOS/iPadOS build when relevant.
-      placeholder: "0.3.0 (10)"
     validations:
       required: true
+  - type: textarea
+    id: source_build
+    attributes:
+      label: Building from source?
+      description: Include the Git revision, signing mode and first redacted error with file, line and column.
   - type: input
     id: platform
     attributes:

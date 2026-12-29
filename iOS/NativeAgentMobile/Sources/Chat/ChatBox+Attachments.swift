@@ -16,12 +16,12 @@ extension ChatBox {
         var selection: [PhotosPickerItem]
         var answered = false
 
-        init(_ source: AttachmentSource, target: Destination, photos: [PendingPhotoAttachment], count: Int) {
+        init(_ source: AttachmentSource, target: Destination, attachments: [MultimodalAttachment], photos: [String: ChatPhotoPreview]) {
             self.source = source
             self.target = target
-            previous = photos.compactMap { photo in photo.pickerItem.map { (photo.id, $0) } }
+            previous = attachments.compactMap { file in photos[file.id]?.pickerItem.map { (file.id, $0) } }
             selection = previous.map { $0.item }
-            maximum = max(1, ChatBox.most - count + previous.count)
+            maximum = max(1, ChatBox.most - attachments.count + previous.count)
         }
     }
 
@@ -55,9 +55,9 @@ extension ChatBox {
 
     func choose(_ source: AttachmentSource, for target: Destination) {
         guard let place = resolve(target), presented == nil, target.draft.preparing == nil else { return }
-        let count = store.draft(in: place)?.attachments.count ?? 0
-        guard count < Self.most else { store.errorBanner = Self.tooMany; return }
-        let choice = AttachmentPicker(source, target: target, photos: target.draft === draft ? photos : [], count: count)
+        let files = store.draft(in: place)?.attachments ?? []
+        guard files.count < Self.most else { store.errorBanner = Self.tooMany; return }
+        let choice = AttachmentPicker(source, target: target, attachments: files, photos: target.draft === draft ? photos : [:])
         picker = choice
         guard source == .camera else {
             presented = source
@@ -67,7 +67,7 @@ extension ChatBox {
             let allowed = await PhoneCamera.allowed()
             guard picker === choice, resolve(target) != nil else { return }
             guard allowed else {
-                store.errorBanner = "I can't use the camera until you allow it in iPhone Settings."
+                PhoneRequests.shared.denied = .camera
                 return
             }
             presented = .camera
@@ -88,7 +88,7 @@ extension ChatBox {
         Task {
             defer { target.draft.preparing = nil }
             var files: [MultimodalAttachment] = []
-            var photos: [PendingPhotoAttachment] = []
+            var previews: [String: ChatPhotoPreview] = [:]
             var removed: Set<String> = []
             var problems: [(name: String, reason: String)] = []
             switch result {
@@ -110,11 +110,12 @@ extension ChatBox {
             case .camera(let image, let moment):
                 let prepared = await Task.detached(priority: .userInitiated) {
                     image.jpegData(compressionQuality: 0.95).flatMap { try? MobileChatAttachmentPreparation.picture($0, takenAt: moment) }.flatMap {
-                        MobileChatAttachmentPreparation.pendingPhoto($0, name: "iphone-photo.jpg")
+                        MobileChatAttachmentPreparation.pendingPhoto($0, name: "\(PhoneDevice.symbol)-photo.jpg")
                     }
                 }.value
                 if let (attachment, thumbnail) = prepared {
-                    photos.append(PendingPhotoAttachment(id: attachment.id, attachment: attachment, thumbnail: thumbnail))
+                    files.append(attachment)
+                    previews[attachment.id] = ChatPhotoPreview(thumbnail: thumbnail)
                 } else {
                     problems.append(("", "I couldn’t prepare the photo you took for chat."))
                 }
@@ -125,25 +126,26 @@ extension ChatBox {
                         guard let source = try await item.loadTransferable(type: Data.self),
                               let prepared = try await Task.detached(priority: .userInitiated, operation: {
                                   try MobileChatAttachmentPreparation.pendingPhoto(MobileChatAttachmentPreparation.picture(source),
-                                                                                  name: "iphone-photo-\(index + 1).jpg")
+                                                                                  name: "\(PhoneDevice.symbol)-photo-\(index + 1).jpg")
                               }).value else {
                             problems.append(("Photo \(index + 1)", "I couldn’t open this photo. Try another copy."))
                             continue
                         }
                         let (attachment, thumbnail) = prepared
-                        photos.append(PendingPhotoAttachment(id: attachment.id, attachment: attachment, thumbnail: thumbnail, pickerItem: item))
+                        files.append(attachment)
+                        previews[attachment.id] = ChatPhotoPreview(thumbnail: thumbnail, pickerItem: item)
                     } catch {
                         problems.append(("Photo \(index + 1)", Self.failure(error, photo: true)))
                     }
                 }
             }
-            edit(target, adding: photos, files: files) { kept in
+            edit(target, adding: previews, files: files) { kept in
                 let remaining = kept.attachments.filter { !removed.contains($0.id) }
-                guard remaining.count + photos.count + files.count <= Self.most else {
+                guard remaining.count + files.count <= Self.most else {
                     store.errorBanner = Self.tooMany
                     return
                 }
-                kept.attachments = remaining + photos.map(\.attachment) + files
+                kept.attachments = remaining + files
                 if !problems.isEmpty { store.errorBanner = Self.notice(problems) }
             }
         }

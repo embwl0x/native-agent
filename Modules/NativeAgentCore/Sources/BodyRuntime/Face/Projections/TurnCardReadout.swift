@@ -113,7 +113,6 @@ public enum TurnCardReadout {
             clock: MacChatTurnCardModel.Clock(
                 startedAt: presentation.startedAt,
                 endedAt: presentation.endedAt,
-                lastMovementAt: presentation.lastMovementAt,
                 isTerminal: isTerminal,
                 stepStartedAt: running?.occurredAt
             ),

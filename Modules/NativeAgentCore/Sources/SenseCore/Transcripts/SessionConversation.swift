@@ -1,8 +1,9 @@
 import Foundation
+import NativeAgentCore
 import NativeAgentShared
 import PersistenceCore
 
-// Blueprint: | `SessionConversation.swift` | `SessionConversation`: A conversation's kind and helper, from the live and archived indexes |
+// Blueprint: | `SessionConversation.swift` | `SessionConversation`: Conversation kind, helper and name lookup in the live and archived indexes |
 
 public struct SessionConversation: Sendable {
     private let kinds: [String: ChatThreadKind]
@@ -68,13 +69,37 @@ public struct SessionConversation: Sendable {
         return try Self.checkedArchivedIndex(dataRoot).kind(sessionID)
     }
 
+    package static func commandTitle(_ stored: String) -> String {
+        BridgeRoutingPrefix.stripping(stored)
+    }
+
+    package static func titled<Row>(_ name: String, in rows: [Row], identity: (Row) -> (String?, String?, Bool)) -> [Row] {
+        var seen = Set<String>()
+        return rows.filter { row in
+            let (id, title, archived) = identity(row)
+            guard !archived, let title, !name.isEmpty,
+                  commandTitle(title).caseInsensitiveCompare(name) == .orderedSame || title.caseInsensitiveCompare(name) == .orderedSame
+            else { return false }
+            return id.map { seen.insert($0).inserted } ?? true
+        }
+    }
+
+    package static func titled(_ name: String, in rows: [[String: JSONValue]]) -> [[String: JSONValue]] {
+        titled(name, in: rows) { ($0["id"]?.stringValue, $0["title"]?.stringValue, $0["archived"] == .bool(true)) }
+    }
+
+    package static func ambiguousTitle(_ count: Int) -> String {
+        "\(count) conversations share that title; pass the session_id instead (chat.list lists them)."
+    }
+
     package static func checkedRow(_ id: String, dataRoot: URL, matchingTitle: Bool = false) throws -> [String: JSONValue]? {
-        let hot = try ChatSessionIndexFile.snapshot(at: dataRoot.appendingPathComponent("chat/sessions.json"))
+        let hot = try ChatSessionIndexFile.snapshot(at: DataRootPaths.chatSessionIndex(in: dataRoot))
         if let row = hot.byID[id] { return row }
         if let row = try ArchivedConversations.now(dataRoot: dataRoot).latest[id] { return row }
         guard matchingTitle else { return nil }
-        let named = hot.rows.filter { $0["title"]?.stringValue?.caseInsensitiveCompare(id) == .orderedSame }
-        return named.count == 1 ? named[0] : nil
+        let named = titled(id, in: hot.rows)
+        guard named.count <= 1 else { throw ToolFailureError(ambiguousTitle(named.count), effects: .none, code: "ambiguous_title") }
+        return named.first
     }
 
     public static func kind(_ session: ChatSession) -> ChatThreadKind {
@@ -98,7 +123,7 @@ public struct SessionConversation: Sendable {
     }
 
     private static func checkedHotIndex(_ dataRoot: URL) throws -> SessionConversation {
-        try ChatSessionIndexFile.snapshot(at: dataRoot.appendingPathComponent("chat/sessions.json")).sessionConversation
+        try ChatSessionIndexFile.snapshot(at: DataRootPaths.chatSessionIndex(in: dataRoot)).sessionConversation
     }
 
     private static func checkedArchivedIndex(_ dataRoot: URL) throws -> SessionConversation {
@@ -107,7 +132,7 @@ public struct SessionConversation: Sendable {
 
     public static func declare(_ sessionID: String, kind: ChatThreadKind, title: String, source: String,
                                dataRoot: URL, createIfMissing: Bool = true, workOpening: ChatSession.WorkOpening? = nil) async throws {
-        let path = dataRoot.appendingPathComponent("chat/sessions.json")
+        let path = DataRootPaths.chatSessionIndex(in: dataRoot)
         try await ChatSessionIndexFile.mutate(at: path) { rows in
             if let index = rows.firstIndex(where: { $0["id"] == .string(sessionID) }) {
                 rows[index]["threadKind"] = .string(kind.rawValue)
@@ -115,7 +140,7 @@ public struct SessionConversation: Sendable {
             } else if createIfMissing {
                 var row: [String: JSONValue] = [
                     "id": .string(sessionID), "title": .string(title), "source": .string(source), "threadKind": .string(kind.rawValue),
-                    "createdAt": .string(NativeTimestampFormat.plainZulu(Date())), "archived": .bool(false),
+                    "createdAt": .string(NativeTimestampFormat.fractionalZulu(Date())), "archived": .bool(false),
                     "messageCount": .int(0), ChatSessionIndexFile.transcriptGenerationKey: .int(0)
                 ]
                 if let workOpening { row["workOpening"] = try JSONValue.fromEncodable(workOpening) }

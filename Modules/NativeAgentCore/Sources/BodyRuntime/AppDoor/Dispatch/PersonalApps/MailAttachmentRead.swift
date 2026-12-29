@@ -40,8 +40,8 @@ enum MailAttachmentRead {
             .compactMap { $0.hasPrefix("V") ? Int($0.dropFirst()) : nil }.max()
         var database: OpaquePointer?
         guard let version, unsafe sqlite3_open_v2(library.appendingPathComponent("V\(version)/MailData/Envelope Index").path, &database,
-                                           SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX, nil) == SQLITE_OK, let database else {
-            if let database { unsafe sqlite3_close(database) }
+                                           SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX, nil) == SQLITE_OK, let database = unsafe database else {
+            if let database = unsafe database { unsafe sqlite3_close(database) }
             throw indexError
         }
         defer { unsafe sqlite3_close(database) }
@@ -51,7 +51,7 @@ enum MailAttachmentRead {
             SELECT b.url, g.message_id_header FROM messages m JOIN mailboxes b ON b.ROWID = m.mailbox
             LEFT JOIN message_global_data g ON g.ROWID = m.global_message_id WHERE m.ROWID = ? AND m.deleted = 0
             """
-        guard unsafe sqlite3_prepare_v2(database, sql, -1, &statement, nil) == SQLITE_OK, let statement else { throw indexError }
+        guard unsafe sqlite3_prepare_v2(database, sql, -1, &statement, nil) == SQLITE_OK, let statement = unsafe statement else { throw indexError }
         defer { unsafe sqlite3_finalize(statement) }
         unsafe sqlite3_bind_int64(statement, 1, locator.id)
         let step = unsafe sqlite3_step(statement)

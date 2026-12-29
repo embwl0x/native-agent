@@ -98,6 +98,7 @@ extension NativeAgentEngine {
         }
         let refresh = doctor.activityRefresh
         let elsewhere = await Faults.now(dataRoot, except: [.doctor])
+        let todayIssues = await today.diagnosticRows
         for fault in elsewhere.faults { if let page = fault.page { keys[fault.id] = .object(["open": .string(page)]) } }
         let facts: [String: JSONValue] = [
             "doctor": .object([
@@ -105,7 +106,7 @@ extension NativeAgentEngine {
                 "runFailure": faceText(doctor.latestRunFailure), "reportIssue": faceText(doctor.reportAvailabilityIssue),
                 "completedAt": DiagnosticsFacts.stamp(doctor.reportCompletedAt), "checks": checks,
             ]),
-            "faults": .array(elsewhere.faults.map(\.row)), "faultsUnread": .object(elsewhere.unread.mapValues(JSONValue.string)),
+            "faults": .array(elsewhere.faults.map(\.row) + todayIssues), "faultsUnread": .object(elsewhere.unread.mapValues(JSONValue.string)),
             "loops": .array(loops), "backgroundCheck": backgroundCheck, "watchdog": watchdog, "mac": mac,
             "runs": .object(["read": runs.readSucceeded.map(JSONValue.bool) ?? .null, "count": .int(Int64(runs.rows.count)),
                              "recent": .array(recentRuns)]),

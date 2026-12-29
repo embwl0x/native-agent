@@ -10,12 +10,12 @@ import Darwin
 import Observation
 // Blueprint: | `TranscriptsFacade+SessionMutations.swift` | Canonical session creation, archive and generation-checked clearing, the window's picture of a conversation going with it |
 extension TranscriptsFacade {
-    @concurrent public nonisolated func create(id: String = UUID().uuidString, title: String,
+    @concurrent public nonisolated func create(id: String = UUID().uuidString, title: String?,
                                                sourceKey: String? = nil) async throws -> NativeAgentShared.ChatSession {
-        let now = NativeTimestampFormat.plainZulu(Date())
+        let now = NativeTimestampFormat.fractionalZulu(Date())
         var sessionRow: [String: JSONValue] = [
             "id": .string(id),
-            "title": .string(title),
+            "title": .string(title ?? ChatSession.placeholderTitle),
             "source": .string("app"),
             "threadKind": .string(ChatThreadKind.direct.rawValue),
             "createdAt": .string(now),
@@ -25,9 +25,7 @@ extension TranscriptsFacade {
             ChatSessionIndexFile.transcriptGenerationKey: .int(0),
         ]
         if let sourceKey, !sourceKey.isEmpty { sessionRow["sourceKey"] = .string(sourceKey) }
-        if !ChatShellConversationRow.isMachineTitle(title, session: try NativeAgentShared.ChatSession(row: sessionRow)) {
-            sessionRow[ConversationSubject.followsKey] = .bool(false)
-        }
+        if title != nil { sessionRow[ChatSession.titleFollowsKey] = .bool(false) }
         let rowToInsert = sessionRow
         let sessionsPath = DataRootPaths.chatSessionIndex(in: self.dataRoot)
         try await DurableFiles.withFileLock(sessionsPath) {
@@ -42,7 +40,7 @@ extension TranscriptsFacade {
         let updated: [String: JSONValue]? = try await ChatSessionIndexFile.mutate(at: sessionsPath) { sessions in
             guard let idx = sessions.firstIndex(where: { $0["id"] == .string(id) }) else { return nil }
             var row = sessions[idx]
-            if let title { row["title"] = .string(title); row[ConversationSubject.followsKey] = .bool(false) }
+            if let title { row["title"] = .string(title); row[ChatSession.titleFollowsKey] = .bool(false) }
             sessions[idx] = row
             return row
         }
@@ -70,9 +68,7 @@ extension TranscriptsFacade {
                 userInfo: [NSLocalizedDescriptionKey: "Cannot clear chat messages: invalid chat session id"]
             )
         }
-        let messagesPath = DataRootPaths.chatDirectory(in: dataRoot)
-            .appendingPathComponent("messages", isDirectory: true)
-            .appendingPathComponent("\(safeSessionId).jsonl")
+        let messagesPath = DataRootPaths.liveTranscript(safeSessionId, in: dataRoot)
         let sessionsPath = DataRootPaths.chatSessionIndex(in: dataRoot)
         let usagePath = DataRootPaths.chatDirectory(in: dataRoot)
             .appendingPathComponent("session_state", isDirectory: true)
@@ -101,7 +97,7 @@ extension TranscriptsFacade {
                 cleared[index]["firstMessageAt"] = .null
                 cleared[index]["lastMessageAt"] = .null
                 cleared[index]["lastMessagePreview"] = .null
-                cleared[index]["updatedAt"] = .string(NativeTimestampFormat.plainZulu(Date()))
+                cleared[index]["updatedAt"] = .string(NativeTimestampFormat.fractionalZulu(Date()))
                 ChatSessionIndexFile.bumpTranscriptGeneration(in: &cleared[index])
                 do {
                     guard let version = ChatSessionIndexFile.transcriptVersion(at: messagesPath) else { throw CocoaError(.fileReadUnknown) }

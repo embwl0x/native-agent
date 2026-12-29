@@ -56,7 +56,7 @@ actor ReelSheets {
         }
         func draw(_ text: (frame: CTFramesetter, size: CGSize), top: CGFloat) {
             let place = CGRect(x: (size.width - room.width) / 2, y: top - text.size.height - 2, width: room.width, height: text.size.height + 2)
-            CTFrameDraw(CTFramesetterCreateFrame(text.frame, CFRange(location: 0, length: 0), CGPath(rect: place, transform: nil), nil), context)
+            unsafe CTFrameDraw(CTFramesetterCreateFrame(text.frame, CFRange(location: 0, length: 0), CGPath(rect: place, transform: nil), nil), context)
         }
         var points = short / 13, said = set(words.isEmpty ? "\u{2026}" : words, points, 0.95)
         while said.size.height > room.height, points > short / 40 {

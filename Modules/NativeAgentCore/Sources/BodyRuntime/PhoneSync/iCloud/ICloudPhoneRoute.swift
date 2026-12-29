@@ -4,6 +4,8 @@ import NativeAgentCore
 public struct ICloudPhoneRoute: Sendable, Equatable {
     let routeKey: String
     let replyTo: String
+    let device: String?
+    enum Sender: NativeAgentCore.TurnPart { static let unset: String? = nil }
     static let clientSurfaces: Set<String> = ["iphone"]
 
     struct Malformed: Error {
@@ -12,7 +14,7 @@ public struct ICloudPhoneRoute: Sendable, Equatable {
         let routeKey: String?
     }
 
-    static func read(_ metadata: [String: String]?) throws(Malformed) -> ICloudPhoneRoute {
+    static func read(_ metadata: [String: String]?, device: String?) throws(Malformed) -> ICloudPhoneRoute {
         guard let routeKey = metadata?["routeKey"] else {
             throw Malformed(field: "routeKey", words: "The iPhone message has no routeKey, so no device can be answered.", routeKey: nil)
         }
@@ -29,6 +31,6 @@ public struct ICloudPhoneRoute: Sendable, Equatable {
                 iPhone app and send it again.
                 """, routeKey: routeKey)
         }
-        return ICloudPhoneRoute(routeKey: routeKey, replyTo: surface)
+        return ICloudPhoneRoute(routeKey: routeKey, replyTo: surface, device: device)
     }
 }

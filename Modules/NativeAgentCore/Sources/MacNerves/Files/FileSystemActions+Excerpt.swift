@@ -62,7 +62,6 @@ extension FileSystemActions {
         guard startLineRaw <= ExcerptPosition.limit else {
             return errResult("start_line is beyond any readable file.", code: "bad_input")
         }
-        var startLine = max(1, startLineRaw)
         let reach = ctx.turn?.reach ?? .mind, maxLines = excerptLines(input, reach)
         for key in ["query", "version", "position"] {
             switch input[key] {
@@ -72,8 +71,6 @@ extension FileSystemActions {
         }
         let query = input["query"]?.stringValue ?? ""
         let asking = !query.allSatisfy(\.isWhitespace)
-        var expectedVersion = input["version"]?.stringValue ?? ""
-        let hasStartLine = (input["start_line"] ?? .null) != .null
         let resolved = resolvePath(rawPath, repoRoot: ctx.repoRoot, workspaceRoot: ctx.workspaceRoot)
         if let folder, NativeAgentWorkspaceRoot.relativePath(resolved.path, under: folder.path) == nil {
             return errResult("This entry leads outside the folder.", code: "outside_folder")
@@ -121,17 +118,27 @@ extension FileSystemActions {
             } catch let failure as FileReadFailure { return errResult(failure.message, code: failure.code, path: resolved) }
             catch { return errResult(error.localizedDescription, code: "read_failed") }
         }
+        return await textExcerpt(resolved, rawPath: rawPath, input: input, ctx, inFolder: folder != nil, query: query, asking: asking,
+            startLine: max(1, startLineRaw), maxLines: maxLines, tail: tail, reach: reach, pageBytes: pageBytes, held: held)
+    }
+
+    private static func textExcerpt(_ resolved: URL, rawPath: String, input: [String: JSONValue], _ ctx: ConnectorActionContext,
+                                    inFolder: Bool, query: String, asking: Bool, startLine: Int, maxLines: Int, tail: Bool,
+                                    reach: Reach, pageBytes: Int?, held: HeldLines?) async -> JSONValue {
+        var startLine = startLine
+        var expectedVersion = input["version"]?.stringValue ?? ""
+        let hasStartLine = (input["start_line"] ?? .null) != .null
         var requested: ExcerptPosition?
         var follow = false
         if let text = input["position"]?.stringValue, !text.isEmpty, !ctx.readOptions.metadataOnly {
             guard let parsed = ExcerptPosition(text) else {
                 return errResult("position must be copied unchanged from a previous reading's position.", code: "bad_input")
             }
-            if folder != nil, expectedVersion.isEmpty, !hasStartLine {
+            if inFolder, expectedVersion.isEmpty, !hasStartLine {
                 expectedVersion = parsed.version
                 startLine = parsed.line + 1
             }
-            follow = folder == nil && expectedVersion.isEmpty && !hasStartLine
+            follow = !inFolder && expectedVersion.isEmpty && !hasStartLine
             guard follow || (parsed.version == expectedVersion && parsed.line + 1 == startLine) else {
                 return errResult("""
                     Copy next unchanged: a position continues alone, or with the start_line and version the same next gave it.

@@ -4,6 +4,15 @@ import NativeAgentShared
 // Blueprint: | `ExperienceStore+AttentionSettlement.swift` | Checked attention membership, reading claims and atomic terminal settlement. |
 
 extension ExperienceStore {
+    @concurrent package nonisolated func returnBatch(_ id: String) async throws -> (batch: Attention.Batch, ended: Date?)? {
+        try await reading { db in
+            let records = try Self.attentionRecords([id], in: db)
+            guard let row = records[id], row.kind == Attention.batchKind else { return nil }
+            guard let state = try Self.attentionBatch(id, on: row.subject, records: records) else { return nil }
+            return (state.batch, records[Self.attentionKey(Attention.batchEndKind, id)]?.at)
+        }
+    }
+
     @concurrent nonisolated func attentionBatch(_ id: String, on route: String) async throws -> Attention.BatchState? {
         try await reading { try Self.attentionBatch(id, on: route, in: $0) }
     }

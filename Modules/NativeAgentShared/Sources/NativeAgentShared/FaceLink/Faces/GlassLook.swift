@@ -75,7 +75,7 @@ public struct GlassLook: Codable, Sendable, Equatable {
         public var edgeCarries: Bool { primary < GlassLook.primaryFloor || secondary < GlassLook.secondaryFloor }
 
         public var hex: String {
-            "#" + [red, green, blue].map { String(format: "%02X", Int(($0 * 255).rounded())) }.joined()
+            "#" + [red, green, blue].map { unsafe String(format: "%02X", Int(($0 * 255).rounded())) }.joined()
         }
     }
 
@@ -106,8 +106,8 @@ public struct GlassLook: Codable, Sendable, Equatable {
 
     public static func said(_ look: GlassLook?, solid: Bool = false) -> String {
         let shown = look?.drawn ?? GlassLook().drawn
-        let ratio = { (value: Double) in String(format: "%.1f:1", (value * 10).rounded(.down) / 10) }
-        let amount = { (value: Double) in String(format: "%.2f", value) }
+        let ratio = { (value: Double) in unsafe String(format: "%.1f:1", (value * 10).rounded(.down) / 10) }
+        let amount = { (value: Double) in unsafe String(format: "%.2f", value) }
         var words = (look == nil ? "today's default, " : "") + "tint \(shown.hex) at clearness \(amount(shown.clearness))"
         if solid {
             return words + ", drawn solid because Reduce Transparency is on: its words read \(ratio(shown.solidPrimary)) against their edge"

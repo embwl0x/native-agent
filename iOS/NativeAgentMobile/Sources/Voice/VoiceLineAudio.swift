@@ -22,8 +22,16 @@ actor VoiceLineAudio {
 
     func listen(into sound: VoiceSound, requiredLine: String?, onLevel: @escaping @Sendable (Float) -> Void,
                 onError: @escaping @Sendable (any Error) -> Void) throws -> Date {
+        try Task.checkCancellation()
         closeEngine()
         reading = nil
+        var started = false
+        defer {
+            if !started {
+                closeEngine()
+                rest()
+            }
+        }
         self.sound = sound
         let session = AVAudioSession.sharedInstance()
         try session.setCategory(.playAndRecord, mode: .voiceChat, options: [.defaultToSpeaker, .allowBluetoothHFP])
@@ -37,13 +45,9 @@ actor VoiceLineAudio {
         deviceChange = NotificationCenter.default.addObserver(forName: .AVAudioEngineConfigurationChange, object: engine, queue: nil) {
             [weak self] _ in Task { await self?.changeDevice(running, requiredLine: requiredLine, onLevel: onLevel, onError: onError) }
         }
-        do {
-            try capture(engine, into: sound, requiredLine: requiredLine, onLevel: onLevel, onError: onError)
-            return .now
-        } catch {
-            closeEngine()
-            throw error
-        }
+        try capture(engine, into: sound, requiredLine: requiredLine, onLevel: onLevel, onError: onError)
+        started = true
+        return .now
     }
 
     private func capture(_ engine: AVAudioEngine, into sound: VoiceSound, requiredLine: String?,
@@ -63,6 +67,7 @@ actor VoiceLineAudio {
         if let requiredLine, !VoiceActivity.permitsRecording(line: requiredLine) {
             throw VoicePressUnheard(reason: "The Live Activity is no longer active.")
         }
+        try Task.checkCancellation()
         try engine.start()
     }
 
@@ -85,27 +90,32 @@ actor VoiceLineAudio {
     }
 
     func closeMicrophone(_ sound: VoiceSound) {
-        if self.sound === sound { closeEngine() }
+        guard self.sound === sound else { return }
+        closeEngine()
+        rest()
     }
 
-    func rest() throws {
-        guard engine == nil, isActive else { return }
+    private func rest() {
+        guard engine == nil, reading == nil, isActive else { return }
         isActive = false
-        try AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        do { try AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation) }
+        catch { NSLog("[VoiceLine] audio session deactivate failed: %@", error.localizedDescription) }
     }
 
-    func beginReading(_ token: UUID) throws {
-        guard engine == nil, !isActive else { throw SpeechListener.Failure("The voice line is open, so nothing was read aloud.") }
+    func beginReading(_ token: UUID, mixing: Bool) throws {
+        try Task.checkCancellation()
+        guard engine == nil else { throw SpeechListener.Failure("The voice line is open, so nothing was read aloud.") }
         let session = AVAudioSession.sharedInstance()
-        try session.setCategory(.playback, mode: .spokenAudio, options: [.mixWithOthers])
+        try session.setCategory(.playback, mode: .spokenAudio, options: mixing ? [.mixWithOthers] : [])
         try session.setActive(true)
+        isActive = true
         reading = token
     }
 
-    func endReading(_ token: UUID) throws {
+    func endReading(_ token: UUID) {
         guard reading == token else { return }
         reading = nil
-        try AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        rest()
     }
 
     nonisolated static func tick(_ frequency: Double) throws -> AVAudioPlayer {

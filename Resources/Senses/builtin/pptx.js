@@ -1,3 +1,4 @@
+// Blueprint: | `pptx.js` | PowerPoint slide reader |
 // File-declared shape roles, ordered text names, and separate paragraph things.
 var read = (() => {
     const K = NativeKit, X = SenseXML, addTable = SenseDocuments.addTable;

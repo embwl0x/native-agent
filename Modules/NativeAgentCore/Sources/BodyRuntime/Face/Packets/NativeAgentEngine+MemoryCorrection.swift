@@ -18,6 +18,9 @@ extension NativeAgentEngine {
         guard stored.isHeld() else { throw Self.memoryPast }
         func trimmed(_ text: String) -> String { text.trimmingCharacters(in: .whitespacesAndNewlines) }
         let held = ContextSecretContentPolicy.redactedFragment(stored.content)
+        let shown = ContextSecretContentPolicy.redactedFragment(stored.wording)
+        let revision = try StableHash.sortedJSONSHA256(shown)
+        try tap.checkFormRevision(revision)
         let wrong = trimmed(call.args["wrong"]?.stringValue ?? "")
         let copy = trimmed(call.args["words"]?.stringValue ?? "")
         let rewritten = !copy.isEmpty && copy != trimmed(held)
@@ -28,7 +31,7 @@ extension NativeAgentEngine {
         var text = """
             Correct what you remember. The memory (id \(id)) says:
 
-            "\(held)"
+            "\(shown)"
 
             What's actually true:
             """
@@ -45,7 +48,7 @@ extension NativeAgentEngine {
         let committed = ["wrong", "words"].map { FaceCommittedField(id: $0, value: call.args[$0]) }
         do {
             try await storage.noteCorrection(.init(session: session, message: message, at: NativeTimestampFormat.fractionalZulu(Date()),
-                                                   words: StableHash.sortedJSONSHA256(held)), on: id)
+                                                   words: revision), on: id)
         } catch {
             return FaceActOutcome(words: "Sent. This memory can't show it: " + error.localizedDescription, effects: .known, accepted: true, committed: committed)
         }
@@ -58,7 +61,7 @@ extension NativeAgentEngine {
             switch try await storage.replacement(of: stored) {
             case .held(let now)?:
                 return [.init(id: "corrected", title: "I corrected this. What I keep now",
-                              detail: TodayWords.line(ContextSecretContentPolicy.redactedFragment(now.content), limit: 160), at: at, tone: .done,
+                              detail: TodayWords.line(ContextSecretContentPolicy.redactedFragment(now.wording), limit: 160), at: at, tone: .done,
                               open: MemoriesFaceTarget.memory(now.id).link)]
             case .gone?: return [.init(id: "corrected", title: "I corrected this, and let go of what replaced it.", at: at, tone: .quiet)]
             case .past?, nil: return [.init(id: "past", title: "I don't go by this any more.", at: at, tone: .quiet)]
@@ -66,11 +69,11 @@ extension NativeAgentEngine {
         }
         var rows = try await storage.proposals(replacing: stored.id).map { proposal in
             PartFace.Row(id: MemoriesFaceTarget.proposal(proposal.id).row, title: "A correction is waiting for you",
-                         detail: TodayWords.line(ContextSecretContentPolicy.redactedFragment(proposal.content), limit: 160), at: proposal.stagedAt,
+                         detail: TodayWords.line(ContextSecretContentPolicy.redactedFragment(proposal.wording), limit: 160), at: proposal.stagedAt,
                          tone: .attention, open: MemoriesFaceTarget.proposal(proposal.id).link, actions: Self.reviewLevers(proposal.id))
         }
         if let sent = MemoryCorrectionSent(in: stored.metadata),
-           try StableHash.sortedJSONSHA256(ContextSecretContentPolicy.redactedFragment(stored.content)) == sent.words {
+           try StableHash.sortedJSONSHA256(ContextSecretContentPolicy.redactedFragment(stored.wording)) == sent.words {
             rows.append(.init(id: "sent", title: "You sent a correction", at: sent.at, open: "message:" + sent.session + "/" + sent.message))
         }
         let ended = MindCore.MemoryRecord(stored: stored).hasEnded(), broke = ended ? nil : MemoryEnding.broke(in: stored.metadata)

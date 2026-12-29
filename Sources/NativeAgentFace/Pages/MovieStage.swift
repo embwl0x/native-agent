@@ -9,6 +9,7 @@ import SwiftUI
 struct MovieStage: NSViewRepresentable {
     let url: URL
     let plays: Bool
+    @Environment(\.faceDrawing) private var drawing
     var holding: SpotHolding?
     var film: AVPlayer?
     var leaves: FileDrag.File?
@@ -24,6 +25,7 @@ struct MovieStage: NSViewRepresentable {
     func updateNSView(_ view: MovieView, context: Context) {
         view.leaves = leaves
         view.hold(holding)
+        view.followSound(drawing.shown)
     }
 
     static func dismantleNSView(_ view: MovieView, coordinator: ()) { view.end() }
@@ -63,7 +65,7 @@ final class MovieView: AVPlayerView {
             self?.pressed = nil
         }
         self.grip = grip
-        if ThingShape.Kind(type: url.pathExtension) == .sound { drawWave(on: overlay, film: film) }
+        if ThingShape.Kind(type: url.pathExtension) == .sound { drawWave(on: overlay) }
         watching = [
             observe(\.isReadyForDisplay) { [weak self] _, _ in Task { @MainActor [weak self] in self?.grip?.redraw() } },
             film.observe(\.timeControlStatus) { [weak self] _, _ in
@@ -78,22 +80,32 @@ final class MovieView: AVPlayerView {
 
     private static func time(_ seconds: Double) -> CMTime { CMTime(seconds: seconds, preferredTimescale: 600) }
 
-    private func drawWave(on overlay: NSView, film: AVPlayer) {
+    private func drawWave(on overlay: NSView) {
         overlay.layer?.addSublayer(wave)
         wave.contentsGravity = .resizeAspect
         head.backgroundColor = .white
         wave.addSublayer(head)
         grip?.room = { [weak self] in self?.waveRoom ?? .zero }
         grip?.wave = { [weak self] area in self.map { area.minX * $0.seconds } }
-        ticks = film.addPeriodicTimeObserver(forInterval: CMTime(value: 1, timescale: 10), queue: .main) { [weak self] _ in
-            MainActor.assumeIsolated { self?.placeHead() }
-        }
         let url = url
         reading = Task { [weak self] in
             guard let drawn = try? await Sight.look(url, side: 1920), !Task.isCancelled, let self else { return }
             seconds = drawn.shape.seconds ?? 0
             wave.contents = drawn.image
             placeWave()
+        }
+    }
+
+    func followSound(_ drawing: Bool) {
+        guard let player else { return }
+        if drawing, wave.superlayer != nil, ticks == nil {
+            placeHead()
+            ticks = player.addPeriodicTimeObserver(forInterval: CMTime(value: 1, timescale: 10), queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.placeHead() }
+            }
+        } else if !drawing, let ticks {
+            player.removeTimeObserver(ticks)
+            self.ticks = nil
         }
     }
 
@@ -131,8 +143,7 @@ final class MovieView: AVPlayerView {
     func end() {
         watching = []
         reading?.cancel()
-        if let ticks { player?.removeTimeObserver(ticks) }
-        ticks = nil
+        followSound(false)
         drag.end()
         player?.pause()
         player = nil

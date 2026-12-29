@@ -321,9 +321,9 @@ private struct FaceTextKit: NSViewRepresentable {
         view.isVerticallyResizable = true
         view.isHorizontallyResizable = false
         view.autoresizingMask = [.width]
-        view.textContainer?.widthTracksTextView = true
+        unsafe view.textContainer?.widthTracksTextView = true
         view.textContainerInset = NSSize(width: 0, height: NativeAgentSpacing.xs)
-        view.textContainer?.lineFragmentPadding = 0
+        unsafe view.textContainer?.lineFragmentPadding = 0
         view.minSize = .zero
         view.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
         view.frame = NSRect(x: 0, y: 0, width: scroll.contentSize.width, height: 0)
@@ -351,7 +351,7 @@ private struct FaceTextKit: NSViewRepresentable {
         view.shows(pointed)
         if context.coordinator.find != find {
             context.coordinator.find = find
-            scroll.window?.makeFirstResponder(view)
+            unsafe scroll.window?.makeFirstResponder(view)
             let command = NSMenuItem()
             command.tag = NSTextFinder.Action.showFindInterface.rawValue
             view.performTextFinderAction(command)

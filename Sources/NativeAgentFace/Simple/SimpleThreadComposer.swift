@@ -11,7 +11,7 @@ struct SimpleComposer<Recipient: View>: View {
     var destination: String?
     let placeholder: String
     var stop: (() -> Void)?
-    let send: (ComposerSnapshot) -> Void
+    let send: (ComposerSubmission) -> Void
     @ViewBuilder var recipient: Recipient
 
     private var shape: RoundedRectangle {
@@ -54,7 +54,7 @@ struct SimpleComposer<Recipient: View>: View {
 
     private func submit() {
         guard readiness() == .ready else { return }
-        send(appModel.readFaceComposer(session: place))
+        send(appModel.submission(in: place))
     }
 }
 

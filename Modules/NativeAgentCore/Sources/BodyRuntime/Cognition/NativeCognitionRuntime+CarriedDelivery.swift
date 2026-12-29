@@ -16,6 +16,7 @@ extension NativeCognitionRuntime {
         do {
             let receipt: JSONValue
             let ranNow: Bool
+            let reading: WatchReading?
             let previous = try await MyQueueCarried.run(once: once, dataRoot: root, includingPreviousFor: handle)
             if let run = previous, run.once == once {
                 if run.done == true {
@@ -26,6 +27,7 @@ extension NativeCognitionRuntime {
                     throw PersistenceCoreError.ioFailure("The saved habit run has no receipt: " + once)
                 }
                 receipt = saved
+                reading = nil
                 ranNow = false
             } else {
                 if let previous, previous.done != true,
@@ -43,42 +45,30 @@ extension NativeCognitionRuntime {
                 }
                 guard await admits(admission) else { return false }
                 let engine = try rootEngine()
-                let reserved = JSONValue.object(["status": .string("outcome_unknown"),
-                    "detail": .string("This habit's attempt was interrupted. Reconcile its effects before repeating it."),
-                    "call": entry.step.action ?? .null])
+                let reserved = entry.step.watch == nil
+                    ? JSONValue.object(["status": .string("outcome_unknown"),
+                        "detail": .string("This habit's attempt was interrupted. Reconcile its effects before repeating it."),
+                        "call": entry.step.action ?? .null])
+                    : JSONValue.object(["status": .string("outcome_unknown"), "detail": .string("My watch was interrupted before I could save its answer.")])
                 try await MyQueueCarried.keep(entry.item, once: once, receipt: reserved,
                     watch: entry.step.watch == nil ? nil : previous?.watch, store: store)
                 guard await admits(admission) else {
                     try await settle { try await MyQueueCarried.withdrawUnstarted(once: once, receipt: reserved, previous: previous, dataRoot: root) }
                     return false
                 }
-                receipt = await PartWakeCoordinator.runCarried(entry, engine: engine)
+                if let names = entry.step.watch {
+                    let result = await WatchReading.observe(names, entry: entry, previous: previous, at: admission.moment.occurrence, engine: engine)
+                    reading = result
+                    receipt = result.receipt
+                } else {
+                    reading = nil
+                    receipt = await PartWakeCoordinator.runCarried(entry, engine: engine)
+                }
                 ranNow = true
             }
-            let reply = ToolResult(receipt)
-            let outcome = reply.payload.objectValue?["result"] ?? reply.payload
-            let result = outcome.objectValue?["returned"] ?? outcome
-            let returnedReply = ToolResult(result)
-            let resultNamesOutcome = result.objectValue.map { fields in
-                ["status", "state", "ok", "success", "error", "isError", "is_error"].contains { fields[$0] != nil }
-            } ?? false
-            let unknownEffects = Self.hasUnknownHabitEffects(reply.payload)
-            let answered = !unknownEffects
-                && !ChatToolOutcome.isWaitingApproval(reply.payload) && !reply.isWaitingInteraction
-                && !ChatToolOutcome.isWaitingApproval(returnedReply.payload) && !returnedReply.isWaitingInteraction
-                && result.objectValue?["needs_me"] == nil && outcome.objectValue?["needs_me"] == nil
-                && receipt.objectValue?["needs_me"] == nil
-                && outcome.objectValue?["handed_back"] == nil
-                && outcome.objectValue?["accounting_error"] == nil
-                && (result.objectValue?["again"] == nil || result.objectValue?["again"] == .null)
-            let finished = answered && reply.outcome == .succeeded
-                && (!resultNamesOutcome || returnedReply.outcome == .succeeded)
-            let reading: WatchReading?
-            if ranNow, answered, let paths = entry.step.watch {
-                reading = WatchReading(receipt, finished: finished, watching: paths, item: entry.item, before: previous?.watch)
-            } else { reading = nil }
-            let retained = reading?.receipt ?? receipt
-            let report = reading == nil ? reply : ToolResult(retained)
+            let attempt = HabitResult(receipt)
+            let reply = attempt.reply, returnedReply = attempt.returnedReply
+            let finished = attempt.finished, unknownEffects = attempt.unknownEffects
             let watching = entry.step.watch != nil
             let quiet = reading?.quiet == true
             let observed = reading == nil ? previous?.watch : reading?.observation
@@ -88,24 +78,24 @@ extension NativeCognitionRuntime {
                 ActDid(in: $0) == .looked && $0["action"]?.stringValue?.hasPrefix("authored.") != true
             }
             let hasWords = entry.step.say.map { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty } ?? false
-            let words = MyQueue.spoken(entry)
+            let words = entry.step.question == nil || receipt.objectValue?["answer"] == .string("yes") ? MyQueue.spoken(entry) : nil
             let news = entry.step.keepsNews
             let completed = finished && !judgedEnd && (watching
-                ? !quiet && report.said("completed") && report.outcome == .succeeded && (words != nil || news)
+                ? !quiet && reply.said("completed") && reply.outcome == .succeeded && (words != nil || news)
                 : !looked && (!hasWords || words != nil))
-            let note: String? = if completed { try Self.habitNote(watching ? retained : returnedReply.payload, at: at) } else { nil }
+            let note: String? = if completed { try Self.habitNote(watching ? receipt : returnedReply.payload, at: at) } else { nil }
             let noteAwaitingSpeech = words == nil ? nil : note
             let pending: MyQueueCarried.Settlement?
             if ranNow || noteAwaitingSpeech != nil {
                 pending = try await settle {
-                    try await MyQueueCarried.keep(entry.item, once: once, receipt: retained,
+                    try await MyQueueCarried.keep(entry.item, once: once, receipt: receipt,
                         noteAwaitingSpeech: noteAwaitingSpeech, watch: watching ? observed : nil, quiet: quiet, store: store)
                 }
             } else {
                 pending = nil
             }
             if watching {
-                guard let current = try await MyQueue.entry(handle, store: store), current.step == entry.step,
+                guard let current = try await MyQueue.entry(handle, store: store), current.step.sameFiling(as: entry.step),
                       current.step.canRun, !current.item.isStopped, !MyQueue.isOver(current, at: now()) else { return false }
                 if quiet {
                     try await settle { try await MyQueue.consumeRelease(entry.item, once: once, store: store) }
@@ -113,17 +103,17 @@ extension NativeCognitionRuntime {
                 }
             }
             guard completed else {
-                return await post(entry.item, once: once, at: at, receipt: (report, unknownEffects), admission: admission)
+                return await post(entry.item, once: once, at: at, receipt: (reply, unknownEffects), admission: admission)
             }
             if news {
-                let fields = retained.objectValue ?? [:]
-                guard let summary = fields["summary"]?.stringValue else {
+                let fields = receipt.objectValue ?? [:]
+                guard let summary = WatchReading.summary(receipt) else {
                     throw PersistenceCoreError.ioFailure("The watch kept no change to report.")
                 }
                 let evidence = fields["dispatch_receipt_id"]?.stringValue.map { " · receipt " + $0 } ?? ""
                 let change = SenseNews(senseID: "watch", version: 1, address: entry.name + evidence,
                     summary: summary, at: at, observationID: handle, changeID: once,
-                    peers: entry.step.peers, elevated: entry.step.elevated, whose: WhoseWords.recorded(in: retained))
+                    peers: entry.step.peers, elevated: entry.step.elevated, whose: WhoseWords.recorded(in: receipt))
                 guard await SenseNewsBoard.shared.keep(change) else {
                     throw PersistenceCoreError.ioFailure("I couldn't save the change for my next turn.")
                 }
@@ -131,12 +121,12 @@ extension NativeCognitionRuntime {
             if let words {
                 var delivered = false
                 if !isAdmissionClosed, !Task.isCancelled,
-                   let current = try await MyQueue.entry(handle, store: store), current.step == entry.step {
+                   let current = try await MyQueue.entry(handle, store: store), current.step.sameFiling(as: entry.step) {
                     delivered = await deliverSay(current, words: words, once: once, at: at,
                         habitNote: pending?.notes.first ?? note, admission: admission)
                 }
                 if let pending {
-                    try await settle { try await MyQueueCarried.finish(pending, store: store) }
+                    _ = try await settle { try await MyQueueCarried.finish(pending, store: store) }
                 }
                 return delivered
             } else {
@@ -147,6 +137,39 @@ extension NativeCognitionRuntime {
         } catch {
             queueFailed("habit", carried, "Its habit needs reconciliation: " + error.localizedDescription)
             return false
+        }
+    }
+
+    struct HabitResult {
+        let reply: ToolResult
+        let returnedReply: ToolResult
+        let answered: Bool
+        let finished: Bool
+        let unknownEffects: Bool
+
+        init(_ receipt: JSONValue) {
+            let reply = ToolResult(receipt)
+            let outcome = reply.payload.objectValue?["result"] ?? reply.payload
+            let result = outcome.objectValue?["returned"] ?? outcome
+            let returnedReply = ToolResult(result)
+            let resultNamesOutcome = result.objectValue.map { fields in
+                ["status", "state", "ok", "success", "error", "isError", "is_error"].contains { fields[$0] != nil }
+            } ?? false
+            let unknownEffects = NativeCognitionRuntime.hasUnknownHabitEffects(reply.payload)
+            let answered = !unknownEffects
+                && !ChatToolOutcome.isWaitingApproval(reply.payload) && !reply.isWaitingInteraction
+                && !ChatToolOutcome.isWaitingApproval(returnedReply.payload) && !returnedReply.isWaitingInteraction
+                && result.objectValue?["needs_me"] == nil && outcome.objectValue?["needs_me"] == nil
+                && receipt.objectValue?["needs_me"] == nil
+                && outcome.objectValue?["handed_back"] == nil
+                && outcome.objectValue?["accounting_error"] == nil
+                && (result.objectValue?["again"] == nil || result.objectValue?["again"] == .null)
+            self.reply = reply
+            self.returnedReply = returnedReply
+            self.unknownEffects = unknownEffects
+            self.answered = answered
+            finished = answered && reply.outcome == .succeeded
+                && (!resultNamesOutcome || returnedReply.outcome == .succeeded)
         }
     }
 
@@ -240,7 +263,7 @@ extension NativeCognitionRuntime {
     private static func habitNote(_ result: JSONValue, at: Date) throws -> String {
         let clock = DateFormatter(); clock.locale = Locale(identifier: "en_US_POSIX"); clock.dateFormat = "h:mm a"
         let fields = result.objectValue
-        let summary = try fields?["summary"]?.stringValue ?? fields?["detail"]?.stringValue
+        let summary = try WatchReading.summary(result) ?? fields?["detail"]?.stringValue
             ?? fields?["confirmation"]?.stringValue ?? result.serialize(pretty: false)
         return "Ran \(clock.string(from: at)): " + String(summary.split(whereSeparator: \.isNewline).joined(separator: " ").prefix(500))
     }

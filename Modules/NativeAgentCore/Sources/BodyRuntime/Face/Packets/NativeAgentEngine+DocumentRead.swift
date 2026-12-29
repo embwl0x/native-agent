@@ -30,9 +30,9 @@ extension NativeAgentEngine {
         }
     }
 
-    @concurrent public nonisolated func readDocument(subject: DocumentSubject, expectedCall: PartFace.Call? = nil,
+    @concurrent public nonisolated func readDocument(subject: DocumentSubject, expectedCall: PartFace.Call? = nil, revision: String? = nil,
                                                       surface: String? = nil, readUsing: PartFaces.DemandRead? = nil) async throws -> String {
-        let request = DocumentRequest(id: UUID(), subject: subject, expectedCall: expectedCall, textOnly: true)
+        let request = DocumentRequest(id: UUID(), subject: subject, expectedCall: expectedCall, revision: revision, textOnly: true)
         let reply = try await EngineFaceProjection.document(request, engine: self, surface: surface, readUsing: readUsing)
         guard case .result(.string(let text)) = reply else {
             throw PartCallError(code: "document_unconfirmed", message: "The document owner did not return its text.")
@@ -49,7 +49,8 @@ extension NativeAgentEngine {
                                     workIdentity: "faceRead:" + request.id.uuidString)
         let turn = Turn(dataRoot: dataRoot).with(\.envelope, envelope)
         let text: String, current: String
-        if let read = request.pageRead {
+        if var read = request.pageRead {
+            read.phoneDetail = true
             guard read.id == request.id, case .pageItem(let page, let item) = request.subject, item == read.key else {
                 throw PartCallError(code: "invalid_page_read", message: "A page demand uses its own item and request identity.")
             }
@@ -79,7 +80,7 @@ extension NativeAgentEngine {
             }
             text = String(decoding: encoded, as: UTF8.self)
         } else {
-            text = try await readDocument(subject: request.subject, expectedCall: request.expectedCall, surface: "ios", readUsing: { [tools] call in
+            text = try await readDocument(subject: request.subject, expectedCall: request.expectedCall, revision: request.revision, surface: "ios", readUsing: { [tools] call in
                 try await tools.pageRead(call, envelope: envelope, turn: turn)
             })
             current = SHA256Hex.of(Data(text.utf8))
@@ -97,7 +98,7 @@ extension NativeAgentEngine {
         let next: Int? = end == scalars.endIndex ? nil : cursor + pageSize
         try Task.checkCancellation()
         let face: PartFace?
-        if request.pageRead == nil, cursor == 0 {
+        if request.pageRead == nil, cursor == 0, request.presentation != false {
             face = try await documentFace(title: "Document", text: text, format: request.subject.documentFormat)
         }
         else { face = nil }

@@ -47,7 +47,7 @@ extension TranscriptReaderCore {
     }
 
     private func source(for block: TranscriptBlock, visibleLength: Int) -> String {
-        guard let live, let cuts = live.cuts[block.id], let last = cuts.last,
+        guard let live, let cuts = live.part(block.id)?.cuts, let last = cuts.last,
               visibleLength < last.utf16End else { return block.source }
         guard let cut = cuts.last(where: { $0.utf16End <= visibleLength }) else { return "" }
         let utf8 = block.source.utf8

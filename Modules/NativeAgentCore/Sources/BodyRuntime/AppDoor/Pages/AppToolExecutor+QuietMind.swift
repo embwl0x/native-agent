@@ -152,41 +152,7 @@ extension AppToolExecutor {
                 : await runtime.resetOrganismContinuityChecked()
             return try body(outcome, verb == "settle_body" ? "settled" : "reset")
         case "care":
-            func refused(_ reason: String, _ why: String) -> QuietMindOutcome {
-                (false, "mind.care: \(why).", ["reason": .string(reason), "effects": .string("none")])
-            }
-            if case .failure(let refusal) = StudioCanonSeatGate.liveTurnProvenance(turn: turn) {
-                return refused(refusal.rawValue, refusal.spoken + ". It is done from inside your own conversation, in your own turn")
-            }
-            guard let session = turn.session else {
-                return refused(StudioCanonSeatGate.Refusal.noTurnIdentity.rawValue, "I need a conversation to record the change")
-            }
-            func words(_ key: String) -> String? { input[key]?.scalarText.trimmedNonEmpty }
-            var move = CognitiveCareMove(source: "exchange:\(session)/\(turn.afterTurnOrigin?.messageId ?? turn.run)")
-            move.care = words("care")
-            move.attended = turn.careWakes.first?.careID ?? turn[WorkConversation.Wake.self]?.item.cares.first
-            move.question = words("question")
-            move.outside = words("outside")
-            move.folds = input["folds"] == .bool(true)
-            move.answered = words("answered")
-            move.which = words("which")
-            move.stance = words("stance")
-            move.because = words("because")
-            move.rests = input["rest"] == .bool(true)
-            move.letsGo = input["let_go"] == .bool(true)
-            guard move.changesQuestionOrStance || move.letsGo else { return refused("no_movement", "I need question, answered, stance with because, rest or let_go") }
-            if move.letsGo && move.changesQuestionOrStance {
-                return refused("contradictory_movement", "I can only use let_go on its own")
-            }
-            if move.question == nil {
-                if move.folds { return refused("nothing_to_fold_into", "I need a question to fold the others into") }
-                if move.outside != nil { return refused("no_question_for_outside", "I need a question for those outside words") }
-            }
-            let moved: CognitiveCareMove.Outcome?
-            do { moved = try await runtime.moveOwnCare(move) }
-            catch let refusal as CognitiveCareMoveRefusal { return refused(refusal.reason, refusal.description) }
-            catch { return (false, "I couldn’t confirm the change to this care. \(error)." + Self.quietMindRetry, [:]) }
-            return try ThreadEntry.reply(to: move, result: moved)
+            return try await moveCare(input, runtime: runtime, turn: turn)
         case "clear":
             switch await runtime.clearTransientState() {
             case .cleared:
@@ -200,6 +166,64 @@ extension AppToolExecutor {
         default:
             return (false, "No mind_run button is called \(verb).", [:])
         }
+    }
+
+    @MainActor
+    private static func moveCare(_ input: [String: JSONValue], runtime: NativeCognitionRuntime, turn: Turn) async throws -> QuietMindOutcome {
+        func refused(_ reason: String, _ why: String) -> QuietMindOutcome {
+            (false, "mind.care: \(why).", ["reason": .string(reason), "effects": .string("none")])
+        }
+        if case .failure(let refusal) = StudioCanonSeatGate.liveTurnProvenance(turn: turn) {
+            return refused(refusal.rawValue, refusal.spoken + ". It is done from inside your own conversation, in your own turn")
+        }
+        guard let session = turn.session else {
+            return refused(StudioCanonSeatGate.Refusal.noTurnIdentity.rawValue, "I need a conversation to record the change")
+        }
+        func words(_ key: String) -> String? { input[key]?.scalarText.trimmedNonEmpty }
+        var move = CognitiveCareMove(source: "exchange:\(session)/\(turn.afterTurnOrigin?.messageId ?? turn.run)")
+        move.care = words("care")
+        move.attended = turn.careWakes.first?.careID ?? turn[WorkConversation.Wake.self]?.item.cares.first
+        move.question = words("question")
+        move.outside = words("outside")
+        move.again = input["again"] == .bool(true)
+        if move.again {
+            guard move.question != nil else { return refused("no_question_for_again", "I need a question for my next free try") }
+            move.look = turn[MindStream.ThoughtRun.self]?.look
+        }
+        move.folds = input["folds"] == .bool(true)
+        move.answered = words("answered")
+        move.which = words("which")
+        move.shown = turn[CareNumbers.self]?.shown ?? [:]
+        move.stance = words("stance")
+        move.because = words("because")
+        if let condition = input["unless"] {
+            guard move.stance != nil, let text = condition.stringValue else {
+                return refused("no_stance", "I need a stance and its exception in words")
+            }
+            move.unless = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        move.rests = input["rest"] == .bool(true)
+        move.letsGo = input["let_go"] == .bool(true)
+        guard move.changesQuestionOrStance || move.letsGo else { return refused("no_movement", "I need question, answered, stance with because, rest or let_go") }
+        if move.letsGo && move.changesQuestionOrStance {
+            return refused("contradictory_movement", "I can only use let_go on its own")
+        }
+        if move.question == nil {
+            if move.folds { return refused("nothing_to_fold_into", "I need a question to fold the others into") }
+            if move.outside != nil { return refused("no_question_for_outside", "I need a question for those outside words") }
+        }
+        let moved: CognitiveCareMove.Outcome?
+        do { moved = try await runtime.moveOwnCare(move) }
+        catch let refusal as CognitiveCareMoveRefusal {
+            var answer = refused(refusal.reason, refusal.description(numberedBy: turn[CareNumbers.self]))
+            switch refusal {
+            case .whichQuestion(_, let open) where !open.isEmpty: answer.fields["argument_path"] = .string("args.which")
+            default: break
+            }
+            return answer
+        }
+        catch { return (false, "I couldn’t confirm the change to this care. \(error)." + Self.quietMindRetry, [:]) }
+        return try ThreadEntry.reply(to: move, result: moved, numbers: turn[CareNumbers.self])
     }
 
     private static func quietMindBody() async throws -> QuietMindOutcome {

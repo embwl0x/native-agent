@@ -34,11 +34,15 @@ public final class AgentContacts: Sendable {
                 let input = outcome.acceptedRunID.map { MessageFacts.evidence("recipient_turn_input", $0) }
                 let read = outcome.state == .completed && !reply.isEmpty
                     ? outcome.acceptedRunID.map { MessageFacts.evidence("recipient_turn_answer", $0) } : nil
-                return .object(["status": .string(outcome.state.rawValue), "reply": .string(reply),
-                    "parts": try JSONValue.fromEncodable(outcome.parts),
+                var fields: [String: JSONValue] = ["status": .string(outcome.state.rawValue),
                     "conversation_id": .string(principal.storedConversation(turn.context)),
                     "message_facts": MessageFacts.project(id: request, accepted: input, reached: input, read: read),
-                    "detail": outcome.detail.map(JSONValue.string) ?? .null])
+                    "detail": outcome.detail.map(JSONValue.string) ?? .null]
+                if outcome.state == .completed {
+                    fields["reply"] = .string(reply)
+                    fields["parts"] = try JSONValue.fromEncodable(outcome.parts)
+                }
+                return .object(fields)
             }
         }
     }

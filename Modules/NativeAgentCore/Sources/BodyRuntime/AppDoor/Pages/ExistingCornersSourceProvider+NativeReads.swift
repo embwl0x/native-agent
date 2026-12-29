@@ -221,6 +221,7 @@ extension ExistingCornersSourceProvider {
                 throw SenseFailure(code: "source_unavailable", message: "The Chrome change source is not installed.")
             }
             let tab: Int64
+            let watch = UUID(), runtime = chrome()
             let changes: AsyncThrowingStream<JSONValue, Error>
             do {
                 let address = try await chrome().existingPageAddress(host: host, tabID: input["tab_id"]?.strictInt64, context: context)
@@ -228,7 +229,7 @@ extension ExistingCornersSourceProvider {
                     throw SenseFailure(code: "source_unavailable", message: "The site has no existing Chrome tab.")
                 }
                 tab = resolvedTab
-                changes = try await chrome().pageChanges(host: host, tabID: tab, context: context)
+                changes = try await runtime.pageChanges(host: host, tabID: tab, context: context, id: watch)
             } catch let error as ChromeControlRuntimeError {
                 throw SenseFailure(code: "source_unavailable", message: error.localizedDescription, remedy: error.remedy)
             }
@@ -242,6 +243,9 @@ extension ExistingCornersSourceProvider {
                             await reportChromeObservationFailure(reason, chrome: chrome, tab: tab)
                             continue
                         }
+                        await runtime.pages.awaitReceipt(id: watch)
+                        guard !Task.isCancelled else { return }
+                        if let fields = snapshot.objectValue, NativeChromeNews.consequence(fields, id: watch, chrome: runtime) { continue }
                         pair.continuation.yield(.changed(.pageSnapshot(snapshot)))
                     }
                 } catch {

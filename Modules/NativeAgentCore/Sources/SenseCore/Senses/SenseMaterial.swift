@@ -8,6 +8,7 @@ public enum SenseMaterial: Sendable {
     case pageSnapshot(JSONValue)
     case text(String)
 
+    public static let maximumFileBytes = 16 * 1_024 * 1_024
     public static let packageExtensions: Set<String> = ["pages", "numbers", "key", "rtfd"]
 
     package static func requestedFilePath(_ address: String) throws -> String? {

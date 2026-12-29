@@ -35,13 +35,17 @@ actor TelegramTurnCardRestartRepairer {
     private var attempts: [UUID: Attempt] = [:]
     private var repairTask: Task<Void, Never>?
     private var isShuttingDown = false
+    private var needsRepair = true
 
     init(ledger: TelegramTurnCardLedger) {
         self.ledger = ledger
     }
 
-    func scheduleRepair(_ operation: @escaping @Sendable () async -> Void) {
-        guard !Task.isCancelled, !isShuttingDown, repairTask == nil else { return }
+    func scheduleRepair(afterWork: Bool, _ operation: @escaping @Sendable () async -> Void) async {
+        let changed = await ledger.takeChange()
+        if afterWork || changed { needsRepair = true }
+        guard needsRepair, !Task.isCancelled, !isShuttingDown, repairTask == nil else { return }
+        needsRepair = false
         repairTask = Task {
             await operation()
             repairTask = nil
@@ -65,6 +69,7 @@ actor TelegramTurnCardRestartRepairer {
         do {
             records = try await ledger.records()
         } catch {
+            needsRepair = true
             return TelegramTurnCardRepairResult(failures: [safe(error)])
         }
 
@@ -86,7 +91,7 @@ actor TelegramTurnCardRestartRepairer {
         for record in records {
             let active = await isActive(record.turnId)
             guard !Task.isCancelled else { break }
-            guard !active else { continue }
+            guard !active else { needsRepair = true; continue }
             switch attempts[record.turnId] {
             case .attempted?: continue
             case .retryAfter(let deadline)? where clock.now < deadline: continue
@@ -111,9 +116,8 @@ actor TelegramTurnCardRestartRepairer {
             do {
                 try await edit(record, Self.interruptedText)
             } catch {
-                if let failure = error as? TelegramAPIFailure, failure.isKnownNotDelivered,
-                   failure.httpStatus == 429 || failure.errorCode == 429 {
-                    let seconds = max(5, failure.parameters?.retryAfter ?? 0)
+                if let failure = error as? TelegramAPIFailure, failure.isKnownNotDelivered, failure.rateLimited {
+                    let seconds = max(5, failure.retryAfter ?? 0)
                     attempts[record.turnId] = .retryAfter(clock.now.advanced(by: .seconds(seconds)))
                 } else if error is URLError, TelegramAPIFailure.isKnownNotDelivered(error) {
                     attempts[record.turnId] = .retryAfter(clock.now.advanced(by: .seconds(5)))
@@ -124,6 +128,7 @@ actor TelegramTurnCardRestartRepairer {
             do { try await ledger.remove(turnId: record.turnId) }
             catch { failures.append(safe(error)) }
         }
+        if attempts.values.contains(where: { if case .retryAfter = $0 { true } else { false } }) { needsRepair = true }
         return TelegramTurnCardRepairResult(failures: failures)
     }
 

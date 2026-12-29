@@ -21,7 +21,7 @@ enum NativeAgentBridgeNotificationScheduler {
     private static func reportFailure(cause: String) async {
         await MainActor.run {
             iCloudSyncEngine.shared.syncError = PhoneNoticeCauses.shared.noted(
-                "An alert record from your Mac arrived incomplete, so this iPhone didn't confirm it to your Mac. Refresh Activity on your Mac to republish it.",
+                "An alert record from your Mac arrived incomplete, so this \(PhoneDevice.name) didn't confirm it to your Mac. Refresh Activity on your Mac to republish it.",
                 cause: cause)
         }
     }

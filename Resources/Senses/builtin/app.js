@@ -1,3 +1,4 @@
+// Blueprint: | `app.js` | Accessibility tree reader and control verbs |
 // No app names, launch routes, focus changes or desktop actions.
 var AppKit = (() => {
     let baseline;

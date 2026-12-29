@@ -27,7 +27,7 @@ package enum VerifiedPath {
         var ancestor = path.deletingLastPathComponent()
         while true {
             var metadata = stat()
-            if stat(ancestor.path, &metadata) == 0 {
+            if unsafe stat(ancestor.path, &metadata) == 0 {
                 if metadata.st_mode & mode_t(S_IFMT) == mode_t(S_IFDIR) { return ancestor }
             } else {
                 let code = errno
@@ -114,18 +114,18 @@ package enum VerifiedPath {
         var walked = ""
         for component in components.dropLast() {
             walked += "/" + component
-            var next = openat(fd, component, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+            var next = unsafe openat(fd, component, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
             if next < 0, createIntermediates, errno == ENOENT {
                 do { try Task.checkCancellation() }
                 catch { _ = Darwin.close(fd); throw error }
-                if mkdirat(fd, component, 0o755) == 0 {
+                if unsafe mkdirat(fd, component, 0o755) == 0 {
                     onCreate(walked)
                 } else if errno != EEXIST {
                     let failure = Failure.posix(errno)
                     _ = Darwin.close(fd)
                     throw failure
                 }
-                next = openat(fd, component, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+                next = unsafe openat(fd, component, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
             }
             guard next >= 0 else {
                 let failure = classify(errno, at: fd, component: component, preservingNotDirectory: preservingNotDirectory)
@@ -157,7 +157,7 @@ package enum VerifiedPath {
     }
 
     package static func openFinal(_ parent: Parent, flags: Int32, mode: mode_t = 0, preservingNotDirectory: Bool = false) throws -> Int32 {
-        let fd = openat(parent.fd, parent.name, flags | O_NOFOLLOW | O_CLOEXEC, mode)
+        let fd = unsafe openat(parent.fd, parent.name, flags | O_NOFOLLOW | O_CLOEXEC, mode)
         guard fd >= 0 else { throw classify(errno, at: parent.fd, component: parent.name, preservingNotDirectory: preservingNotDirectory) }
         return fd
     }
@@ -209,13 +209,13 @@ package enum VerifiedPath {
             }
             let temporary = ".\(UUID().uuidString).copy"
             try Task.checkCancellation()
-            let targetFD = openat(to.fd, temporary, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
+            let targetFD = unsafe openat(to.fd, temporary, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
             guard targetFD >= 0 else { throw Failure.posix(errno) }
-            defer { _ = Darwin.close(targetFD); _ = unlinkat(to.fd, temporary, 0) }
+            defer { _ = Darwin.close(targetFD); _ = unsafe unlinkat(to.fd, temporary, 0) }
             guard fcopyfile(sourceFD, targetFD, nil, copyfile_flags_t(COPYFILE_ALL)) == 0 else { throw Failure.posix(errno) }
             let expected = PhysiologySelfWriteRegistry.FileGeneration.read(targetFD)
             try Task.checkCancellation()
-            guard renameatx_np(to.fd, temporary, to.fd, to.name, flags) == 0 else { throw Failure.posix(errno) }
+            guard unsafe renameatx_np(to.fd, temporary, to.fd, to.name, flags) == 0 else { throw Failure.posix(errno) }
             return (.from(metadata), expected?.afterRename(to: to))
         } else {
             try Task.checkCancellation()
@@ -223,7 +223,7 @@ package enum VerifiedPath {
                 guard !overwrite, unsafe fstatat(from.fd, from.name, &metadata, AT_SYMLINK_NOFOLLOW) == 0,
                       identity(metadata) == restoring else { throw Failure.posix(ESTALE) }
             }
-            guard renameatx_np(from.fd, from.name, to.fd, to.name, flags) == 0 else { throw Failure.posix(errno) }
+            guard unsafe renameatx_np(from.fd, from.name, to.fd, to.name, flags) == 0 else { throw Failure.posix(errno) }
             return (.absent, sourceGeneration.afterRename(to: to))
         }
     }

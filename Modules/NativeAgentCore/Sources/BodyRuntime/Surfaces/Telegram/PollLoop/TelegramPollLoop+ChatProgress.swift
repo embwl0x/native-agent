@@ -157,22 +157,13 @@ extension TelegramPollLoop {
     }
 
     func retainedAssistantDelivery(for claim: TelegramUpdateClaim) async throws -> TelegramAssistantDeliveryState? {
-        if let delivery = claim.assistantDelivery, delivery.imagePaths != nil { return delivery }
+        if let delivery = claim.assistantDelivery, !delivery.isPreview, delivery.imagePaths != nil { return delivery }
         guard let sessionId = claim.assistantSessionId, let runId = claim.assistantRunId else { return claim.assistantDelivery }
-        var saved: TelegramAssistantDeliveryState?
-        if let response = try await TurnRunner.savedReply(dataRoot: dataRoot, sessionId: sessionId, runId: runId) {
-            saved = TelegramAssistantDeliveryState(answer: Self.replyText(response), files: Self.replyFiles(response))
-        }
-        var delivery = claim.assistantDelivery ?? saved
-        if delivery?.previewPending == true, let saved {
-            delivery?.reply = saved.reply
-            delivery?.runs = saved.runs
-            delivery?.previewPending = false
-        }
-        if delivery?.imagePaths == nil { delivery?.imagePaths = saved?.imagePaths }
-        guard delivery != nil else { return nil }
+        guard let response = try await TurnRunner.savedReply(dataRoot: dataRoot, sessionId: sessionId, runId: runId),
+              !response.isSilentCompletion else { return claim.assistantDelivery }
+        let answer = TelegramAssistantDeliveryState(answer: Self.replyText(response), files: Self.replyFiles(response))
         return try await TelegramUpdateInbox(offsetURL: offsetURL, dataRoot: dataRoot).recordAssistantDelivery(
-            updateId: claim.updateId, delivery: delivery, recovering: true
+            updateId: claim.updateId, delivery: answer, recovering: true
         )
     }
 

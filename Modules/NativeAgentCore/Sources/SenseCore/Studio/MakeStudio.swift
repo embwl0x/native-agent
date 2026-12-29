@@ -313,7 +313,7 @@ public struct MakeStudio: Sendable {
                 } else { document.elements[index].fields["by"] = .string(by) }
             }
             contents.document = document
-            let written = contents.written()
+            let written = try contents.written(by: by)
             let limit = written.stamps == nil ? MakePreviewFace.wordsLimit : SheetTable.readLimit
             guard written.text.utf8.count <= limit else {
                 throw Refusal(reason: "board_too_large", message: "That would take it past the \(limit / 1_000_000) MB limit. Nothing changed.")
@@ -325,7 +325,7 @@ public struct MakeStudio: Sendable {
             try Data(written.text.utf8).write(to: file)
             let edited = by == "owner" && ref != Self.tableRef ? newest?.n : nil
             let coming = binding(file, Coming(), in: meta, editing: true)
-            return (try append(file, meta: &meta, coming: coming, hand: by, editOf: edited, written: written, keeping: keeping).version, document)
+            return (try append(file, meta: &meta, coming: coming, hand: by, editOf: edited, written: written, keeping: keeping).version, contents.document)
         }
     }
 
@@ -479,7 +479,7 @@ extension MakeStudio {
                     let previous = metadata
                     let previousRefs = refs
                     let known = measures
-                    await latest.read({
+                    _ = await latest.read({
                         let read = Task.detached(priority: .utility) {
                             var refs = previousRefs, fault: String?, incomplete: [String: String] = [:]
                             if recheck || changes.contains(studio.root.standardizedFileURL) {

@@ -111,7 +111,7 @@ package struct SentTurnContext: Sendable {
         guard let safe = NativeAgentChatSessionID.normalizedPathComponent(sessionID) else {
             throw NSError(domain: "SentTurnContext", code: 1, userInfo: [NSLocalizedDescriptionKey: "Invalid context transcript session."])
         }
-        let path = (dataRoot ?? PersistenceCore.defaultDataRoot()).appendingPathComponent("chat/messages/\(safe).jsonl")
+        let path = DataRootPaths.liveTranscript(safe, in: dataRoot ?? PersistenceCore.defaultDataRoot())
         return try await DurableFiles.withFileLock(path) {
             let saved = try await StandingTranscripts.saved(at: path)
             guard let row = try saved.rows.last(where: matching) else { return false }

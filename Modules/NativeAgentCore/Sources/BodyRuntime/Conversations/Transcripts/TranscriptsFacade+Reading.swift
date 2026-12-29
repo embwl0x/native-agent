@@ -45,7 +45,7 @@ extension TranscriptsFacade {
             var revisions: [String: PhoneTranscriptRevision] = [:]
             for id in ids {
                 guard let safeID = NativeAgentChatSessionID.normalizedPathComponent(id), let row = rows[safeID] else { continue }
-                let path = root.appendingPathComponent("chat/messages/\(safeID).jsonl")
+                let path = DataRootPaths.liveTranscript(safeID, in: root)
                 let version = ChatSessionIndexFile.transcriptVersion(at: path)
                 guard version != nil || SnapshotTailOpLog.fileStamp(path) == .absent else { continue }
                 let revision = Self.phoneRevision(row, version: version)
@@ -101,7 +101,7 @@ extension TranscriptsFacade {
     }
 
     nonisolated func stands(_ reading: PhoneReading) -> Bool {
-        guard let now = SnapshotTailOpLog.fileStamp(SessionHistoryReader.liveTranscript(reading.session, in: dataRoot)) else { return false }
+        guard let now = SnapshotTailOpLog.fileStamp(DataRootPaths.liveTranscript(reading.session, in: dataRoot)) else { return false }
         return (now == .absent ? nil : ChatSessionIndexFile.transcriptVersion(now)) == reading.revision.version
     }
 
@@ -131,25 +131,27 @@ extension TranscriptsFacade {
         let projections = try await openingLines.prepareProjections(sessions)
         try Task.checkCancellation()
         let sources = sessions.map { session in
-            if projections[session.id]?.issue != nil { return (id: session.id, source: (text: session.title, automated: false)) }
-            return (id:session.id,source:ChatShellConversationRow.titleSource(for:session,openingLine:projections[session.id]?.line))
+            let opening = projections[session.id]
+            if opening?.issue != nil { return ChatShellConversationRow.TitleSource(text: session.title) }
+            return ChatShellConversationRow.titleSource(for: session, openingLine: opening?.line)
         }
-        let automated = sources.filter { $0.source.automated }
-        let face = await presentation.prepareSnapshot("conversations",input:.object(["kind":.string("conversations"),
-            "rows":.array(automated.map { .object(["key":.string($0.id),"opening":.string($0.source.text)]) })]))
+        let automated = zip(sessions, sources).compactMap { session, source in
+            source.automated?.input(key: session.id, opening: source.text)
+        }
+        let face = await presentation.prepareSnapshot("conversations", input: .object([
+            "kind": .string("conversations"), "rows": .array(automated)
+        ]))
         try Task.checkCancellation()
-        let projected = Dictionary((face.face?.sections.flatMap(\.rows) ?? []).map { ($0.id,$0.title) },uniquingKeysWith:{ first,_ in first })
-        let titles = Dictionary(sources.map { row -> (String,String) in
-            if !row.source.automated { return (row.id,row.source.text) }
-            if face.status != .ready { return (row.id,"Conversation "+face.status.rawValue) }
-            if let title=projected[row.id] {
-                return (row.id,row.source.text.hasPrefix("Current standing instructions for ") ? ChatShellConversationRow.clamp(title) : title)
-            }
-            return (row.id,"Conversation unavailable: unbound title")
-        },uniquingKeysWith:{ first,_ in first })
-        return sessions.map { session in
+        let projected = Dictionary((face.face?.sections.flatMap(\.rows) ?? []).map { ($0.id, $0.title) }, uniquingKeysWith: { first, _ in first })
+        return zip(sessions, sources).map { session, source in
             var resolved = session
-            if let title = titles[session.id] { resolved.displayTitle = title }
+            if let automation = source.automated {
+                if face.status != .ready { resolved.displayTitle = "Conversation " + face.status.rawValue }
+                else if let title = projected[session.id] {
+                    if case .standing = automation { resolved.displayTitle = ChatShellConversationRow.clamp(title) }
+                    else { resolved.displayTitle = title }
+                } else { resolved.displayTitle = "Conversation unavailable: unbound title" }
+            } else { resolved.displayTitle = source.text }
             resolved.isWorkingConversation = ChatShellConversationRow.isWorking(session)
             return resolved
         }
@@ -203,15 +205,15 @@ extension TranscriptsFacade {
         guard let safeSessionId = NativeAgentChatSessionID.normalizedPathComponent(sessionId) else {
             return .empty
         }
-        return try await readPublishedTranscript(safeSessionId: safeSessionId, cached: cached).projection
+        return try await readTranscriptProjection(safeSessionId: safeSessionId, cached: cached)
     }
     @concurrent nonisolated internal func readTranscriptProjection(safeSessionId: String, cached: Bool,
-        extent: TranscriptExtent? = nil) async throws -> TranscriptReadout {
-        let path = dataRoot.appendingPathComponent("chat/messages/\(safeSessionId).jsonl")
+        extent: TranscriptExtent? = nil, previous: ShownRows? = nil) async throws -> TranscriptReadout {
+        let path = DataRootPaths.liveTranscript(safeSessionId, in: dataRoot)
         while true {
             try Task.checkCancellation()
             let stamp = SnapshotTailOpLog.fileStamp(path)
-            let raw = try await readTranscript(safeSessionId: safeSessionId, cached: cached, extent: extent)
+            let raw = try await readTranscript(safeSessionId: safeSessionId, cached: cached, extent: extent, previous: previous)
             let projection = try await prepareTranscriptProjection(raw, sessionID: safeSessionId)
             if extent == nil || SnapshotTailOpLog.fileStamp(path) == stamp { return projection }
         }
@@ -258,10 +260,15 @@ extension TranscriptsFacade {
     nonisolated func checkedTranscript(_ safeSessionId: String, cached: Bool, extent: TranscriptExtent? = nil,
                                                taking: StandingTranscript.Taking? = nil) async throws
         -> (messages: [HistoryChatMessage], stats: SessionHistoryReadStats, cacheHit: Bool) {
-        let path = try SessionHistoryReader(dataRoot: dataRoot).transcriptPath(for: safeSessionId, transcriptURL: nil)
+        let reader = SessionHistoryReader(dataRoot: dataRoot)
+        var path = try reader.transcriptPath(for: safeSessionId, transcriptURL: nil)
+        if SnapshotTailOpLog.fileStamp(path) == .absent,
+           let archived = try ArchivedConversations.now(dataRoot: dataRoot).transcripts.files[safeSessionId]?.first {
+            path = try reader.transcriptPath(for: safeSessionId, transcriptURL: archived)
+        }
         let read: StandingTranscripts.Reading
         if let extent {
-            read = try StandingTranscripts.end(safeSessionId, at: path, newest: 0, taking: StandingTranscript.opening) { end in
+            read = try StandingTranscripts.end(safeSessionId, at: path, newest: 0, taking: taking) { end in
                 let messages = end.lines.compactMap(\.message)
                 var demand = extent
                 demand.locate(in: messages)
@@ -294,25 +301,42 @@ extension TranscriptsFacade {
         }
         var message = try ChatMessage(row: row)
         message.sessionId = sessionId
+        message.id = saved.row.line.id
+        message.runId = saved.savedRunID
+        message.source = saved.row.savedSource
         message.content = saved.content
         if !saved.timestamp.isEmpty { message.createdAt = saved.timestamp }
         return message
     }
 
+    struct ShownRows: Sendable {
+        let messages: [ChatMessage]
+        let places: [UInt64: Int]
+    }
+
     private final class FreshRows: Sendable {
         private let shown = Mutex<[UInt64: ChatMessage]>([:])
 
-        func take(_ message: ChatMessage, as mark: UInt64) { shown.withLock { $0[mark] = message } }
+        func take(_ mark: UInt64, limit: Int?, make: () throws -> ChatMessage) {
+            if let limit, shown.withLock({ $0.count >= limit }) { return }
+            guard let message = try? make() else { return }
+            shown.withLock { rows in
+                if rows.count < (limit ?? Int.max) { rows[mark] = message }
+            }
+        }
+
         func message(_ mark: UInt64) -> ChatMessage? { shown.withLock { $0[mark] } }
     }
 
-    @concurrent nonisolated func readTranscript(safeSessionId: String, cached: Bool = true, extent: TranscriptExtent? = nil) async throws -> TranscriptReadout {
+    @concurrent nonisolated func readTranscript(safeSessionId: String, cached: Bool = true, extent: TranscriptExtent? = nil, previous: ShownRows? = nil) async throws -> TranscriptReadout {
         let lifeID = try DataRootLife.current(in: dataRoot)
-        let fresh = FreshRows(), whole = extent == nil
+        let fresh = FreshRows()
         let taking: StandingTranscript.Taking = { row, value in
-            if let message = try? Self.shown(row, from: row.row.bound(value), in: safeSessionId) { fresh.take(message, as: row.mark) }
+            fresh.take(row.mark, limit: extent?.rows) {
+                try Self.shown(row, from: row.row.bound(value), in: safeSessionId)
+            }
         }
-        let (checked, stats, cacheHit) = try await checkedTranscript(safeSessionId, cached: cached, extent: extent, taking: whole ? taking : nil)
+        let (checked, stats, cacheHit) = try await checkedTranscript(safeSessionId, cached: cached, extent: extent, taking: taking)
         var demand = extent
         demand?.locate(in: checked)
         guard !stats.truncated || demand?.covered(by: checked.count) == true else {
@@ -320,12 +344,20 @@ extension TranscriptsFacade {
         }
         let rows = Array(checked.suffix(demand?.rows ?? checked.count))
         let read = try rows.inParallel { row -> ChatMessage? in
+            if let previous, let place = previous.places[row.mark] { return previous.messages[place] }
             if let message = fresh.message(row.mark) { return message }
-            let saved = try whole ? row.passing() : row.extras
+            let saved = try row.passing()
             return try? Self.shown(row, from: saved, in: safeSessionId)
         }
         let messages = read.compactMap { $0 }
         var projection = TranscriptReadout(messages: messages)
+        if previous != nil {
+            var place = 0
+            for index in read.indices where read[index] != nil {
+                projection.places[rows[index].mark] = place
+                place += 1
+            }
+        }
         let unread = [stats.rowsSinceUnread.map { rows.count - $0 }, read.lastIndex { $0 == nil }].compactMap { $0 }.max()
         if let unread, unread >= 0 { projection.gap = TranscriptGap(after: read[..<unread].compactMap { $0 }.last?.id) }
         projection.isComplete = !stats.truncated && rows.count == checked.count

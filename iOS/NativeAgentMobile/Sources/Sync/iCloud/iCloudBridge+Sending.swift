@@ -34,7 +34,8 @@ extension iCloudBridge {
         if let expectedPairing, AgentNameCache.fingerprint(secret) != expectedPairing {
             throw SyncError.sendFailed("This saved message belongs to another pairing. Submit a new message to send it here.")
         }
-        guard pairingStore?.isRepairingConnection != true else {
+        guard pairingStore?.isRepairingConnection != true,
+              pairingStore?.connectionRepairPending != true || preparedMessage?.metadata?["kind"] == "icloud_action" else {
             throw SyncError.busy("Connection repair is in progress.")
         }
         let generation = setupGeneration
@@ -70,7 +71,7 @@ extension iCloudBridge {
 
     private func holdsConnection(_ generation: Int, secret: Data) throws {
         guard secret == pairingStore?.iCloudPairingSecret else { throw BridgeError.missingPairingSecret }
-        guard generation == setupGeneration else {
+        guard generation == setupGeneration, pairingStore?.isRepairingConnection != true else {
             throw DeviceSyncError.transient(message: "The connection restarted before this was sent.")
         }
     }
@@ -80,17 +81,8 @@ extension iCloudBridge {
         catch { NSLog("[iCloudBridge] the Mac was not told what was opened here: %@", error.localizedDescription) }
     }
 
-    func sendActionEnvelope(_ data: Data, actionID: String) async throws {
-        guard deviceTransport != nil,
-              let text = String(data: data, encoding: .utf8) else {
-            throw BridgeError.containerUnavailable
-        }
-        _ = try await sendChatMessage(
-            text: text,
-            metadata: [
-                "kind": "icloud_action",
-                "actionId": actionID,
-            ]
-        )
+    func sendActionEnvelope(_ letter: BridgeMessage) async throws {
+        guard deviceTransport != nil else { throw BridgeError.containerUnavailable }
+        _ = try await sendChatMessage(text: letter.text, preparedMessage: letter)
     }
 }

@@ -10,17 +10,22 @@ final class VoiceActivity {
     static let lost = "The Live Activity closed before I could send your words."
     private let live: Live
     private var disappeared = false
+    private var endedHere = false
+    private var current: State
+    private var renewal: Task<Void, Never>?
     private var watcher: Task<Void, Never>?
     private var writing: Task<Void, Never>?
 
     var line: String { live.attributes.line }
-    var isPresent: Bool { !disappeared && Self.present(live.activityState) }
+    var isPresent: Bool { !endedHere && !disappeared && Self.present(live.activityState) }
+    var allowsDelivery: Bool { endedHere || isPresent }
 
     init?(agentName: String, state: State, required: Bool) throws {
         guard ActivityAuthorizationInfo().areActivitiesEnabled else {
             if !required { return nil }
             throw VoicePressUnheard(reason: "I need Live Activities to talk from here. Turn them on for NativeAgent in Settings.")
         }
+        current = state
         let attributes = PhoneVoiceAttributes(line: UUID().uuidString, agentName: agentName)
         do {
             live = try Live.request(attributes: attributes, content: Self.content(state), pushType: nil)
@@ -28,7 +33,7 @@ final class VoiceActivity {
             throw VoicePressUnheard(reason: "I couldn't open the Live Activity. \(error.localizedDescription)")
         }
         guard live.activityState == .active else {
-            _ = end()
+            end()
             throw VoicePressUnheard(reason: "The Live Activity didn't become active, so I couldn't open the microphone.")
         }
     }
@@ -42,6 +47,13 @@ final class VoiceActivity {
     }
 
     func watch(_ onLoss: @escaping @MainActor () -> Void) {
+        renewal = Task { [weak self] in
+            while !Task.isCancelled {
+                do { try await Task.sleep(for: .seconds(60)) } catch { return }
+                guard let self, self.isPresent else { return }
+                publish(current)
+            }
+        }
         let updates = live.activityStateUpdates.makeAsyncIterator()
         watcher = Task {
             if isPresent {
@@ -51,12 +63,19 @@ final class VoiceActivity {
                 }
             }
             guard !Task.isCancelled else { return }
+            renewal?.cancel()
             disappeared = true
             onLoss()
         }
     }
 
     func show(_ state: State) {
+        guard current != state else { return }
+        current = state
+        publish(state)
+    }
+
+    private func publish(_ state: State) {
         let earlier = writing
         writing = Task { [line] in
             await earlier?.value
@@ -64,12 +83,16 @@ final class VoiceActivity {
         }
     }
 
-    func end() -> Task<Void, Never> {
+    func end() {
+        endedHere = isPresent
         watcher?.cancel()
+        renewal?.cancel()
         let earlier = writing
-        return Task { [line] in
-            await earlier?.value
-            await Self.publish(nil, on: line)
+        Task { [line] in
+            await BackgroundTime.hold("End voice activity") {
+                await earlier?.value
+                await Self.publish(nil, on: line)
+            }
         }
     }
 

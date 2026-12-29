@@ -1,4 +1,5 @@
 import Foundation
+import PersistenceCore
 // Blueprint: | `SettingsActions.swift` | Ordered catalog assembly and lookup |
 
 public enum SettingsActions {
@@ -40,13 +41,21 @@ public enum SettingsActions {
         if key.hasPrefix("phone.") { return try await host?.phoneSetting(id: key) }
         let fixed = staticRows + (host?.platformSettings ?? [])
         if let setting = fixed.first(where: { $0.id.lowercased() == key }) { return setting }
-        let lower = try host?.lowerOnlyRows(forPage: nil) ?? []
-        if !key.hasPrefix("bots.") {
-            if let setting = lower.first(where: { $0.id.lowercased() == key }) { return setting }
-            if let setting = fixed.first(where: { $0.label.lowercased() == key }) { return setting }
+        if key.hasPrefix("bots.") {
+            return try botRows(host, includeInactivePause: true).first { $0.id.lowercased() == key }
         }
-        let rows = try fixed + botRows(host, includeInactivePause: true) + lower
-        return rows.first { $0.id.lowercased() == key }
-            ?? rows.first { $0.label.lowercased() == key }
+        guard let host else { return fixed.first { $0.label.lowercased() == key } }
+        let root = host.dataRootOverride ?? PersistenceCore.defaultDataRoot()
+        if key.hasPrefix("trust.agent_elevation_") || key.hasPrefix("agent.reads_desk_") {
+            let peers = try await connectedPeers(root)
+            return host.lowerOnlyRows(forPage: nil, connectedPeers: peers).first { $0.id.lowercased() == key }
+        }
+        let lower = host.lowerOnlyRows(forPage: nil, connectedPeers: [])
+        if let setting = lower.first(where: { $0.id.lowercased() == key }) { return setting }
+        if let setting = fixed.first(where: { $0.label.lowercased() == key }) { return setting }
+        let (rows, issues) = await dynamicRows(host, includeInactivePause: true)
+        if let setting = rows.first(where: { $0.label.lowercased() == key }) { return setting }
+        if !issues.isEmpty { throw QuietSettingError.unavailable(issues.joined(separator: " ")) }
+        return nil
     }
 }

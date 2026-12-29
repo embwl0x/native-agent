@@ -191,7 +191,7 @@ extension AppActions {
                           face {page?,action?,projection?} places the action and may name an unclaimed app action id. projection:true declares \
                           face(input) → {title?,line?,opened?:{link,title},detail?:{of:sectionId},columns?:1-4,sections:[{id,title?,\
                           span?:1-columns,style?:list|values|timeline|flow|note|waiting,footer?,folded?,tools?:true, the page's own actions, kept above its scroll,filter?:label,revision?:string,\
-                          more?:{next:cursor,total?,revision?},rows?:[{id,title,detail?,value?,at?:ISO,symbol?:SF Symbol,\
+                          more?:{next:cursor,total?,revision},rows?:[{id,title,detail?,value?,at?:ISO,symbol?:SF Symbol,\
                           tone?:plain|quiet|attention|failed|done|live,\
                           open?:chat:|page:|approval:|card:|dream:|url:,actions?:[{id,label,role?,unavailable?:reason}],control?:{on}|{options,selected}|\
                           {text,placeholder?}|{number:{value,min?,max?,step?}}|{date:ISO},rows?:[rows],expands?:true,\
@@ -283,7 +283,7 @@ extension AppActions {
                   tool: "ability_manage", input: verb("save"), lifecycle: .change, schema: abilitySaveSchema, answer: ["id", "repairs"],
                   whole: ["id": [:], "repairs": [:]]),
         AppAction("ability.read", "tools", """
-            Read code and trials by id. Only a function takes body, omitted for both.
+            Read code and trials by id. For both function bodies omit body.
             """,
                   [.required("id", .thing(AbilityEntry.self)), .optional("offset", .integer), .optional("step", .integer),
                    .optional("function"), .optional("body", .options("own", "shipped"))], answers: AbilityReading.self, subject: ["id"], tool: "ability_manage", input: verb("read"),

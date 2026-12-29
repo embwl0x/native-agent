@@ -30,8 +30,18 @@ extension ExperienceStore {
             once = row["once"]
         }
 
-        init(historical row: Row, in db: Database) throws {
+        init(historical row: Row, in db: Database, through: Date? = nil) throws {
             self.init(row: row)
+            if source == TurnTracePersistLane.source, kind == "tool.dispatch",
+               self.row.range(of: Data("pictureSheet".utf8)) != nil,
+               case .object(var fields)? = try? JSONValue.parse(self.row),
+               let account = fields["actAccount"], TurnTracePersistLane.needsSight(account) {
+                var arguments: StatementArguments = [subject]
+                let sql = ExperienceStore.shownSheets(subject: "?", through: through, arguments: &arguments)
+                let shown = try Set(String.fetchAll(db, sql: sql, arguments: arguments))
+                fields["actAccount"] = TurnTracePersistLane.witnessed(account, shown: shown)
+                self.row = try JSONValue.object(fields).serializedData(pretty: false)
+            }
             guard source == Attention.detailSource, kind == Attention.weighKind,
                   case .object(var fields) = try JSONValue.parse(self.row),
                   case .object(var felt)? = fields["felt"],
@@ -67,6 +77,9 @@ extension ExperienceStore {
         var dispatchMessageIDs: Set<String>?
         public var dispatchAction: String?
         public var about: String?
+        package var exactID: String?
+        package var deskLooks: Bool?
+        package var namedSubjects: [SubjectNames] = []
         public var facets: [Facet: String] = [:]
         public var by: Facet?
         var messageTurns: [MessageTurn]?
@@ -109,7 +122,7 @@ extension ExperienceStore {
     }
 
     @discardableResult
-    public func note(_ details: [Detail], durable: Bool = false) throws -> [Int64?] {
+    public func note(_ details: [Detail], durable: Bool = false, keeping latest: [String: Int] = [:]) throws -> [Int64?] {
         guard !details.isEmpty else { return [] }
         for detail in details where detail.row.count > Self.maxRowBytes { throw DetailError.tooLarge(detail.kind, detail.row.count) }
         return try write(
@@ -117,23 +130,48 @@ extension ExperienceStore {
             changesLLMCalls: { sequences in
                 zip(details, sequences).contains { $1 != nil && Self.isLLMCall($0) }
             }
-        ) { db in try details.map { try Self.insert($0, db) } }
+        ) { db in
+            let noted = try details.map { try Self.insert($0, db) }
+            for detail in details {
+                guard let kept = latest[detail.kind] else { continue }
+                let key: StatementArguments = [detail.source, detail.kind, detail.subject]
+                try db.execute(sql: """
+                    DELETE FROM detail WHERE source = ? AND kind = ? AND subject = ? AND seq <= (
+                        SELECT seq FROM detail WHERE source = ? AND kind = ? AND subject = ? ORDER BY seq DESC LIMIT 1 OFFSET ?)
+                    """, arguments: key + key + [kept])
+            }
+            return noted
+        }
     }
 
     @discardableResult
     public func note(_ detail: Detail, durable: Bool = false, unless already: @Sendable ([Detail]) throws -> Bool) throws -> Bool {
-        try noteGuarded(detail, durable: durable, unless: already) != nil
+        try noteGuarded(detail, durable: durable) { next in
+            var existing: [Detail] = []
+            while let detail = try next() { existing.append(detail) }
+            return try already(existing)
+        } != nil
     }
 
-    func noteGuarded(_ detail: Detail, durable: Bool, unless already: @Sendable ([Detail]) throws -> Bool) throws -> Int64? {
+    typealias NextDetail = () throws -> Detail?
+
+    static func withDetails<T>(_ db: Database, subject: String, source: String, historical: Bool = false,
+                               _ visit: (NextDetail) throws -> T) throws -> T {
+        let rows = try Row.fetchCursor(db, sql: "SELECT \(detailColumns) FROM detail WHERE subject = ? AND source = ? ORDER BY seq",
+                                       arguments: [subject, source])
+        return try visit {
+            guard let row = try rows.next() else { return nil }
+            return historical ? try Detail(historical: row, in: db) : Detail(row: row)
+        }
+    }
+
+    func noteGuarded(_ detail: Detail, durable: Bool, unless already: @Sendable (NextDetail) throws -> Bool) throws -> Int64? {
         guard detail.row.count <= Self.maxRowBytes else { throw DetailError.tooLarge(detail.kind, detail.row.count) }
         return try write(
             durable: durable,
             changesLLMCalls: { $0 != nil && Self.isLLMCall(detail) }
         ) { db -> Int64? in
-            let existing = try Row.fetchAll(db, sql: "SELECT \(Self.detailColumns) FROM detail WHERE subject = ? AND source = ? ORDER BY seq",
-                                            arguments: [detail.subject, detail.source]).map(Detail.init(row:))
-            guard try !already(existing) else { return nil }
+            guard try !Self.withDetails(db, subject: detail.subject, source: detail.source, already) else { return nil }
             return try Self.insert(detail, db)
         }
     }
@@ -167,8 +205,9 @@ extension ExperienceStore {
         catch { held.withLock { $0.empty() }; throw error }
         let rows = moved?(written.result) ?? []
         take(rows, llmCalls: changesLLMCalls?(written.result) ?? false)
-        if written.wroteRows { committed() }
+        let retryDebt = written.wroteRows && committed()
         if !rows.isEmpty { tell(rows) }
+        if retryDebt { drainOwed() }
         return written.result
     }
 
@@ -222,7 +261,7 @@ extension ExperienceStore {
                 + conditions.clauses.joined(separator: " AND ") + " ORDER BY at DESC, seq DESC", arguments: conditions.arguments)
             while let row = try rows.next() {
                 try Task.checkCancellation()
-                guard try visit(&found, Detail(historical: row, in: db)) else { break }
+                guard try visit(&found, Detail(historical: row, in: db, through: query.through)) else { break }
             }
             return found
         }
@@ -235,7 +274,7 @@ extension ExperienceStore {
     }
 
     static func hasUnreadableScope(_ query: DetailQuery, in db: Database) throws -> Bool {
-        guard query.conversation != nil || query.dispatchAction != nil || query.about != nil || !query.facets.isEmpty
+        guard query.conversation != nil || query.exactID.map({ Int64($0) == nil }) == true || query.dispatchAction != nil || query.about != nil || !query.namedSubjects.isEmpty || !query.facets.isEmpty
             || query.by?.isColumn == false else { return false }
         var scope = "", arguments = StatementArguments()
         if query.conversation == nil, let kinds = query.kinds {
@@ -264,8 +303,39 @@ extension ExperienceStore {
         }
     }
 
+    private static func shownSheets(subject: String, through: Date?, arguments: inout StatementArguments) -> String {
+        if let through { arguments += [through.timeIntervalSince1970] }
+        return """
+            SELECT sheet.value FROM detail AS delivery,
+                json_each(CASE WHEN json_valid(delivery.row, 9) THEN delivery.row END, '$.payload.sheets') AS sheet
+            WHERE delivery.source = '\(TurnTracePersistLane.source)' AND delivery.kind = '\(TurnTracePersistLane.sheetsShown)'
+                AND delivery.subject = \(subject) \(through == nil ? "" : "AND delivery.at <= ?")
+                AND sheet.type = 'text' AND sheet.value <> '' AND CASE WHEN json_valid(delivery.row, 9) THEN
+                    delivery.row ->> '$.turnId' = delivery.subject AND delivery.row ->> '$.kind' = delivery.kind
+                    AND json_type(delivery.row, '$.ts') = 'text' AND json_type(delivery.row, '$.payload.sheets') = 'array' END
+            """
+    }
+
     static func conditions(_ query: DetailQuery) throws -> (clauses: [String], arguments: StatementArguments)? {
         var clauses: [String] = [], arguments = StatementArguments()
+        let unended = """
+            (NOT (\(beginning)) OR NOT EXISTS (
+                SELECT 1 FROM detail AS ending WHERE \(closingDispatch)
+                AND \(dispatchKey) = \(dispatchKeyFor("detail.row"))
+                AND ending.subject = detail.subject AND ending.source = detail.source))
+            """
+        if let id = query.exactID {
+            if let seq = Int64(id) {
+                clauses.append("seq = ?")
+                arguments += [seq]
+            } else {
+                clauses.append("(once = ? OR (kind = 'tool.dispatch' AND CASE WHEN \(detailJSONValid) THEN (\(receiptID) = ? OR row ->> '$.actAccount.id' = ? OR \(dispatchKey) = ?) AND \(unended) END))")
+                arguments += [id, id, id, id]
+            }
+        }
+        if let looks = query.deskLooks {
+            clauses.append("(kind = 'tool.dispatch' AND \(Facet.did.ofDetail) IS 'looked') IS \(looks ? 1 : 0)")
+        }
         if let links = query.messageTurns {
             let matches = links.filter { $0.turn != nil }
             guard !matches.isEmpty else { return nil }
@@ -294,20 +364,26 @@ extension ExperienceStore {
             clauses.append("\(field) = ?")
             arguments += [value]
         }
-        if let about = query.about {
+        for names in query.namedSubjects + (query.about.map { [SubjectNames(exact: $0)] } ?? []) {
+            let subject = names.matches("subject", arguments: &arguments)
+            let thing = names.matches("value ->> '$.thing'", arguments: &arguments)
+            var evidence = "EXISTS (SELECT 1 FROM json_each(row, '$.actAccount.about') WHERE CASE WHEN type = 'object' THEN \(thing) END)"
+            if !names.single {
+                let handle = names.matches("row ->> '$.actAccount.outcome.handle'", arguments: &arguments)
+                let id = names.matches("row ->> '$.actAccount.outcome.id'", arguments: &arguments)
+                evidence = "(\(evidence) OR \(handle) OR \(id))"
+            }
+            let shown = shownSheets(subject: "detail.subject", through: query.through, arguments: &arguments)
+            let promised = names.single ? "0" : names.matches("row ->> '$.payload.id'", arguments: &arguments)
             clauses.append("""
-                (subject = ? OR (kind = 'tool.dispatch' AND EXISTS (
-                    SELECT 1 FROM json_each(CASE WHEN \(detailJSONValid) THEN row END, '$.actAccount.about') WHERE value ->> '$.thing' = ?)))
+                (\(subject) OR (kind = 'tool.dispatch' AND CASE WHEN \(detailJSONValid) THEN
+                    \(evidence)
+                    AND (json_type(row, '$.actAccount.pictureSheet') IS NULL OR row ->> '$.actAccount.pictureSheet' IN (\(shown))) END)
+                    OR (kind = 'memory.promise' AND CASE WHEN \(detailJSONValid) THEN \(promised) END))
                 """)
-            arguments += [about, about]
         }
-        if query.liveCalls != nil {
-            clauses.append("""
-                (NOT (\(beginning)) OR NOT EXISTS (
-                    SELECT 1 FROM detail AS ending WHERE \(closingDispatch)
-                    AND \(dispatchKey) = \(dispatchKeyFor("detail.row"))
-                    AND ending.subject = detail.subject AND ending.source = detail.source))
-                """)
+        if query.liveCalls != nil, query.exactID == nil {
+            clauses.append(unended)
             clauses.append("(kind <> 'tool.dispatch' OR NOT \(carriesOutTheCallAbove))")
         }
         if let sources = query.sources {
@@ -369,7 +445,7 @@ extension ExperienceStore {
         let columns = try query.columns(arguments: &leading)
         guard let budget = query.byteBudget else {
             return try Row.fetchAll(db, sql: "SELECT \(columns) FROM detail" + matching + order + window, arguments: leading + arguments)
-                .map { try Detail(historical: $0, in: db) }
+                .map { try Detail(historical: $0, in: db, through: query.through) }
         }
         var chosen: [Int64] = [], bytes = 0
         let size = """
@@ -387,7 +463,7 @@ extension ExperienceStore {
         guard !chosen.isEmpty else { return [] }
         leading += [String(decoding: try JSONEncoder().encode(chosen), as: UTF8.self)]
         return try Row.fetchAll(db, sql: "SELECT \(columns) FROM detail WHERE seq IN (SELECT value FROM json_each(?))" + order,
-                                arguments: leading).map { try Detail(historical: $0, in: db) }
+                                arguments: leading).map { try Detail(historical: $0, in: db, through: query.through) }
     }
 
     @concurrent package nonisolated func workHour(_ id: String, moment: String) async throws -> (members: [Experience], rows: [Detail]) {
@@ -559,8 +635,8 @@ extension ExperienceStore {
         ByteCountFormatter.string(fromByteCount: bytes, countStyle: .binary)
     }
 
-    public func withWritesHeld<T: Sendable>(_ body: @Sendable () throws -> T) throws -> T {
-        try body()
+    package func withWritesHeld<T: Sendable>(_ body: @Sendable ([String: Data]) throws -> T) throws -> T {
+        try body(replayFiles())
     }
 
     public nonisolated func offDiskSnapshot() throws -> DatabaseSnapshot {
@@ -604,7 +680,7 @@ extension ExperienceStore {
 
     private static let retainedAttentionKinds = [Attention.weighKind, Attention.igniteKind, Attention.restoreKind,
                                                  Attention.batchKind, Attention.batchClaimKind, Attention.batchEndKind,
-                                                 Attention.batchVerdictKind, Attention.nightKind]
+                                                 Attention.batchVerdictKind, Attention.nightKind, Attention.promiseKind]
     static let detailColumns = """
         seq, source, at, subject, kind, CASE typeof(row) WHEN 'blob' THEN CASE WHEN \(detailJSONValid) THEN json(row) END ELSE row END AS row, once
         """

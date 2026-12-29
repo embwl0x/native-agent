@@ -203,99 +203,14 @@ public actor MemoryStorage {
     ) async throws -> (memory: StoredMemory, changed: Bool)? {
         let turnProvenance = try MemorySenseProvenance.stamping(nil, reads: context.senseReads)
         let (updated, changed, demoted) = try await dbPool.write { db -> (StoredMemory?, Bool, [StoredMemory]) in
-            guard var existing = try Row.fetchOne(db, sql: "SELECT * FROM memories WHERE id = ?", arguments: [id]).map(Self.decodeMemory) else {
+            guard let prior = try Row.fetchOne(db, sql: "SELECT * FROM memories WHERE id = ?", arguments: [id]).map(Self.decodeMemory) else {
                 return (nil, false, [])
             }
-            try Self.requireCurrentRestore(reviewedRestore, row: existing)
-            if let expectedContent, existing.content != expectedContent { return (nil, false, []) }
-            if let onlyIf, !onlyIf(existing) { return (nil, false, []) }
-            let prior = existing
-            let priorMetadata = existing.metadata
-            if let value = patch.contextTopics {
-                var metadata = priorMetadata?.objectValue ?? [:]
-                let topics = try MemoryCommitArguments.restatedContextTopics(value, kind: metadata["kind"]?.stringValue)
-                let heldTopics = metadata["context_topics"] ?? .array([])
-                let held = try? (MemoryCommitArguments.contextTopics(heldTopics, kind: nil) ?? [])
-                let heldKeys = held.map { Set($0.compactMap { $0.stringValue?.lowercased() }) }
-                if heldKeys != Set(topics.map { $0.lowercased() }) {
-                    if metadata["kind"] == .string("correction"), metadata["lesson"]?.stringValue == nil {
-                        metadata["lesson"] = .string(MemoryRecoveryReadout.lesson(metadata: priorMetadata, text: prior.content))
-                    }
-                    metadata["context_topics"] = topics.isEmpty ? nil : .array(topics.map(JSONValue.string))
-                    existing.metadata = .object(metadata)
-                }
-            }
-            let contentChanged = patch.content.map { $0 != existing.content } == true
-            if contentChanged, let content = patch.content, let reason = MemoryCandidateQuality.rejectionReason(text: content) {
-                throw MemoryV2Error.rejectedCandidate(reason)
-            }
-            let owesVector = contentChanged && patch.embedding == nil
-            if let c = patch.content { existing.content = c }
-            if let s = patch.source { existing.source = s }
-            if let conf = patch.confidence { existing.confidence = conf }
-            if let e = patch.embedding { existing.embedding = e }
-            if patch.embedding != nil { existing.embeddingEpoch = patch.embeddingEpoch }
-            if let st = patch.status { existing.status = st }
-            if let lifecycle = patch.lifecycle { existing.lifecycle = MemoryLifecycle.normalized(lifecycle) }
-            if let validFrom = patch.validFrom { existing.validFrom = validFrom }
-            if patch.status == "active", MemoryLifecycle.isRecallEligible(existing.lifecycle) {
-                existing.validTo = MemoryDueDateStamp.due(in: existing.metadata).flatMap {
-                    $0.dayEnds > Date() ? NativeTimestampFormat.plainZulu($0.dayEnds) : nil
-                }
-                if let fields = existing.metadata?.objectValue, fields[MemoryEnding.key] != nil || fields[MemoryEnding.brokeKey] != nil {
-                    existing.metadata = .object(fields.filter { $0.key != MemoryEnding.key && $0.key != MemoryEnding.brokeKey })
-                }
-            }
-            if let validTo = patch.validTo { existing.validTo = validTo }
-            if let observedAt = patch.observedAt { existing.observedAt = observedAt }
-            if let evidence = patch.evidence { existing.evidence = evidence }
-            if let m = patch.metadata { existing.metadata = m }
-            if let merge = patch.metadataMerge, !merge.isEmpty {
-                var metadata: [String: JSONValue] = [:]
-                if case .object(let current)? = existing.metadata { metadata = current }
-                if merge["pinned"] == .bool(true), metadata["pinned"] != .bool(true) {
-                    let kind: String? = if case .string(let value)? = metadata["kind"] { value } else { nil }
-                    if let refusal = UserPicture.pinFailure(kind: kind) {
-                        throw refusal
-                    }
-                    let last = try Int64.fetchOne(db, sql: """
-                        SELECT MAX(CAST(json_extract(metadata_json, '$.pinned_order') AS INTEGER)) FROM memories
-                    """) ?? 0
-                    let (next, overflow) = last.addingReportingOverflow(1)
-                    guard !overflow else { throw MemoryStorageError.pinOrderExhausted }
-                    metadata["pinned_order"] = .int(next)
-                }
-                for (key, value) in merge { metadata[key] = value }
-                existing.metadata = .object(metadata)
-            }
-            existing.metadata = try MemorySenseProvenance.preserving(existing: priorMetadata, incoming: existing.metadata)
-            if patch.contextTopics == nil || patch.restating != nil || contentChanged {
-                let priorRoots = try MemoryRoot.roots(in: priorMetadata)
-                let roots = try Self.rewrittenRoots(dataRoot: self.dataRoot, prior: priorRoots, patch: patch, contentChanged: contentChanged, context: context)
-                existing.metadata = MemoryRoot.setting(roots, in: existing.metadata)
-                if patch.restating != nil, roots != priorRoots, let first = MemoryRoot.firstKnown(roots)?.at {
-                    if !Self.metadataFlag(priorMetadata, Self.explicitValidityKey) { existing.validFrom = first }
-                    existing.observedAt = first
-                }
-            }
-            if case .object(var fields) = existing.metadata, fields[MemoryPersonNames.key] != nil,
-               contentChanged || existing.evidence != prior.evidence
-                || MemoryPersonNames.read(metadata: existing.metadata, evidence: existing.evidence, text: existing.content) == nil {
-                fields[MemoryPersonNames.key] = nil
-                existing.metadata = .object(fields)
-            }
-            let provenance = MemorySenseProvenance.merging(existing: existing.metadata, incoming: turnProvenance)
-            if !provenance.isEmpty {
-                var metadata: [String: JSONValue] = [:]
-                if case .object(let current)? = existing.metadata { metadata = current }
-                metadata.merge(provenance) { _, incoming in incoming }
-                existing.metadata = .object(metadata)
-            }
-            if owesVector {
-                existing.embedding = nil
-                existing.embeddingEpoch = nil
-                existing.metadata = Self.owingAdmission(existing.metadata, preservingID: true)
-            }
+            try Self.requireCurrentRestore(reviewedRestore, row: prior)
+            if let expectedContent, prior.content != expectedContent { return (nil, false, []) }
+            if let onlyIf, !onlyIf(prior) { return (nil, false, []) }
+            let priorMetadata = prior.metadata
+            var existing = try self.applying(patch, to: prior, context: context, turnProvenance: turnProvenance, in: db)
             var demoted: [StoredMemory] = []
             let admittingOwedVector = existing.status == "active" && existing.embedding != nil
                 && Self.metadataFlag(priorMetadata, Self.pendingAdmissionKey)
@@ -345,6 +260,104 @@ public actor MemoryStorage {
         guard changed else { return (updated, false) }
         await pokeProjectionHooks([updated] + demoted)
         return (updated, true)
+    }
+
+    private nonisolated func applying(_ patch: MemoryPatch, to prior: StoredMemory, context: MemoryWriteContext,
+                                     turnProvenance: JSONValue?, in db: Database) throws -> StoredMemory {
+        var existing = prior
+        let priorMetadata = prior.metadata
+        if let value = patch.contextTopics {
+            var metadata = priorMetadata?.objectValue ?? [:]
+            let topics = try MemoryCommitArguments.restatedContextTopics(value, kind: metadata["kind"]?.stringValue)
+            let heldTopics = metadata["context_topics"] ?? .array([])
+            let held = try? (MemoryCommitArguments.contextTopics(heldTopics, kind: nil) ?? [])
+            let heldKeys = held.map { Set($0.compactMap { $0.stringValue?.lowercased() }) }
+            if heldKeys != Set(topics.map { $0.lowercased() }) {
+                if metadata["kind"] == .string("correction"), metadata["lesson"]?.stringValue == nil {
+                    metadata["lesson"] = .string(MemoryRecoveryReadout.lesson(metadata: priorMetadata, text: prior.content))
+                }
+                metadata["context_topics"] = topics.isEmpty ? nil : .array(topics.map(JSONValue.string))
+                existing.metadata = .object(metadata)
+            }
+        }
+        let contentChanged = patch.content.map { $0 != existing.content } == true
+        if contentChanged, let content = patch.content, let reason = MemoryCandidateQuality.rejectionReason(text: content) {
+            throw MemoryV2Error.rejectedCandidate(reason)
+        }
+        let owesVector = contentChanged && patch.embedding == nil
+        if let c = patch.content { existing.content = c }
+        if let s = patch.source { existing.source = s }
+        if let conf = patch.confidence { existing.confidence = conf }
+        if let e = patch.embedding { existing.embedding = e }
+        if patch.embedding != nil { existing.embeddingEpoch = patch.embeddingEpoch }
+        if let st = patch.status { existing.status = st }
+        if let lifecycle = patch.lifecycle { existing.lifecycle = MemoryLifecycle.normalized(lifecycle) }
+        if let validFrom = patch.validFrom { existing.validFrom = validFrom }
+        if patch.status == "active", MemoryLifecycle.isRecallEligible(existing.lifecycle) {
+            if var fields = existing.metadata?.objectValue, fields[MemoryLimit.key]?.objectValue?["through"] != nil {
+                let end = fields["valid_to"]?.stringValue
+                if let end, MemoryRecordDisclosurePolicy.isTemporallyEligible(validTo: end, at: Date()) {
+                    existing.validTo = end
+                } else {
+                    fields[MemoryLimit.key] = nil
+                    fields["valid_to"] = nil
+                    existing.metadata = .object(fields)
+                    existing.validTo = nil
+                }
+            } else {
+                existing.validTo = MemoryDueDateStamp.due(in: existing.metadata).flatMap {
+                    $0.dayEnds > Date() ? NativeTimestampFormat.plainZulu($0.dayEnds) : nil
+                }
+            }
+            if let fields = existing.metadata?.objectValue, fields[MemoryEnding.key] != nil || fields[MemoryEnding.brokeKey] != nil {
+                existing.metadata = .object(fields.filter { $0.key != MemoryEnding.key && $0.key != MemoryEnding.brokeKey })
+            }
+        }
+        if let validTo = patch.validTo { existing.validTo = validTo }
+        if let observedAt = patch.observedAt { existing.observedAt = observedAt }
+        if let evidence = patch.evidence { existing.evidence = evidence }
+        if let m = patch.metadata { existing.metadata = m }
+        if let merge = patch.metadataMerge, !merge.isEmpty {
+            var metadata: [String: JSONValue] = [:]
+            if case .object(let current)? = existing.metadata { metadata = current }
+            if merge["pinned"] == .bool(true), metadata["pinned"] != .bool(true) {
+                let kind: String? = if case .string(let value)? = metadata["kind"] { value } else { nil }
+                if let refusal = UserPicture.pinFailure(kind: kind) {
+                    throw refusal
+                }
+                let last = try Int64.fetchOne(db, sql: """
+                    SELECT MAX(CAST(json_extract(metadata_json, '$.pinned_order') AS INTEGER)) FROM memories
+                """) ?? 0
+                let (next, overflow) = last.addingReportingOverflow(1)
+                guard !overflow else { throw MemoryStorageError.pinOrderExhausted }
+                metadata["pinned_order"] = .int(next)
+            }
+            for (key, value) in merge { metadata[key] = value }
+            existing.metadata = .object(metadata)
+        }
+        existing.metadata = try MemorySenseProvenance.preserving(existing: priorMetadata, incoming: existing.metadata)
+        if patch.contextTopics == nil || patch.restating != nil || contentChanged {
+            let priorRoots = try MemoryRoot.roots(in: priorMetadata)
+            let roots = try Self.rewrittenRoots(dataRoot: dataRoot, prior: priorRoots, patch: patch, contentChanged: contentChanged, context: context)
+            existing.metadata = MemoryRoot.setting(roots, in: existing.metadata)
+            if patch.restating != nil, roots != priorRoots, let first = MemoryRoot.firstKnown(roots)?.at {
+                if !Self.metadataFlag(priorMetadata, Self.explicitValidityKey) { existing.validFrom = first }
+                existing.observedAt = first
+            }
+        }
+        if case .object(var fields) = existing.metadata, fields[MemoryPersonNames.key] != nil,
+           contentChanged || existing.evidence != prior.evidence
+            || MemoryPersonNames.read(metadata: existing.metadata, evidence: existing.evidence, text: existing.content) == nil {
+            fields[MemoryPersonNames.key] = nil
+            existing.metadata = .object(fields)
+        }
+        existing.metadata = MemorySenseProvenance.addingVersions(from: turnProvenance, to: existing.metadata)
+        if owesVector {
+            existing.embedding = nil
+            existing.embeddingEpoch = nil
+            existing.metadata = Self.owingAdmission(existing.metadata, preservingID: true)
+        }
+        return existing
     }
 
     static func requireCurrentRestore(_ reviewed: MemoryRecord?, row: StoredMemory) throws {

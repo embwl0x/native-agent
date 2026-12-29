@@ -10,17 +10,19 @@ struct WindowLooks {
     private struct Window: Hashable {
         let pid: Int
         let number: Int
-        let part: String?
+        let call: Fields
+        let coverage: Fields?
     }
 
     private var earlier: ReversedCollection<[ToolDispatchRecord]>.Iterator
-    private var last: [Window: Substring] = [:]
+    private var last: [Window: Substring?] = [:]
 
     init(prior: [ToolDispatchRecord]) { earlier = prior.reversed().makeIterator() }
 
     private static func reading(_ fields: Fields, sent: Fields) -> (Window, Substring, Substring)? {
         guard sent["action"] == .string("mac.look"), fields["ok"] == .bool(true),
-              !ToolResult.cutShort(fields), let detail = fields["detail"]?.objectValue,
+              !ToolResult.cutShort(fields), AppToolExecutor.doorReadsOn(fields) != true, !SenseScreenThings.goesOn(fields),
+              let detail = fields["detail"]?.objectValue,
               let pid = detail["window_pid"]?.exactIntegerValue, pid > 0,
               let number = detail["window_id"]?.exactIntegerValue, number > 0,
               let frame = detail["frame_id"]?.stringValue, !frame.isEmpty,
@@ -29,12 +31,14 @@ struct WindowLooks {
               address["__sense_screen_frame"] == .string(frame),
               let text = fields["text"]?.stringValue,
               let boundary = text.range(of: "\n" + SenseScreenThings.accessibilityReadLine + "\n") else { return nil }
-        let window = Window(pid: pid, number: number, part: sent["args"]?.objectValue?["part"]?.stringValue)
+        let window = Window(pid: pid, number: number, call: ParallelToolDispatch.asked(sent), coverage: WorkRows.window(.object(fields)))
         return (window, text[..<boundary.upperBound], text[boundary.upperBound...])
     }
 
-    private mutating func remember(_ fields: Fields, sent: Fields) {
-        if let (window, _, body) = Self.reading(fields, sent: sent), last[window] == nil { last[window] = body }
+    private mutating func remember(_ fields: Fields, sent: Fields, call: ToolDispatchRecord) {
+        if let (window, _, body) = Self.reading(fields, sent: sent), last[window] == nil {
+            last[window] = .some(call.lookHeld ? body : nil)
+        }
     }
 
     mutating func show(_ shown: inout Fields, receipt: Fields, sent: Fields) {
@@ -44,12 +48,12 @@ struct WindowLooks {
             if let steps = call.input["actions"]?.arrayValue, let rows = fields["receipts"]?.arrayValue {
                 for row in rows.reversed() {
                     guard let step = row.objectValue, let request = ReceiptSteps.request(step["step"], in: steps) else { continue }
-                    remember(step, sent: request)
+                    remember(step, sent: request, call: call)
                 }
-            } else { remember(fields, sent: call.input) }
+            } else { remember(fields, sent: call.input, call: call) }
         }
-        guard let previous = last.updateValue(body, forKey: window), receipt["things"] == nil else { return }
-        shown["text"] = .string(String(header) + Self.changes(from: previous, to: body))
+        guard case .some(.some(let earlier)) = last[window], receipt["things"] == nil else { return }
+        shown["text"] = .string(String(header) + "Since this same look earlier this turn: " + Self.changes(from: earlier, to: body))
     }
 
     private static func changes(from previous: Substring, to body: Substring) -> String {
@@ -62,7 +66,7 @@ struct WindowLooks {
         let changed = new[start..<(new.count - tail)]
         let replaced = old.count - start - tail
         let change = changed.isEmpty && replaced == 0
-            ? "All \(start) lines below match my last read."
+            ? "All \(start) lines match."
             : "Matching lines before and after: \(start), \(tail). I read \(changed.count) lines in place of \(replaced)."
         let note = change + " For full text pass the sense_place object as mac.look args."
         return note + (changed.isEmpty ? "" : "\n" + changed.joined(separator: "\n"))

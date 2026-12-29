@@ -9,6 +9,12 @@ import SenseCore
 extension TelegramPollLoop {
     private enum RetryState: Equatable { case active, waitingSpeech, owned, kept, finished, interrupted }
 
+    private enum RetryChoice {
+        case run(TelegramMessage)
+        case resend(TelegramUpdateClaim)
+        case notice(String, kind: String = "retry_unavailable")
+    }
+
     func handleRetryCommand(
         args: [String],
         update: TelegramUpdate,
@@ -40,40 +46,60 @@ extension TelegramPollLoop {
             await recordError(context: "retry_input_read", error: String(describing: error), update: update)
             return await say(unreadable)
         }
+        do {
+            switch try await retryChoice(args, claims: claims, retryClaim: retryClaim, message: message, bound: bound) {
+            case .notice(let words, let kind): return await say(words, kind: kind)
+            case .resend(let saved):
+                await resendSavedAnswer(saved, bound: bound, update: update, message: message, text: text,
+                    updateInbox: updateInbox, admissionReady: admissionReady)
+                return false
+            case .run(let source):
+                return await runRetry(source, sessionId: bound, again: args == ["again"], update: update,
+                    message: message, text: text, updateInbox: updateInbox)
+            }
+        } catch {
+            await recordError(context: "retry_saved_reply", error: String(describing: error), update: update)
+            return await say(unreadable)
+        }
+    }
+
+    private func retryChoice(_ args: [String], claims: [TelegramUpdateClaim], retryClaim: TelegramUpdateClaim,
+                             message: TelegramMessage, bound: String) async throws -> RetryChoice {
         let replied = message.replyTo?.messageId
         let scoped = claims.filter { claim in
-            guard claim.updateId != update.updateId, let source = claim.update.message,
+            guard claim.updateId != retryClaim.updateId, let source = claim.update.message,
                   Self.retryBelongs(claim, source: source, to: message, session: bound) else { return false }
             guard let replied else { return true }
             let delivery = claim.assistantDelivery
             return (source.all + (claim.resolvedRetryMessage?.all ?? [])).contains { $0.messageId == replied }
-                || delivery?.confirmedMessageIds.contains(replied) == true || delivery?.fileMessageIds?.contains(replied) == true
+                || delivery?.previewMessageIds?.contains(replied) == true || delivery?.confirmedMessageIds.contains(replied) == true || delivery?.fileMessageIds?.contains(replied) == true
         }
         if args == ["resend"] {
             var waiting: [TelegramUpdateClaim] = []
-            do {
-                for claim in scoped where !Self.retryRestored(claim) {
-                    if await turnCoordinator.isUpdateProcessing(claim.updateId) {
-                        if claim.assistantDelivery?.isDelivered == false { return await say("I'm still delivering that answer.", kind: "retry_busy") }
-                    } else if try await keptAnswer(claim) {
-                        waiting.append(claim)
+            var preview = false
+            for claim in scoped where !Self.retryRestored(claim) {
+                if await turnCoordinator.isUpdateProcessing(claim.updateId) {
+                    if claim.assistantDelivery?.isDelivered == false {
+                        return .notice("I'm still delivering that answer.", kind: "retry_busy")
                     }
+                } else if try await keptAnswer(claim) {
+                    waiting.append(claim)
+                } else if claim.assistantDelivery?.isPreview == true, try await retryState(claim) == .interrupted {
+                    preview = true
                 }
-            } catch {
-                await recordError(context: "retry_saved_reply", error: String(describing: error), update: update)
-                return await say(unreadable)
+            }
+            if waiting.isEmpty, preview {
+                return .notice("Only a preview was saved. It may have appeared in the chat. Use /retry to run the message again.")
             }
             guard waiting.count == 1, let saved = waiting.first else {
-                guard !waiting.isEmpty else { return await say("There's no saved answer waiting to be delivered in this conversation.") }
-                return await say("\(waiting.count) saved answers are waiting here. Reply to the message you mean with /retry resend:\n"
+                guard !waiting.isEmpty else { return .notice("There's no saved answer waiting to be delivered in this conversation.") }
+                return .notice("\(waiting.count) saved answers are waiting here. Reply to the message you mean with /retry resend:\n"
                     + Self.retryChoices(waiting))
             }
-            await resendSavedAnswer(saved, bound: bound, update: update, message: message, text: text,
-                updateInbox: updateInbox, admissionReady: admissionReady)
-            return false
+            return .resend(saved)
         }
         guard attachmentChatHandler != nil else {
-            return await say("I can't run anything here right now — chat isn't wired up on this surface.")
+            return .notice("I can't run anything here right now — chat isn't wired up on this surface.")
         }
         var latest: [Int: TelegramUpdateClaim] = [:]
         for claim in scoped where claim.updateId >= 0 {
@@ -83,47 +109,45 @@ extension TelegramPollLoop {
         let groups = latest.values.filter { !Self.retryRestored($0) }.sorted { $0.updateId < $1.updateId }
         let again = args == ["again"]
         let target: TelegramUpdateClaim?
-        let state: RetryState
-        do {
-            if retryClaim.resolvedRetryText != nil {
-                guard let pinned = retryClaim.resolvedRetryMessage, retryClaim.resolvedRetrySourceSessionId.map({ $0 == bound }) ?? true,
-                      retryClaim.resolvedSessionId.map({ $0 == bound }) ?? true else {
-                    return await say("I couldn't verify which conversation that saved retry belongs to.")
-                }
-                target = groups.first { Self.retryOrigin($0)?.messageId == pinned.messageId }
-            } else if replied != nil || again {
-                target = groups.last
-            } else {
-                var interrupted: [TelegramUpdateClaim] = []
-                for claim in groups where [.outcomeUnknown, .stopped, .failedBeforeAnswer].contains(claim.phase) {
-                    if try await retryState(claim) == .interrupted { interrupted.append(claim) }
-                }
-                guard interrupted.count < 2 else {
-                    return await say("\(interrupted.count) of your messages here stopped before an answer. Reply to the one you mean with /retry:\n"
-                        + Self.retryChoices(interrupted))
-                }
-                target = interrupted.first ?? groups.last
+        if retryClaim.resolvedRetryText != nil {
+            guard let pinned = retryClaim.resolvedRetryMessage, retryClaim.resolvedRetrySourceSessionId.map({ $0 == bound }) ?? true,
+                  retryClaim.resolvedSessionId.map({ $0 == bound }) ?? true else {
+                return .notice("I couldn't verify which conversation that saved retry belongs to.")
             }
-            guard let target else {
-                return await say(replied == nil ? "There's no message of yours to retry in this conversation."
-                    : "I can't find that message in this conversation; reply to one of your own messages with /retry.")
+            target = groups.first { Self.retryOrigin($0)?.messageId == pinned.messageId }
+        } else if replied != nil || again {
+            target = groups.last
+        } else {
+            var interrupted: [TelegramUpdateClaim] = []
+            for claim in groups where claim.assistantDelivery?.isPreview == true || [.outcomeUnknown, .stopped, .failedBeforeAnswer].contains(claim.phase) {
+                if try await retryState(claim) == .interrupted { interrupted.append(claim) }
             }
-            state = try await retryState(target)
-        } catch {
-            await recordError(context: "retry_saved_reply", error: String(describing: error), update: update)
-            return await say(unreadable)
+            guard interrupted.count < 2 else {
+                return .notice("\(interrupted.count) of your messages here stopped before an answer. Reply to the one you mean with /retry:\n"
+                    + Self.retryChoices(interrupted))
+            }
+            target = interrupted.first ?? groups.last
         }
-        guard let target, let retryMessage = Self.retryOrigin(target) else { return false }
+        guard let target else {
+            return .notice(replied == nil ? "There's no message of yours to retry in this conversation."
+                : "I can't find that message in this conversation; reply to one of your own messages with /retry.")
+        }
+        let state = try await retryState(target)
+        guard let retryMessage = Self.retryOrigin(target) else { return .notice("There's no message to retry in this conversation.") }
         switch state {
         case .interrupted: break
-        case .active: return await say("I'm still working on that message.", kind: "retry_busy")
-        case .waitingSpeech: return await say("That voice message is waiting for speech permission on the Mac; it continues once that is allowed.")
-        case .owned: return await say("That message's work resumes on its own; it doesn't need /retry.")
-        case .kept where !again: return await say("That answer is saved; /retry resend delivers it.")
-        case .finished where !again: return await say("That message was already answered; /retry again repeats it.")
+        case .active: return .notice("I'm still working on that message.", kind: "retry_busy")
+        case .waitingSpeech: return .notice("That voice message is waiting for speech permission on the Mac; it continues once that is allowed.")
+        case .owned: return .notice("That message's work resumes on its own; it doesn't need /retry.")
+        case .kept where !again: return .notice("That answer is saved; /retry resend delivers it.")
+        case .finished where !again: return .notice("That message was already answered; /retry again repeats it.")
         case .kept, .finished: break
         }
-        let sessionId = bound
+        return .run(retryMessage)
+    }
+
+    private func runRetry(_ retryMessage: TelegramMessage, sessionId: String, again: Bool, update: TelegramUpdate,
+                          message: TelegramMessage, text: String, updateInbox: TelegramUpdateInbox) async -> Bool {
         let saying = await self.saying(retryMessage)
         let retryText = saying.label
         do {
@@ -178,14 +202,19 @@ extension TelegramPollLoop {
         if claim.noRecoverableAnswer || claim.phase == .completed && !claim.failedBeforeAnswer { return .finished }
         if let session = claim.assistantSessionId, let run = claim.assistantRunId {
             if ChatCancelFlag.inFlightTurns(dataRoot: dataRoot).contains(where: { $0.sessionId == session && $0.runId == run }) { return .active }
-            if try TurnRunner.hasResumableReplyCheckpoint(dataRoot: dataRoot, sessionId: session, runId: run) { return .owned }
+            if claim.assistantDelivery?.isPreview == true {
+                if try TurnRunner.silentTurn(dataRoot: dataRoot, sessionId: session, runId: run) != nil { return .finished }
+                if try TurnRunner.hasReplyCheckpoint(dataRoot: dataRoot, sessionId: session, runId: run) { return .owned }
+            } else if try TurnRunner.hasResumableReplyCheckpoint(dataRoot: dataRoot, sessionId: session, runId: run) { return .owned }
         }
+        if claim.assistantDelivery?.isPreview == true { return .interrupted }
         return [.outcomeUnknown, .stopped, .failedBeforeAnswer].contains(claim.phase) ? .interrupted : .finished
     }
 
     private func keptAnswer(_ claim: TelegramUpdateClaim) async throws -> Bool {
         guard !claim.noRecoverableAnswer, !claim.isSettled else { return false }
-        if let delivery = claim.assistantDelivery { return !delivery.isDelivered }
+        if let run = claim.assistantRunId, claim.settledAssistantRuns[run] == "completed" { return false }
+        if let delivery = claim.assistantDelivery, !delivery.isPreview { return delivery.canResend }
         guard let session = claim.assistantSessionId, let run = claim.assistantRunId,
               try TurnRunner.silentTurn(dataRoot: dataRoot, sessionId: session, runId: run) == nil,
               let response = try await TurnRunner.savedReply(dataRoot: dataRoot, sessionId: session, runId: run) else { return false }
@@ -209,7 +238,11 @@ extension TelegramPollLoop {
                         kind: "retry_unavailable", update: update, message: message, text: text)
                     return
                 }
-                guard let retained = try await retainedAssistantDelivery(for: claim), !retained.isDelivered else { return }
+                guard let retained = try await retainedAssistantDelivery(for: claim), retained.canResend else {
+                    await sendCommandReply("There's no saved answer waiting to be delivered in this conversation.",
+                        kind: "retry_unavailable", update: update, message: message, text: text)
+                    return
+                }
                 let delivery = makeAssistantDelivery(
                     destination: message.destination, draftKey: "telegram:update:\(claim.updateId)", turn: nil, errorContext: "retry_saved_reply",
                     update: claim.update, message: originalMessage, text: nil, silent: retained.silent == true

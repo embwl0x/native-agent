@@ -3,6 +3,7 @@ import Foundation
 import NativeAgentCore
 import NativeAgentShared
 import PersistenceCore
+import SenseCore
 // Blueprint: | `AgentBridgeCompletionRouter.swift` | `AgentBridgeCompletionRouter`, `validatedRoute`, `deliverAnswer` |
 
 extension AgentBridgeCompletionRoute {
@@ -121,7 +122,7 @@ public enum AgentBridgeCompletionRouter {
     case .ios: verdict = try await recoverIOS()
     default: throw DeliveryError.emptyCompletion
     }
-    var notificationDiagnostic: String?
+    var notificationDiagnostic: String? = verdict == "owed" ? "The \(route.surface) delivery journal has no acceptance yet." : nil
     if verdict != "owed", notifyRequestedResult, route.kind?.announcesItself != true {
       do { try await deliverRequestedResult() }
       catch {
@@ -129,7 +130,12 @@ public enum AgentBridgeCompletionRouter {
         nativeLog("Requested result notification remains pending for %@: %@", deliveryId, error.localizedDescription)
       }
     }
-    return AgentBridgeCompletionDelivery(status: verdict, surface: route.surface, delivery: "route_journal",
+    return journalReceipt(verdict, route: route, notificationDiagnostic: notificationDiagnostic)
+  }
+
+  static func journalReceipt(_ verdict: String, route: AgentBridgeCompletionRoute,
+                             notificationDiagnostic: String? = nil) -> AgentBridgeCompletionDelivery {
+    AgentBridgeCompletionDelivery(status: verdict, surface: route.surface, delivery: "route_journal",
       artifactCount: verdict == "owed" ? 0 : 1, attempts: 0,
       reason: verdict == "sent_unconfirmed" ? "Route journal retained an unconfirmed dispatch; automatic resend is disabled." : notificationDiagnostic)
   }
@@ -235,17 +241,8 @@ public enum AgentBridgeCompletionRouter {
     } catch {
       return lifecycleUnavailable(surface: surface, delivery: "none", reason: error.localizedDescription)
     }
-    if admission.response?.isSilentCompletion == true {
+    if let response = admission.response, response.isSilentCompletion || route.completedReportOnly == true && !response.hasCompletedReport {
       return await deliverSilence(surface: surface, deliveryId: deliveryId, requestDigest: requestDigest, lifecycle: lifecycle)
-    }
-    if let askingChatClient, route.turnSessionId != nil, let asking = route.sessionId, surface == "chat" {
-      do {
-        try await askingChatClient.appendAnswerForAskingChat(sessionID: asking, text: text, attachments: attachments,
-                                                   surface: surface, deliveryID: deliveryId, turn: turn)
-      } catch {
-        return AgentBridgeCompletionDelivery(status: "failed_pre_dispatch", surface: surface, delivery: "asking_chat_row",
-          artifactCount: 0, attempts: 0, reason: "asking_chat_row_failed:\(error.localizedDescription)")
-      }
     }
     let validatedRoute = Self.validatedRoute(surface: surface, route: route)
     let delivery: String
@@ -269,7 +266,33 @@ public enum AgentBridgeCompletionRouter {
                                       requestDigest: requestDigest, lifecycle: lifecycle)
     }
 
-    if validatedRoute != .success(.callerResult), validatedRoute != .success(.ios) {
+    if route.turnSessionId != nil, surface == "chat" || validatedRoute == .success(.ios) {
+      do {
+        guard let askingChatClient, let asking = route.sessionId, !asking.isEmpty,
+              let source = route.turnSessionId, let response = admission.response, source == response.sessionId else {
+          throw PersistenceCoreError.ioFailure("The saved answer has no matching asking conversation.")
+        }
+        let person = try SessionConversation.checkedKind(asking, dataRoot: turn.dataRoot)?.isPersonConversation == true
+        if validatedRoute == .success(.ios), WorkConversation.handle(route.turnSessionId) != nil, !person {
+          throw PersistenceCoreError.ioFailure("The asking conversation is no longer available.")
+        }
+        let speech = person ? turn[ChatTurnSteering.Speech.self] ?? ChatTurnSteering.Speech(into: asking, from: turn) : nil
+        defer { speech?.leave() }
+        try await speech?.enter()
+        let original = try await SessionHistoryReader(dataRoot: turn.dataRoot).standing(source)
+        let answer = original.value?.replay.messages.last {
+          $0.role == "assistant" && !$0.replayShape.isTool && $0.savedRunID == response.runId
+            && ($0.facts["codexCompletion"] == nil || $0.facts["codexCompletion"]?.objectValue?["deliveryId"] == .string(deliveryId))
+        }
+        try await askingChatClient.appendAnswerForAskingChat(sessionID: asking, text: text, attachments: attachments,
+                                                            surface: surface, deliveryID: deliveryId, original: answer, turn: turn)
+      } catch {
+        let detail = NativeAppSecretRedactor.redactedRemoteErrorDetail(error.localizedDescription)
+        return await recordInvalidRoute(RouteValidationFailure(reason: "I couldn't save the answer in the asking chat. " + detail),
+          surface: surface, delivery: "asking_chat_row", deliveryId: deliveryId, requestDigest: requestDigest, lifecycle: lifecycle)
+      }
+    }
+    if validatedRoute != .success(.callerResult) {
       await sender.refreshLocalChat(sessionId: route.sessionId)
     }
     if validatedRoute == .success(.local) {
@@ -278,10 +301,9 @@ public enum AgentBridgeCompletionRouter {
                                   lifecycle: lifecycle, notifyRequestedResult: notifyRequestedResult)
     }
     if [.success(.telegram), .success(.slack), .success(.ios)].contains(validatedRoute) {
-      return await deliverThroughRoute(turn: turn, validatedRoute: validatedRoute, surface: surface, deliveryId: deliveryId,
+      return await deliverThroughRoute(surface: surface, deliveryId: deliveryId,
                                        requestDigest: requestDigest, text: text, attachments: attachments, route: route,
-                                       sender: sender, lifecycle: lifecycle, notifyRequestedResult: notifyRequestedResult,
-                                       askingChatClient: askingChatClient)
+                                       sender: sender, lifecycle: lifecycle, notifyRequestedResult: notifyRequestedResult)
     }
     return await deliverCallerArtifacts(surface: surface, delivery: delivery, deliveryId: deliveryId, requestDigest: requestDigest,
                                         text: text, attachments: attachments, route: route, sender: sender, lifecycle: lifecycle)
@@ -350,12 +372,11 @@ public enum AgentBridgeCompletionRouter {
     }
   }
 
-  private static func deliverThroughRoute(turn: Turn, validatedRoute: Result<AgentBridgeCompletionRoute.Kind, RouteValidationFailure>,
-                                           surface: String, deliveryId: String, requestDigest: String, text: String,
+  private static func deliverThroughRoute(surface: String, deliveryId: String, requestDigest: String, text: String,
                                            attachments: [MultimodalAttachment], route: AgentBridgeCompletionRoute,
                                            sender: any AgentBridgeCompletionSending, lifecycle: ReplyCompletionLedger,
-                                           notifyRequestedResult: Bool,
-                                           askingChatClient: TurnRunner?) async -> AgentBridgeCompletionDelivery {
+                                           notifyRequestedResult: Bool) async -> AgentBridgeCompletionDelivery {
+    let result: AgentBridgeCompletionDelivery
     do {
       let admission = try await lifecycle.deliveryAdmission(deliveryId: deliveryId, requestDigest: requestDigest)
       if let letGo = admission.letGo { return letGo }
@@ -364,22 +385,18 @@ public enum AgentBridgeCompletionRouter {
       }
       response.output = text
       response.attachments = attachments
-      let result = try await sender.deliverReply(response, deliveryId: deliveryId, route: route,
+      result = try await sender.deliverReply(response, deliveryId: deliveryId, route: route,
         priorVerdict: admission.priorVerdict, notifyRequestedResult: notifyRequestedResult)
-      if result.status != "owed" {
-        if validatedRoute == .success(.ios) {
-          if route.turnSessionId != nil, let asking = route.sessionId, let askingChatClient {
-            try await askingChatClient.appendAnswerForAskingChat(sessionID: asking, text: text, attachments: attachments,
-                                                                surface: surface, deliveryID: deliveryId, turn: turn)
-          }
-          await sender.refreshLocalChat(sessionId: route.sessionId)
-        }
-        try await lifecycle.recordDelivery(result, deliveryId: deliveryId, requestDigest: requestDigest)
-      }
+    } catch {
+      result = AgentBridgeCompletionDelivery(status: "owed", surface: surface, delivery: "route_journal",
+        artifactCount: 0, attempts: 0, reason: NativeAppSecretRedactor.redactedRemoteErrorDetail(error.localizedDescription))
+    }
+    do {
+      try await lifecycle.recordDelivery(result, deliveryId: deliveryId, requestDigest: requestDigest)
       return result
     } catch {
-      return AgentBridgeCompletionDelivery(status: "owed", surface: surface, delivery: "route_journal",
-        artifactCount: 0, attempts: 0, reason: error.localizedDescription)
+      return lifecycleUnavailable(surface: surface, delivery: result.delivery,
+        reason: [result.reason, error.localizedDescription].compactMap { $0 }.joined(separator: " "))
     }
   }
 

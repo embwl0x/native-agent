@@ -83,16 +83,28 @@ extension ExperienceStore {
         }
     }
 
-    @concurrent package nonisolated func committedRows(of kinds: Set<Experience.Kind>, naming about: String?, since: String) async throws -> [Experience] {
+    package nonisolated func heardPosition(_ id: String) throws -> (at: String, row: Int64) {
+        try readRecorded { db in
+            guard let heard = try Row.fetchOne(db, sql: "SELECT at, rowid FROM experience WHERE id = ? AND kind = 'heard'", arguments: [id])
+            else { throw CocoaError(.fileReadCorruptFile) }
+            let at: String = heard["at"], row: Int64 = heard["rowid"]
+            guard row > 0, NativeTimestampFormat.parseISO8601FractionalFirst(at) != nil else { throw CocoaError(.fileReadCorruptFile) }
+            return (at, row)
+        }
+    }
+
+    @concurrent package nonisolated func committedRows(of kinds: Set<Experience.Kind>, naming about: String?, since: String,
+                                                       afterRow: Int64?) async throws -> [Experience] {
         let marks = Array(repeating: "?", count: kinds.count).joined(separator: ", ")
         var arguments = StatementArguments(kinds.map(\.rawValue).sorted())
-        arguments += [since]
-        var matching = "experience.kind IN (\(marks)) AND experience.updated_at > ?"
+        arguments += [since, afterRow ?? Int64.max]
+        let stamp = kinds == [.heard] ? "experience.at" : "experience.updated_at"
+        var matching = "experience.kind IN (\(marks)) AND (\(stamp), experience.rowid) > (?, ?)"
         if let about {
             matching += " AND (instr(experience.born, ?) > 0 OR EXISTS (SELECT 1 FROM event WHERE event.experience_id = experience.id AND instr(event.event, ?) > 0))"
             arguments += [about, about]
         }
-        return try await reading { [matching, arguments] in try Self.foldReadable($0, matching: matching, arguments: arguments, order: "experience.updated_at, experience.rowid").experiences }
+        return try await reading { [matching, arguments] in try Self.foldReadable($0, matching: matching, arguments: arguments, order: stamp + ", experience.rowid").experiences }
     }
 
     @concurrent package nonisolated func thoughtsAndReports(door: String?, from: Date, through: Date) async throws -> Folded {

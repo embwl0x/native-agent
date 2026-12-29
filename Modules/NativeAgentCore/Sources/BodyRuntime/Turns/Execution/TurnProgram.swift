@@ -11,7 +11,6 @@ import NativeAgentShared
 
 struct TurnProgram {
     static let id = "turn"
-    static let effects: Set<String> = ["model.call", "app", "reply.stream", "reply.end", "after", "notebook"]
 
     let dataRoot: URL
     let surface: String
@@ -20,16 +19,17 @@ struct TurnProgram {
     let stop: URL?
     let context: LazyContextBox
     private(set) var log: [JSONValue]
-    private(set) var system: SystemPromptSegments?
-    private(set) var openingBody: JSONValue?
-    private(set) var offeredTools: [String]?
+    private var opening: Opening?
+    var system: SystemPromptSegments? { opening?.system }
+    var openingBody: JSONValue? { opening?.body }
+    var offeredTools: [String]? { opening?.tools }
     private(set) var afterTurn = false
     private(set) var quietReflection: String?
     private(set) var answered = ""
     private(set) var uncertain: [StartedCall] = []
     private(set) var heldStarts: [StartedCall] = []
     private var finished = false
-    private var queue: [(effect: [String: JSONValue], identity: String, step: Int, askID: String)] = []
+    private var queue: [Queued] = []
     private var state: JSONValue = .null
     private var round: Round?
     private var rounds = 0
@@ -41,7 +41,6 @@ struct TurnProgram {
     private var failed: Set<String> = []
     private var helper: OwnedProgramRunner.Held?
     private var arrivals: [Happening] = []
-    private var heals = 0
     private var helperRetried: Set<String> = []
 
     init(dataRoot: URL, surface: String, stop: URL?, context: LazyContextBox, log: [JSONValue], turn: Turn, deadlines: OperationDeadlines) async throws {
@@ -105,7 +104,9 @@ struct TurnProgram {
             key: ManifestSigner(dataRoot: store.dataRoot).checkedSigningKey())
     }
 
-    mutating func deliver(_ events: [JSONValue], met: MetAct? = nil, turn: Turn) async throws {
+    mutating func deliver(_ events: [JSONValue], met: MetAct? = nil, invocations: [String]? = nil,
+                          expected: Set<String> = [], unconfirmed: Set<String> = [],
+                          facts: [String: JSONValue] = [:], turn: Turn) async throws {
         try checkAsk(turn.id)
         let first = log.count
         let steering = PeerDataTaint.carried(turn: turn, surface: surface)
@@ -115,9 +116,18 @@ struct TurnProgram {
             "elevated": .array(steering.elevated.map(JSONValue.string)),
             "file_access_ceiling": .array(turn.fileAccessCeiling.modes.map(JSONValue.string)),
         ])
-        log += events.map { event in
+        if let invocations, invocations.count != events.count {
+            throw TurnEngineError.turnPartFailed("The dispatch results lost their invocation identities.")
+        }
+        log += events.enumerated().map { slot, event in
             var row: [String: JSONValue] = ["event": event, "ask": ask]
             row["met"] = met?.saved
+            if let invocations {
+                row["invocationID"] = .string(invocations[slot])
+                row["transcript"] = .bool(expected.contains(invocations[slot]))
+                if unconfirmed.contains(invocations[slot]) { row["unconfirmed"] = .bool(true) }
+            }
+            row.merge(facts) { original, _ in original }
             return .object(row)
         }
         do throws(TurnPartStepError) { for index in first..<log.count { try await step(index, turn: turn) } }
@@ -130,63 +140,104 @@ struct TurnProgram {
         try checkAsk(turn.id)
         if Task.isCancelled || ChatCancelFlag.isRaised(stop) { throw CancellationError() }
         try validateLog()
-        let before = heals
-        let inFlight = try await rebuild(turn: turn, startingHeld: true)
-        let lastStart = log.lastIndex { if case .object(let entry) = $0 { entry["start"] != nil } else { false } } ?? -1
-        let pending = queue.filter {
-            $0.effect["effect"] != .string("app") && (heals != before || !inFlight || $0.step > lastStart)
-        }
-        let dropped = pending.count != queue.count
-        queue = pending
-        return inFlight || dropped
+        return try await rebuild(turn: turn, startingHeld: true)
     }
 
-    mutating func next(turn: Turn) async throws -> (effect: [String: JSONValue], event: [String: JSONValue])? {
+    mutating func next(turn: Turn, current: TurnStem.Tally.Proposal?) async throws -> Effect? {
         try checkAsk(turn.id)
-        while queue.isEmpty {
-            if finished { return nil }
+        while true {
             if Task.isCancelled || ChatCancelFlag.isRaised(stop) { throw CancellationError() }
-            _ = try await heal(.programFault(code: "stalled", why: "Its steps left the turn with nothing to do and no reply.end."), turn: turn)
-        }
-        let item = queue[0]
-        try checkAsk(item.askID)
-        queue.removeFirst()
-        var effect = item.effect
-        log.append(.object(["start": .object(Self.start(item.identity, effect: &effect))]))
-        if effect["effect"] == .string("app") { return (effect, [:]) }
-        if case .object(let entry) = log[item.step], case .object(let event)? = entry["event"],
-           event["type"] == .string("provider_failure") {
-            if item.effect["effect"] == .string("model.call") {
-                TurnTraceBus.fireFromContext(kind: "shim.fired", payload: .object(["id": .string("L22"), "site": .string("TurnProgram.swift:next")]), turn: turn)
-            } else if item.effect["effect"] == .string("reply.stream"), item.effect["text"] == event["text"] {
-                TurnTraceBus.fireFromContext(kind: "shim.fired", payload: .object(["id": .string("L23"), "site": .string("TurnProgram.swift:next")]), turn: turn)
+            guard let item = queue.first else {
+                if finished { return nil }
+                _ = try await heal(.programFault(code: "stalled", why: "Its steps left the turn with nothing to do and no reply.end."), turn: turn)
+                continue
             }
+            try checkAsk(item.askID)
+            if case .app(let app) = item.effect, !app.matches(current) {
+                _ = try await heal(.programFault(code: "malformed", why: "Its app effect no longer names the current model call."), turn: turn)
+                continue
+            }
+            queue.removeFirst()
+            log.append(.object(["start": .object(item.start())]))
+            if let event = log[item.step].objectValue?["event"]?.objectValue, event["type"] == .string("provider_failure") {
+                let shim: String?
+                switch item.effect {
+                case .model: shim = "L22"
+                case .stream(let text) where event["text"] == .string(text): shim = "L23"
+                default: shim = nil
+                }
+                if let shim {
+                    TurnTraceBus.fireFromContext(kind: "shim.fired", payload: .object(["id": .string(shim), "site": .string("TurnProgram.swift:next")]), turn: turn)
+                }
+            }
+            if case .end = item.effect { endReply(step: item.step) }
+            if case .after = item.effect { afterTurn = true }
+            return item.effect
         }
-        if item.effect["effect"] == .string("reply.end") { endReply(step: item.step) }
-        if item.effect["effect"] == .string("after") { afterTurn = true }
-        guard item.effect["effect"] == .string("model.call") || item.effect["effect"] == .string("reply.end"),
-              let event = log[item.step].objectValue?["event"]?.objectValue, event["type"] == .string("result")
-        else { return (item.effect, [:]) }
-        let superseded = log[(item.step + 1)...].contains { row in
-            row.objectValue?["event"] != nil || row.objectValue?["arrival"] != nil
-        }
-        return (item.effect, superseded ? [:] : event)
     }
 
     private func checkAsk(_ id: String) throws {
         guard id == askID else { throw TurnEngineError.turnPartFailed("The turn part and its effects belong to a different ask.") }
     }
 
-    func nextIsApp(authored: Bool) -> Bool {
-        guard let effect = queue.first?.effect, effect["effect"] == .string("app") else { return false }
-        return (effect["index"] == nil) == authored
+    mutating func batch(_ first: App, current: TurnStem.Tally.Proposal?, turn: Turn) throws -> [App] {
+        try checkAsk(turn.id)
+        var calls = [first]
+        while let item = queue.first, case .app(let app) = item.effect,
+              app.authored == first.authored, app.matches(current) {
+            if Task.isCancelled || ChatCancelFlag.isRaised(stop) { throw CancellationError() }
+            try checkAsk(item.askID)
+            queue.removeFirst()
+            log.append(.object(["start": .object(item.start())]))
+            calls.append(app)
+        }
+        return calls
     }
-    var replied: Bool { finished && queue.first?.effect["effect"] != .string("after") }
+
+    var replied: Bool {
+        if case .after? = queue.first?.effect { return false }
+        return finished
+    }
 
     private mutating func endReply(step: Int?) {
         finished = true
         let reading = step.flatMap { log[$0].objectValue?["event"]?.objectValue?["reflect"]?.objectValue }
         quietReflection = reading?["quiet"] == .bool(true) ? reading?["class"]?.stringValue : nil
+    }
+
+    mutating func planReceipts(_ invocations: [String], expected: Set<String>) {
+        var remaining = Set(invocations)
+        for index in log.indices.reversed() {
+            if remaining.isEmpty { break }
+            guard var start = log[index].objectValue?["start"]?.objectValue,
+                  let id = start["invocationID"]?.nonblankString, remaining.remove(id) != nil else { continue }
+            start["transcript"] = .bool(expected.contains(id))
+            log[index] = .object(["start": .object(start)])
+        }
+    }
+
+    func closingRow() -> [String: JSONValue]? {
+        guard let end = log.lastIndex(where: { $0.objectValue?["start"]?.objectValue?["id"]?.stringValue?.hasPrefix("reply.end:") == true }),
+              let step = log[end].objectValue?["start"]?.objectValue?["step"]?.exactIntegerValue,
+              step >= 0, step < end, let row = log[step].objectValue,
+              row["ask"]?.objectValue?["id"] == .string(askID),
+              let words = row["event"]?.objectValue?["say"]?.stringValue, words == answered,
+              let stream = log[step..<end].lastIndex(where: { $0.objectValue?["streamed"] != nil }), stream > step,
+              log[stream].objectValue?["streamed"] == .string(words),
+              let start = log[stream - 1].objectValue?["start"]?.objectValue,
+              start["step"]?.exactIntegerValue == step, start["id"]?.stringValue?.hasPrefix("reply.stream:") == true,
+              !log[(step + 1)...].contains(where: { $0.objectValue?["arrival"] != nil || $0.objectValue?["event"] != nil }) else { return nil }
+        return row
+    }
+
+    func answerEdge(in reply: String, from row: [String: JSONValue]) -> AnswerEdge.Saved? {
+        guard let form = row["answerEdge"], let words = row["event"]?.objectValue?["say"]?.stringValue,
+              let edge = try? form.decodedExactly(as: AnswerEdge.self), edge.words == words else { return nil }
+        return AnswerEdge.Saved(edge: edge, in: reply)
+    }
+
+    mutating func kept(through end: Int) {
+        log.append(.object(["keptEnd": .int(Int64(end))]))
     }
 
     mutating func sent(_ text: String) {
@@ -209,6 +260,7 @@ struct TurnProgram {
         fields["hidden"] = .bool(offer.arrival.row == .hidden)
         fields["messageID"] = offer.turn.rows.pinnedUserMessageID.map(JSONValue.string)
         fields["attentionBatch"] = offer.batchID.map(JSONValue.string)
+        fields["workReturn"] = .bool(offer.work != nil)
         log.append(.object(["arrival": .object(fields)]))
     }
 
@@ -222,17 +274,6 @@ struct TurnProgram {
             ids[run] = turn
         }
         return ids
-    }
-
-    func arrivalReadings() throws -> [ChatTurnSteering.Reading] {
-        try log.compactMap { row in
-            guard let saved = row.objectValue?["arrival"] else { return nil }
-            guard case .object(let fields) = saved, case .string? = fields["run"],
-                  case .string? = fields["words"] else {
-                throw TurnEngineError.turnPartFailed("The saved arrival reading is incomplete; repair its turn checkpoint.")
-            }
-            return try saved.decoded(as: ChatTurnSteering.Reading.self)
-        }
     }
 
     private mutating func heldHelper() throws -> OwnedProgramRunner.Held {
@@ -303,7 +344,7 @@ struct TurnProgram {
         arrivals = []
     }
 
-    private enum TurnPartStepError: Error {
+    enum TurnPartStepError: Error {
         case programFault(code: String, why: String)
         case helperFailure(code: String, why: String)
         case stopped
@@ -321,38 +362,56 @@ struct TurnProgram {
 
     private mutating func reconstruct(turn: Turn, startingHeld: Bool) async throws(TurnPartStepError) -> Bool {
         state = .null; queue = []; round = nil; rounds = 0; seen = [:]
-        openingBody = nil
-        system = nil; offeredTools = nil; finished = false; afterTurn = false; quietReflection = nil; answered = ""
+        opening = nil; finished = false; afterTurn = false; quietReflection = nil; answered = ""
         var recovery = Recovery()
+        let pendingFrom = Recovery.pendingFrom(log)
         for index in log.indices {
             guard case .object(let entry) = log[index] else { continue }
             if case .object(let start)? = entry["start"], case .string(let identity)? = start["id"] {
-                let item = queue.firstIndex(where: { $0.identity == identity }).map { queue.remove(at: $0) }
-                if identity.hasPrefix("reply.end:") { endReply(step: item?.step) }
+                let item = Recovery.consume(identity, start: start, queue: &queue)
+                if identity.hasPrefix("reply.end:") {
+                    let source = start["step"]?.exactIntegerValue.flatMap { (0..<index).contains($0) ? $0 : nil }
+                    endReply(step: source ?? item?.step)
+                }
                 if identity.hasPrefix("after:") { afterTurn = true }
-                recovery.started(identity, start: start, at: index, authored: item?.effect["call"])
+                var call: JSONValue?
+                if let step = start["round"]?.exactIntegerValue, step >= 0, step < index,
+                   let at = start["index"]?.exactIntegerValue,
+                   let calls = log[step].objectValue?["event"]?.objectValue?["calls"]?.arrayValue, calls.indices.contains(at) {
+                    call = calls[at]
+                } else if case .app(let app)? = item?.effect, let input = app.input {
+                    call = .object(["id": .string(app.id), "tool": .string("app"), "input": .object(input)])
+                }
+                recovery.started(identity, start: start, at: index, authored: call)
             } else if case .string(let text)? = entry["streamed"] {
                 answered += text
             } else if case .object(let event)? = entry["event"] {
-                recovery.receive(event, round: round)
-                if event["type"] == .string("resumed") { queue.removeAll { $0.effect["effect"] == .string("app") } }
+                recovery.receive(event, row: entry, round: round, queue: &queue)
                 try await step(index, turn: turn, replaying: true)
+                if index < pendingFrom, let issued = entry["issued"]?.arrayValue {
+                    let identities = Set(issued.compactMap(\.stringValue))
+                    queue.removeAll { item in
+                        guard item.step == index else { return false }
+                        if case .model = item.effect { return false }
+                        return !identities.contains(item.identity)
+                    }
+                }
                 if let round, case .array(let calls)? = event["calls"] {
                     recovery.remember(calls, round: round)
                 }
             }
         }
         if startingHeld {
-            for item in queue where item.effect["held"] != nil {
-                var effect = item.effect
-                let start = Self.start(item.identity, effect: &effect)
+            for item in queue {
+                guard case .app(let app) = item.effect, app.held != nil else { continue }
+                let start = item.start()
                 log.append(.object(["start": .object(start)]))
                 recovery.started(item.identity, start: start, at: log.count - 1, authored: nil)
             }
         }
         uncertain = recovery.uncertain
         heldStarts = recovery.heldStarts
-        return recovery.hasOpenStart
+        return startingHeld && recovery.resume(&queue)
     }
 
     private mutating func rebuild(turn: Turn, startingHeld: Bool = false) async throws -> Bool {
@@ -360,11 +419,6 @@ struct TurnProgram {
         catch {
             return try await heal(error, turn: turn, startingHeld: startingHeld)
         }
-    }
-
-    private static func digest(_ value: JSONValue) throws(TurnPartStepError) -> String {
-        do { return try value.serializedSHA256() }
-        catch { throw .storageUnavailable(error) }
     }
 
     private mutating func step(_ index: Int, turn: Turn, replaying: Bool = false) async throws(TurnPartStepError) {
@@ -390,107 +444,42 @@ struct TurnProgram {
         if event["type"] == .string("model") || event["type"] == .string("provider_failure") {
             if let roundHold { entry["held"] = roundHold }
             rounds += 1
-            round = (rounds, calls.map { if case .object(let call) = $0, case .string(let id)? = call["id"] { id } else { "" } }, [],
+            round = (rounds, index, calls.map { if case .object(let call) = $0, case .string(let id)? = call["id"] { id } else { "" } }, [],
                      calls.indices.map { at in
                 let met = entry["met"].flatMap { MetAct.holds($0, call: at) ? $0.objectValue?["words"] : nil }
                 let words = [roundHold, met].compactMap { $0?.nonblankString }
                 return words.isEmpty ? nil : .string(words.joined(separator: "\n\n"))
             })
         } else if event["type"] != .string("result") { round = nil }
-        var effects: [(effect: [String: JSONValue], identity: String, step: Int, askID: String)] = []
-        var opened: (system: SystemPromptSegments, tools: [String]?)?
+        var effects: [Queued] = []
         var ended = false
+        var modelPending = queue.contains { if case .model = $0.effect { true } else { false } }
         for (place, item) in list.enumerated() {
-            guard case .object(var effect) = item, case .string(let name)? = effect["effect"], Self.effects.contains(name) else {
-                throw .programFault(code: "malformed", why: "Its step returned an effect the stem does not run: \((try? item.serialize(pretty: false)) ?? "?").")
+            let decoded = try Effect(item, step: index, place: place, round: &round, opening: &opening, answers: host.answers)
+            if ended, decoded.name != "after" {
+                throw .programFault(code: "malformed", why: "Its step returned \(decoded.name) after reply.end; only the after line follows.")
             }
-            guard effect["held"] == nil else {
-                throw .programFault(code: "malformed", why: "Only the nerve wrapper can hold a model round.")
-            }
-            if ended, name != "after" {
-                throw .programFault(code: "malformed", why: "Its step returned \(name) after reply.end; the agent's reply ends the turn, "
-                    + "and only the after line follows.")
-            }
-            var admittedCall: String?
-            switch name {
-            case "app":
-                guard case .object(let call)? = effect["call"] else {
-                    throw .programFault(code: "malformed", why: "Its app effect names no call.")
-                }
-                if call["tool"] != nil {
-                    guard call["tool"] == .string("app"), case .object(let input)? = call["input"] else {
-                        throw .programFault(code: "malformed", why: "Its own app call must be {tool: \"app\", input: {…}}.")
-                    }
-                    let digest = try Self.digest(.object(input))
-                    let id = "own_\(index)_\(place)_" + String(digest.prefix(16))
-                    effect = ["effect": .string("app"), "call": .object(["id": .string(id), "tool": .string("app"), "input": .object(input)])]
-                    admittedCall = "app:" + id
-                    break
-                }
-                guard var current = round else {
-                    throw .programFault(code: "malformed", why: "Its app effect names a model call, but no model round is current.")
-                }
-                var position: Int?
-                if case .string(let id)? = call["id"], !id.isEmpty { position = current.ids.firstIndex(of: id) }
-                else if case .int(let at)? = call["index"] { position = Int(at) }
-                guard let position, current.ids.indices.contains(position), current.used.insert(position).inserted else {
-                    throw .programFault(code: "malformed", why: "Its app effect names a call the model did not ask for, or one already run.")
-                }
-                let identity = Self.callIdentity(current, position)
-                round = current
-                effect = ["effect": .string("app"), "index": .int(Int64(position))]
-                effect["held"] = current.held[position]
-                admittedCall = identity
-            case "reply.end":
-                ended = true
-            case "notebook":
-                guard case .object? = effect["set"] else {
-                    throw .programFault(code: "malformed", why: "Its notebook effect names no {set: {…}}: the settings its weigh reads.")
-                }
-            case "model.call":
-                let opening = system == nil && opened == nil
-                let supported: Set<String> = opening
-                    ? ["effect", "id", "purpose", "note", "system", "tools"]
-                    : ["effect", "id", "purpose", "note"]
-                let unsupported = effect.keys.filter { !supported.contains($0) }.sorted()
-                guard unsupported.isEmpty else {
-                    throw .programFault(code: "malformed", why: """
-                        Its model.call has unsupported fields: \(unsupported.joined(separator: ", ")). The stem owns messages and streaming; system \
-                        and tools belong only on the first call.
-                        """)
-                }
-                guard opening else { break }
-                guard case .object(let named)? = effect["system"], case .string(let stable)? = named["stable"],
-                      case .string(let dynamic)? = named["dynamic"] else {
-                    throw .programFault(code: "malformed", why: "Its first model.call names no system {stable, dynamic}.")
-                }
-                var tools: [String]?
-                if let offered = effect["tools"] {
-                    guard case .array(let names) = offered,
-                          names.allSatisfy({ if case .string = $0 { true } else { false } }) else {
-                        throw .programFault(code: "malformed", why: "Its first model.call tools must be an array of names.")
-                    }
-                    tools = names.compactMap { if case .string(let name) = $0 { name } else { nil } }
-                }
-                opened = (SystemPromptSegments(stable: stable, dynamic: dynamic), tools)
-                if let anchor = named["body_anchor"]?.stringValue, !anchor.isEmpty,
-                   let body = host.answers["body"]?.objectValue, let joint = body["changed"]?.stringValue,
-                   anchor.contains("(body:\(joint))"), let digest = body["digests"]?.objectValue?[joint] {
-                    openingBody = .object(["anchor": .string(anchor), "joint": .string(joint), "digest": digest])
-                }
+            switch decoded {
+            case .model:
+                modelPending = true
+            case .app(let call) where !call.authored && modelPending:
+                throw .programFault(code: "malformed", why: "Its app effect selects a proposal after asking for another model round.")
+            case .end: ended = true
             default: break
             }
             var identity: String
-            if let admittedCall { identity = admittedCall }
-            else if case .string(let own)? = effect["id"], !own.isEmpty { identity = name + ":" + own }
+            if case .app(let app) = decoded { identity = app.identity }
+            else if let own = item.objectValue?["id"]?.stringValue, !own.isEmpty { identity = decoded.name + ":" + own }
             else {
-                identity = name + ":" + (try Self.digest(item))
+                identity = decoded.name + ":" + (try Self.digest(item))
                 seen[identity, default: 0] += 1
                 identity += "#\(seen[identity] ?? 1)"
             }
-            effects.append((effect, identity, index, turn.id))
+            effects.append(Queued(effect: decoded, identity: identity, step: index, askID: turn.id))
         }
-        if let opened { (system, offeredTools) = opened }
+        if !replaying {
+            entry["issued"] = .array(effects.map { .string($0.identity) })
+        }
         state = next
         queue += effects
         if event["type"] == .string("model"), calls.isEmpty, case .string(let text)? = event["text"] { answered += text }
@@ -570,7 +559,7 @@ struct TurnProgram {
         let broken = file
         let retryHelper = helperFailure && !helperRetried.contains(broken.bodyDigest)
         if !retryHelper { failed.insert(broken.bodyDigest) }
-        helper = nil; heals += 1
+        helper = nil
         let store = AbilityStore(dataRoot: dataRoot), seed = seed, failed = failed
         let prepared = await Self.prepareSeed(seed, store: store)
         let outcome = try await Self.asStem(turn: turn) { (turn: Turn) throws -> (file: AbilityStore.File, swapped: Bool, kept: String, freshHelper: Bool, trial: String?) in

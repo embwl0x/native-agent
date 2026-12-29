@@ -21,6 +21,7 @@ public struct TranscriptBlock: Equatable, Sendable, Identifiable {
     public var source: String
     public var lead: Lead
     public var foldGroup: String?
+    var answerEdge: AnswerEdge?
 
     public init(id: String, messageID: String, role: String, kind: Kind, source: String, lead: Lead, foldGroup: String?) {
         self.id = id

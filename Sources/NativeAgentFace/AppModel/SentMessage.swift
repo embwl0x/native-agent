@@ -19,7 +19,10 @@ struct SentMessage: Equatable, Identifiable, Codable {
     var origin: String?
     var askedFrom: String?
     var inHand: InHand?
+    var bannerID: UUID?
+    var offer: DraftOffer?
     var cardShown: String?
+    var viewpoint: MessageViewpoint?
     var submittedAt = Date()
     var standing = Standing.sending
     var whileSelected = false

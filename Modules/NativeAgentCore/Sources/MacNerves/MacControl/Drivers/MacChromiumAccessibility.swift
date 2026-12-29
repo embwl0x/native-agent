@@ -107,8 +107,8 @@ public final class MacChromiumAccessibilityState: Sendable {
     }
 }
 func macProcessStart(_ pid: Int32) throws -> Date {
-    var info = kinfo_proc()
-    var size = MemoryLayout<kinfo_proc>.stride
+    var info = unsafe kinfo_proc()
+    var size = unsafe MemoryLayout<kinfo_proc>.stride
     var name: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_PID, pid]
     guard unsafe sysctl(&name, 4, &info, &size, nil, 0) == 0 else {
         let failure = errno
@@ -116,11 +116,11 @@ func macProcessStart(_ pid: Int32) throws -> Date {
             "Cannot read renderer process \(pid)'s kernel identity (errno \(failure): \(unsafe String(cString: strerror(failure)))). "
             + "Check that the app is running and restore process-table access before reading it again.")
     }
-    guard size == MemoryLayout<kinfo_proc>.stride, info.kp_proc.p_pid == pid else {
+    guard unsafe size == MemoryLayout<kinfo_proc>.stride, unsafe info.kp_proc.p_pid == pid else {
         throw MacAccessibilityReader.NativeReadFailure(detail:
             "Renderer process \(pid)'s kernel identity is missing or incomplete (\(size) bytes). Read the running app again before continuing.")
     }
-    let start = info.kp_proc.p_starttime
+    let start = unsafe info.kp_proc.p_starttime
     return Date(timeIntervalSince1970: TimeInterval(start.tv_sec) + TimeInterval(start.tv_usec) / 1_000_000)
 }
 
@@ -284,7 +284,7 @@ extension SystemMacAXElementSource {
     static func ensureRenderer(_ element: AXUIElement, refresh: Bool = false, context: MacOperationContext) throws {
         guard !context.preparingRenderer, context.observationMode != .passive else { return }
         var pid: pid_t = 0
-        guard AXUIElementGetPid(element, &pid) == .success else {
+        guard unsafe AXUIElementGetPid(element, &pid) == .success else {
             throw MacAccessibilityReader.NativeReadFailure(detail: "Renderer accessibility process identity is unreadable.")
         }
         guard pid > 0 else { return }
@@ -366,7 +366,7 @@ extension SystemMacAXElementSource {
                 func settable(_ flag: MacChromiumAccessibility.Flag) throws -> Bool {
                     try checkIdentity()
                     var value = DarwinBoolean(false)
-                    let status = AXUIElementIsAttributeSettable(app, flag.rawValue as CFString, &value)
+                    let status = unsafe AXUIElementIsAttributeSettable(app, flag.rawValue as CFString, &value)
                     switch status {
                     case .success: return value.boolValue
                     case .attributeUnsupported, .noValue, .notImplemented: return false
@@ -503,7 +503,7 @@ extension SystemMacAXElementSource {
             }
             if role == "AXMenuBar" { continue }
             var count: CFIndex = 0
-            let counted = AXUIElementGetAttributeValueCount(element, kAXChildrenAttribute as CFString, &count)
+            let counted = unsafe AXUIElementGetAttributeValueCount(element, kAXChildrenAttribute as CFString, &count)
             if counted == .attributeUnsupported || counted == .noValue { continue }
             guard counted == .success else { result.complete = false; continue }
             if count == 0 { continue }

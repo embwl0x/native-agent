@@ -46,7 +46,7 @@ final class SwiftCodexImageGenerationClient: Sendable {
         for (index, reference) in request.references.enumerated() {
             let url = auditDir.appendingPathComponent("reference-\(index).\(reference.mimeType.dropFirst(6))")
             try reference.data.write(to: url, options: .atomic)
-            _ = chmod(url.path, 0o600)
+            _ = unsafe chmod(url.path, 0o600)
             referencePaths.append(url.path)
         }
         let prompt = Self.codexPrompt(for: request, prompt: trimmedPrompt)
@@ -79,100 +79,102 @@ final class SwiftCodexImageGenerationClient: Sendable {
         }
 
         return await settle {
-            let outputPath = auditDir.appendingPathComponent("output.json")
-            var auditFailures: [JSONValue] = []
-            do {
-                try JSONEncoder().encode(["stdout": processResult.stdout, "stderr": processResult.stderr,
-                    "reply": processResult.lastMessage,
-                    "finalReplyError": processResult.lastMessageFailure]).write(to: outputPath, options: .atomic)
-            } catch {
-                auditFailures.append(.object(["stage": .string("worker_output_write"), "path": .string(outputPath.path),
-                                               "error": .string(error.localizedDescription)]))
-            }
-            func collectRasters() -> CodexImageGenerationResult {
-                let threadIDs = Set((processResult.checkedStdout?.split(separator: "\n") ?? []).compactMap { line -> String? in
-                    guard let row = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any],
-                          row["type"] as? String == "thread.started", let id = row["thread_id"] as? String,
-                          UUID(uuidString: id) != nil else { return nil }
-                    return id
-                })
-                let threadID = threadIDs.count == 1 ? threadIDs.first! : ""
-                let ownedDir = codexImagesDir.appendingPathComponent(threadID).standardizedFileURL
-                let newImages = (threadID.isEmpty ? [] : Self.imageFiles(in: ownedDir))
-                    .filter { NativeAgentWorkspaceRoot.relativePath($0.resolvingSymlinksInPath().path, under: ownedDir.path).map({ !$0.isEmpty }) == true }
-                    .filter { Self.modifiedAtOrAfter($0, started.addingTimeInterval(-5)) }
-                    .sorted { Self.modificationDate($0) < Self.modificationDate($1) }
-                    .prefix(request.count)
-
-                let terminalFailure: ImageGenerationToolError? = newImages.isEmpty && processResult.exitCode == 0 && !processResult.stopped
-                    ? .noCodexImagesFound : nil
-                var sourceImages: [URL] = []
-                var evidence: [JSONValue] = []
-                var failures = auditFailures
-                for (index, path) in newImages.enumerated() {
-                    do {
-                        guard let raster = CodexImageRaster.inspect(try Data(contentsOf: path)) else { throw ImageGenerationToolError.invalidImageData }
-                        var measured = raster.evidence(size: request.size, format: request.outputFormat)
-                        measured.merge([
-                            "index": .int(Int64(index)),
-                            "tool": .string("image_gen.imagegen"), "transport": .string("codex_builtin"),
-                            "finalReplyAvailability": .string(processResult.lastMessageFailure == nil ? "available" : "unavailable"),
-                            "finalReplyError": processResult.lastMessageFailure.map(JSONValue.string) ?? .null,
-                            "executionBoundary": .string("general_agent"),
-                            "sandbox": .string("read-only"),
-                            "workingDirectory": .string(invocation.cwd.path),
-                            "environmentPolicy": .string("allowlist_only"),
-                            "environmentKeys": .array(invocation.environment.keys.sorted().map(JSONValue.string)),
-                            "toolRestriction": .string("""
-                                shell, exec, agents, apps, plugins, hooks, computer/browser control, skill search/install, tool suggestions, image \
-                                viewing, goals, sleep and web disabled; no universal built-in tool allowlist
-                                """),
-                            "codexThreadId": .string(threadID), "imageModel": .string("unknown"),
-                            "backendToolModel": .string("unknown"), "backendToolModelEvidenceSource": .string("not_exposed_by_builtin"),
-                            "responseModel": .string("not_applicable"), "modelVersion": .string("unverified"),
-                            "requestedQuality": .string(request.quality ?? "auto"), "outboundQuality": .string("not_exposed"),
-                            "qualityRequestForwarding": .string("prompt_preference"), "observedQuality": .string("unknown"),
-                            "qualityFulfillment": .string("unknown"), "requestedSize": .string(request.size ?? "auto"),
-                            "requestedBackground": .string(request.background),
-                            "actionFulfillment": .string("unknown"),
-                        ]) { _, value in value }
-                        evidence.append(.object(measured))
-                        sourceImages.append(path)
-                    } catch {
-                        failures.append(.object([
-                            "index": .int(Int64(index)), "sourcePath": .string(path.path),
-                            "stage": .string("inspect"), "error": .string(error.localizedDescription),
-                        ]))
-                    }
-                }
-                if processResult.exitCode != 0 && !processResult.stopped {
-                    let detail = [processResult.lastMessage, processResult.stderr, processResult.stdout]
-                        .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-                        .first { !$0.isEmpty } ?? "no stderr"
-                    let error = ImageGenerationToolError.codexFailed(exitCode: processResult.exitCode, message: detail)
-                    failures.append(.object([
-                        "stage": .string("worker"), "exitCode": .int(Int64(processResult.exitCode)),
-                        "error": .string(error.localizedDescription),
-                    ]))
-                }
-
-                return CodexImageGenerationResult(
-                    runId: runId,
-                    model: "unknown",
-                    sourceImages: sourceImages,
-                    reply: processResult.lastMessage.trimmingCharacters(in: .whitespacesAndNewlines),
-                    stderr: processResult.stderr,
-                    exitCode: processResult.exitCode,
-                    durationMs: processResult.durationMs,
-                    outputPath: outputPath,
-                    terminalFailure: terminalFailure,
-                    evidence: evidence,
-                    stopped: processResult.stopped,
-                    failures: failures
-                )
-            }
-            return collectRasters()
+            Self.collectRasters(processResult, invocation: invocation, request: request, runId: runId, started: started,
+                codexImagesDir: codexImagesDir, auditDir: auditDir)
         }
+    }
+
+    private static func collectRasters(_ processResult: CodexImageGenerationProcessResult, invocation: CodexImageGenerationInvocation,
+        request: CodexImageGenerationRequest, runId: String, started: Date, codexImagesDir: URL, auditDir: URL) -> CodexImageGenerationResult {
+        let outputPath = auditDir.appendingPathComponent("output.json")
+        var failures: [JSONValue] = []
+        do {
+            try JSONEncoder().encode(["stdout": processResult.stdout, "stderr": processResult.stderr,
+                "reply": processResult.lastMessage,
+                "finalReplyError": processResult.lastMessageFailure]).write(to: outputPath, options: .atomic)
+        } catch {
+            failures.append(.object(["stage": .string("worker_output_write"), "path": .string(outputPath.path),
+                                           "error": .string(error.localizedDescription)]))
+        }
+        let threadIDs = Set((processResult.checkedStdout?.split(separator: "\n") ?? []).compactMap { line -> String? in
+            guard let row = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any],
+                  row["type"] as? String == "thread.started", let id = row["thread_id"] as? String,
+                  UUID(uuidString: id) != nil else { return nil }
+            return id
+        })
+        let threadID = threadIDs.count == 1 ? threadIDs.first! : ""
+        let ownedDir = codexImagesDir.appendingPathComponent(threadID).standardizedFileURL
+        let newImages = (threadID.isEmpty ? [] : Self.imageFiles(in: ownedDir))
+            .filter { NativeAgentWorkspaceRoot.relativePath($0.resolvingSymlinksInPath().path, under: ownedDir.path).map({ !$0.isEmpty }) == true }
+            .filter { Self.modifiedAtOrAfter($0, started.addingTimeInterval(-5)) }
+            .sorted { Self.modificationDate($0) < Self.modificationDate($1) }
+            .prefix(request.count)
+
+        let terminalFailure: ImageGenerationToolError? = newImages.isEmpty && processResult.exitCode == 0 && !processResult.stopped
+            ? .noCodexImagesFound : nil
+        var sourceImages: [URL] = []
+        var evidence: [JSONValue] = []
+        for (index, path) in newImages.enumerated() {
+            do {
+                guard let raster = CodexImageRaster.inspect(try Data(contentsOf: path)) else { throw ImageGenerationToolError.invalidImageData }
+                var measured = raster.evidence(size: request.size, format: request.outputFormat)
+                measured.merge([
+                    "index": .int(Int64(index)),
+                    "tool": .string("image_gen.imagegen"), "transport": .string("codex_builtin"),
+                    "finalReplyAvailability": .string(processResult.lastMessageFailure == nil ? "available" : "unavailable"),
+                    "finalReplyError": processResult.lastMessageFailure.map(JSONValue.string) ?? .null,
+                    "executionBoundary": .string("general_agent"),
+                    "sandbox": .string("read-only"),
+                    "workingDirectory": .string(invocation.cwd.path),
+                    "environmentPolicy": .string("allowlist_only"),
+                    "environmentKeys": .array(invocation.environment.keys.sorted().map(JSONValue.string)),
+                    "toolRestriction": .string("""
+                        shell, exec, agents, apps, plugins, hooks, computer/browser control, skill search/install, tool suggestions, image \
+                        viewing, goals, sleep and web disabled; no universal built-in tool allowlist
+                        """),
+                    "codexThreadId": .string(threadID), "imageModel": .string("unknown"),
+                    "backendToolModel": .string("unknown"), "backendToolModelEvidenceSource": .string("not_exposed_by_builtin"),
+                    "responseModel": .string("not_applicable"), "modelVersion": .string("unverified"),
+                    "requestedQuality": .string(request.quality ?? "auto"), "outboundQuality": .string("not_exposed"),
+                    "qualityRequestForwarding": .string("prompt_preference"), "observedQuality": .string("unknown"),
+                    "qualityFulfillment": .string("unknown"), "requestedSize": .string(request.size ?? "auto"),
+                    "requestedBackground": .string(request.background),
+                    "actionFulfillment": .string("unknown"),
+                ]) { _, value in value }
+                evidence.append(.object(measured))
+                sourceImages.append(path)
+            } catch {
+                failures.append(.object([
+                    "index": .int(Int64(index)), "sourcePath": .string(path.path),
+                    "stage": .string("inspect"), "error": .string(error.localizedDescription),
+                ]))
+            }
+        }
+        if processResult.exitCode != 0 && !processResult.stopped {
+            let detail = [processResult.lastMessage, processResult.stderr, processResult.stdout]
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .first { !$0.isEmpty } ?? "no stderr"
+            let error = ImageGenerationToolError.codexFailed(exitCode: processResult.exitCode, message: detail)
+            failures.append(.object([
+                "stage": .string("worker"), "exitCode": .int(Int64(processResult.exitCode)),
+                "error": .string(error.localizedDescription),
+            ]))
+        }
+
+        return CodexImageGenerationResult(
+            runId: runId,
+            model: "unknown",
+            sourceImages: sourceImages,
+            reply: processResult.lastMessage.trimmingCharacters(in: .whitespacesAndNewlines),
+            stderr: processResult.stderr,
+            exitCode: processResult.exitCode,
+            durationMs: processResult.durationMs,
+            outputPath: outputPath,
+            terminalFailure: terminalFailure,
+            evidence: evidence,
+            stopped: processResult.stopped,
+            failures: failures
+        )
     }
 
     static func codexExecArguments(

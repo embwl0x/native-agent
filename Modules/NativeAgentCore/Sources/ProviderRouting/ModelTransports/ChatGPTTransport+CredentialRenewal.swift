@@ -101,12 +101,14 @@ extension ChatGPTTransport {
     private static let codexChildRefreshBufferSec: Int = 3_600
 
     @discardableResult
-    public static func prepareCodexChildHome(_ codexHome: URL, authPath: URL) async throws -> String? {
+    public static func prepareCodexChildHome(_ codexHome: URL, authPath: URL, sent: SentCredential? = nil) async throws -> String? {
         let auth = try loadAuthBlob(at: authPath)
         guard credentialStatus(auth, path: authPath).usable else {
             throw LLMError.notConfigured(provider: "openai_oauth_direct")
         }
-        guard let childHome = codexChildHome(mirroring: authPath) else { return (auth?["tokens"] as? [String: Any])?["access_token"] as? String }
+        guard let childHome = codexChildHome(mirroring: authPath) else {
+            return handedToken(auth?["tokens"] as? [String: Any] ?? [:], sent: sent)
+        }
         guard childHome.standardizedFileURL == codexHome.standardizedFileURL else {
             throw LLMError.underlying(message: "Codex child home does not match the selected credential.")
         }
@@ -117,7 +119,7 @@ extension ChatGPTTransport {
             _ = try await ChatGPTTransport(authPathOverride: authPath)
                 .ensureFreshAccessToken(forceRefresh: true, staleToken: access)
         }
-        return try syncCodexChildCopy(from: authPath)
+        return try syncCodexChildCopy(from: authPath, sent: sent)
     }
     @discardableResult
     private func refreshTokens(

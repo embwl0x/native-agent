@@ -89,12 +89,6 @@ extension ToolDispatcher {
             workspace: workspace, workingDirectory: folder)) }
         catch { return .failure(error) }
     }
-    public func approvalCardReason(tool requestedTool: String, input: [String: JSONValue], surface: String) async -> String? {
-        let tool = CanonicalToolNameDispatcher.canonical(requestedTool)
-        guard let action = ActionCatalog.current.tools[tool] else { return nil }
-        do { return try await action.bind(input).approvalReason?(dataRoot, usesCanonicalBody) }
-        catch { return ChatToolOutcome.errorMessage(error) }
-    }
 
     static func hostApprovalReason(input: AgentConnectArgs, dataRoot: URL, usesCanonicalBody: Bool) -> String? {
         let input = input.wire

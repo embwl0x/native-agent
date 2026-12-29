@@ -101,6 +101,7 @@ public struct TurnCheckpoint: Codable, Sendable, Equatable {
     public var replacementUserMessageID: String?
     public var replacementAssistantMessageID: String?
     public var careWakes: JSONValue?
+    package var careNumbers: [UUID: [UUID]]?
     package var ownWork: Bool?
     package var attentionBatchID: String?
     package var outstandingJobs: Set<String>?
@@ -262,6 +263,7 @@ public struct TurnCheckpoint: Codable, Sendable, Equatable {
     }
 
     public func remove(dataRoot: URL) throws {
+        if let gap = ExperienceStore.at(dataRoot).owedGap { throw PersistenceCoreError.ioFailure(gap) }
         guard pendingMessageRuns == nil else {
             throw PersistenceCoreError.ioFailure("This turn still holds messages whose delivery has not been saved in the conversation.")
         }

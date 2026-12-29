@@ -9,7 +9,7 @@ public struct AfterTurnMemoryFailure: Error, LocalizedError, Codable, Sendable, 
         case authExpired, codexCLISessionExpired, rateLimited, overloaded, contextTooLong
         case network, outputLimit, refused, requestRejected, invalidProviderResponse, routingUnavailable, modelUnavailable, trustUnavailable
 
-        var isJudgmentRejection: Bool {
+        package var isJudgmentRejection: Bool {
             Self.judgmentRejections.contains(self)
         }
 

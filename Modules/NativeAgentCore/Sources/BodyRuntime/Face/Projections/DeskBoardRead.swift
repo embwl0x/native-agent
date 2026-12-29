@@ -1,29 +1,35 @@
-
 import Foundation
-import PersistenceCore
 import DeskCore
 import NativeAgentShared
-// Blueprint: | `DeskBoardRead.swift` | Checked Desk snapshot, what waits on the user as it stood, and independent source failures |
+// Blueprint: | `DeskBoardRead.swift` | One circulation and job reading per revision, joined once for every view, with independently refreshed waiting and overview |
 
 public struct DeskBoardRead: Sendable {
-    public var revision: UInt64 = 0
-    public var deskState: DeskState?
-    public var deskError: String?
-    public var agentJobs: DeskLaneState<AgentJob> = .rows([])
-    public var overview: WorkOverview?
+    public let revision: UInt64
+    let circulation: DeskCirculation?
+    public let deskError: String?
+    public let agentJobs: DeskLaneState<AgentJob>
+    let movement: DeskMovementPresentation
+    public private(set) var overview: WorkOverview?
+    public private(set) var waiting = WaitingList.Reading()
 
-    public var waiting = WaitingList.Reading()
-
+    public var deskState: DeskState? { circulation?.state }
     public var items: [DeskItem] { deskState?.items ?? [] }
+    var boardItems: [DeskItem] { circulation?.boardItems ?? [] }
     var onUser: Set<String> { waiting.face.records }
-    public init(
-        deskState: DeskState? = nil,
-        deskError: String? = nil,
-        agentJobs: DeskLaneState<AgentJob> = .rows([])
-    ) {
-        self.deskState = deskState
-        self.deskError = deskError
-        self.agentJobs = agentJobs
+
+    func reading(_ waiting: WaitingList.Reading, experiences: [Experience], unavailable: [String]) -> Self {
+        var next = self
+        next.waiting = waiting
+        next.overview = WorkOverviewRead.project(board: next, experiences: experiences, unavailable: unavailable, now: Date())
+        return next
     }
 
+    init(revision: UInt64 = 0, circulation: DeskCirculation? = nil, deskError: String? = nil,
+         agentJobs: DeskLaneState<AgentJob> = .rows([])) {
+        self.revision = revision
+        self.circulation = circulation
+        self.deskError = deskError
+        self.agentJobs = agentJobs
+        movement = DeskMovementPresentation(agentJobs.items, items: circulation?.state.items ?? [])
+    }
 }

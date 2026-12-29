@@ -93,12 +93,20 @@ extension ChatHistoryIndex {
 
     static let tellingWeight = 0.3
 
-    @concurrent static func pointsBack(_ words: String, dataRoot: URL) async -> Bool {
+    struct Telling: Sendable {
+        var saysLittle = true
+        var rarity: [String: Double] = [:]
+    }
+
+    @concurrent static func telling(_ words: String, dataRoot: URL) async -> Telling {
         do {
-            return try shared(dataRoot: dataRoot).picture().weights(of: [words]).allSatisfy { $0 < tellingWeight }
+            let picture = try shared(dataRoot: dataRoot).picture()
+            let joining = RecallLexicalNormalization.joiningWords(words).flatMap(HistoryPassages.terms)
+            let rarity = try picture.rarity(of: Array(Set(HistoryPassages.terms(words)))).merging(joining.map { ($0, 0) }) { _, none in none }
+            return Telling(saysLittle: rarity.values.reduce(0, +) < tellingWeight, rarity: rarity)
         } catch {
             nativeLog("How much an ask says could not be weighed: %@", error.localizedDescription)
-            return true
+            return Telling()
         }
     }
 

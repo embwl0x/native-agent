@@ -5,6 +5,17 @@ import Observation
 // Blueprint: | `TranscriptDocumentController+Hand.swift` | What the user holds, in this document: words selected by the user's own press or key taken as the blocks and places they start and end at, as much of them as Copy gives, drawn selected again wherever those stand after a relaying, new rows or a return from out of the kept stretch, in every window that shows the conversation, and let go with the selection, on an empty press, on a press on words a hosted view draws (`TranscriptHostedWords`), or when an accepted script takes their message or the words themselves away, never because a row is only not loaded; what accessibility or the agent selects is only selected; a message, step or code block named for "Ask about this", an item of a list there its own words without their mark, drawn selected so they can be dragged out like any,, which puts the caret in this window's composer; and going to the place of what is held or was sent with a message, a Desk item to the Desk, words said in another conversation to that conversation, a made piece opened where Make is shown, and for a thing from outside only a word of where it was; and the newest words the user sent here (`lastSaid`), one still going or not sent and one from their phone, Telegram or Slack included, never what was sent for them |
 
 extension TranscriptDocumentController {
+    var sentFromHere: MessageViewpoint? {
+        guard isExposed, composer != nil, let held else { return nil }
+        let open = turnLineShown && turnLineReport.session == sessionID && turnLineHost?.isHiddenOrHasHiddenAncestor == false
+            && (turnLineHost?.alphaValue ?? 0) > 0 ? turnLineReport.operation : nil
+        return viewpoint(in: sessionID, operation: open) { id in
+            guard let row = held.rows.last(where: { $0.id == id }), row.role == "assistant",
+                  row.record.face?.seat != .right else { return nil }
+            return (id, row.content)
+        }
+    }
+
     struct Holding {
         var shown: InHand?
         var selecting = false
@@ -38,12 +49,15 @@ extension TranscriptDocumentController {
     }
 
     func userSelects(press: Bool = false, link: Bool = false, byPerson: Bool, _ act: () -> Void) {
+        if press { cancelSelection() }
         let before = textView.selectedRange(), within = holding.selecting
         holding.selecting = true
         act()
         holding.selecting = within
-        guard !within, !pendingOpen, let hand else { return }
+        guard !within else { return }
         let now = textView.selectedRange()
+        if now != before { cancelSelection() }
+        guard !pendingOpen, let hand else { return }
         if link, now.length == 0 || now == before { return showHand() }
         guard now.length > 0 ? press || now != before : press || before.length > 0 else { return }
         holding.aside = !byPerson
@@ -54,6 +68,7 @@ extension TranscriptDocumentController {
     }
 
     func askAboutSelection() {
+        cancelSelection()
         guard let hand, let words = selected(textView.selectedRange()) else { return }
         holding.aside = false
         hand.take(words)
@@ -69,6 +84,7 @@ extension TranscriptDocumentController {
     }
 
     func pressedHostedWords() {
+        cancelSelection()
         if let hand, let held = hand.thing, held.kind == .words, !held.outside { hand.letGo() }
     }
 
@@ -95,6 +111,7 @@ extension TranscriptDocumentController {
         guard !holding.selecting, !pendingOpen, let hand else { return }
         let thing = hand.thing, before = holding.shown, now = textView.selectedRange()
         if thing != before {
+            cancelSelection()
             holding.shown = thing
             holding.checked = nil
             holding.stood = thing.flatMap { remembered($0) }
@@ -172,6 +189,7 @@ extension TranscriptDocumentController {
     }
 
     func askAbout(_ asked: InHand, in block: String? = nil, on face: FaceAttention? = nil) {
+        cancelSelection()
         guard let hand else { return }
         var held = asked
         if let block {
@@ -200,12 +218,14 @@ extension TranscriptDocumentController {
     }
 
     func turnPage(up: Bool) {
+        chooseDestination()
         readerMove(onlyIfScrolled: true) {
             textView.doCommand(by: up ? #selector(NSResponder.scrollPageUp(_:)) : #selector(NSResponder.scrollPageDown(_:)))
         }
     }
 
     func goTo(_ held: InHand) {
+        chooseDestination()
         if held.spot != nil, let appModel { return ThingOpening.returnTo(held, session: sessionID, appModel) }
         if let piece = held.madePiece, held.message.isEmpty, let appModel { return MadeHand.show(piece.reference, version: piece.version, appModel) }
         if held.outside { return SystemToastCenter.shared.push(info: held.whereOutside) }
@@ -217,7 +237,8 @@ extension TranscriptDocumentController {
         if held.message.isEmpty || held.drawingBlock != nil {
             guard let block = standing(for: held), let found = knownBlock(block) else {
                 if completeDocument { return revealMissing() }
-                return withCompleteDocument { [weak self] in self?.goTo(held) }
+                model.history.destination = .whole { [weak self] in self?.goTo(held) }
+                return reachAll()
             }
             message = found.messageID
         } else { message = held.message }
@@ -259,6 +280,11 @@ extension TranscriptDocumentController {
     }
 
     func seekRow(of held: InHand, in block: TranscriptBlock) {
+        if let point = held.crossing {
+            guard showChange(point, in: block) else { return showToast("I can’t match that change to this answer now.") }
+            revealCases(block.id)
+            return
+        }
         guard held.kind == .row, case .attachment(.table(let table)) = block.kind, let row = table.row(of: held),
               let box = attachments.box(block.id) else { return }
         holding.row = (block.id, row)

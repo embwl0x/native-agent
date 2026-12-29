@@ -20,7 +20,7 @@ archive.
 
 | Declaration | Source owner and purpose |
 | --- | --- |
-| Microphone and Speech | `VoiceLine` listens while the voice key is held or the line is open, and turns speech into words on the device. |
+| Microphone and Speech | `VoiceLine` listens during a hold, a VoiceOver **Say one message** recording or an open line, and turns speech into words on the device. |
 | Camera and location when in use | The composer's attach menu takes a photo, and `PhoneRequests` handles the photo and location the agent asks for, on the user's yes. `PhonePlaces` saves locations. |
 | Always location, Motion, Focus, Photos, and Media & Apple Music | `PhonePlaces` and `PhoneSenses` supply opted-in readings. Chat can attach chosen photos. [What the readings share](mobile_companion.md#where-the-user-is) |
 | CloudKit in the Share extension | `ShareSending` sends what the user shares without opening the app. The Share App ID needs the iCloud capability with the app's container. |
@@ -50,8 +50,8 @@ age-rating and export answers for the archive and its distribution. [Privacy pol
 > **Control → Connectors → iPhone** on the Mac. Choose **Pair** only if both codes match.
 > Once paired, send one message from the phone and read the reply in that conversation.
 
-`PairingView` also has **Skip**, which opens the app without pairing. Live requests still need the
-paired Mac. [Pairing and confirmation](ios-device-pairing.md)
+**Write now** opens Chat for a local draft. Sending needs the Mac’s key.
+Pairing enables approval decisions. [Pairing and confirmation](ios-device-pairing.md)
 
 The Mac dependency raises a minimum-functionality question under Apple's standalone-app guidance.
 Settle one path before submission: an App Review position that supports the paired design, or an
@@ -60,14 +60,18 @@ Guideline 4.2.3(i)](https://developer.apple.com/app-store/review/guidelines/#min
 
 ## Archive and submission
 
-From clean source, set `NATIVEAGENT_PRODUCTION_CLOUDKIT_SCHEMA` to the production schema export.
-`./script/ios_release.sh --preflight` checks local readiness and Apple account inputs, and
-`./script/ios_release.sh --archive --export` makes a signed archive and a local export. Exit 2 is a
-local or source blocker, exit 3 missing account material. The script never uploads: submission is a
-separate App Store Connect action.
+From clean source, supply a fresh production schema export as described in
+[Device sync](release_setup.md#device-sync). Run `./script/ios_release.sh --preflight`
+to check local readiness and Apple account inputs. Exit 2 indicates a local or source
+blocker and exit 3 indicates missing account material.
+
+`./script/ios_release.sh --archive --export` repeats preflight and prints the signed
+archive and local IPA paths. Each run gets a fresh directory under `--output`
+(default `dist/ios`). With `--archive`, an explicit `--archive-path` must name a new
+`.xcarchive`. With `--export` alone it must point to an existing archive.
+[Upload and submission](../distribution/ios/README.md#account-owner-steps) remain separate.
 
 `iOS/NativeAgentMobile/Config/CanonicalIdentifiers.xcconfig` owns the IDs. Inspect the exact app and
 extension entitlements, the archive's version and build, and the embedded privacy manifest. The Mac
 and phone must resolve the same production CloudKit container: install both builds and verify
-pairing and a chat round trip before claiming they are compatible. [Mac release
-setup](release_setup.md#device-sync) · [Share extension](ios-sharing.md)
+pairing and a chat round trip before claiming they are compatible. [Share extension](ios-sharing.md)

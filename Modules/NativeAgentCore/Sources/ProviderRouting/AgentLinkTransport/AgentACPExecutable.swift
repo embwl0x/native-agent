@@ -61,13 +61,13 @@ public struct AgentACPExecutable: Codable, Sendable, Equatable {
         defer { try? handle.close() }
         let current = try Self.capture(path: path, handle: handle)
         guard current.path == path, current.inode == inode, current.digest == digest,
-              access(path, X_OK) == 0 else { throw AgentACPClient.Failure.executableChanged }
+              unsafe access(path, X_OK) == 0 else { throw AgentACPClient.Failure.executableChanged }
     }
 
     public var isCurrent: Bool {
         let key = "\(path)\n\(inode)\n\(digest)"
         let before = Self.fileStamp(path)
-        if let before, Self.verifiedStamps.withLock({ $0[key] }) == before, access(path, X_OK) == 0 { return true }
+        if let before, Self.verifiedStamps.withLock({ $0[key] }) == before, unsafe access(path, X_OK) == 0 { return true }
         do { try verify() } catch { return false }
         if let before, Self.fileStamp(path) == before { Self.verifiedStamps.withLock { $0[key] = before } }
         return true

@@ -25,10 +25,25 @@ enum TodayChange: Hashable, Sendable {
 public actor TodayReadout {
     private(set) weak var engine: NativeAgentEngine?
     private var sources: [TodayFeed: TodaySource] = [:]
+    private var readIssue: String?
+    var diagnosticRows: [JSONValue] {
+        func fault(_ name: String, _ issue: String) -> JSONValue {
+            let detail = NativeAppSecretRedactor.redactText(issue)
+            return .object(["id": .string("today." + name), "title": .string("Today · " + name),
+                            "words": .string(TodayWords.bounded(detail, limit: 1200))])
+        }
+        var rows = TodayFeed.allCases.compactMap { feed -> JSONValue? in
+            guard let issues = sources[feed]?.unavailable, !issues.isEmpty else { return nil }
+            return fault(feed.rawValue, issues.joined(separator: "\n"))
+        }
+        if let readIssue { rows.append(fault("read", readIssue)) }
+        return rows
+    }
+
     private var conversations = TodayConversations()
     private var endings = TodayEndings()
-    var seenEndings: Set<String> = []
-    private(set) var told: [String: [String]] = [:]
+    private(set) var endingNotes: [String: Matter] = [:]
+    private(set) var told: [String: String] = [:]
     private var pending: Set<TodayChange> = []
     private var reading: Task<Void, Never>?
     private struct Watch: Sendable {
@@ -142,7 +157,7 @@ public actor TodayReadout {
         })
         for id in sessions {
             guard let safe = NativeAgentChatSessionID.normalizedPathComponent(id) else { continue }
-            selected[.transcript(id)] = [root.appendingPathComponent("chat/messages/\(safe).jsonl").standardizedFileURL]
+            selected[.transcript(id)] = [DataRootPaths.liveTranscript(safe, in: root).standardizedFileURL]
         }
         for (change, paths) in selected where watches[change]?.paths != paths {
             let observation = await EventDeadlinePhysiology.readEvents(paths: Array(paths), directoryFiles: engine.pageDirectoryFiles,
@@ -189,7 +204,7 @@ public actor TodayReadout {
                 guard let epoch = UInt64(exactly: sequence ?? 0) else {
                     throw PartCallError(code: "invalid_sequence", message: "Today's record position is invalid.")
                 }
-                var changed = false
+                var changed = false, diagnosticsChanged = false
                 for feed in TodayFeed.allCases where feeds.contains(feed) {
                     try Task.checkCancellation()
                     let began = ContinuousClock.now
@@ -217,8 +232,6 @@ public actor TodayReadout {
                         ended: sources[.intentions]?.ended ?? [:])
                     case .endings:
                         var endings = self.endings
-                        endings.leave(seenEndings)
-                        seenEndings = []
                         source = await endings.read(engine)
                         self.endings = endings
                     }
@@ -235,11 +248,16 @@ public actor TodayReadout {
                     let differs = sources[feed] != source
                     ModuleLog.app("[today-source] feed=\(feed.rawValue) duration=\(began.duration(to: .now)) changed=\(differs)", level: .debug)
                     if differs {
+                        if (sources[feed]?.unavailable ?? []) != source.unavailable { diagnosticsChanged = true }
                         sources[feed] = source
                         changed = true
                     }
                 }
                 try Task.checkCancellation()
+                if diagnosticsChanged || readIssue != nil {
+                    readIssue = nil
+                    await engine.pages.changed(page: "diagnostics")
+                }
                 let published = await engine.pages.snapshots["today"]
                 guard changed || published?.status == .unavailable else { continue }
                 let packet = packet(epoch: epoch)
@@ -248,13 +266,18 @@ public actor TodayReadout {
                     owed: packet.owed, levers: packet.levers.isEmpty ? nil : packet.levers, bound: true,
                     readingSources: packet.readingSources).drawnFace
                 told = sources[.news]?.matters ?? [:]
-                await engine.countsFeed.updateNews(drawn?.newsLine)
+                endingNotes = sources[.endings]?.endingNotes ?? [:]
+                await engine.countsFeed.updateNews(drawn?.newsFace)
                 ModuleLog.app("[today-source] feed=projection duration=\(began.duration(to: .now)) pending=\(pending.count)", level: .debug)
             } catch is CancellationError { return }
             catch {
+                if readIssue != error.localizedDescription {
+                    readIssue = error.localizedDescription
+                    await engine.pages.changed(page: "diagnostics")
+                }
                 let current = await engine.pages.snapshots["today"]
                 await engine.pages.sourceChanged(id: "today-readout", page: "today", epoch: current?.sourceEpoch ?? 0, input: .object([:]),
-                    unavailable: error.localizedDescription, owed: current?.owed ?? false, levers: current?.levers,
+                    unavailable: "I couldn't put Today together.", owed: current?.owed ?? false, levers: current?.levers,
                     keyLevers: current?.keyLevers, bound: true, readingSources: current?.readingSources ?? [:])
                 await engine.countsFeed.updateNews(nil)
                 let receivedChanges = !pending.isEmpty
@@ -274,11 +297,12 @@ public actor TodayReadout {
             keys.merge(source.keys) { _, new in new }
             if let section = source.lever { levers.append(section) }
             owed = owed || source.owed
-            gaps += source.unavailable
+            gaps += source.remedies
             readingSources.merge(source.readingSources) { _, new in new }
         }
         input["sourceStates"] = .object(states)
-        input["availability"] = .object(["state": .string(gaps.isEmpty ? "available" : "partial"),
+        let complete = gaps.isEmpty && sources.values.allSatisfy { $0.unavailable.isEmpty }
+        input["availability"] = .object(["state": .string(complete ? "available" : "partial"),
                                          "unavailable": .array(gaps.map(JSONValue.string))])
         var characters = Set<String>()
         func collect(_ value: JSONValue) {

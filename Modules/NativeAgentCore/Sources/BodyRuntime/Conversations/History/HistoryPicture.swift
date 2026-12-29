@@ -5,16 +5,15 @@ import NativeAgentCore
 import PersistenceCore
 import SenseCore
 import Synchronization
-// Blueprint: | `HistoryPicture.swift` | `HistoryPicture`: what every saved conversation held at one moment. Its lines, their places in the transcripts asked for and their words are one commit, so a search, a lead and one message's lookup read on while new messages are saved, and none of them sees half of a change. Rows and receipts are opened only for the lines a reader names |
+// Blueprint: | `HistoryPicture.swift` | `HistorySnapshot` holds transcript positions and words at one commit for search and lookup. `HistoryPicture` adds the same commit's line metadata for ranking |
 
-struct HistoryPicture: Sendable {
+struct HistorySnapshot: Sendable {
     struct Look {
         var holdsMessage = false
         var malformed = 0
         var misshapen = 0
     }
 
-    let said: SaidLines
     let read: [URL: ChatHistoryIndex.Manifest]
     let failed: [URL: any Error]
     fileprivate let saved: DatabaseSnapshot
@@ -22,6 +21,32 @@ struct HistoryPicture: Sendable {
     fileprivate let pool: DatabasePool
 
     func reading<Value>(_ value: (Database) throws -> Value) throws -> Value { try index.using(pool) { _ in try saved.read(value) } }
+
+    func looks(for message: String) throws -> [URL: Look] {
+        guard !read.isEmpty else { return [:] }
+        let files = read.values.map { String($0.file) }.joined(separator: ",")
+        let found = try reading { db in
+            try Row.fetchAll(db, sql: """
+                SELECT DISTINCT h.file, l.number, l.shape, l.identity = '' AS blank, coalesce(l.message_id = ? AND l.valid = 1, 0) AS asked
+                FROM held h JOIN line l ON l.number = h.line
+                WHERE h.file IN (\(files)) AND (l.shape != 2 OR (l.message_id = ? AND l.valid = 1))
+                """, arguments: [message, message]).reduce(into: [Int: Look]()) { looks, line in
+                    let file: Int = line["file"], shape: Int = line["shape"], isBlank: Bool? = line["blank"]
+                    if line["asked"] as Bool { looks[file, default: Look()].holdsMessage = true }
+                    if shape == 0, isBlank == false { looks[file, default: Look()].malformed += 1 }
+                    if shape == 1 { looks[file, default: Look()].misshapen += 1 }
+                }
+        }
+        return read.mapValues { found[$0.file] ?? Look() }
+    }
+}
+
+struct HistoryPicture: Sendable {
+    let said: SaidLines
+    let snapshot: HistorySnapshot
+    var read: [URL: ChatHistoryIndex.Manifest] { snapshot.read }
+
+    func reading<Value>(_ value: (Database) throws -> Value) throws -> Value { try snapshot.reading(value) }
 
     func passages(for terms: [String], parts: Bool) throws -> HistoryPassages {
         HistoryPassages(said, try reading { try ChatHistoryIndex.postings(for: terms, parts: parts, in: $0) })
@@ -97,35 +122,33 @@ struct HistoryPicture: Sendable {
             return tools
         }
     }
-
-    func looks(for message: String) throws -> [URL: Look] {
-        guard !read.isEmpty else { return [:] }
-        let files = read.values.map { String($0.file) }.joined(separator: ",")
-        let found = try reading { db in
-            try Row.fetchAll(db, sql: """
-                SELECT DISTINCT h.file, l.number, l.shape, l.identity = '' AS blank, coalesce(l.message_id = ? AND l.valid = 1, 0) AS asked
-                FROM held h JOIN line l ON l.number = h.line
-                WHERE h.file IN (\(files)) AND (l.shape != 2 OR (l.message_id = ? AND l.valid = 1))
-                """, arguments: [message, message]).reduce(into: [Int: Look]()) { looks, line in
-                    let file: Int = line["file"], shape: Int = line["shape"], isBlank: Bool? = line["blank"]
-                    if line["asked"] as Bool { looks[file, default: Look()].holdsMessage = true }
-                    if shape == 0, isBlank == false { looks[file, default: Look()].malformed += 1 }
-                    if shape == 1 { looks[file, default: Look()].misshapen += 1 }
-                }
-        }
-        return read.mapValues { found[$0.file] ?? Look() }
-    }
 }
 
 extension ChatHistoryIndex {
-    func picture(_ read: [URL: Manifest] = [:], failed: [URL: any Error] = [:], in standing: DatabasePool? = nil) throws -> HistoryPicture {
-        try using(standing) { pool in
-            try said.withLock { said in
-                let saved = try pool.makeSnapshot()
-                let lines = try said ?? SaidLines(saved.read { try SaidLines.lines(in: $0) })
-                said = lines
-                return HistoryPicture(said: lines, read: read, failed: failed, saved: saved, index: self, pool: pool)
+    func snapshot(of files: [URL]) throws -> HistorySnapshot {
+        try capture(files) { snapshot, _ in snapshot }
+    }
+
+    func picture(of files: [URL]? = nil) throws -> HistoryPicture {
+        try capture(files) { snapshot, said in
+            let lines = try said ?? snapshot.saved.read { try SaidLines(in: $0) }
+            said = lines
+            return HistoryPicture(said: lines, snapshot: snapshot)
+        }
+    }
+
+    private func capture<Value: Sendable>(_ files: [URL]?, _ make: (HistorySnapshot, inout SaidLines?) throws -> Value) throws -> Value {
+        func take(_ read: [URL: Manifest], _ failed: [URL: any Error], in standing: DatabasePool?) throws -> Value {
+            try using(standing) { pool in
+                try said.withLock { lines in
+                    try make(HistorySnapshot(read: read, failed: failed, saved: pool.makeSnapshot(), index: self, pool: pool), &lines)
+                }
             }
+        }
+        guard let files else { return try take([:], [:], in: nil) }
+        return try absorption.withLock { held in
+            let (read, failed) = try manifests(of: files, &held)
+            return try take(read, failed, in: held.pool)
         }
     }
 }

@@ -285,16 +285,16 @@ public final class FileSenseRegistry: Sendable {
         return changed
     }
 
-    public func recordUse(senseID: String, version: Int, turn: Turn?) async throws {
+    public func recordUse(senseID: String, version: Int, turn: Turn?) async throws -> Int? {
         try await withStore(turn: turn) { store in
             let i = try Self.index(senseID, in: store)
             guard let record = store.senses[i].versions.first(where: { $0.record.version == version })?.record else {
                 throw Self.failure("Sense version not found.")
             }
             let current = store.senses[i].current.record
-            try self.abilities.recordRun(id: senseID, version: record.candidateDigest ?? String(version),
+            let uses = try self.abilities.recordRun(id: senseID, version: record.candidateDigest ?? String(version),
                 receipt: .object(["status": .string("ok"), "read": .bool(true)]), nativeSense: JSONValue.fromEncodable(current), turn: turn)
-            return (false, ())
+            return (false, uses)
         }
     }
 

@@ -195,7 +195,7 @@ package actor BuilderWorktreeAllocator {
 
         let isolatedDirectory = worktreeRoot.appendingPathComponent(suffix).standardizedFileURL
         var isDirectory: ObjCBool = false
-        guard FileManager.default.fileExists(
+        guard unsafe FileManager.default.fileExists(
             atPath: isolatedDirectory.path,
             isDirectory: &isDirectory
         ), isDirectory.boolValue else {
@@ -325,7 +325,7 @@ package actor BuilderWorktreeAllocator {
             .standardizedFileURL
             .resolvingSymlinksInPath()
         var isDirectory: ObjCBool = false
-        guard FileManager.default.fileExists(atPath: directory.path, isDirectory: &isDirectory),
+        guard unsafe FileManager.default.fileExists(atPath: directory.path, isDirectory: &isDirectory),
               isDirectory.boolValue else {
             throw Self.pointerFailure(pointer, field: "line 1 (working directory)", detail: "The assigned directory does not exist: \(directory.path)")
         }

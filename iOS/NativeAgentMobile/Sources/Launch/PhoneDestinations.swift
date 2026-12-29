@@ -1,4 +1,5 @@
 import Foundation
+import UserNotifications
 import NativeAgentShared
 import Observation
 // Blueprint: | `PhoneDestinations.swift` | The one destination being opened, saved until it is reached: held through unlock, pairing and the Mac's next reading, and ended on arrival or with a line that says why not |
@@ -67,22 +68,50 @@ final class PhoneDestinations {
 
     func read() async {
         guard let destination = pending, needsReading else { return }
+        if case .desk = destination.place { return }
         let id = destination.id
         reading = id
         defer { if reading == id { reading = nil } }
-        let drained = await iCloudBridge.shared.drainDeviceTransportResult()
         let sync = iCloudSyncEngine.shared
-        let faces = await sync.refreshPages()
-        let received: Bool
-        switch destination.place {
-        case .item: received = await sync.refreshInboxSnapshot()
-        case .request: received = await sync.refreshApprovalsSnapshot() != nil
-        default: received = true
+        let pairing = sync.pairingStore?.iCloudPairingSecret
+        if case .alert(let event) = destination.place {
+            guard let pairing, pairingStep(destination) == nil, let fingerprint = AgentNameCache.fingerprint(pairing),
+                  let container = Bundle.main.object(forInfoDictionaryKey: "NativeAgentICloudContainerID") as? String else { return }
+            do {
+                let letter = try await MobileNotificationRouting.letter(event, pairing: fingerprint, container: container)
+                guard pending?.id == id, pairing == sync.pairingStore?.iCloudPairingSecret else { return }
+                guard let letter, letter.id == event, letter.sender == "mac", letter.verifySignature(secret: pairing),
+                      let metadata = letter.metadata, metadata["kind"] == "notification", metadata["userInfo.eventId"] == event,
+                      let source = metadata["userInfo.source"]?.trimmedNonEmpty, source != "notification_preparation_failed",
+                      metadata[BridgeMessage.notificationPairingKey].map({ $0 == fingerprint }) ?? true else {
+                    arrived(id)
+                    SystemToastCenter.shared.push(info: "I can’t find a matching alert on this Mac anymore.")
+                    return
+                }
+                let routed = try MobileNotificationRouting.routed(letter, pairing: fingerprint, metadata: metadata)
+                open(PhoneDestination(notification: routed.userInfo, envelope: letter))
+            } catch {
+                if pending?.id == id { attempted = id }
+            }
+            return
         }
+        let drained = await iCloudBridge.shared.drainDeviceTransportResult()
+        let group: NAMobileSnapshotGroup? = switch destination.place {
+        case .item: .activity
+        case .request: .core
+        default: nil
+        }
+        let faces = await sync.refreshPages(checking: group == nil ? nil : "inbox")
+        let received: Bool
+        if let group {
+            let loaded = group == .activity ? await sync.refreshInboxSnapshot() : await sync.refreshApprovalsSnapshot() != nil
+            received = loaded && sync.inboxSnapshotIsCurrent(group, checked: drained.checked)
+                && pairing != nil && pairing == sync.pairingStore?.iCloudPairingSecret
+        } else if case .success = drained.result { received = true }
+        else { received = false }
         guard pending?.id == id else { return }
         attempted = id
-        guard case .success = drained, faces else { return }
-        readSucceeded = received
+        readSucceeded = faces && received
     }
 
     var move: Move? { pending.map { Move(id: $0.id, step: step($0)) } }
@@ -105,6 +134,7 @@ final class PhoneDestinations {
         if let held = pairingStep(pending) { return held }
         let sync = iCloudSyncEngine.shared
         switch pending.place {
+        case .alert: return waiting(pending)
         case .page(let screen): return .page(screen)
         case .chat(let session): return .chat(session, message: pending.message)
         case .ask(let id):
@@ -129,6 +159,12 @@ final class PhoneDestinations {
         }
     }
 
+    func showedRow(_ row: String) {
+        guard let pending, let event = pending.event, case .inbox(.row("inbox", let id)) = step(pending), id == row else { return }
+        arrived(pending.id)
+        Task { await iCloudBridge.shared.tellKnown([KnownWord(event: event, at: Date())], pairing: pending.pairing) }
+    }
+
     static func row(_ id: String, page: String = "inbox") -> (section: PartFace.Section, row: PartFace.Row)? {
         for section in iCloudSyncEngine.shared.faces[page]?.drawnFace?.sections ?? [] {
             if let row = section.allRows.first(where: { $0.id == id }) { return (section, row) }
@@ -137,7 +173,7 @@ final class PhoneDestinations {
     }
 
     private func isNewer(_ file: String, than destination: PhoneDestination) -> Bool {
-        guard readSucceeded else { return false }
+        guard readSucceeded, iCloudSyncEngine.shared.faces.checked("inbox") else { return false }
         guard let since = destination.since else { return true }
         return iCloudSyncEngine.shared.snapshotReadRevisions[file].map { $0 >= since.timeIntervalSince1970 } ?? false
     }

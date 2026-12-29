@@ -234,7 +234,7 @@ private struct MessageAliveView: View {
     private var seen: Bool { inSight && uncovered && chatStage.shown && !quietOffscreenRead && capture == nil }
 
     var body: some View {
-        ThingAlive(shape, file: seen ? opened?.url : nil, shown: seen) { press($0) }
+        ThingAlive(shape, file: seen ? opened?.url : nil, shown: seen) { press?($0) }
             .background { FaceWindowWatch(shown: $uncovered) }
             .task(id: seen ? attachment.resource : nil) {
                 letGo()

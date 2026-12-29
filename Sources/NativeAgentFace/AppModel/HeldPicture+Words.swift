@@ -10,6 +10,7 @@ struct HeldWords: Codable, Equatable, Sendable {
     var attachments: [FaceAttachment] = []
     var inHand: InHand?
     var sent: [SentMessage] = []
+    var offer: DraftOffer?
     var opened: PartFace.Opened?
     var following: [String: AskBarSent]?
     var awaiting: Bool?
@@ -87,29 +88,37 @@ extension HeldPicture {
         guard let files, let model, settledPlaces?.contains(place) != false else { return }
         let draft = model.chatComposerDrafts[place]
         var whole = HeldWords(place: place, text: draft?.text ?? "", clips: draft?.clips ?? [:])
+        whole.offer = draft?.untouchedOffer
         whole.opened = model.askDrafts[place]
         whole.attachments = model.chatPendingAttachments[place] ?? []
         whole.sent = (model.chatSent[place] ?? []).compactMap { Self.owing($0) }
         let following = model.askBar.filter { $0.value.session == place && $0.value.accepted && $0.value.end == nil }
         if !following.isEmpty { whole.following = following }
-        if model.hands.holds(place), let thing = model.hands[place].thing, thing.asked == nil, thing.kind != .alert { whole.inHand = thing }
+        if model.hands.holds(place), let thing = model.hands[place].thing, thing.asked == nil { whole.inHand = thing }
         let waits = model.chatPlaces[place].map { $0.started && $0.standing != .accepted } ?? (words[place]?.awaiting == true && !listed.contains(place))
         if waits { whole.awaiting = true }
         let next = whole.bare
         guard next != words[place] else { return }
-        let before = words[place]?.carried ?? []
-        let dropped = Set(before.filter { $0.local != nil }.map(\.id)).subtracting(next.carried.map(\.id))
+        let before = words[place]?.carried ?? [], after = next.carried
+        var gone: Set<String> = [], dropped: Set<String> = []
         defer { release(dropped) }
+        if before != after {
+            let retained = Set(after.map(\.id))
+            for old in before where !retained.contains(old.id) {
+                gone.insert(old.id)
+                if old.local != nil { dropped.insert(old.id) }
+            }
+            for (attachment, bare) in zip(whole.carried, after) where !before.contains(bare) {
+                if let bytes = attachment.bytes { putWords(.bytes(bytes), at: files.file(attachment.id, in: place)) }
+            }
+        }
         if next.isEmpty {
             if words.removeValue(forKey: place) != nil { putWords(.gone, at: files.paths.words(in: place)) }
             return
         }
-        for (attachment, bare) in zip(whole.carried, next.carried) where !before.contains(bare) {
-            if let bytes = attachment.bytes { putWords(.bytes(bytes), at: files.file(attachment.id, in: place)) }
-        }
         words[place] = next
         putWords(.value(next), at: files.wordsFile(in: place))
-        for gone in Set(before.map(\.id)).subtracting(next.carried.map(\.id)) { putWords(.gone, at: files.file(gone, in: place)) }
+        for id in gone { putWords(.gone, at: files.file(id, in: place)) }
     }
 
     func bringBackOthers(than place: String, to model: AppModel) async {
@@ -118,6 +127,7 @@ extension HeldPicture {
         settledPlaces = nil
         for place in Self.places(in: model).union(words.keys) { keepWords(in: place) }
         moveBrought()
+        releaseSaved()
     }
 
     func bringBack(_ unsent: [HeldWords], to model: AppModel) {
@@ -130,10 +140,10 @@ extension HeldPicture {
             if model.isWriting(in: held.place) {
                 if ChatTranscriptPresentation.hasVisibleText(held.text) || !held.attachments.isEmpty {
                     sent.append(SentMessage(text: held.text, attachments: held.attachments, clips: held.clips,
-                                            route: AppModel.route(to: held.place), inHand: held.inHand, standing: .aside))
+                                            route: AppModel.route(to: held.place), inHand: held.inHand, offer: held.offer, standing: .aside))
                 }
             } else {
-                if !held.text.isEmpty { model.composerDraft(for: held.place).bringBack(held.text, clips: held.clips) }
+                if !held.text.isEmpty || held.offer != nil { model.composerDraft(for: held.place).take(held.text, clips: held.clips, offer: held.offer, restoring: true) }
                 if !held.attachments.isEmpty { model.chatPendingAttachments[held.place] = held.attachments }
                 if let thing = held.inHand { model.hands[held.place].take(thing) }
             }
@@ -143,7 +153,7 @@ extension HeldPicture {
     }
 
     private static func owing(_ message: SentMessage) -> SentMessage? {
-        guard message.inHand?.kind != .alert else { return nil }
+        guard message.bannerID == nil else { return nil }
         var owing = message
         switch (message.standing, message.route) {
         case (.accepted, _): return nil

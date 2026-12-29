@@ -4,7 +4,7 @@ import Foundation
 import NativeAgentCore
 import PersistenceCore
 import DeskCore
-// Blueprint: | `ToolDispatchClient+Approval.swift` | Forward approval decisions through the dispatch client |
+// Blueprint: | `ToolDispatchClient+Approval.swift` | Explain an unrecognized app action before execution or preview |
 
 public extension ToolDispatchClient {
     func unrecognizedAppActionRefusal(tool: String, input: [String: JSONValue], surface: String, turn: Turn,

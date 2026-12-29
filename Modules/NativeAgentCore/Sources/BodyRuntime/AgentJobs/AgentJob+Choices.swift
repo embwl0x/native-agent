@@ -25,7 +25,18 @@ extension AgentJob {
         return named
     }
 
-    var acts: [Act] { state.isTerminal ? endedActs : openActs }
+    var acts: [Act] {
+        if state.isTerminal { return endedActs }
+        return openActs + (canLookAgain ? [lookAgain] : [])
+    }
+
+    func stopPreview(attempt named: String?) -> (label: String, means: String) {
+        guard !state.isTerminal, let attempt else { return ("No active attempt", "Job \(id) has no active attempt to stop.") }
+        guard named == nil || named == attempt.id else { return ("Leave this attempt alone", "Job \(id) is on another attempt now.") }
+        guard let stop = acts.first(where: { $0.kind == .stop }) else { return ("No stop offered", "Job \(id) offers no stop.") }
+        let target = id + (send.map { " in " + $0.session } ?? "")
+        return (stop.label + " · " + target, stop.means)
+    }
 
     private var openActs: [Act] {
         let target: [String: JSONValue] = ["agent": .string(agent), "job": .string(id)]
@@ -34,6 +45,10 @@ extension AgentJob {
         }
         if isChecking {
             return [stop("Stop the check", "The check is stopped. The answer it was checking stays, marked as one whose check did not finish.")]
+        }
+        if turnSaid {
+            return [stop("Take it as finished", "What it said stands as its answer. "
+                + (send == nil ? "What it left running is stopped." : "The session is left alone. Its work goes on."))]
         }
         guard let send else {
             if attempt?.stop != nil {
@@ -47,6 +62,7 @@ extension AgentJob {
         case .codex(let thread):
             let watching = stop("Stop watching", "NativeAgent stops waiting for the answer. The message and that Codex thread are left alone, so the work there goes on.")
             let there: [String: JSONValue] = ["agent": .string(agent), "thread": .string(thread)]
+            if attempt?.background?.turnEndedAt != nil { return [watching] }
             if let codexTurn {
                 return [Act(kind: .interrupt, label: "Ask Codex to interrupt",
                             means: "Codex is asked to interrupt this exact turn. NativeAgent keeps watching until the interruption is confirmed.",
@@ -60,7 +76,7 @@ extension AgentJob {
     }
 
     var canLookAgain: Bool {
-        endingUnknown && restored != true && (judgment == nil || stoppedByHer == true)
+        (endingUnknown || state == .working && attempt?.sight != nil && !stopPending) && restored != true && (judgment == nil || stoppedByHer == true)
             && (send != nil || !isOwn && (session != nil || attempt?.called != nil))
     }
 
@@ -72,13 +88,14 @@ extension AgentJob {
         }
     }
 
+    private var lookAgain: Act {
+        Act(kind: .look, label: "Look again", means: "Read this attempt again without sending anything. Keep the result if confirmed.",
+            action: "agent.read", args: naming(["agent": .string(agent), "job": .string(id)]))
+    }
+
     private var endedActs: [Act] {
         let target = naming(["agent": .string(agent), "job": .string(id)])
-        var again: [Act] = []
-        if canLookAgain {
-            again.append(Act(kind: .look, label: "Look again", means: "The same session is read once more and nothing is sent. "
-                + "If that turn's ending can now be told for certain, it replaces this one.", action: "agent.read", args: target))
-        }
+        var again: [Act] = canLookAgain ? [lookAgain] : []
         if canCheckAgain {
             again.append(Act(kind: .check, label: "Run the check again", means: "The same check runs once more on what it left. The work itself is not done again.",
                 action: "agent.check", args: target))

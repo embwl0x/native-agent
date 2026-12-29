@@ -227,14 +227,15 @@ extension CloudKitDeviceTransport {
         setStatusHandler(key: key, DeviceStatusObserver(pairingSecret: pairingSecret, apply: onApply))
     }
 
-    public func drainStatusResult(recovery: DeviceSyncRecovery = .init()) async -> DeviceSyncDrainResult {
-        guard recovery.isActive, holdsPairing else { return .skipped(0) }
-        guard beginStatusDrainOrCoalesce() else { return .skipped(0) }
+    public func drainStatusResult(pairing: Data?, recovery: DeviceSyncRecovery = .init()) async -> (result: DeviceSyncDrainResult, checked: Set<String>) {
+        guard recovery.isActive, holdsPairing, beginStatusDrainOrCoalesce() else { return (.skipped(0), []) }
+        var checked: Set<String> = []
         var total = 0
         var failure: DeviceSyncError?
         var skipped = false
         while true {
-            let result = await drainStatusBody(recovery: recovery)
+            checked.removeAll()
+            let result = await drainStatusBody(pairing: pairing, recovery: recovery, checked: &checked)
             total += result.dispatchedCount
             switch result {
             case .success: break
@@ -244,8 +245,8 @@ extension CloudKitDeviceTransport {
             if endStatusDrainOrContinue(recovery: recovery) { continue }
             break
         }
-        if let failure { return .failure(failure, dispatched: total) }
-        return skipped ? .skipped(total) : .success(total)
+        if let failure { return (.failure(failure, dispatched: total), checked) }
+        return (skipped ? .skipped(total) : .success(total), checked)
     }
 
     private func beginStatusDrainOrCoalesce() -> Bool {
@@ -265,7 +266,7 @@ extension CloudKitDeviceTransport {
         }
     }
 
-    private func drainStatusBody(recovery: DeviceSyncRecovery) async -> DeviceSyncDrainResult {
+    private func drainStatusBody(pairing: Data?, recovery: DeviceSyncRecovery, checked: inout Set<String>) async -> DeviceSyncDrainResult {
         let handlers = loadStatusHandlers()
         guard !handlers.isEmpty else { return .skipped(0) }
         let peerRole: NADeviceRole = role == .mac ? .ios : .mac
@@ -278,7 +279,7 @@ extension CloudKitDeviceTransport {
                 failure = failure ?? .notConfigured
                 continue
             }
-            if let first = observers.first, first.secret != secret {
+            if pairing != secret {
                 return .failure(.notConfigured, dispatched: 0)
             }
             let name = Self.statusRecordName(role: peerRole, key: key, pairingSecret: secret)
@@ -303,7 +304,9 @@ extension CloudKitDeviceTransport {
                     let record = try statusRecord(records[id], key: key)
                     if !statusIsAcknowledged(record) {
                         changed[id] = record
-                    } else if await handler.pairingSecret() != secret || !holdsPairing {
+                    } else if await handler.pairingSecret() == secret, holdsPairing {
+                        checked.insert(key)
+                    } else {
                         failure = failure ?? .notConfigured
                     }
                 } catch {
@@ -344,13 +347,14 @@ extension CloudKitDeviceTransport {
                             throw DeviceSyncError.transient(message: "CloudKit status \(key) did not return its observed revision.")
                         }
                     }
-                    guard !statusIsAcknowledged(record) else { continue }
+                    if statusIsAcknowledged(record) { checked.insert(key); continue }
                     guard await handler.apply(value, date, secret, recovery),
-                          await handler.pairingSecret() == secret else {
+                          await handler.pairingSecret() == secret, holdsPairing else {
                         failure = failure ?? .transient(message: "CloudKit status \(key) could not be applied.")
                         continue
                     }
                     acknowledgeStatus(record)
+                    checked.insert(key)
                     dispatched += 1
                     recovery.didApplyData?()
                 } catch {

@@ -9,6 +9,7 @@ import NativeAgentCore
 import NativeAgentShared
 import PersistenceCore
 import Synchronization
+import SenseCore
 // Blueprint: | `MacBodyNerve.swift` | Shared Mac workspace edges, foreground focus and intervention attribution |
 
 public final class MacBodyNerve: Sendable {
@@ -285,6 +286,7 @@ public final class MacBodyNerve: Sendable {
 
     private struct Act {
         let id: String
+        let consequences: ActConsequences?
         let window: MacAXNativeElementIdentity?
         var pid: pid_t?
         let bundleURL: URL?
@@ -387,7 +389,8 @@ public final class MacBodyNerve: Sendable {
         let pid = window?.pid ?? pid ?? (bundleURL == nil ? context.seat?.pid : nil)
         guard pid != nil || bundleURL != nil || expect == .hidInput else { return (try await work(), [:]) }
         let key = UUID()
-        let act = Act(id: (turn.map { $0.id + ":" } ?? "") + key.uuidString, window: window?.nativeWindow,
+        let act = Act(id: (turn.map { $0.id + ":" } ?? "") + key.uuidString, consequences: turn?[ActConsequences.self],
+                      window: window?.nativeWindow,
                       pid: pid, bundleURL: bundleURL?.standardizedFileURL, number: context.seat?.window,
                       background: background || context.seat?.behind == true, seated: context.seat != nil, expect: expect, restoration: restorationRequested == nil ? nil : .requesting)
         let nerve = shared
@@ -405,7 +408,7 @@ public final class MacBodyNerve: Sendable {
 
     func sheetCreated(_ element: AXUIElement) {
         var process: pid_t = 0
-        guard AXUIElementGetPid(element, &process) == .success else { return }
+        guard unsafe AXUIElementGetPid(element, &process) == .success else { return }
         let pid = process
         recordSheet(on: element, number: nil, pid: pid)
         guard acts.withLock({ $0.values.contains { $0.pid == pid && $0.awaitsSheet && $0.window != nil } }) else { return }
@@ -420,7 +423,7 @@ public final class MacBodyNerve: Sendable {
     private func recordSheet(on window: AXUIElement, number: Int?, pid: pid_t) {
         let parent = MacAXNativeElementIdentity(element: window)
         let matched = acts.withLock { acts in
-            var ids: [String] = []
+            var ids: [(String, ActConsequences?)] = []
             for (id, act) in acts where act.pid == pid && act.awaitsSheet {
                 if let native = act.window {
                     guard native == parent else { continue }
@@ -428,10 +431,14 @@ public final class MacBodyNerve: Sendable {
                     guard number == required else { continue }
                 }
                 acts[id]?.sheetAppeared = true
-                ids.append(act.id)
+                let expected = act.intervened == nil && act.expect == .sheet && (act.window != nil || act.number != nil)
+                ids.append((act.id, expected ? act.consequences : nil))
             }
             return ids
         }
-        for id in matched { send(.sheet(pid, id)) }
+        for (id, origin) in matched {
+            if let origin { origin.observed(.init("sheet", object: id, version: String(pid))) }
+            else { send(.sheet(pid, id)) }
+        }
     }
 }

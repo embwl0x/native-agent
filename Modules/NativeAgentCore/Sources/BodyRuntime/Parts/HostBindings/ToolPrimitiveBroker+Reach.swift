@@ -101,7 +101,7 @@ extension ToolPrimitiveBroker {
     }
 
     private static func resolve(_ host: String) throws -> [String] {
-        var hints = addrinfo(); hints.ai_family = AF_UNSPEC; hints.ai_socktype = SOCK_STREAM
+        var hints = unsafe addrinfo(); unsafe hints.ai_family = AF_UNSPEC; unsafe hints.ai_socktype = SOCK_STREAM
         var first: UnsafeMutablePointer<addrinfo>?
         guard unsafe getaddrinfo(host, nil, &hints, &first) == 0, let start = unsafe first else {
             throw SenseFailure(code: "dns_resolution_failed",
@@ -114,7 +114,7 @@ extension ToolPrimitiveBroker {
             if unsafe getnameinfo(at.pointee.ai_addr, at.pointee.ai_addrlen, &bytes, socklen_t(bytes.count), nil, 0, NI_NUMERICHOST) == 0 {
                 addresses.append(String(decoding: bytes.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }, as: UTF8.self))
             }
-            cursor = unsafe at.pointee.ai_next
+            unsafe cursor = unsafe at.pointee.ai_next
         }
         return addresses
     }

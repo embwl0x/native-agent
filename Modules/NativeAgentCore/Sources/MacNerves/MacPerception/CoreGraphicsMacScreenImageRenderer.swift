@@ -26,7 +26,7 @@ public struct CoreGraphicsMacScreenImageRenderer: MacScreenImageRenderer {
             return source
         }
         let colorSpace = CGColorSpaceCreateDeviceRGB()
-        guard let context = CGContext(
+        guard let context = unsafe CGContext(
             data: nil,
             width: width,
             height: height,

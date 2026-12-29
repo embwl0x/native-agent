@@ -26,7 +26,7 @@ public struct ChromeRelayRefusal: Codable, Sendable {
 
     public static func read(socketPath: String) throws -> Self? {
         let path = Self.path(socketPath: socketPath)
-        let fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
+        let fd = unsafe open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
         guard fd >= 0 else {
             if errno == ENOENT { return nil }
             throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))

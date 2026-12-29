@@ -17,7 +17,6 @@ public final class SensesHub: Sendable {
         var registry: FileSenseRegistry?
         var runner: HelperSenseRunner?
         var source: SenseSourceProvider?
-        var memoryProvenanceSink: (any SenseMemoryProvenanceSink)?
         var installation: (task: Task<Void, Error>, finished: ScopedWaiter)?
         var installationFailure: (words: String, since: Date)?
     }
@@ -47,23 +46,8 @@ public final class SensesHub: Sendable {
         try Task.checkCancellation()
         try await installation.task.value
     }
-    public func installMemoryProvenanceSink(_ sink: any SenseMemoryProvenanceSink) {
-        state.withLock { state in
-            state.memoryProvenanceSink = sink
-        }
-    }
     public func didServe(_ provenance: SenseProvenance, reads: SenseTurnReads?) {
         reads?.record(provenance)
-    }
-    public func markVersionWrong(senseID: String, version: Int) async throws {
-        let sink = memoryProvenanceSink
-        guard let sink else {
-            throw SenseFailure(code: "memory_unavailable", message: "Cannot flag memories: sense memory provenance is not wired.")
-        }
-        try await sink.markVersionWrong(senseID: senseID, version: version)
-    }
-    private var memoryProvenanceSink: (any SenseMemoryProvenanceSink)? {
-        state.withLock { $0.memoryProvenanceSink }
     }
     public func install(registry: FileSenseRegistry?, runner: HelperSenseRunner?, source: SenseSourceProvider?) {
         state.withLock {

@@ -272,7 +272,6 @@ public final class VoiceInputCapture {
         case .heard(let phrase, let finalThrough):
             passage.hear(phrase, finalThrough: finalThrough)
             let words = passage.words
-            if transcript.isEmpty, !words.isEmpty { speech(.words) }
             hypothesis = .init(text: words, segments: passage.phrases.flatMap(\.segments))
         case .finished:
             passage.finish()
@@ -313,8 +312,10 @@ public final class VoiceInputCapture {
         isListening = false
         isStopping = false
         self.settled = nil
-        MicrophoneFloor.shared.release(self)
-        speech(.closed)
+        if MicrophoneFloor.shared.release(self) {
+            let clip = outcome.isFinal && !transcript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? attachment?.id : nil
+            speech(.closed(clip))
+        }
         settled.resume()
     }
 

@@ -59,12 +59,12 @@ extension GrantedSenses {
     }
 
     static func version(_ reminder: EKReminder) -> String {
-        reminder.isCompleted ? OwnPIMWrites.done : digest([reminder.title ?? "", reminder.dueDateComponents.map(day) ?? ""])
+        reminder.isCompleted ? "done" : digest([reminder.title ?? "", reminder.dueDateComponents.map(day) ?? ""])
     }
 
     private static func isSeries(_ event: EKEvent) -> Bool { event.hasRecurrenceRules && !event.isDetached }
 
-    private static func identity(_ event: EKEvent) -> String {
+    static func identity(_ event: EKEvent) -> String {
         guard event.isDetached else { return event.calendarItemIdentifier }
         let moment: Date = event.occurrenceDate ?? event.startDate
         return event.calendarItemIdentifier + "@" + String(Int64(moment.timeIntervalSince1970))

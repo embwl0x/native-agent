@@ -40,7 +40,7 @@ struct NewDeskTaskSheet: View {
                 return .interrupted(WireFailure(code: "desk_task_unconfirmed",
                     message: "Read Desk to check whether this task was created before submitting again.", cause: nil, effects: .unknown))
             }
-            guard submission.action == "create", submission.expectedCall == PartFace.Call("desk.task.create"),
+            guard submission.action == "create", submission.expectedCall.matches(PartFace.Call("desk.task.create")),
                   let values = submission.values, case .string(let title)? = values["title"],
                   case .string(let objective)? = values["objective"] else {
                 return .interrupted(WireFailure(code: "desk_task_form_invalid",

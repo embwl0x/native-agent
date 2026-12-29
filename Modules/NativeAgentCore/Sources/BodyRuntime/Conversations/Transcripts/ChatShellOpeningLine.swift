@@ -20,8 +20,6 @@ public final class ChatShellOpeningLine {
         return owner
     }
 
-    nonisolated private static let rowBudget = 200
-    nonisolated private static let byteCeiling = 1 << 20
     nonisolated private static let chunkSize = 64 * 1024
     nonisolated private static let tailBytes = 8_192
     struct OpeningLine: Sendable, Equatable {
@@ -93,28 +91,23 @@ public final class ChatShellOpeningLine {
         var firstBridge: String? = nil
         var projection = OpeningLine()
         var buffer = Data()
-        var read = 0
-        var rows = 0
         var hasMessage = false
         let newline = UInt8(ascii: "\n")
 
-        while rows < rowBudget, read < byteCeiling {
-            let chunk = try handle.read(upToCount: min(chunkSize, byteCeiling - read))
+        while true {
+            try Task.checkCancellation()
+            let chunk = try handle.read(upToCount: chunkSize)
             let reachedEnd = chunk?.isEmpty != false
             var scan = buffer.endIndex
-            if let chunk {
-                read += chunk.count
-                buffer.append(chunk)
-            }
+            if let chunk { buffer.append(chunk) }
             var start = buffer.startIndex
-            while start < buffer.endIndex, rows < rowBudget {
+            while start < buffer.endIndex {
                 let end = buffer[scan...].firstIndex(of: newline) ?? buffer.endIndex
                 guard end < buffer.endIndex || reachedEnd else { break }
                 let line = buffer[start..<end]
                 start = end == buffer.endIndex ? end : buffer.index(after: end)
                 scan = start
                 guard !line.isEmpty else { continue }
-                rows += 1
                 guard let message = message(in: line) else { continue }
                 hasMessage = true
                 guard let spoken = spokenLine(message) else { continue }
@@ -129,9 +122,7 @@ public final class ChatShellOpeningLine {
             if start != buffer.startIndex { buffer = Data(buffer[start...]) }
         }
         projection.line = firstBridge
-        if rows >= rowBudget || read >= byteCeiling {
-            projection.issue = "The opening speech could not be determined within 200 rows or 1 MiB."
-        } else if expectsMessages, !hasMessage {
+        if expectsMessages, !hasMessage {
             projection.issue = "The conversation transcript has no readable messages although the index records messages."
         }
         return projection

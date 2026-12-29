@@ -49,9 +49,7 @@ extension CognitiveSubstrate {
 
         var bundle: CognitiveSQLiteRestoreBundle
         let forgottenIDs: Set<String>
-        let decoded: (episodes: [UUID: CognitiveEpisodeReference], proposals: [UUID: CognitiveSchemaProposal],
-                      timeline: [UUID: CognitiveDevelopmentalTimelineEvent], reflections: [UUID: CognitiveReflectionReceipt],
-                      cares: [UUID: CognitiveCare], migration: CognitiveCareMigration?)
+        let decoded: DecodedRestore
         do {
             mindEpoch = try await store.loadEpoch("mind")
             mindClearedAt = try await store.loadMindClearedAt()
@@ -94,49 +92,7 @@ extension CognitiveSubstrate {
         let retiredViews = bundle.artifacts.removeValue(forKey: "standing_view") ?? []
         let retiredSeeds = bundle.artifacts.removeValue(forKey: "thought_seed") ?? []
 
-        let reconciledAt = dependencies.now()
-        let resident = residentRestoreArtifacts(at: reconciledAt)
-        var reconciled = bundle
-        for (family, rows) in resident {
-            if residentRestoreIsAuthoritative {
-                reconciled.artifacts[family] = rows
-            } else if !rows.isEmpty {
-                let identityField = "id"
-                if rows.allSatisfy({ row in
-                    guard case .object(let object) = row else { return false }
-                    return uuidValue(object[identityField]) != nil
-                }) {
-                    let residentIDs = Set(rows.compactMap { row -> UUID? in
-                        guard case .object(let object) = row else { return nil }
-                        return uuidValue(object[identityField])
-                    })
-                    reconciled.artifacts[family] = (bundle.artifacts[family] ?? []).filter { row in
-                        guard case .object(let object) = row,
-                              let id = uuidValue(object[identityField]) else { return false }
-                        return !residentIDs.contains(id)
-                    } + rows
-                } else {
-                    reconciled.artifacts[family] = rows
-                }
-            }
-        }
-        if !residentRestoreIsAuthoritative {
-            episodes = decoded.episodes.merging(episodes) { _, live in live }
-            schemaProposals = decoded.proposals.merging(schemaProposals) { _, live in live }
-            developmentalTimeline = decoded.timeline.merging(developmentalTimeline) { _, live in live }
-            reflectionReceipts = decoded.reflections.merging(reflectionReceipts) { _, live in live }
-            cares = decoded.cares.merging(cares) { _, live in live }
-            careMigration = careMigration ?? decoded.migration
-        }
-        for (id, care) in cares where !holdsQuestions(care) { cares[id]?.questions = [] }
-        applyRestoreBundle(reconciled, at: reconciledAt)
-        _ = removeForgottenRefeelEntries(forgottenIDs)
-        if !residentRestoreIsAuthoritative {
-            let saved = bundle.artifacts["capsule_presentation"]?.first?.objectValue?["fingerprintFamily"]?.stringValue
-            let delivered = capsulePresentationState.fingerprintFamily
-            capsulePresentationState.fingerprintFamily = Self.mergeFeelingFingerprints(saved: saved, delivered: delivered)
-        }
-        residentRestoreIsAuthoritative = true
+        reconcileRestore(bundle, decoded: decoded, forgottenIDs: forgottenIDs)
         do {
             try await persistReconciledRestoreState(replacing: bundle)
         } catch {
@@ -173,6 +129,51 @@ extension CognitiveSubstrate {
         )
     }
 
+    private func reconcileRestore(_ bundle: CognitiveSQLiteRestoreBundle, decoded: DecodedRestore, forgottenIDs: Set<String>) {
+        let reconciledAt = dependencies.now()
+        let resident = residentRestoreArtifacts(at: reconciledAt)
+        var reconciled = bundle
+        for (family, rows) in resident {
+            if residentRestoreIsAuthoritative {
+                reconciled.artifacts[family] = rows
+            } else if !rows.isEmpty {
+                let identityField = "id"
+                if rows.allSatisfy({ row in
+                    guard case .object(let object) = row else { return false }
+                    return uuidValue(object[identityField]) != nil
+                }) {
+                    let residentIDs = Set(rows.compactMap { row -> UUID? in
+                        guard case .object(let object) = row else { return nil }
+                        return uuidValue(object[identityField])
+                    })
+                    reconciled.artifacts[family] = (bundle.artifacts[family] ?? []).filter { row in
+                        guard case .object(let object) = row,
+                              let id = uuidValue(object[identityField]) else { return false }
+                        return !residentIDs.contains(id)
+                    } + rows
+                } else {
+                    reconciled.artifacts[family] = rows
+                }
+            }
+        }
+        if !residentRestoreIsAuthoritative {
+            episodes = decoded.episodes.merging(episodes) { _, live in live }
+            schemaProposals = decoded.proposals.merging(schemaProposals) { _, live in live }
+            developmentalTimeline = decoded.timeline.merging(developmentalTimeline) { _, live in live }
+            reflectionReceipts = decoded.reflections.merging(reflectionReceipts) { _, live in live }
+            cares = decoded.cares.merging(cares) { _, live in live }
+            careMigration = careMigration ?? decoded.migration
+        }
+        applyRestoreBundle(reconciled, at: reconciledAt)
+        _ = removeForgottenRefeelEntries(forgottenIDs)
+        if !residentRestoreIsAuthoritative {
+            let saved = bundle.artifacts["capsule_presentation"]?.first?.objectValue?["fingerprintFamily"]?.stringValue
+            let delivered = capsulePresentationState.fingerprintFamily
+            capsulePresentationState.fingerprintFamily = Self.mergeFeelingFingerprints(saved: saved, delivered: delivered)
+        }
+        residentRestoreIsAuthoritative = true
+    }
+
     private func residentRestoreArtifacts(at now: Date) -> [String: [JSONValue]] {
         var rows: [String: [JSONValue]] = [
             "episode": episodes.values.map { $0.toJSON() },
@@ -203,7 +204,7 @@ extension CognitiveSubstrate {
             rows["attention_landing"] = [attentionCheckpoint().payload]
         }
         if residentRestoreIsAuthoritative || !associationSuppressions.isEmpty || dispositionUndo != nil {
-            rows["mind_ledger"] = [mindLedgerArtifactPayload(at: now, undoEntry: dispositionUndo)]
+            rows["mind_ledger"] = [mindLedgerArtifactPayload(at: now)]
         }
         return rows
     }
@@ -293,10 +294,11 @@ extension CognitiveSubstrate {
         ]
     }
 
-    private func decodeRestoreBundle(_ bundle: CognitiveSQLiteRestoreBundle) throws -> (episodes: [UUID: CognitiveEpisodeReference],
-        proposals: [UUID: CognitiveSchemaProposal],
-                                     timeline: [UUID: CognitiveDevelopmentalTimelineEvent], reflections: [UUID: CognitiveReflectionReceipt],
-                                     cares: [UUID: CognitiveCare], migration: CognitiveCareMigration?) {
+    private typealias DecodedRestore = (episodes: [UUID: CognitiveEpisodeReference], proposals: [UUID: CognitiveSchemaProposal],
+                      timeline: [UUID: CognitiveDevelopmentalTimelineEvent], reflections: [UUID: CognitiveReflectionReceipt],
+                      cares: [UUID: CognitiveCare], migration: CognitiveCareMigration?)
+
+    private func decodeRestoreBundle(_ bundle: CognitiveSQLiteRestoreBundle) throws -> DecodedRestore {
         var episodes: [UUID: CognitiveEpisodeReference] = [:]
         var proposals: [UUID: CognitiveSchemaProposal] = [:]
         var timeline: [UUID: CognitiveDevelopmentalTimelineEvent] = [:]

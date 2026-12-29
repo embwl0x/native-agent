@@ -313,11 +313,11 @@ extension MacActions {
                     Read a live window in words with [handles] for mac.act. On a repeat, matching lines may be counted. \
                     Pass the sense_place object as args to reread that page. Use 'row 3' for a row (a bare number is a label). \
                     part names a section or thing, part: menu reads the menu bar and its coverage. app names a running app, \
-                    window one of its titles. Other titled windows are listed. Nothing moves, opens or takes focus. \
+                    window one of its titles, or how that title begins. Other titled windows are listed. Nothing moves, opens or takes focus. \
                     window_state says in_view, covered, minimized, hidden, other_space or off_screen. Browser windows include title, \
                     address, selection and whether the page changed during the read. A stopped app gives running:false, an app \
-                    without a readable window running:true and windows:0 with any available menus. NativeAgent's own windows \
-                    are excluded. For internal state use desk.read, mind.inner_state or agent.introspect. Thin accessibility \
+                    without a readable window running:true and windows:0 with any available menus. app:\"NativeAgent\" pictures my own \
+                    windows as the user sees them, to look at and never to act on; my state is in desk.read, mind.inner_state and agent.introspect. Thin accessibility \
                     attaches a window image. part: 'visual region N' crops it. pixels:true alone shows the primary screen. \
                     A picture alone cannot verify an act. Before bringing an app forward check detail.last_input (agent or person) \
                     and person_idle_seconds (ignores my inputs).
@@ -332,8 +332,8 @@ extension MacActions {
                     instead of act when the user should do it themselves, when they asked where something is, or when the act needs \
                     authority I don't have. Give frame_id from that look with handle (a structured:true control) or at:{x, y} (pixels of \
                     its image), and label. Reads only: nothing is clicked, typed, raised or moved, and the pointer stays the user's. A \
-                    stale look, a moved or covered control, a secret field or NativeAgent's own window refuses; look again. My own \
-                    window is never looked at: to show one of my own controls (send, trust, the pane's Keep…), give own with its name \
+                    stale look, a moved or covered control, a secret field or NativeAgent's own window refuses; look again. No point \
+                    is taken in my own window: to show one of my own controls (send, trust, the pane's Keep…), give own with its name \
                     and label instead, and the app rings it itself. The ring stays until the user clicks, scrolls or switches app, or \
                     until I act or point again; clear:true takes it down. Only in a turn the user began.
                     """

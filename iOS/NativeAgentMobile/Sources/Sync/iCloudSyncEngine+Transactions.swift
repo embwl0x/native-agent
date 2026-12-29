@@ -34,8 +34,8 @@ extension iCloudSyncEngine {
             let pendingDirectory = transactions?.appendingPathComponent("pending-actions", isDirectory: true)
             let pendingFiles = try files(in: pendingDirectory)
             let pendingActions = try pendingFiles.map { file in
-                let data = try VolumeIO.contents(of: file)
-                let action = try JSONDecoder().decode(InboxAction.self, from: data)
+                let saved = try PendingAction(VolumeIO.contents(of: file))
+                let data = saved.body, action = saved.action
                 guard let signature = action.signature else {
                     throw SyncError.persistence("A pending action has no verifiable pairing signature.")
                 }
@@ -77,6 +77,8 @@ extension iCloudSyncEngine {
         _ text: String,
         actionID: String
     ) async -> Bool {
+        do { try await openMailbox() }
+        catch { syncError = error.localizedDescription; return false }
         guard UUID(uuidString: actionID) != nil,
               let responsesDir,
               let data = text.data(using: .utf8) else {
@@ -105,39 +107,54 @@ extension iCloudSyncEngine {
     }
 
     func settleUnobservedActionResponses(budget: OperationWaitBudget = .init()) async {
-        await recoverUnobservedActionResponses(budget: budget)
-    }
-
-    private func recoverUnobservedActionResponses(budget: OperationWaitBudget) async {
         guard let transactionDir else { return }
         let generation = lifecycleGeneration
-        let recovered: (pending: [(String, String)], gaps: [String])
+        let recovered: (pending: [(String, String)], stops: [String: Date], gaps: [String])
         do { recovered = try await VolumeIO.run(budget: budget) {
             let enumerator = try FileManager.default.contentsOfDirectory(atPath: transactionDir.path)
             var pending: [(String, String)] = []
             var gaps: [String] = []
+            var stops: [String: Date] = [:]
+            var recorded = Set<String>()
             for name in enumerator.filter({ $0.hasSuffix(".json") }).sorted() {
                 do {
                     let file = transactionDir.appendingPathComponent(name)
                     let record = try JSONDecoder().decode(ICloudTransactionRecord.self, from: VolumeIO.contents(of: file))
+                    if let id = record.msgId { recorded.insert(id) }
                     guard record.direction == "ios_to_mac",
                           !Self.isTerminalTransactionState(record.state) else { continue }
                     guard let messageID = record.msgId else {
                         throw SyncError.persistence("Pending action has no message identity.")
                     }
                     pending.append((messageID, record.action))
+                    if record.action == "cancelChat", ["queued", "outcome_unknown"].contains(record.state), record.response == nil {
+                        stops[messageID] = record.retryAfter ?? .distantPast
+                    }
                 } catch { gaps.append("\(name): \(error.localizedDescription)") }
             }
-            return (pending, gaps)
+            let directory = transactionDir.appendingPathComponent("pending-actions", isDirectory: true)
+            if FileManager.default.fileExists(atPath: directory.path) {
+                for file in try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
+                    where file.pathExtension == "json" && !recorded.contains(file.deletingPathExtension().lastPathComponent) {
+                    do {
+                        let saved = try PendingAction(VolumeIO.contents(of: file))
+                        if saved.action.action == "cancelChat" { stops[saved.action.msgId] = .distantPast }
+                    } catch { gaps.append("\(file.lastPathComponent): \(error.localizedDescription)") }
+                }
+            }
+            return (pending, stops, gaps)
         } } catch {
             syncError = """
-                Pending action recovery could not read its transaction evidence: \(error.localizedDescription). Saved actions remain pending; repair iPhone \
+                Pending action recovery could not read its transaction evidence: \(error.localizedDescription). Saved actions remain pending; repair \(PhoneDevice.name) \
                 transaction storage before retrying recovery.
                 """
             return
         }
+        guard generation == lifecycleGeneration, !Task.isCancelled else { return }
+        uncertainStops.merge(recovered.stops) { max($0, $1) }
+        resumeStops()
         var gaps = recovered.gaps
-        for (msgId, action) in recovered.pending {
+        for (msgId, action) in recovered.pending where recovered.stops[msgId] == nil {
             guard generation == lifecycleGeneration, !Task.isCancelled else { return }
             if budget.expired {
                 NSLog("[iCloudSync] launch recovery budget ended; %ld unsettled sends stay retained until their responses arrive",
@@ -152,21 +169,64 @@ extension iCloudSyncEngine {
         if !gaps.isEmpty { syncError = "Action mailbox recovery is incomplete: " + gaps.joined(separator: ". ") }
     }
 
+    private struct PendingAction: Sendable {
+        let body: Data
+        let action: InboxAction
+        let letter: BridgeMessage?
+
+        private struct Header: Decodable { let sender: String? }
+
+        init(_ data: Data) throws {
+            let decoder = JSONDecoder()
+            if try decoder.decode(Header.self, from: data).sender != nil {
+                let message = try decoder.decode(BridgeMessage.self, from: data)
+                letter = message
+                body = Data(message.text.utf8)
+            } else {
+                letter = nil
+                body = data
+            }
+            action = try decoder.decode(InboxAction.self, from: body)
+        }
+
+        func verified(with secret: Data) throws -> BridgeMessage {
+            guard let signature = action.signature, let date = NativeTimestampFormat.parseISO8601FractionalFirst(action.createdAt),
+                  BridgeMessage.innerActionSignatureError(data: body, signature: signature, secret: { secret }) == nil else {
+                throw SyncError.persistence("The saved action doesn’t match this pairing.")
+            }
+            let metadata = ["kind": "icloud_action", "actionId": action.msgId]
+            if let letter {
+                guard letter.id == action.msgId, letter.sender == "ios", letter.metadata == metadata, letter.verifySignature(secret: secret)
+                else { throw SyncError.persistence("I couldn’t verify the saved letter.") }
+                return letter
+            }
+            return try BridgeMessage.make(id: action.msgId, sender: "ios", text: String(decoding: body, as: UTF8.self),
+                                          metadata: metadata, timestamp: date).signed(with: secret)
+        }
+    }
+
     func retainedCloudKitAction(
         _ requested: InboxAction,
         secret: Data,
-        intentionalNewRequest: Bool
-    ) async throws -> (InboxAction, Data, Bool) {
+        intentionalNewRequest: Bool, retainedOnly: Bool
+    ) async throws -> (InboxAction, BridgeMessage, Bool) {
         guard let transactionDir else { throw SyncError.notSetup }
         let directory = transactionDir.appendingPathComponent("pending-actions", isDirectory: true)
-        let retained: (InboxAction, Data)? = try await VolumeIO.run {
+        let retained: (InboxAction, BridgeMessage)? = try await VolumeIO.run {
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-            var matching: (InboxAction, Data)?
+            var matching: PendingAction?
             var ambiguous = false
-            for file in try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
-                where file.pathExtension == "json" {
-                let data = try VolumeIO.contents(of: file)
-                let retained = try JSONDecoder().decode(InboxAction.self, from: data)
+            let files = retainedOnly ? [directory.appendingPathComponent("\(requested.msgId).json")]
+                : try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
+            for file in files where file.pathExtension == "json" {
+                let saved: PendingAction
+                do { saved = try PendingAction(VolumeIO.contents(of: file)) }
+                catch {
+                    guard requested.action == "cancelChat", file.deletingPathExtension().lastPathComponent != requested.msgId else { throw error }
+                    NSLog("[iCloudSync] a pending action could not be read during Stop: %@", error.localizedDescription)
+                    continue
+                }
+                let retained = saved.action
                 if retained.msgId == requested.msgId {
                     guard retained.transactionId == requested.transactionId,
                           retained.clientId == requested.clientId,
@@ -176,22 +236,26 @@ extension iCloudSyncEngine {
                           retained.payload == requested.payload else {
                         throw SyncError.persistence("The action message ID already belongs to a different pending request.")
                     }
-                    return (retained, data)
+                    return (retained, try saved.verified(with: secret))
                 }
-                if !intentionalNewRequest, retained.clientId == requested.clientId,
+                if !retainedOnly, !intentionalNewRequest, retained.clientId == requested.clientId,
                    retained.action == requested.action, retained.payload == requested.payload {
                     if matching != nil { ambiguous = true }
-                    matching = (retained, data)
+                    matching = saved
                 }
             }
             guard !ambiguous else {
                 throw SyncError.persistence("Multiple pending actions match this request; retry with the original message identity.")
             }
-            return matching
+            guard let matching else { return nil }
+            return (matching.action, try matching.verified(with: secret))
         }
         if let retained { return (retained.0, retained.1, true) }
-        let data = try await PhoneSigningIdentity.shared.signedActionData(requested, secret: secret)
+        guard !retainedOnly else { throw SyncError.persistence("The saved action is no longer pending.") }
+        let body = try await PhoneSigningIdentity.shared.signedActionData(requested, secret: secret)
         return try await VolumeIO.run {
+            let letter = try PendingAction(body).verified(with: secret)
+            let data = try JSONEncoder().encode(letter)
             let file = directory.appendingPathComponent("\(requested.msgId).json")
             try data.write(to: file, options: .atomic)
             let handle = try FileHandle(forWritingTo: file)
@@ -200,7 +264,7 @@ extension iCloudSyncEngine {
             guard try VolumeIO.contents(of: file) == data else {
                 throw SyncError.persistence("The pending action could not be verified after saving.")
             }
-            return (requested, data, false)
+            return (requested, letter, false)
         }
     }
 
@@ -210,7 +274,7 @@ extension iCloudSyncEngine {
         let file = transactionDir.appendingPathComponent("pending-actions/\(msgId).json")
         return try await VolumeIO.run(budget: budget) {
             guard let data = try Self.readActionMailboxFile(at: file) else { return nil }
-            let action = try JSONDecoder().decode(InboxAction.self, from: data)
+            let action = try PendingAction(data).action
             guard action.msgId == msgId else { throw SyncError.persistence("Pending action filename and message identity disagree.") }
             return action
         }
@@ -221,7 +285,7 @@ extension iCloudSyncEngine {
             id: transactionId,
             action: action,
             state: "orphaned",
-            error: "Answered under a previous pairing key; this iPhone has paired again since.",
+            error: "Answered under a previous pairing key; this \(PhoneDevice.name) has paired again since.",
             msgId: msgId,
             budget: budget
         )
@@ -245,24 +309,20 @@ extension iCloudSyncEngine {
         error: String? = nil,
         response: [String: String]? = nil,
         msgId: String? = nil,
+        retryAfter: Date? = nil,
         budget: OperationWaitBudget = .init()
     ) async throws {
         guard let transactionDir else {
             throw SyncError.persistence("iCloud transaction ledger is not initialized.")
         }
-        let capturedTransactionDir = transactionDir
         guard !budget.expired else { throw budget.cancellationError }
-        let result: Result<Void, Error> = await withCheckedContinuation { continuation in
-            let resumeBox = ContinuationOnce<Result<Void, Error>>()
-            resumeBox.install(continuation)
+        let result: Result<Void, SyncError> = await withCheckedContinuation { continuation in
             DispatchQueue.global(qos: .utility).async {
-                do {
-                    guard resumeBox.isPending else { return }
-
+                let write = Result<Void, Error> {
                     let now = NativeTimestampFormat.plainZulu(Date())
-                    let url = capturedTransactionDir.appendingPathComponent("\(id).json")
+                    let url = transactionDir.appendingPathComponent("\(id).json")
                     let stripe = id.utf8.reduce(UInt(0)) { ($0 &* 31 &+ UInt($1)) % 16 }
-                    let lockURL = capturedTransactionDir.appendingPathComponent(".transaction-\(stripe).lock")
+                    let lockURL = transactionDir.appendingPathComponent(".transaction-\(stripe).lock")
                     let descriptor = open(lockURL.path, O_CREAT | O_RDWR, 0o600)
                     guard descriptor >= 0 else {
                         throw SyncError.persistence("Could not open the action transaction lock.")
@@ -272,55 +332,30 @@ extension iCloudSyncEngine {
                         throw SyncError.persistence("Could not acquire the action transaction lock.")
                     }
                     defer { flock(descriptor, LOCK_UN) }
-                    guard resumeBox.isPending else { return }
                     let existingData = FileManager.default.fileExists(atPath: url.path)
                         ? try Self.coordinatedRead(url, options: [.withoutChanges]) : nil
                     let existing: ICloudTransactionRecord?
-                    if let existingData {
-                        do {
-                            existing = try JSONDecoder().decode(ICloudTransactionRecord.self, from: existingData)
-                        } catch {
-                            throw SyncError.persistence(
-                                "iCloud transaction \(id) could not decode existing state: \(error.localizedDescription)"
-                            )
-                        }
-                    }
-                    else {
-                        existing = nil
+                    do { existing = try existingData.map { try JSONDecoder().decode(ICloudTransactionRecord.self, from: $0) } }
+                    catch {
+                        throw SyncError.persistence("iCloud transaction \(id) could not decode existing state: \(error.localizedDescription)")
                     }
 
-                    if existing?.response != nil && ["queued", "sent", "outcome_unknown"].contains(state) {
-                        resumeBox.resume(.success(()))
-                        return
+                    guard var record = ICloudTransactionRecord(merging: existing, id: id, action: action, state: state,
+                        at: existing?.updatedAt ?? now, attempts: attempts, error: error, response: response, msgId: msgId) else {
+                        throw SyncError.persistence("The saved transaction \(id) belongs to a different request.")
                     }
-                    var record = ICloudTransactionRecord(
-                        id: id,
-                        direction: "ios_to_mac",
-                        action: action,
-                        state: state,
-                        createdAt: existing?.createdAt ?? now,
-                        updatedAt: existing?.updatedAt ?? now,
-                        attempts: max(attempts, existing?.attempts ?? 0),
-                        lastError: error ?? existing?.lastError,
-                        response: response ?? existing?.response,
-                        msgId: msgId ?? existing?.msgId,
-                        actionDigest: existing?.actionDigest
-                    )
+                    record.retryAfter = retryAfter
+                    if existing?.response != nil && ["queued", "sent", "outcome_unknown"].contains(state) { return }
                     let encoder = JSONEncoder()
                     encoder.outputFormatting = [.sortedKeys, .prettyPrinted]
-                    if let existingData, try encoder.encode(record) == existingData {
-                        resumeBox.resume(.success(()))
-                        return
-                    }
+                    if let existingData, try encoder.encode(record) == existingData { return }
                     record.updatedAt = now
                     let data = try encoder.encode(record)
                     try Self.writeAndVerifyTransaction(data, expected: record, to: url)
-                    resumeBox.resume(.success(()))
-                } catch {
-                    resumeBox.resume(.failure(error as? SyncError ?? SyncError.persistence(
-                        "iCloud transaction \(id) state \(state) was not persisted: \(error.localizedDescription)"
-                    )))
                 }
+                continuation.resume(returning: write.mapError { failure in
+                    failure as? SyncError ?? .persistence("iCloud transaction \(id) state \(state) was not persisted: \(failure.localizedDescription)")
+                })
             }
         }
         try result.get()

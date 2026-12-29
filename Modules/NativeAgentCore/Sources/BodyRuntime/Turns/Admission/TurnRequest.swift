@@ -127,11 +127,17 @@ public struct TurnRequest: Sendable {
         turn.rows.ownedSessionID = ownedSessionID
         turn.rows.inHand = nil
         turn.rows.heardTo = nil
+        turn.rows.viewpoint = nil
         turn.rows.draftRevision = draftRevision
         if let codexCompletion { turn.rows.codexCompletion = codexCompletion }
         if let replacementAssistantMessageID { turn.rows.replacementAssistantMessageID = replacementAssistantMessageID }
         if let queryUserMessage { turn.queryUserMessage = queryUserMessage }
         turn.careWakes = careWakes ?? []
+        if let saved = turn.resumingCheckpoint, saved.turnId == id {
+            turn[CareNumbers.self] = CareNumbers(saved.careNumbers)
+        } else if parent?.id != id || turn[CareNumbers.self] == nil {
+            turn[CareNumbers.self] = CareNumbers()
+        }
         turn[FramedReply.Held.self] = contactFrame
         turn.userText = message
         turn.fileAccess = fileAccess

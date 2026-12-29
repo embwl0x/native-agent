@@ -79,12 +79,12 @@ struct ChatHistorySearchCall {
     var isByPhrase: Bool { exactMode || tokens.isEmpty }
 
     static func named(_ author: String?, _ owner: String?) -> String? {
-        author != nil && author == owner ? ToolDispatcher.ownerAuthor : author
+        author != nil && author == owner ? ChatHistorySearchRow.ownerAuthor : author
     }
 
     func author(_ saved: String?) -> String? { Self.named(saved, telegramOwner) }
 
-    func isOwners(_ hit: ChatHistorySearchHit) -> Bool { hit.line.role == "user" && author(hit.line.author) == ToolDispatcher.ownerAuthor }
+    func isOwners(_ hit: ChatHistorySearchHit) -> Bool { hit.line.role == "user" && author(hit.line.author) == ChatHistorySearchRow.ownerAuthor }
 }
 
 
@@ -177,8 +177,8 @@ extension ToolDispatcher {
         let requestedRole = given(input.role)?
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .lowercased()
-        let roleFilter = requestedRole == Self.ownerAuthor ? "user" : requestedRole
-        let authorFilter = requestedRole == Self.ownerAuthor ? Self.ownerAuthor : given(input.author)?
+        let roleFilter = requestedRole == ChatHistorySearchRow.ownerAuthor ? "user" : requestedRole
+        let authorFilter = requestedRole == ChatHistorySearchRow.ownerAuthor ? ChatHistorySearchRow.ownerAuthor : given(input.author)?
             .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let requestedSession = given(input.sessionID)?
             .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -189,7 +189,7 @@ extension ToolDispatcher {
         let sessionFilter = ownSession ?? requestedSession
         let currentSessionId = ownSession ?? given(input.currentSessionID)?.trimmingCharacters(in: .whitespacesAndNewlines)
 
-        let attribution = try input.attributionFilter?.naming(AgentPeerStore(dataRoot: dataRoot).contacts(named:))
+        let attribution = try input.attributionFilter?.naming(AgentPeerStore(dataRoot: dataRoot))
         var sessionMeta = try readChatHistorySessionMetadata()
         var archiveFailed = false
         do {
@@ -211,15 +211,8 @@ extension ToolDispatcher {
             guard let rawText else { return nil }
             let text = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !text.isEmpty else { return nil }
-            if key == "since", let unit = text.lowercased().last,
-               let seconds = ["d": 86_400.0, "h": 3_600.0, "m": 60.0][String(unit)] {
-                guard let amount = Double(text.dropLast()), amount > 0, (amount * seconds).isFinite else {
-                    throw AutonomyGateError.toolDenied(reason: "Chat history 'since' needs a positive duration such as 1d, 7d or 2h.")
-                }
-                return Date().addingTimeInterval(-amount * seconds)
-            }
             guard let date = NativeTimestampFormat.parseISO8601FractionalFirst(text) ?? NativeTimestampFormat.parseCalendarDay(text) else {
-                throw AutonomyGateError.toolDenied(reason: "Chat history '\(key)' must be an ISO8601 timestamp with a timezone.")
+                throw AutonomyGateError.toolDenied(reason: "Chat history '\(key)' must be a local day or an ISO8601 timestamp with a timezone\(key == "since" ? ", or a length like 3h" : "").")
             }
             return date
         }
@@ -428,7 +421,7 @@ extension ToolDispatcher {
     private func chatHistoryTitles(_ call: ChatHistorySearchCall, sessions: Set<String>) -> [ConversationDigest] {
         guard !call.query.isEmpty, call.workContextQuery == nil else { return [] }
         let titles = sessions.sorted().compactMap { session in
-            call.sessionMeta[session]?.title.map { ConversationDigest(sessionID: session, title: BridgeRoutingPrefix.stripping($0)) }
+            call.sessionMeta[session]?.title.map { ConversationDigest(sessionID: session, title: SessionConversation.commandTitle($0)) }
         }
         if call.isByPhrase {
             return titles.filter { $0.title?.range(of: call.query, options: .caseInsensitive) != nil }

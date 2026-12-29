@@ -13,7 +13,6 @@ extension SessionStrand {
         var at: Date
         var opened: Date? = nil
         let settled: Date
-        var calls: [HistoryChatMessage]? = nil
 
         var width: Int { get throws { try rows.reduce(0) { try $0 + (SessionHistoryPromptRenderer.renderable($1)?.width ?? 0) } } }
 
@@ -26,7 +25,6 @@ extension SessionStrand {
         private var units: [Unit]
         private let ownCount: Int
         private let wholly: Bool
-        let ownEnd: Date
         private(set) var runs: Set<String>
         private var uncounted: [Range<Int>]
         private var counted = 0
@@ -36,7 +34,6 @@ extension SessionStrand {
             units = Self.ownUnits(room, in: conversation)
             ownCount = units.count
             self.wholly = wholly
-            ownEnd = units.last?.settled ?? .distantPast
             runs = known
             uncounted = wholly ? [units.indices] : []
             reach = wholly ? SessionStrand.reach : SessionStrand.besideReach

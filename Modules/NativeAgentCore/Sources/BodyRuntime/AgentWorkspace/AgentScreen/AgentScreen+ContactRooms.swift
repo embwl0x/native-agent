@@ -79,7 +79,7 @@ extension AgentScreen {
 
             let owner = contact.id.hasPrefix("peer:") ? String(contact.id.dropFirst(5)) : contact.id
             let thread: [ContactThread.Line]
-            do { thread = try ContactThread.mergedLines(dataRoot: dataRoot, owner: owner, tailBytes: 65_536, identity: identity) }
+            do { thread = try ContactThread.mergedTranscript(dataRoot: dataRoot, owner: owner, tailBytes: 65_536, identity: identity).lines }
             catch {
                 let repair = """
                     Tell the user: contact \(owner)'s transcript store could not be read: \(error.localizedDescription). Restore access at the named paths, \
@@ -125,7 +125,14 @@ extension AgentScreen {
                     talk.append("A reply record exists, but its matching conversation line is unavailable; history is incomplete.")
                 }
             }
-            if talk.isEmpty { talk = [record == nil ? "no messages yet" : "sent; no reply is recorded yet"] }
+            let latestJob = label == nil ? world.work.filter { $0.scope == scope && members.contains($0.agent) && $0.message != nil }
+                .max { $0.at < $1.at } : nil
+            if let job = latestJob, let word = job.message, job.at >= (record?.exchanges?.last?.sentAt ?? .distantPast) {
+                talk = Array(talk.suffix(5)) + [line(job.at, "me · " + word, job.id, now: now)]
+            } else if let record, let sent = AgentMessageStanding.current(record, contact: contact.name, root: dataRoot) {
+                talk = Array(talk.suffix(5)) + [sent.datedWord]
+            }
+            if talk.isEmpty { talk = ["no messages yet"] }
             var outcome: [String] = []
             if let problem = health?.problem { outcome.append(problem) }
             if let record, record.sendFailed || health?.resolves(record) != true && record.phase == "attention" {
@@ -212,7 +219,7 @@ extension AgentScreen {
 
     static func chatTail(_ id: String, dataRoot: URL, bytes: UInt64 = 98_304) throws -> [LogLine] {
         guard NativeAgentChatSessionID.normalizedPathComponent(id) != nil else { throw CocoaError(.fileReadInvalidFileName) }
-        let url = dataRoot.appendingPathComponent("chat/messages/\(id).jsonl")
+        let url = DataRootPaths.liveTranscript(id, in: dataRoot)
         var size = bytes, tail = try logTail(url, bytes: size)
         let attributes: [FileAttributeKey: Any]
         do { attributes = try FileManager.default.attributesOfItem(atPath: url.path) }
@@ -249,7 +256,7 @@ extension AgentScreen {
                 return (run, chat)
             }.prefix(5)
         let chats = Array(Set(requests.map { $0.chat })).sorted()
-        let files = chats.map { dataRoot.appendingPathComponent("chat/messages/\($0).jsonl") }
+        let files = chats.map { DataRootPaths.liveTranscript($0, in: dataRoot) }
         let runs = Set(requests.map { $0.run.uppercased() })
         return try AgentMemo.shared.cached(dataRoot.standardizedFileURL.path + "\u{0}routine",
                 stamp: requests.flatMap { [$0.run, $0.chat] } + files.map(stamp)) {

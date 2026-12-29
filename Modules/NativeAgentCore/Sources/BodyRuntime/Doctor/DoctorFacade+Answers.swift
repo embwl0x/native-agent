@@ -77,5 +77,4 @@ struct BackupReading: DoorAnswer {
     var capturedAt: String?
     var standing: String?
     var verifiedThisLaunch: Bool?
-    var identityChangedSinceCapture: Bool?
 }

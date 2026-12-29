@@ -26,7 +26,7 @@ public enum MacImageFrames {
         fields: JSONValue, words: String) {
         record((id, geometry), turn: turn, makeDefault: makeDefault)
         let b = geometry.bounds, w = geometry.pixelWidth, h = geometry.pixelHeight
-        func n(_ v: Double) -> String { v == v.rounded() ? String(Int(v)) : String(format: "%.2f", v) }
+        func n(_ v: Double) -> String { unsafe v == v.rounded() ? String(Int(v)) : String(format: "%.2f", v) }
         var fields: [String: JSONValue] = [
             "id": .string(id), "width": .int(Int64(w)), "height": .int(Int64(h)),
             "screen": .object(["x": .double(b.x), "y": .double(b.y), "w": .double(b.w), "h": .double(b.h)]),

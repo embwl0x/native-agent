@@ -64,7 +64,7 @@ extension AppToolExecutor {
                 }
             },
             presentation: AppQuietToolPresentation(),
-            actionExecution: .init(invocation: .init(), deadlines: .init(), turnWork: .init()),
+            actionExecution: .init(),
             bindPresentation: { turn in
                 guard let model = ApplicationLifetime.shared.appModel else {
                     if turn[FacePresentationPart.self] != nil { throw FaceWireError.disconnected }

@@ -88,7 +88,7 @@ public struct MacChatTurnCardModel: Sendable, Equatable, Codable {
     public let cancellationPending: Bool
     public let approval: MacChatTurnCardApproval?
 
-    public let clock: Clock
+    public fileprivate(set) var clock: Clock
 
     public let thinkingSince: Date?
     public let thoughtFor: TimeInterval?
@@ -98,14 +98,13 @@ public struct MacChatTurnCardModel: Sendable, Equatable, Codable {
     public struct Clock: Equatable, Sendable, Codable {
         public let startedAt: Date
         public let endedAt: Date?
-        public let lastMovementAt: Date
+        public fileprivate(set) var stillSince: Date?
         public let isTerminal: Bool
         public let stepStartedAt: Date?
 
-        public init(startedAt: Date, endedAt: Date?, lastMovementAt: Date, isTerminal: Bool, stepStartedAt: Date? = nil) {
+        public init(startedAt: Date, endedAt: Date?, isTerminal: Bool, stepStartedAt: Date? = nil) {
             self.startedAt = startedAt
             self.endedAt = endedAt
-            self.lastMovementAt = lastMovementAt
             self.isTerminal = isTerminal
             self.stepStartedAt = stepStartedAt
         }
@@ -175,7 +174,7 @@ public struct TurnFace: FaceValue {
     public let activeTurnID: String?
     public let phase: TurnPresentationPhase?
     public let isInFlight: Bool
-    public let card: MacChatTurnCardModel?
+    public private(set) var card: MacChatTurnCardModel?
     public let isBusy: Bool
     public let isStreaming: Bool
     public let isReplying: Bool
@@ -191,6 +190,8 @@ public struct TurnFace: FaceValue {
 
     public var isWorking: Bool { isBusy || isStreaming }
     public var isRunning: Bool { isWorking || isInFlight || phase.map { !$0.isTerminal } == true }
+
+    public mutating func showStill(since date: Date) { card?.clock.stillSince = date }
 
     func supersedesPreview(of previous: TurnFace) -> Bool {
         guard turnID != nil, phase?.isTerminal == false, card?.isTerminal != true,
@@ -286,12 +287,14 @@ public struct TurnFace: FaceValue {
         public let text: String
         public let outcome: Outcome?
         public let disposition: Disposition?
+        public let invocation: String?
         public let isRunning: Bool
         public let startedAt: Date
         public let title: String?
         public let link: String?
         public init(id: String, text: String, outcome: Outcome?, isRunning: Bool, startedAt: Date, disposition: Disposition? = nil,
-                    title: String? = nil, link: String? = nil) {
+                    title: String? = nil, link: String? = nil, invocation: String? = nil) {
+            self.invocation = invocation
             self.id = id; self.text = text; self.outcome = outcome; self.isRunning = isRunning; self.startedAt = startedAt
             self.disposition = disposition
             self.title = title

@@ -1,3 +1,4 @@
+import Foundation
 import MindCore
 import PersistenceCore
 // Blueprint: | `AppToolExecutor+MindAnswers.swift` | What `mind.*` answers: one run of a mind owner and what each look found, the agent's body, misses, and `ThreadEntry`, a care of the agent's own |
@@ -117,7 +118,7 @@ struct ThreadEntry: DoorThing {
     var changed: Bool?
     let detail: String
 
-    static func reply(to move: CognitiveCareMove, result: CognitiveCareMove.Outcome?) throws -> QuietMindOutcome {
+    static func reply(to move: CognitiveCareMove, result: CognitiveCareMove.Outcome?, numbers: CareNumbers?) throws -> QuietMindOutcome {
         let care = result?.care, changed = result?.changed == true
         var detail: String
         if care == nil { detail = "I found no care to move. Give its full title in care." }
@@ -126,7 +127,8 @@ struct ThreadEntry: DoorThing {
             detail = move.letsGo ? "I let it go and kept its story." : "I saved the change."
             let reason = move.letsGo || move.stance != nil ? move.because : nil
             let lengths: [(String, String?, Int)] = [
-                ("answered", move.answered, CognitiveCare.understoodCharacters), ("stance", move.stance, CognitiveCare.stanceCharacters),
+                ("unless", move.unless, CognitiveCare.stanceCharacters),
+                ("stance", move.stance, CognitiveCare.stanceCharacters),
                 ("because", reason, move.letsGo ? CognitiveCare.noteCharacters : CognitiveCare.stanceCharacters),
                 ("question", move.question, CognitiveCare.openCharacters), ("outside", move.outside, CognitiveCare.openCharacters)
             ]
@@ -135,8 +137,10 @@ struct ThreadEntry: DoorThing {
             }
             if let failure = result?.selfFailure { detail += " I couldn’t update my self-knowledge. " + failure }
         }
-        let open = move.letsGo && changed ? nil : care?.questionsTold
+        let open = move.letsGo && changed ? nil : care.map { CognitiveCare.told($0.questions, on: $0.id, numberedBy: numbers) }
         var reply = try Self(about: care?.about, open: open, changed: changed ? nil : false, detail: detail).outcome()
+        if move.stance != nil, let view = care?.stance { reply.fields["unless"] = .string(view.wouldChangeMind) }
+        if move.again { reply.fields["again"] = .bool(care?.again?.move == move.identity) }
         reply.fields["effects"] = .string(changed ? "occurred" : "none")
         reply.ok = result?.selfFailure == nil
         return reply

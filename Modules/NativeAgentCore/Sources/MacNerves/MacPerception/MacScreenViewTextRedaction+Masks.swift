@@ -40,8 +40,12 @@ extension MacScreenViewTextRedaction {
         strict: Bool = false,
         context: MacOperationContext
     ) -> [MacAXFrame]? {
+        secretFrames(nodes: nodes, geometry: geometry, deadline: deadline, strict: strict, context: context, captions: nodeSecretContext(nodes))
+    }
+    static func secretFrames(nodes: [MacAXNode], geometry: MacScreenViewGeometry, deadline: Date, strict: Bool,
+                             context: MacOperationContext, captions: @autoclosure () -> NodeSecretContext) -> [MacAXFrame]? {
         if context.seesAsPerson { return [] }
-        let context = nodeSecretContext(nodes)
+        let context = captions()
         let names = MacScreenViewBuilder.LabelIndex(nodes)
         guard Date() < deadline else { return nil }
         let unread = nodes.filter { node in

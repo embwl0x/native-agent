@@ -41,7 +41,7 @@ extension AppDelegate {
     }
 
     @MainActor
-    static func joinFaceProcess(source: FaceFeedSource, handler: FaceActRouter, services: BodySettingsActHandler) throws {
+    static func joinFaceProcess(source: FaceFeedSource, handler: FaceActRouter, services: BodyPlatformActHandler) throws {
         try Task.checkCancellation()
         guard let process = faceProcess else {
             throw WireFailure(code: "face_process_unattached", message: "The window process owner has not attached.",
@@ -267,9 +267,7 @@ extension AppDelegate {
     @MainActor
     static func claimSingleAppInstance() -> Bool {
         guard let bundleId = Bundle.main.bundleIdentifier else { return true }
-        let currentPID = ProcessInfo.processInfo.processIdentifier
-        let others = NSRunningApplication.runningApplications(withBundleIdentifier: bundleId)
-            .filter { $0.processIdentifier != currentPID && !$0.isTerminated }
+        let others = otherInstances(of: bundleId)
         guard let existing = others.first else { return true }
         let existingPID = existing.processIdentifier
         if others.count == 1, (try? RootHold.holder(of: PersistenceCore.defaultDataRoot())) == .leaving {
@@ -281,8 +279,7 @@ extension AppDelegate {
             ModuleLog.app("[launch] existing instance accepted activation (pid=\(existingPID)); exiting duplicate")
             return false
         }
-        let remaining = NSRunningApplication.runningApplications(withBundleIdentifier: bundleId)
-            .filter { $0.processIdentifier != currentPID && !$0.isTerminated }
+        let remaining = otherInstances(of: bundleId)
         guard !remaining.isEmpty else {
             ModuleLog.app("[launch] previous instance exited before activation; continuing launch")
             return true
@@ -291,6 +288,12 @@ extension AppDelegate {
         ModuleLog.app("[launch] existing-instance activation unavailable: \(detail)")
         Self.presentSingleInstanceActivationError(pids: remaining.map(\.processIdentifier), detail: detail)
         return false
+    }
+
+    private static func otherInstances(of bundleId: String) -> [NSRunningApplication] {
+        NSRunningApplication.runningApplications(withBundleIdentifier: bundleId).filter {
+            $0.processIdentifier != getpid() && !$0.isTerminated && (kill($0.processIdentifier, 0) == 0 || errno == EPERM)
+        }
     }
 
     @MainActor

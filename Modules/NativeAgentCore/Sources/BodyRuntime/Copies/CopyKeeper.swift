@@ -76,8 +76,8 @@ public actor CopyKeeper {
         do {
             let copy = try await CopyMaker.make(reason: reason, root: dataRoot, serving: .asked)
             return (copy, words(for: copy))
-        } catch let kept as CopyRetentionFailure {
-            return (kept.copy, words(for: kept.copy) + " Tidying older copies failed: " + kept.cause)
+        } catch let kept as CopyPublicationFailure {
+            return (kept.copy, words(for: kept.copy) + " I couldn’t update the folder record. " + kept.cause)
         } catch {
             if !(error is CancellationError) { trouble = "I could not make a copy: " + error.localizedDescription }
             throw error
@@ -101,6 +101,7 @@ public actor CopyKeeper {
                 try LifeCrossing.removePartialCarry(in: folder, life: ready)
                 try GoingBack.remaining(ready, root: root, staged: folder).room.check()
                 ready.carrying = false
+                ready.carriedSelections = nil
                 ready.trouble = nil
                 try ready.save(in: folder)
             }

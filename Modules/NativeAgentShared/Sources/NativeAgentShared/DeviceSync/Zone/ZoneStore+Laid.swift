@@ -48,9 +48,35 @@ extension ZoneStore {
         return (row[4].text, laid)
     }
 
-    public func laidSessions(only digest: String? = nil) throws -> [String] {
-        try database.read("SELECT DISTINCT session FROM laid WHERE session IS NOT NULL" + (digest == nil ? "" : " AND digest = ?"),
-                          digest.map { [.text($0)] } ?? []).compactMap { $0[0].text }
+    public func laidSessions() throws -> [String] {
+        try database.read("SELECT DISTINCT session FROM laid WHERE session IS NOT NULL").compactMap { $0[0].text }
+    }
+
+    public func unfinishedSessions() throws -> [(session: String, owed: Bool)] {
+        try database.read("""
+            SELECT session, MAX(digest = ?) FROM laid WHERE session IS NOT NULL AND digest IN (?, ?) GROUP BY session
+            """, [.text(Laid.owed), .text(Laid.owed), .text(Laid.growing)]).compactMap { row in
+                guard let session = row[0].text else { return nil }
+                return (session, row[1].int == 1)
+            }
+    }
+
+    public func laidMarks(for sessions: [String]) throws -> [String?] {
+        var marks = [String?](repeating: nil, count: sessions.count)
+        var rest = sessions[...]
+        while !rest.isEmpty {
+            let batch = rest.prefix(500)
+            let slots = batch.indices.map { "(\($0), ?)" }.joined(separator: ",")
+            let rows = try database.read("""
+                WITH wanted(position, key) AS (VALUES \(slots))
+                SELECT position, value FROM wanted JOIN fact USING(key)
+                """, batch.map { .text("note.laid." + $0) })
+            for row in rows {
+                if let position = row[0].int { marks[Int(position)] = row[1].text }
+            }
+            rest = rest.dropFirst(batch.count)
+        }
+        return marks
     }
 
     public func drawn(in session: String) throws -> [String: String] {

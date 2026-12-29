@@ -73,6 +73,7 @@ extension AppModel {
             WorkPaneState.shared.endPreviewChoice()
             writing.left(left)
         }
+        if !session.isEmpty { picture.conversation(session) }
         activeChatSessionId = session
         guard session != left, let place = chatPlaces[left], place.refusal != nil, !place.started,
               !holdsUnsentWork(left), !hands.holds(left) else { return }
@@ -189,7 +190,7 @@ extension AppModel {
             chatPendingAttachments[session] = chatPendingAttachments[place]
             hands.move(from: place, to: session)
         } else {
-            setAside(readFaceComposer(session: place), clips: source?.clips ?? [:], holding: hands[place].thing, in: session)
+            setAside(submission(in: place), holding: hands[place].thing, in: session)
             hands[place].letGo()
             source?.endDictation(discard: true)
         }

@@ -67,6 +67,8 @@ extension AbilityStore {
     }
 
     package static let runDetailSource = "ability.accounting"
+    package static let replayKind = "ability.replay"
+    package static let replaysKept = 24
     private static let runDetailKind = "ability.run"
     private static let wakeRunDetailKind = "ability.wake_run"
     private static let wakeClaimDetailKind = "ability.wake_claim"
@@ -152,15 +154,18 @@ extension AbilityStore {
         return usage
     }
 
-    func retainPartRun(_ id: String, turn: Turn?, fields: [String: JSONValue], at: Date) async throws {
+    func retainPartRun(_ id: String, turn: Turn?, fields: [String: JSONValue], at: Date, history: Data?) async throws {
+        let recording = history.map { ExperienceStore.Detail(source: Self.runDetailSource, at: at, subject: id, kind: Self.replayKind, row: $0) }
         let origin: RunOrigin?
         switch turn?.abilityRunSource {
-        case .wake(let part, _, _)? where part == id: return
+        case .wake(let part, _, _)? where part == id:
+            if let recording { try await ExperienceStore.at(dataRoot).note([recording], keeping: [Self.replayKind: Self.replaysKept]) }
+            return
         case .personTap?: origin = .person
         case .app?: origin = .app
         default: origin = turn.map { $0.personAct == nil ? .agent : .person }
         }
-        try await noteRun(id, .init(origin: origin, wake: nil, effects: Self.runEffects(fields["effects"])), at: at)
+        try await noteRun(id, .init(origin: origin, wake: nil, effects: Self.runEffects(fields["effects"])), at: at, recording: recording)
     }
 
     private static func runEffects(_ reported: JSONValue?) -> Experience.Effects {
@@ -171,9 +176,11 @@ extension AbilityStore {
         }
     }
 
-    private func noteRun(_ id: String, _ detail: RunDetail, at: Date) async throws {
-        try await ExperienceStore.at(dataRoot).note([.init(source: Self.runDetailSource, at: at, subject: id,
-            kind: detail.wake == nil ? Self.runDetailKind : Self.wakeRunDetailKind, row: JSONEncoder().encode(detail),
-            once: detail.wake.map { "wake-settled:" + $0.uuidString.lowercased() })], durable: detail.wake != nil)
+    private func noteRun(_ id: String, _ detail: RunDetail, at: Date, recording: ExperienceStore.Detail? = nil) async throws {
+        var rows = [ExperienceStore.Detail(source: Self.runDetailSource, at: at, subject: id,
+            kind: detail.wake == nil ? Self.runDetailKind : Self.wakeRunDetailKind, row: try JSONEncoder().encode(detail),
+            once: detail.wake.map { "wake-settled:" + $0.uuidString.lowercased() })]
+        if let recording { rows.append(recording) }
+        try await ExperienceStore.at(dataRoot).note(rows, durable: detail.wake != nil, keeping: [Self.replayKind: Self.replaysKept])
     }
 }

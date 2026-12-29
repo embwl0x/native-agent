@@ -38,7 +38,7 @@ extension ToolDispatcher {
         var spent = 0
         let newest = all.sorted { ($0.resolvedAt ?? $0.createdAt) > ($1.resolvedAt ?? $1.createdAt) }.prefix(limit)
         let rows: [MemoryProposalEntry] = try reach.told(newest, spent: &spent) { proposal in
-            MemoryProposalEntry(id: proposal.id, text: proposal.content, kind: proposal.metadata?.objectValue?["kind"]?.stringValue,
+            MemoryProposalEntry(id: proposal.id, text: proposal.wording, kind: proposal.metadata?.objectValue?["kind"]?.stringValue,
                 stagedAt: proposal.createdAt, closeRejection: proposal.metadata?.objectValue?[MemoryStorage.closeRejectionKey]?.stringValue,
                 rejectedAt: status == .rejected ? proposal.resolvedAt : nil, reason: status == .rejected ? proposal.rejectionReason : nil)
         }
@@ -80,7 +80,7 @@ extension ToolDispatcher {
         case .accept:
             let record = try await memoryV2.acceptProposal(id: id,
                 context: .init(turn: turn, senseReads: invocation.senseRead?.senseReads ?? invocation.senseReads, telling: nil))
-            return try ProposalDecision(decision: input.decision.rawValue, id: record.id, text: record.text).answer(status: "ok")
+            return try ProposalDecision(decision: input.decision.rawValue, id: record.id, text: record.wording).answer(status: "ok")
         }
     }
 }

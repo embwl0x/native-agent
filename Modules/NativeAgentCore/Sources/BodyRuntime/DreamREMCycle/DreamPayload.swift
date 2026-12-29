@@ -85,9 +85,7 @@ struct DreamPayload: Decodable, Sendable {
     private let goalsSaid: [QuietGoals.Said]
     private(set) var goals: [QuietGoals.Answer] = []
     private let mergeKeys: [(keep: String?, intoIt: [String], why: String)]
-    private let stanceKeys: [(care: String, pressure: [Int], stance: CognitiveCare.Stance)]
     private(set) var careMerges: [CognitiveCareMerge] = []
-    private(set) var careStanceChanges: [CognitiveCareStanceChange] = []
     private(set) var traits: [CognitiveSelfKnowledge.Trait]
     private(set) var story: [CognitiveSelfKnowledge.Story]
     private(set) var people: [CognitiveSelfKnowledge.Person]
@@ -101,13 +99,10 @@ struct DreamPayload: Decodable, Sendable {
             guard ids.count == merge.intoIt.count + (merge.keep == nil ? 0 : 1) else { return nil }
             return CognitiveCareMerge(keep: merge.keep == nil ? nil : ids[0], intoIt: merge.keep == nil ? ids : Array(ids.dropFirst()), why: merge.why)
         }.prefix(6))
-        careStanceChanges = stanceKeys.compactMap { change in
-            keys[change.care].map { CognitiveCareStanceChange(care: $0.id, pressure: change.pressure, stance: change.stance) }
-        }
         drops.mergesMalformed += mergeKeys.count - careMerges.count
-        drops.total += mergeKeys.count - careMerges.count + stanceKeys.count - careStanceChanges.count
+        drops.total += mergeKeys.count - careMerges.count
         let proposed = traits.count + story.count + people.count + cares.count
-        if night?.questions.isEmpty != false { cares = [] }
+        if night?.shownQuestions.isEmpty != false { cares = [] }
         traits = Array(traits.filter { $0.shownBy.allSatisfy { night?.selfStoryRefs.contains($0) == true } }.prefix(5))
         story = Array(story.filter { $0.shownBy.allSatisfy { night?.selfChangeRefs.contains($0) == true } }.prefix(5))
         people = Array(people.filter { night?.selfPeople.contains($0.person) == true }.prefix(CognitiveSelfKnowledge.maximumPeople))
@@ -154,7 +149,6 @@ struct DreamPayload: Decodable, Sendable {
         case lessons
         case goals
         case careMerges = "merge"
-        case careStanceChanges = "stance_changes"
         case traits, story, people
     }
 
@@ -219,21 +213,6 @@ struct DreamPayload: Decodable, Sendable {
             guard ids.count == rawIDs.count, Set(ids).count == ids.count,
                   keep != nil || fields["keep"] == nil || fields["keep"] == .null else { return nil }
             return (keep: keep, intoIt: ids, why: why)
-        }
-        stanceKeys = try checked(.careStanceChanges) { value -> (care: String, pressure: [Int], stance: CognitiveCare.Stance)? in
-            guard let fields = value.objectValue,
-                  let care = fields["care"]?.stringValue,
-                  let rawPressure = fields["pressure"]?.arrayValue, !rawPressure.isEmpty,
-                  let stance = fields["stance"]?.objectValue,
-                  let text = stance["text"]?.stringValue, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-                  let because = stance["because"]?.stringValue, let unless = stance["unless"]?.stringValue,
-                  [text, because, unless].allSatisfy({ $0.count <= CognitiveCare.stanceCharacters }) else { return nil }
-            let pressure = rawPressure.compactMap { entry -> Int? in
-                guard let number = entry.exactIntegerValue, number > 0 else { return nil }
-                return number
-            }
-            guard pressure.count == rawPressure.count, Set(pressure).count == pressure.count else { return nil }
-            return (care: care, pressure: pressure, stance: CognitiveCare.Stance(text: text, because: because, wouldChangeMind: unless))
         }
         traits = try checked(.traits, transform: CognitiveSelfKnowledge.Trait.init)
         story = try checked(.story, transform: CognitiveSelfKnowledge.Story.init)

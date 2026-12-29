@@ -1,54 +1,101 @@
-#!/usr/bin/env bash
-# NativeAgent pre-commit secret + personal-data guard.
-#
-# Runs gitleaks against STAGED changes only, using the repo's .gitleaks.toml
-# (secret rules + owner personal-data rules). Blocks the commit if anything
-# matches. Bypass for a known-safe commit with:  git commit --no-verify
-#
-# Install (once):  ./script/hooks/install.sh
-set -euo pipefail
+#!/usr/bin/env python3
+# Blueprint: | `script/hooks/pre-commit` | Staged secret scan, identity pins, Swift shape, timers and architecture policy |
+import json, os, shutil, subprocess, sys, tempfile
+from pathlib import Path
 
-ROOT="$(git rev-parse --show-toplevel)"
 
-if ! command -v gitleaks >/dev/null 2>&1; then
-  echo "[pre-commit] BLOCKED: gitleaks is required. Install it with: brew install gitleaks" >&2
-  exit 1
-elif ! gitleaks git --staged --no-banner --redact -c "$ROOT/.gitleaks.toml"; then
-  echo "" >&2
-  echo "[pre-commit] BLOCKED: gitleaks found a secret or personal-data leak in staged changes." >&2
-  echo "[pre-commit] Fix it, or if it is a verified false positive: git commit --no-verify" >&2
-  exit 1
-fi
+def git(*args):
+    return subprocess.check_output(["git", *args])
 
-# Her identity lines stay word for word (script/identity_pins.tsv). Read from the staged tree.
-while IFS=$'\t' read -r pin_path pin_text; do
-  [[ -z "$pin_path" || "$pin_path" == \#* ]] && continue
-  if ! git show ":$pin_path" 2>/dev/null | grep -qF -- "$pin_text"; then
-    echo "[pre-commit] BLOCKED: her identity line changed in $pin_path:" >&2
-    echo "[pre-commit]   \"$pin_text\"" >&2
-    echo "[pre-commit] These lines are pinned (script/identity_pins.tsv). Bring the change to Claude and Agent." >&2
-    exit 1
-  fi
-done < <(git show :script/identity_pins.tsv 2>/dev/null || cat "$ROOT/script/identity_pins.tsv")
 
-# The classifier owns primitive recognition. Check a single immutable staged
-# tree (source, policy, classifier and inventory), including deletions/moves.
-if [[ -n "$(git diff --cached --name-only -- '*.swift' 'script/timer_inventory.tsv' 'docs/ARCHITECTURE_BLUEPRINT.md' 'script/hooks/pre-commit' 'script/check_shape.sh')" ]]; then
-  snapshot="$(mktemp -d "${TMPDIR:-/tmp}/nativeagent-staged.XXXXXX")"
-  trap 'rm -rf "$snapshot"' EXIT
-  staged_tree="$(git write-tree)"
-  git archive "$staged_tree" | tar -x -C "$snapshot"
-  echo "[pre-commit] timer ownership in staged tree $staged_tree"
-  swift "$snapshot/script/check_timer_inventory.swift" --repo "$snapshot" || {
-    echo "[pre-commit] BLOCKED: staged timer source, policy and script/timer_inventory.tsv must agree (see check output)." >&2
-    exit 1
-  }
-  swift "$snapshot/script/generate_architecture_blueprint.swift" --check --repo "$snapshot" || {
-    echo "[pre-commit] BLOCKED: a staged source file and its docs/ARCHITECTURE_BLUEPRINT.md row disagree (see check output)." >&2
-    exit 1
-  }
-  "$ROOT/script/check_shape.sh" --staged || {
-    echo "[pre-commit] BLOCKED: staged Swift breaks the agent-ready shape (see check output)." >&2
-    exit 1
-  }
-fi
+def staged(path):
+    try:
+        return git("cat-file", "blob", f"{tree}:{path}")
+    except subprocess.CalledProcessError:
+        sys.exit(f"[pre-commit] Missing or unreadable staged file: {path}")
+
+
+def check(snapshot):
+    pins = "script/identity_pins.tsv"
+    config = snapshot / ".gitleaks.toml"
+    config.write_bytes(staged(config.name))
+    os.environ["GIT_INDEX_FILE"] = str(snapshot.parent / "index")
+    git("read-tree", tree)
+    failed = subprocess.call(["gitleaks", "git", "--staged", "--no-banner", "--redact", "-c", str(config)])
+    if failed:
+        print("[pre-commit] Staged secret scan failed", file=sys.stderr)
+    lines = [s for s in staged(pins).splitlines() if s and not s.startswith(b"#")]
+    if not lines:
+        sys.exit(f"[pre-commit] {pins}: missing identity pins")
+    pinned = {}
+    for row in lines:
+        name, _, text = row.partition(b"\t")
+        if not name or not text:
+            sys.exit(f"[pre-commit] {pins}: malformed identity pin")
+        path = os.fsdecode(name)
+        if path not in pinned:
+            pinned[path] = staged(path)
+        if text not in pinned[path]:
+            print(f"[pre-commit] {path}: pinned identity line changed ({pins})", file=sys.stderr)
+            failed = 1
+
+    return failed
+
+
+def check_sources(snapshot):
+    document = "docs/ARCHITECTURE_BLUEPRINT.md"
+    timers = "script/check_timer_inventory.swift"
+    blueprint = "script/generate_architecture_blueprint.swift"
+    shape = "script/check_shape.sh"
+    inventory = "script/timer_inventory.tsv"
+    names = "script/private_names.txt"
+    block = staged(document).split(b"```json architecture-policy\n")
+    if len(block) != 2 or b"\n```" not in block[1]:
+        sys.exit(f"[pre-commit] {document}: expected one closed architecture-policy block")
+    scope = json.loads(block[1].split(b"\n```")[0])
+    required = {document, timers, blueprint, shape, inventory, names, *scope["blueprintFiles"], *scope["forbiddenFiles"]}
+    roots = set(scope["sourceRoots"] + scope["blueprintRoots"])
+    for rule in scope["rules"]:
+        roots.update(rule.get("roots", []))
+        required.update(rule.get("files", []))
+        required.update(rule.get("optionalFiles", []))
+    prefixes = tuple(root + "/" for root in roots)
+    changed = {os.fsdecode(p) for p in git("diff", "--cached", "--no-renames", "--name-only", "-z").split(b"\0") if p}
+    extensions = tuple("." + ext for ext in scope["sourceExtensions"])
+
+    def mapped(path):
+        return path in required or (path.startswith(prefixes) and path.endswith(extensions))
+
+    check_map = any(map(mapped, changed))
+    timer_roots = tuple(r + "/" for r in scope["sourceRoots"])
+    check_timers = any(p in (timers, inventory, document, "script/hooks/pre-commit") or
+                       p.endswith(".swift") and p.startswith(timer_roots) for p in changed)
+    check_shape = any(p.endswith(".swift") or p in (shape, names, "script/hooks/pre-commit") for p in changed)
+    if not (check_map or check_shape or check_timers):
+        return False
+
+    paths = [raw for raw in git("ls-files", "-z").split(b"\0")
+             if raw and (mapped(os.fsdecode(raw)) if check_map else os.fsdecode(raw) in (shape, names))]
+    subprocess.run(["git", "checkout-index", "--ignore-skip-worktree-bits", "--stdin", "-z", f"--prefix={snapshot}/"],
+                   input=b"\0".join(paths) + b"\0", check=True)
+    os.environ["GIT_DIR"] = os.fsdecode(git("rev-parse", "--absolute-git-dir")).strip()
+    os.environ["GIT_WORK_TREE"] = str(snapshot)
+    failed = False
+    for needed, command in [(check_shape, ["bash", shape, "--staged"]),
+                            (check_timers, ["swift", timers]), (check_map, ["swift", blueprint, "--check"])]:
+        if needed and subprocess.call(command, cwd=snapshot):
+            failed = True
+    return failed
+
+
+if not shutil.which("gitleaks"):
+    sys.exit("[pre-commit] gitleaks is required. Install with brew install gitleaks")
+try:
+    tree = git("write-tree").decode().strip()
+    with tempfile.TemporaryDirectory(prefix="nativeagent-staged.") as temp:
+        snapshot = Path(temp).resolve() / "tree"
+        snapshot.mkdir()
+        failed = check(snapshot)
+        sys.exit(check_sources(snapshot) or failed)
+except (OSError, subprocess.CalledProcessError, ValueError, IndexError, KeyError) as error:
+    sys.exit(f"[pre-commit] Staged check failed: {error}")

@@ -1,4 +1,4 @@
-// Blueprint: | `HUDController+Clear.swift` | HUDDesk reads the front app’s windows for placement. A pane opens in the nearest free spot clear of the pointer, other panes and those windows. |
+// Blueprint: | `HUDController+Clear.swift` | HUDDesk reads the front app’s windows for placement. A pane opens in the nearest free spot clear of the pointer, other panes and those windows. Folded panes can share the transparent margin. |
 
 import AppKit
 
@@ -18,17 +18,16 @@ struct HUDDesk {
             let frame = NSRect(x: rect.minX, y: top - rect.maxY, width: rect.width, height: rect.height)
             windows.append((pid_t(pid), frame))
         }
-        var live: [pid_t: NSRunningApplication] = [:]
-        for owner in Set(windows.map(\.owner)) {
-            if let app = NSRunningApplication(processIdentifier: owner), !app.isTerminated { live[owner] = app }
-        }
-        windows = windows.filter { live[$0.owner] != nil }
         let frontmost = NSWorkspace.shared.frontmostApplication?.processIdentifier
-        let owner = (windows.first { $0.owner == frontmost } ?? windows.first)?.owner
-        let front = owner.flatMap { live[$0] }.map { app in
-            (app: app.localizedName ?? app.bundleIdentifier ?? "The frontmost app", frames: windows.filter { $0.owner == owner }.map(\.frame))
+        var checked = Set<pid_t>()
+        func desk(_ owner: pid_t) -> HUDDesk? {
+            guard checked.insert(owner).inserted, let app = NSRunningApplication(processIdentifier: owner), !app.isTerminated else { return nil }
+            let frames = windows.compactMap { $0.owner == owner ? $0.frame : nil }
+            return HUDDesk(front: (app.localizedName ?? app.bundleIdentifier ?? "The frontmost app", frames))
         }
-        return HUDDesk(front: front)
+        if let window = windows.first(where: { $0.owner == frontmost }), let front = desk(window.owner) { return front }
+        for window in windows { if let front = desk(window.owner) { return front } }
+        return HUDDesk(front: nil)
     }
 }
 
@@ -40,11 +39,12 @@ extension HUDController {
         return NSRect(x: point.x - pointerReach, y: point.y - pointerReach, width: 2 * pointerReach, height: 2 * pointerReach)
     }
 
-    static func free(_ start: NSRect, in visible: NSRect, avoiding all: [NSRect], vertical: Bool = false) -> NSRect? {
+    static func free(_ start: NSRect, in visible: NSRect, avoiding all: [NSRect], vertical: Bool = false, orbs: Bool = false) -> NSRect? {
         let size = start.size, taken = all.filter { $0.intersects(visible) }
-        let near = { (spots: [CGFloat], at: CGFloat) in Set(spots).sorted { abs($0 - at) < abs($1 - at) } }
-        let xs = vertical ? [start.minX] : near([start.minX, visible.minX, visible.maxX - size.width] + taken.flatMap { [$0.maxX, $0.minX - size.width] }, start.minX)
-        let margin = vertical ? HUDPanel.margin : 0
+        let near = { (spots: [CGFloat], at: CGFloat) in Set(spots).sorted { (abs($0 - at), $0) < (abs($1 - at), $1) } }
+        let margin = vertical || orbs ? HUDPanel.margin : 0
+        let sides: [CGFloat] = vertical ? [] : taken.flatMap { [$0.maxX - margin, $0.minX + margin - size.width] }
+        let xs = vertical ? [start.minX] : near([start.minX, visible.minX, visible.maxX - size.width] + sides, start.minX)
         let edges = taken.flatMap { [$0.maxY - margin, $0.minY + margin - size.height] }
         let ys = near([start.minY, visible.minY, visible.maxY - size.height] + edges, start.minY)
         var best: (frame: NSRect, far: CGFloat)?

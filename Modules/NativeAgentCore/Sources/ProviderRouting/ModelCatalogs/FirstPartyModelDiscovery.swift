@@ -13,8 +13,6 @@ public enum FirstPartyModelDiscovery {
 
     static func cacheFileName(_ route: String) -> String { "\(route)-models-cache.json" }
 
-    public static func anyLiveList(dataRoot: URL) -> Bool { routeIDs.contains { currentList(route: $0, dataRoot: dataRoot).isLive } }
-
     private static let caches: [String: ModelCatalogCache] = Dictionary(uniqueKeysWithValues: routeIDs.map { ($0, makeCache($0)) })
 
 
@@ -24,12 +22,10 @@ public enum FirstPartyModelDiscovery {
         var fetched: String?
         let isLive: Bool
         var unrunnable: Set<String> = []
+        var refreshFailure: String?
 
         func row(for pick: String) -> FirstPartyModelDescriptor? {
-            let id = pick.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            guard !id.isEmpty else { return nil }
-            return models.first { $0.id.lowercased() == id }
-                ?? models.lazy.filter { FirstPartyModelDiscovery.sameModel($0.id, id) }.max { $0.id.lowercased() < $1.id.lowercased() }
+            FirstPartyModelDiscovery.match(pick, in: models, id: \.id, live: isLive)
         }
 
         func choices(keeping saved: Set<String>) -> [FirstPartyModelDescriptor] {
@@ -64,6 +60,15 @@ public enum FirstPartyModelDiscovery {
         }
     }
 
+    static func match<Row>(_ pick: String, in rows: [Row], id: KeyPath<Row, String>, live: Bool) -> Row? {
+        let wanted = pick.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !wanted.isEmpty else { return nil }
+        if let exact = rows.first(where: { $0[keyPath: id].lowercased() == wanted }) { return exact }
+        guard live else { return nil }
+        return rows.lazy.filter { sameModel($0[keyPath: id], wanted) }
+            .max { $0[keyPath: id].lowercased() < $1[keyPath: id].lowercased() }
+    }
+
     static func sameModel(_ lhs: String, _ rhs: String) -> Bool {
         let left = lhs.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let right = rhs.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -74,15 +79,17 @@ public enum FirstPartyModelDiscovery {
         let shipped = FirstPartyModelCatalog.models(forProviderID: route)
         guard let cache = caches[route] else { return RouteList(models: shipped, note: nil, isLive: false) }
         let name = providerName(route)
-        func shippedFloor(_ why: String) -> RouteList { RouteList(models: shipped, note: why, isLive: false) }
+        func shippedFloor(_ why: String, failure: String? = nil) -> RouteList {
+            RouteList(models: shipped, note: why, isLive: false, refreshFailure: failure)
+        }
         let read: (credential: String?, catalog: DecodedModelCatalog?, refreshFailure: String?)
         do { read = try cache.boundRead(dataRoot: dataRoot) }
-        catch { return shippedFloor("\(name) could not be reached: \(plain(error)). Refresh to try again.") }
+        catch { return shippedFloor("\(name) could not be reached: \(plain(error)). Refresh to try again.", failure: plain(error)) }
         guard read.credential != nil else { return RouteList(models: shipped, note: nil, isLive: false) }
         let failure = read.refreshFailure
         let fetched = read.catalog?.fetchedAt.map { $0.formatted(date: .abbreviated, time: .standard) }
         guard let catalog = read.catalog, catalog.isComplete == true else {
-            if let failure { return shippedFloor("\(name) could not be reached: \(failure). Refresh to try again.") }
+            if let failure { return shippedFloor("\(name) could not be reached: \(failure). Refresh to try again.", failure: failure) }
             guard read.catalog != nil else { return shippedFloor("\(name) has not been asked for its models yet.") }
             let when = fetched.map { " on \($0)" } ?? ""
             return shippedFloor("\(name) answered with an incomplete model list\(when). Refresh to try again.")
@@ -99,7 +106,7 @@ public enum FirstPartyModelDiscovery {
         }
         return RouteList(models: catalog.descriptors, note: notes.isEmpty ? nil : notes.joined(separator: " "),
                          fetched: fetched.map { "Model list fetched on \($0)." } ?? "Model list fetch time unavailable.",
-                         isLive: true, unrunnable: unrunnable)
+                         isLive: true, unrunnable: unrunnable, refreshFailure: failure)
     }
 
     static func liveDescriptor(for modelID: String, route: String, dataRoot: URL) -> FirstPartyModelDescriptor? {
@@ -121,17 +128,12 @@ public enum FirstPartyModelDiscovery {
         return read.failure ?? "the list could not be fetched"
     }
 
-    public static func refreshConnected(dataRoot: URL, refresh: Bool = true, session: URLSession = ProviderHTTP.session) async -> [String] {
-        let routes = refresh ? routeIDs.filter { hasCredential($0, dataRoot: dataRoot) } : routeIDs
+    public static func refreshConnected(dataRoot: URL, session: URLSession = ProviderHTTP.session) async -> [String] {
+        let routes = routeIDs.filter { hasCredential($0, dataRoot: dataRoot) }
         let failures = await withTaskGroup(of: String?.self) { group in
             for route in routes {
                 group.addTask {
-                    let failure: String?
-                    if refresh { failure = await Self.refresh(route: route, dataRoot: dataRoot, session: session) }
-                    else {
-                        do { failure = try caches[route]?.boundRead(dataRoot: dataRoot).refreshFailure }
-                        catch { failure = plain(error) }
-                    }
+                    let failure = await Self.refresh(route: route, dataRoot: dataRoot, session: session)
                     return failure.map { "\(accountName(route)): \($0)" }
                 }
             }
@@ -191,7 +193,7 @@ public enum FirstPartyModelDiscovery {
         }
     }
 
-    private static func accountName(_ route: String) -> String {
+    static func accountName(_ route: String) -> String {
         switch route {
         case "anthropic": "Anthropic (API key)"
         case "anthropic_oauth_direct": "Your Claude sign-in"
@@ -278,8 +280,7 @@ public enum FirstPartyModelDiscovery {
         ) { decodeCache($0, route: route) }
     }
 
-    private static func decodeCache(_ root: [String: JSONValue], route: String) -> DecodedModelCatalog? {
-        guard let rows = root["models"]?.arrayValue else { return nil }
+    private static func decodeCache(_ rows: [JSONValue], route: String) -> DecodedModelCatalog? {
         var models: [ProviderModelInfo] = []
         var descriptors: [FirstPartyModelDescriptor] = []
         var unrunnable: Set<String> = []
@@ -290,8 +291,6 @@ public enum FirstPartyModelDiscovery {
             if descriptor.contextLength > 0 { descriptors.append(descriptor) }
             else { unrunnable.insert(descriptor.id.lowercased()) }
         }
-        let fetchedAt = root["updated_at"]?.stringValue.flatMap { NativeTimestampFormat.parsePlainISO8601($0) }
-        return DecodedModelCatalog(models: models, isComplete: root["complete"]?.boolValue, fetchedAt: fetchedAt,
-                                   credentialBinding: root["credential_binding"]?.stringValue, descriptors: descriptors, unrunnable: unrunnable)
+        return DecodedModelCatalog(models: models, descriptors: descriptors, unrunnable: unrunnable)
     }
 }

@@ -60,7 +60,7 @@ final class QuietCaptureSession {
         let id = UUID()
         client = appModel.client
         observed.append(id)
-        try FaceWindowReply.check(try await appModel.client.act(.observe(id: id, demand: .key(key))))
+        try await appModel.client.act(.observe(id: id, demand: .key(key))).checkedObservation(id)
     }
 
     private func hang(_ tiles: some Collection<MadeLayout.Tile>, _ appModel: AppModel) async throws {

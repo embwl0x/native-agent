@@ -35,24 +35,36 @@ enum OutgoingAttachments {
         }
     }
 
-    static func read(_ attachments: [MultimodalAttachment]) throws -> [MultimodalAttachment] {
-        try attachments.map { attachment in
-            guard attachment.base64.isEmpty else { return attachment }
-            var whole = attachment
-            whole.base64 = try Data(contentsOf: file(for: attachment)).base64EncodedString()
-            return whole
+    static func owns(_ files: [MultimodalAttachment]) -> Bool {
+        files.allSatisfy { file in
+            guard let size = try? self.file(for: file).resourceValues(forKeys: [.fileSizeKey]).fileSize else { return false }
+            return size > 0 && (file.byteSize == 0 || size == file.byteSize)
         }
     }
 
-    static func filled(_ send: OutgoingSend) throws -> OutgoingSend {
+    static func data(_ attachment: MultimodalAttachment) throws -> Data {
+        if !attachment.base64.isEmpty {
+            guard let data = Data(base64Encoded: attachment.base64) else { throw CocoaError(.fileReadCorruptFile) }
+            return data
+        }
+        let data = try Data(contentsOf: file(for: attachment))
+        guard !data.isEmpty, attachment.byteSize == 0 || data.count == attachment.byteSize else { throw CocoaError(.fileReadCorruptFile) }
+        return data
+    }
+
+    @concurrent
+    static func filled(_ send: OutgoingSend) async throws -> OutgoingSend {
         var filled = send
-        do { filled.attachments = try read(send.attachments) }
-        catch CocoaError.fileReadNoSuchFile {
+        do {
+            for i in filled.attachments.indices where filled.attachments[i].base64.isEmpty {
+                filled.attachments[i].base64 = try data(send.attachments[i]).base64EncodedString()
+            }
+        } catch CocoaError.fileReadNoSuchFile {
             throw Unreadable(stop: OutgoingStop(cause: .content,
-                detail: "This iPhone can't read \(send.subject) any more. Remove this message and attach it again."))
+                detail: "This \(PhoneDevice.name) can't read \(send.subject) any more. Remove this message and attach it again."))
         } catch {
             throw Unreadable(stop: OutgoingStop(cause: .phoneStorage,
-                detail: "This iPhone can't open \(send.subject) yet. Tap Send to try again."))
+                detail: "This \(PhoneDevice.name) can't open \(send.subject) yet. Tap Send to try again."))
         }
         let bytes = Dictionary(filled.attachments.map { ($0.id, $0.base64) }, uniquingKeysWith: { first, _ in first })
         filled.preparedMessage = send.preparedMessage.map { message in
@@ -61,6 +73,9 @@ enum OutgoingAttachments {
                 if whole.base64.isEmpty { whole.base64 = bytes[attachment.id] ?? "" }
                 return whole
             })
+        }
+        guard filled.preparedMessage?.attachments?.contains(where: { $0.base64.isEmpty }) != true else {
+            throw Unreadable(stop: OutgoingStop(cause: .content, detail: "I couldn’t match the saved files. Attach them again."))
         }
         return filled
     }
@@ -74,7 +89,6 @@ enum OutgoingAttachments {
                 throw NSError(domain: "VoiceNote", code: 3, userInfo: [NSLocalizedDescriptionKey:
                     "The voice recording is missing or exceeds the 10 MB limit. Record a shorter note."])
             }
-            _ = try MobileLocalStorage.retainRecording(attachment)
             var reference = attachment
             reference.utterance?.audioReference = nil
             reference.path = nil

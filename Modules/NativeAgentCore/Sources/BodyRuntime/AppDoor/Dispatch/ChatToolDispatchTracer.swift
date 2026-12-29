@@ -116,11 +116,14 @@ package enum ChatToolDispatchTracer {
             parent: parent
         )
         var inner = turn.with(\.act, receiptID)
+        let consequences = ActConsequences(root: dataRoot, id: receiptID)
+        inner[ActConsequences.self] = consequences
         inner[AbilityStore.RunSteering.self] = (try? target.get()).map { .init(id: $0.id, steeredBy: turn.steeringStamp()) }
         let steps = ActSteps(turnID: turn.id, id: receiptID, script: tool == "app" && input["script"] != nil)
         inner[ActSteps.self] = steps
         let own = ownTool(tool, input, ability: ability, bound: invocation[BoundDoorAction.self]).map { DoorAct(receipt: receiptID, tool: $0) }
         inner[DoorAct.self] = own
+        if own?.tool == "read_file", input["args"]?.objectValue?["path"] != nil { inner[FileSystemActions.PictureRead.self] = .init(act: receiptID) }
         let door = tool == "app" ? own : nil
         let binding = try? AppActionBinding.action(tool: tool, input: input, turn: turn)
         let asked = ActDid.asked(tool, input: input, ability: ability, binding: binding)
@@ -128,7 +131,12 @@ package enum ChatToolDispatchTracer {
         if launchTool != nil { inner[LaunchAct.self] = .init(receipt: receiptID, cause: parent ?? turn.id) }
         let held = inner
         let checkedRisk = Mutex<(id: String, risk: String)?>(nil)
+        let touched = Mutex<FileTouch?>(nil)
         var tracedInvocation = invocation
+        tracedInvocation[FileActions.Touch.self] = { act, owner, mode, paths in
+            guard act == receiptID, owner == (door?.ran?.tool ?? tool) else { return }
+            touched.withLock { $0 = FileTouch(tool: owner, mode: mode, paths: paths) }
+        }
         tracedInvocation[CheckedRisk.self] = { act, checkedTool, envelope in
             if act == receiptID, checkedTool == tool || checkedTool == door?.ran?.tool { checkedRisk.withLock { $0 = (envelope.id, envelope.risk) } }
         }
@@ -152,7 +160,7 @@ package enum ChatToolDispatchTracer {
                 await Self.recordCompletion(dataRoot: dataRoot, turn: turn,
                     tool: tool, input: given, surface: surface,
                     status: status, startNs: startNs,
-                    receiptID: receiptID, evidence: evidence,
+                    receiptID: receiptID, evidence: evidence, consequences: consequences,
                     result: failure, act: act, verdict: verdict, parent: parent,
                     ran: door?.ran, checkedRisk: checkedRisk.withLock { $0 }, hand: hand?.hand,
                     errorClass: "dispatch_threw",
@@ -176,15 +184,26 @@ package enum ChatToolDispatchTracer {
             let ok = ChatToolOutcome.outputLooksSuccessful(result, verdict: verdict)
             let status = Self.terminalStatus(result, verdict: verdict)
             let failureShaped = !ok && status != "waiting"
-            let act = ActSaid(asked, result: result)
-            var evidence = Self.dispatchEvidence(turn: turn, tool: tool, input: given, status: status, result: result, act: act,
+            let recorded: JSONValue
+            if ok, actionID == "result.page" || given["action"] == .string("result.page") || tool == "tool_result_page",
+               let handle = (given["args"]?.objectValue ?? given)["result_handle"]?.stringValue,
+               await ProviderToolResultRecoveryStore.shared.comparison(handle, turn: turn) != nil {
+                recorded = .object(["status": .string("completed"), "effects": .string("none"), "result_handle": .string(handle)])
+            } else { recorded = result }
+            let act = ActSaid(asked, result: recorded)
+            var evidence = Self.dispatchEvidence(turn: turn, tool: tool, input: given, status: status, result: recorded, act: act,
                 receiptID: receiptID, actionID: actionID, verdict: verdict)
             if codeRead { evidence["reader"] = .string("code") }
+            if ok, let picture = held[FileSystemActions.PictureRead.self], picture.act == receiptID,
+               let version = picture.version, let body = recorded.objectValue?["result"]?.objectValue ?? recorded.objectValue,
+               body["image_pixels"] == .bool(true) || body["read_mode"] == .string("ocr") || body["read_mode"] == .string("look") {
+                evidence["pictureVersion"] = .string(version)
+            }
             await Self.recordCompletion(dataRoot: dataRoot, turn: turn,
                 tool: tool, input: given, surface: surface,
                 status: status, startNs: startNs,
-                receiptID: receiptID, evidence: evidence,
-                result: result, act: act, verdict: verdict, parent: parent, steps: steps,
+                receiptID: receiptID, evidence: evidence, consequences: consequences,
+                result: recorded, act: act, verdict: verdict, parent: parent, steps: steps, touch: touched.withLock { $0 },
                 ran: door?.ran, checkedRisk: checkedRisk.withLock { $0 }, hand: hand?.hand,
                 errorClass: failureShaped ? ChatToolOutcome.receiptFailureClass(result, verdict: verdict) : nil,
                 errorDetail: failureShaped ? ChatToolOutcome.failureDetail(result) : nil
@@ -402,58 +421,23 @@ package enum ChatToolDispatchTracer {
         event.actAccount = account
         if TurnTraceContext.turnId != nil { TurnTraceBus.fire(event, on: TurnTraceContext.bus ?? .shared) }
         else if phase == "end" { await TurnTracePersistLane(dataRootOverride: dataRoot).append(event) }
-        if phase == "end", status == "ok" {
-            Self.fireFileTouchEvent(turn: turn, tool: ran?.tool ?? tool, input: ran?.input ?? input, surface: surface, status: status)
-        }
     }
 
-    private static let fileToolModes: [String: String] = [
-        "read_file": "read",
-        "file_excerpt": "read",
-        "list_dir": "read",
-        "list_directory": "read",
-        "grep": "read",
-        "git_status": "read",
-        "git_diff": "read",
-        "git_log": "read",
-        "repo_dirty_summary": "read",
-        "write_file": "write",
-        "move_file": "write",
-        "copy_file": "write",
-        "file_write": "write",
-        "apply_patch": "write",
-    ]
+    private struct FileTouch: Sendable {
+        let tool: String
+        let mode: FileActions.Touch.Mode
+        let paths: [String]?
 
-    private static let pathArgKeys: [String] = ["path", "destination", "dir", "directory", "file", "filepath", "file_path"]
-
-    private static func fireFileTouchEvent(turn: Turn,
-        tool: String,
-        input: [String: JSONValue],
-        surface: String,
-        status: String
-    ) {
-        guard TurnTraceContext.turnId != nil else { return }
-        guard let mode = fileToolModes[tool] else { return }
-        var paths: [String] = []
-        for key in pathArgKeys {
-            if case .string(let p)? = input[key], !p.isEmpty {
-                paths.append(ChatSecretRedactor.redactText(p))
+        func fire(turn: Turn, input: [String: JSONValue], surface: String) {
+            guard TurnTraceContext.turnId != nil else { return }
+            var payload: [String: JSONValue] = ["tool": .string(tool), "mode": .string(mode.rawValue), "status": .string("ok")]
+            if let paths, !paths.isEmpty, paths.allSatisfy({ !$0.isEmpty }) {
+                payload["paths"] = .array(paths.map { .string(ChatSecretRedactor.redactText($0)) })
+                payload["pathCount"] = .int(Int64(paths.count))
             }
+            TurnTraceBus.fireFromContext(kind: "file.touch", sessionId: ChatToolDispatchTracer.traceSessionID(turn: turn, input),
+                surface: surface, payload: .object(payload), turn: turn)
         }
-        var payload: [String: JSONValue] = [
-            "tool": .string(tool),
-            "mode": .string(mode),
-            "status": .string(status),
-            "paths": .array(paths.map { .string($0) }),
-        ]
-        payload["pathCount"] = .int(Int64(paths.count))
-        TurnTraceBus.fireFromContext(
-            kind: "file.touch",
-            sessionId: traceSessionID(turn: turn, input),
-            surface: surface,
-            payload: .object(payload),
-            turn: turn
-        )
     }
 
     private static func traceSessionID(turn: Turn, _ input: [String: JSONValue]) -> String? {
@@ -535,81 +519,6 @@ package enum ChatToolDispatchTracer {
         return fields
     }
 
-    static func receiptFields(_ value: JSONValue, forAccount: Bool = false) -> JSONValue {
-        switch value {
-        case .object(let object):
-            var fields: [String: JSONValue] = [:]
-            for key in ["world", "id", "receipt_id", "run_id", "runId", "job_id", "message_id", "session_id", "handle",
-                        "status", "outcome", "final_status", "preview", "effects", "execution", "read_only", "skill", "would_card", "approver",
-                        "ability", "version", "at", "reason", "checker", "detail", "message", "dispatch_receipt_id",
-                            "preview_scope", "exit_code", "timed_out",
-                        "result_handle", "result_ref", "read_ref", "digest", "sha256", "has_more", "next_offset", "next", "runsPath", "report_id",
-                        "index", "model", "model_id", "reasoning_effort", "reasoningEffort", "provider"] {
-                if forAccount, case .string(let text)? = object[key] { fields[key] = .string(text) }
-                else { fields[key] = object[key].flatMap(receiptScalar) }
-            }
-            let exchanges = object["exchanges"]?.arrayValue
-            let single = exchanges?.count == 1 ? exchanges?.first?.objectValue?["message_facts"] : nil
-            if case .object(let facts)? = object["message_facts"] ?? single {
-                var kept: [String: JSONValue] = [:]
-                for key in ["accepted", "departure", "reached", "read"] {
-                    guard case .object(let fact)? = facts[key] else { continue }
-                    kept[key] = .object(fact.filter { ["state", "id", "boundary"].contains($0.key) }.compactMapValues(receiptScalar))
-                }
-                kept["standing"] = facts["standing"].flatMap(receiptScalar)
-                kept["id"] = facts["id"].flatMap(receiptScalar)
-                if case .object(let locator)? = facts["read_with"], let action = locator["action"].flatMap(receiptScalar),
-                   case .object(let args)? = locator["args"] {
-                    let identity = args.filter { ["agent", "conversation", "exchange", "message_id", "session_id"].contains($0.key) }
-                    kept["read_with"] = TurnTraceRedactor.redactValue(.object(["action": action,
-                        "args": .object(identity.compactMapValues(receiptScalar))]))
-                }
-                fields["message_facts"] = .object(kept)
-            }
-            if forAccount {
-                fields["execution"] = nil
-                for key in ["changed", "world_evidence", "left_behind", "checks_not_run",
-                            "error", "failure_code", "readback_failure", "returned"] {
-                    fields[key] = object[key]
-                }
-                if let side = object["side_effects"]?.objectValue {
-                    let observed = side.filter { $0.key != "not_observed" && $0.value != .array([]) }
-                    if !observed.isEmpty { fields["side_effects"] = .object(observed) }
-                } else {
-                    fields["side_effects"] = object["side_effects"]
-                }
-            } else if case .array(let checks)? = object["checks_not_run"] {
-                fields["checks_not_run"] = .array(checks.prefix(8).compactMap { check in
-                    guard case .string(let text) = check else { return nil }
-                    return .string(ChatSecretRedactor.redactText(String(text.prefix(160))))
-                })
-                if checks.count > 8 { fields["checks_not_run_omitted"] = .int(Int64(checks.count - 8)) }
-            }
-            if !forAccount, let ran = object["ran"]?.arrayValue?.compactMap(\.stringValue) ?? MacChatTurnActivityBoundary.called(object["calls"]) {
-                fields["ran"] = .array(ran.prefix(24).map { .string(ChatSecretRedactor.redactText(String($0.prefix(120)))) })
-            }
-            if let remedy = object["remedy"] { fields["remedy"] = TurnTraceRedactor.redactValue(remedy) }
-            for key in ["execution", "receipt", "result", "error", "stopped", "detail", "workers", "results", "outputs", "agents", "routing",
-                        "synthesis", "next", "ability_run"] {
-                if forAccount && key == "error" { continue }
-                guard let field = object[key], field.objectValue != nil || field.arrayValue != nil else { continue }
-                let kept = receiptFields(field, forAccount: forAccount)
-                if !forAccount || kept != .object([:]) { fields[key] = kept }
-            }
-            return .object(fields)
-        case .array(let values): return .array(values.map { receiptFields($0, forAccount: forAccount) })
-        default: return .null
-        }
-    }
-
-    private static func receiptScalar(_ value: JSONValue) -> JSONValue? {
-        switch value {
-        case .string(let text) where text.utf8.count <= 512: return .string(ChatSecretRedactor.redactText(text))
-        case .bool, .int, .double, .null: return value
-        default: return nil
-        }
-    }
-
     private static let changedLimit = 64
 
     private static func about(result: JSONValue, tool: String, input: [String: JSONValue], turn: Turn) -> [Experience.Claim] {
@@ -673,17 +582,28 @@ package enum ChatToolDispatchTracer {
         startNs: UInt64,
         receiptID: String,
         evidence: [String: JSONValue],
+        consequences: ActConsequences? = nil,
         result: JSONValue,
         act: ActSaid,
         verdict: ChatToolOutcome.ExactResultClass,
         parent: String?,
         steps: ActSteps? = nil,
+        touch: FileTouch? = nil,
         ran: DoorAct.Ran? = nil,
         checkedRisk: (id: String, risk: String)? = nil,
         hand: Hand? = nil,
         errorClass: String? = nil,
         errorDetail: String? = nil
     ) async {
+        if status == "ok", verdict == .succeeded, evidence["preview"] == .bool(false),
+           evidence["action"] == .string("mail.send") || evidence["action"] == .string("mail.reply"),
+           let fields = result.objectValue {
+            let sent = fields["result"]?.objectValue ?? fields
+            if sent["accepted"] == .bool(true), sent["status"] == .string("completed"),
+               let change = GrantedSenses.sent(header: sent["expected_message_id"]?.stringValue, from: sent["from"]?.stringValue) {
+                consequences?.made(change)
+            }
+        }
         let (resultView, retained) = await Self.retainedResult(turn: turn, tool: tool, input: input, result: result, receiptID: receiptID, dataRoot: dataRoot,
             keeping: evidence["reader"] == nil ? ProviderToolResultRecoveryStore.maxBodyUTF8Bytes : Reach.recorded)
         let durationMs = Int((DispatchTime.now().uptimeNanoseconds &- startNs) / 1_000_000)
@@ -716,6 +636,7 @@ package enum ChatToolDispatchTracer {
             status: status, durationMs: durationMs, result: result, resultView: resultView,
             evidence: receiptEvidence, parent: parent, ran: ran, account: account, recordedAt: recordedAt
         )
+        if status == "ok" { touch?.fire(turn: turn, input: ran?.input ?? input, surface: surface) }
         if let account, let enclosing = turn[ActSteps.self], enclosing.id == parent, enclosing.turnID == turn.id {
             enclosing.include(account, result: result, act: act, receiptID: receiptID)
         }
@@ -741,6 +662,6 @@ package enum ChatToolDispatchTracer {
             lived.evidence.append(.init(source: ExperienceStore.failureSource, id: code))
         }
         if effects == .occurred { lived.claims = Self.about(result: result, tool: tool, input: input, turn: turn) }
-        ExperienceStore.record(dataRoot, receiptID, [.begin(lived)])
+        await (consequences ?? ActConsequences(root: dataRoot, id: receiptID)).record(lived)
     }
 }

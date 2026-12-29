@@ -107,12 +107,7 @@ extension SettingsActions {
         }
         return QuietSetting(
             id: id, page: "trust", label: label, kind: kind, choices: choices,
-            note: note, read: read,
-            write: { host, value, context in
-                if let refused = await users(host, value, context.turn) { throw refused }
-                try await write(host, value, context)
-            },
-            check: { host, value, turn in await users(host, value, turn) }
+            note: note, read: read, write: write, check: users
         )
     }
 
@@ -139,7 +134,7 @@ extension SettingsActions {
                 let setting = "trust.mac_control_\(id)"
                 let raise = await usersCall("Turning \(label) on", trustPlace(setting), setting: setting, value: value,
                                             dataRoot: appModel.dataRootOverride ?? PersistenceCore.defaultDataRoot(), turn: context.turn)
-                try await saveMacControl(appModel, field: field, enabled: enabled, label, guardedByLockedPolicy: { locked in
+                try await saveMacControl(appModel, field: field, enabled: enabled, label, context: context, get: get, guardedByLockedPolicy: { locked in
                     let policy = locked["macControlPolicy"]?.objectValue
                     let master = MacControlPolicyWireSnapshot.CodingKeys.enabled.rawValue
                     if enabled, let raise, policy?[master] != .bool(true) || policy?[field.rawValue] != .bool(true) { throw raise }
@@ -157,20 +152,41 @@ extension SettingsActions {
     @MainActor
     static func saveMacControl(
         _ appModel: any SettingsHost, field: MacControlPolicyWireSnapshot.CodingKeys, enabled: Bool, _ label: String,
+        context: QuietSettingWrite, get: @Sendable (MacControlPolicyWireSnapshot) -> Bool,
         guardedByLockedPolicy: (@Sendable ([String: JSONValue]) throws -> Void)?
     ) async throws {
         do {
-            let saved = try await TrustPolicyToolWriter.applyTrustPolicyPatch(
-                body: macControlPatch(field, enabled: enabled),
-                dataRoot: appModel.dataRootOverride ?? PersistenceCore.defaultDataRoot(),
-                guardedByLockedPolicy: guardedByLockedPolicy)
+            let master = MacControlPolicyWireSnapshot.CodingKeys.enabled.rawValue
+            var patch = macControlPatch(field, enabled: enabled).mapValues { JSONValue(fromFoundation: $0) }
+            if let restore = context.detail.restoring {
+                guard let block = restore["macControlPolicy"]?.objectValue, block[field.rawValue] == .bool(enabled),
+                      Set(block.keys).isSubset(of: [field.rawValue, master]),
+                      field == .enabled || block[master] == nil || block[master] == .bool(false)
+                        || context.detail.expecting?["macControlPolicy"]?.objectValue?[master] == .bool(true) else {
+                    throw QuietSettingError.unavailable("The saved Mac change cannot be restored.")
+                }
+                patch = ["macControlPolicy": .object(block)]
+            }
+            let write = try await TrustCenter(dataRoot: appModel.dataRootOverride ?? PersistenceCore.defaultDataRoot())
+                .writeSetting(patch, expecting: context.detail.expecting, guardedByLockedPolicy: guardedByLockedPolicy)
+            let saved = write.policy
             guard saved.macControlPolicy != nil else {
                 throw QuietSettingError.unavailable(
                     "\(label) saved without a readable Mac control block, so nothing can be "
                     + "claimed about it.")
             }
+            let old = write.before["macControlPolicy"]?.objectValue ?? [:]
+            let reversible = !old.values.contains(.null) && old[field.rawValue] == .bool(write.previous.macControlPolicy.map(get) ?? false)
+            context.detail.record(write, reversible: reversible) {
+                .bool($0.macControlPolicy.map(get) ?? false)
+            }
+            if let effective = TrustAccessModeCapabilityCatalog.effectiveMacControlPolicy(saved) {
+                context.detail.record("allowed_by_policy", .bool(effective.enabled && get(effective)))
+            }
             appModel.applySavedTrustPolicy(saved, status: "Mac Control policy saved")
         } catch let error as QuietSettingError {
+            throw error
+        } catch let error as ToolFailureError {
             throw error
         } catch {
             throw QuietSettingError.unavailable(

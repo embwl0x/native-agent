@@ -17,7 +17,14 @@ extension MacFourVerbs {
             let read = await readSight(part: part, app: app, pid: pid, window: window, seek: seek, captureBinding: captureBinding,
                 requiresWindow: requiresWindow, turn: turn, context: context)
             let root = captureBinding.root, sighted = captureBinding.window?.nativeWindow
-            if let gone = [root, sighted == root ? nil : sighted].compactMap({ $0 })
+            if let file = captureBinding.file {
+                guard case .next(let (state, _)) = read, state.percept.app?.processIdentifier == file.pid,
+                      !Task.isCancelled, context.liveWindows.stands(file.window, until: context.readsUntil),
+                      file.stands(captureBinding, context: context) else {
+                    await setAside(captureBinding)
+                    return .blind(Self.unconfirmedFile)
+                }
+            } else if let gone = [root, sighted == root ? nil : sighted].compactMap({ $0 })
                 .first(where: { !context.liveWindows.stands($0, until: context.readsUntil) }) {
                 await setAside(captureBinding)
                 guard !left.contains(gone) else {
@@ -376,21 +383,16 @@ extension MacFourVerbs {
     }
 
     private func nativeSightPage(_ sighting: SightState, part: String?) -> SightStep<SightPage> {
-        let result = sighting.result
         let output = sighting.output
         let frameId = sighting.frameId
         let percept = sighting.percept
-        let pointer = sighting.pointer
-        let pointerFrame = sighting.pointerFrame
         let nativeAXSupplement = sighting.nativeAXSupplement
-        let mergedAXPaths = sighting.mergedAXPaths
-        let focusedControl = sighting.focusedControl
         var targets = sighting.targets
         let zoom = Self.zoom(percept, rows: sighting.rows, controls: sighting.controls, supplement: nativeAXSupplement,
-                             mergedAXPaths: mergedAXPaths, focusedControl: focusedControl, part: part)
+                             mergedAXPaths: sighting.mergedAXPaths, focusedControl: sighting.focusedControl, part: part)
         let pointerLine: String? = {
-            guard let pointer else { return nil }
-            guard let frame = pointerFrame else { return "POINTER: observed; surface position unavailable." }
+            guard let pointer = sighting.pointer else { return nil }
+            guard let frame = sighting.pointerFrame else { return "POINTER: observed; surface position unavailable." }
             guard pointer.isInside(frame) else { return "POINTER: outside the observed surface." }
             let x = Int(((pointer.x - frame.x) / frame.w * 100).rounded())
             let y = Int(((pointer.y - frame.y) / frame.h * 100).rounded())
@@ -404,7 +406,7 @@ extension MacFourVerbs {
             ? "partial: budget reached; this is only the accessibility content read so far."
             : "partial: some accessibility content was not read (\(percept.truncationReasons.joined(separator: ", ")))."
         let rendererNote = Self.string(Self.object(output["seam"])["renderer_wait_note"])
-        guard var nativePage = result.nativePage else {
+        guard var nativePage = sighting.result.nativePage else {
             return .done(.blind(MacFourVerbsReply(ok: false,
                 text: "raw view · accessibility · The look reader did not return a native screen page.",
                 detail: ["error": .string("screen_page_unavailable")])))
@@ -500,28 +502,17 @@ extension MacFourVerbs {
         let output = sighting.output
         let frameId = sighting.frameId
         let percept = sighting.percept
-        let isFront = sighting.isFront
-        let targets = sighting.targets
-        let visibleFrame = sighting.visibleFrame
-        let pointer = sighting.pointer
         let supplementalDiagnostics = sighting.supplementalDiagnostics
         let nativeAXSupplement = sighting.nativeAXSupplement
-        let zoom = scoped.zoom
-        let pointerLine = scoped.pointerLine
         let windowKind = scoped.windowKind
-        let cutLine = scoped.cutLine
-        let rendererNote = scoped.rendererNote
-        let nativePage = scoped.nativePage
-        let fullNativeText = scoped.fullNativeText
-        let nativeZoomNote = scoped.nativeZoomNote
-        let pixelText = zoom.pixelText
-        let fullPixelText = zoom.fullPixelText
-        let pageText = (nativeZoomNote.map { $0 + "\n" } ?? "") + nativePage.text + pixelText
+        let pageText = (scoped.nativeZoomNote.map { $0 + "\n" } ?? "") + scoped.nativePage.text + scoped.zoom.pixelText
+        let supplementConfirmed = nativeAXSupplement != nil && supplementalDiagnostics["image_unavailable_reason"] == nil
         let coverage = LookCoverage(seam: Self.object(output["seam"]), truncated: percept.truncated,
             unreadableEditors: Self.int(output["unreadable_editor_count"]) ?? 0,
+            visualMissing: !context.structuralOnlyActRead && supplementalSource != nil && !supplementConfirmed,
             failedOCRTiles: Self.int(supplementalDiagnostics["vision_ocr_failed_tiles"]) ?? 0,
             menuIncomplete: output["menu_incomplete"] == .bool(true))
-        let renderedText = (rendererNote.map { $0 + "\n" } ?? "")
+        let renderedText = (scoped.rendererNote.map { $0 + "\n" } ?? "")
             + coverage.notes
             + Self.runningAppsLine(output)
             + Self.otherWindowsLine(output)
@@ -530,10 +521,10 @@ extension MacFourVerbs {
                 : MacAppActGate.actingLine(name: $0.name, bundleIdentifier: $0.bundleIdentifier, pid: $0.processIdentifier) + "\n" } ?? "")
             + pageText
             + (Self.string(supplementalDiagnostics["image_withheld_reason"]).map { "\nPixels withheld: \($0)\n" } ?? "")
-            + (cutLine.map { "\n" + $0 + "\n" } ?? "") + (pointerLine.map { "\n" + $0 } ?? "")
+            + (scoped.cutLine.map { "\n" + $0 + "\n" } ?? "") + (scoped.pointerLine.map { "\n" + $0 } ?? "")
         var pageDetail: [String: JSONValue] = [:]
         if structured || context.appCapture != nil {
-            var page = nativePage
+            var page = scoped.nativePage
             page.text = renderedText
             do { pageDetail["native_page"] = try JSONValue.parse(JSONEncoder().encode(page)) }
             catch {
@@ -561,24 +552,27 @@ extension MacFourVerbs {
             pageDetail["controls"] = .object(controls)
         }
         if let name = percept.app?.name {
-            sawWindow?(name, windowKind, percept.displayReadouts().rows.filter { $0.role != "AXValueIndicator" }.compactMap(\.displayText))
+            sawWindow?(name, windowKind, Self.array(output["readouts"]).compactMap { row in
+                guard case .object(let fields) = row, let role = fields["role"]?.stringValue, role != "AXValueIndicator" else { return nil }
+                return fields["text"]?.stringValue
+            })
         }
         let windowNumber: JSONValue = captureBinding.window?.number.map { JSONValue.int(Int64($0)) } ?? .null
         return .seen(Sighting(
-            render: renderedText,
+            render: renderedText, windowTextComplete: coverage.windowTextComplete,
             effectRender: ([MacScreenPageCompiler.actLine(frameID: frameId), SenseScreenThings.accessibilityReadLine]
-                .reduce(MacScreenPageCompiler.withoutMenuHint(fullNativeText)) { $0.replacingOccurrences(of: "\n" + $1, with: "") }
-                + fullPixelText)
+                .reduce(MacScreenPageCompiler.withoutMenuHint(scoped.fullNativeText)) { $0.replacingOccurrences(of: "\n" + $1, with: "") }
+                + scoped.zoom.fullPixelText)
                 .replacingOccurrences(of: frameId, with: "<frame>"),
-            pointer: pointer,
+            pointer: sighting.pointer,
             place: Self.place(percept),
             appName: percept.app?.name,
             bundleIdentifier: percept.app?.bundleIdentifier,
             pid: percept.app.map(\.processIdentifier).flatMap { $0 == 0 ? nil : $0 },
-            isFront: isFront,
-            visibleFrame: visibleFrame,
+            isFront: sighting.isFront,
+            visibleFrame: sighting.visibleFrame,
             windowFrame: Self.frame(output["window_frame"]),
-            targets: targets,
+            targets: sighting.targets,
             frameId: frameId,
             detail: [
                 "frame_id": .string(frameId),
@@ -590,7 +584,7 @@ extension MacFourVerbs {
                 "semantic_targets_omitted": .int(Int64(percept.affordancesOmitted)),
                 "seam": output["seam"] ?? .null,
             ].merging(pageDetail) { _, new in new }
-                .merging(rendererNote.map { ["renderer_wait_note": JSONValue.string($0)] } ?? [:]) { current, _ in current }
+                .merging(scoped.rendererNote.map { ["renderer_wait_note": JSONValue.string($0)] } ?? [:]) { current, _ in current }
                 .merging(supplementalDiagnostics) { current, _ in current },
             windowKind: windowKind.map { $0 + Self.windowMark(captureBinding.window, context: context) },
             focusPath: percept.focus?.path,
@@ -619,7 +613,7 @@ extension MacFourVerbs {
             window: captureBinding.window,
             maskedImage: sighting.nativeAXSupplement == nil ? nil : captureBinding.maskedImage,
             observation: captureBinding.observation,
-            supplementConfirmed: nativeAXSupplement != nil && supplementalDiagnostics["image_unavailable_reason"] == nil,
+            supplementConfirmed: supplementConfirmed,
             viewID: nativeAXSupplement == nil ? nil : captureBinding.viewID,
             visualFailure: supplementalDiagnostics["remedy"] == nil ? nil : supplementalDiagnostics,
             nativeTargets: captureBinding.nativeTargets,

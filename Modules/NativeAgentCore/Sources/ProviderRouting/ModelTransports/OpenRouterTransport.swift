@@ -56,11 +56,8 @@ public final class OpenRouterTransport: ChatReasoningProfile {
         let root = dataRootOverride ?? PersistenceCore.defaultDataRoot()
         let current = try OpenRouterModelCatalog.cache.boundRead(dataRoot: root)
         guard let key = current.credential, !key.isEmpty else { throw LLMError.notConfigured(provider: providerId) }
-        guard let row = current.catalog?.models.first(where: { $0.id == model }) else {
-            if current.catalog?.isComplete == true { throw LLMError.modelUnavailable(provider: providerId, model: model) }
-            throw ProviderRoutingError.configurationFailed(current.refreshFailure
-                ?? "OpenRouter has no current controls for \(model). Refresh its model catalog in Providers.")
-        }
+        let row = try OpenRouterModelCatalog.lookup(model, rows: current.catalog?.models ?? [],
+            complete: current.catalog?.isComplete, failure: current.refreshFailure).require(model)
         if !row.supports_tools && tools?.isEmpty == false {
             throw ProviderRoutingError.configurationFailed("OpenRouter no longer lists native tools for \(model). Refresh Models.")
         }

@@ -12,7 +12,7 @@ extension MemoryActions {
                     try await context.client.impl_recall_memory(turn: context.turn, input: input, surface: context.surface, reach: context.turn.reach)
                 }, toolClass: .read,
                 description: """
-                    Search by query (optional k). I group close_to hits with the nearest match. Check dates and evidence before relying on a hit. \
+                    Search by query (k places). close_to joins the first matching lead in rank order. Check dates and evidence before use. \
                     ended marks a past memory. Open history with context.expand. Follow read_more for more matches or a shortened hit’s full text. \
                     Use memory_id alone for the words and recorded evidence, if any. Follow read_more with expected_content_sha256 for the same \
                     version. On record_changed restart at offset 0. A replaced memory names the current one in replaced_by and counts \

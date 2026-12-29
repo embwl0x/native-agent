@@ -163,7 +163,7 @@ private final class SharedFileChangeWatcherRegistry: Sendable {
 
         private func openEventPath(_ url: URL, flags: Int32) -> (fd: Int32, error: Int32) {
             guard key.noFollow else {
-                let fd = open(url.path, flags)
+                let fd = unsafe open(url.path, flags)
                 return (fd, fd < 0 ? errno : 0)
             }
             do { return (try VerifiedPath.open(url, flags: flags | O_NONBLOCK, preservingNotDirectory: true), 0) }

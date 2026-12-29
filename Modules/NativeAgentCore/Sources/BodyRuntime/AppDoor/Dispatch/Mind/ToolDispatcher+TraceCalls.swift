@@ -27,13 +27,19 @@ extension ToolDispatcher {
             through: try filters.cutoff(Date()), sessionID: try filters.session(turn: turn, ownWhenOmitted: false),
             turnID: try filters.text("turn_id"), receiptIDs: filters.receiptIDs.map(Set.init))
         try refuseUntrusted()
-        let next = more.map { more in
-            var next = filters.wire
-            next["action"] = .string(action.id)
-            next["before"] = .string(String(more.timeIntervalSince1970.nextDown))
-            return DoorCall("trace.calls", next)
+        var next: DoorCall?
+        if let more {
+            var wire = filters.wire
+            wire["action"] = .string(action.id)
+            wire["before"] = .string(String(more.timeIntervalSince1970.nextDown))
+            next = DoorCall("trace.calls", wire)
+        } else if calls.isEmpty {
+            next = DoorCall("trace.receipts", ["scope": .string("all")].merging(filters.wire) { $1 }.merging(["name": .string(action.id),
+                "fields": .array([.string("args")])]) { $1 })
         }
         return try TraceCalls(calls: calls, action: action.id, hasMore: more != nil, nextCall: next,
-            why: calls.isEmpty ? "No kept call of \(action.id) matches this read. Secret, redacted or over-16 KiB arguments are never kept." : nil).answer(status: "ok")
+            why: calls.isEmpty ? "No kept call of \(action.id) matches this read. Only calls that worked are kept; next_call reads every one, failed and refused included, with "
+                + "its arguments. Secret, redacted or over-16 KiB arguments are never kept."
+                : more == nil ? "These are the ones that worked. trace.receipts {name:\"\(action.id)\", status:\"refused\"} or \"failed\" lists the rest with their arguments." : nil).answer(status: "ok")
     }
 }

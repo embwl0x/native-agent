@@ -125,7 +125,7 @@ extension PartTrial {
                 var summary = "\(before.counts) → \(now.counts)"
                 if before.paths != now.paths { summary += ", path changed" }
                 if let mean = now.measured.meanRounds, let prior = before.measured.meanRounds {
-                    summary += String(format: ", %.2f → %.2f rounds/turn", prior, mean)
+                    unsafe summary += String(format: ", %.2f → %.2f rounds/turn", prior, mean)
                 }
                 row["same_input"] = .string(summary)
                 operations[path] = .object(row)

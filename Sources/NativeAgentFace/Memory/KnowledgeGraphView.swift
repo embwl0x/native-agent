@@ -5,6 +5,7 @@ import NativeAgentShared
 // Blueprint: | `KnowledgeGraphView.swift` | Shared graph collection and selected item demands, the entity open kept by the page's session; the map (`KGMapView`) is a page leaf filling the page, holding everything known while the kinds and time chosen only hide, and Find lights what it finds on it where the list leaves out the rest; the graph's list draws in the house look (`facePageKit`, its view filters local plain calls, so they are the house segments, switches and field) while an entity's own detail and the upkeep sheet draw as before |
 
 struct KnowledgeGraphView: View {
+    @State private var activityTarget: WorkDetailTarget?
     private static let clockNotifications = Publishers.MergeMany([
         NotificationCenter.default.publisher(for: .NSSystemClockDidChange),
         NotificationCenter.default.publisher(for: .NSSystemTimeZoneDidChange),
@@ -82,6 +83,7 @@ struct KnowledgeGraphView: View {
                 .onDisappear { if !offscreen { ApplicationLifetime.shared.detailRemoved(page: "knowledge", item: nil) } }
             }
         }
+        .workDetail($activityTarget)
         .pageSheet(isPresented: $review) {
             PageSheetHost(title: "Graph upkeep", onDone: { review = false }) {
                 FaceItemView(item: "upkeep", door: appModel.pageDoor(page: "knowledge/upkeep", open: open),
@@ -220,9 +222,7 @@ struct KnowledgeGraphView: View {
         }
         Task {
             do {
-                _ = try await MacFaceLinks.follow(link, appModel: appModel) { card in
-                    ApplicationLifetime.shared.request(.activity(card.kind == .approval ? .approvals : .inbox))
-                }
+                _ = try await MacFaceLinks.follow(link, appModel: appModel) { activityTarget = WorkDetailTarget(reference: $0) }
             } catch { appModel.systemToasts.push(error: error.localizedDescription) }
         }
     }

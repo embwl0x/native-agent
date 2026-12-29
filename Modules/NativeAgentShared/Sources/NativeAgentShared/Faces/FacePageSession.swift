@@ -1,6 +1,6 @@
 import Foundation
 import Observation
-// Blueprint: | `FacePageSession.swift` | Door-held edits, document demands and subject-owned operations above disposable rows (whether one is under way on a row, and what stopped it), each begun, done and refused through the motion table (`show`), a row whose act is under way or has just been done staying where it is (`staying`) until the check that says so has landed (`landed`), and what is held for a row following it to the group it moved to (`carry`), a decision always, as words, and any other act still under way or unsettled only where the same call is offered, else it stays with the row it was pressed on and what became of it is said by itself; on a conversation pane (its host hands the session the presentation it draws: version, publication, face), an act that hands the face's values onward (an ask, Send or Keep) first sets each edit still pending in the pane's own setters, found under the section identity the face draws them with (`FaceView.drawnID`) (text fields, folded or filtered or not, and pane forms, through the form's own validation), one at a time, each once the last one is drawn back, checking before each step that the same presentation still holds that control, and before them waits for every control's write still under way (a mark moved a moment ago), then acts; an ask or Send reserves what the conversation its door speaks in has in the user's hand at the press (`HandTake`), and the act's own settlement, a Check included, spends it or puts it back; any other setter's draft waits for the user's own submission, protected entry is never touched, and an edit not taken keeps every draft and sends nothing; what is held is told to the pane's body for the showing it was held on, and again when another is presented; and the page's drawing (`FaceDrawing`: its drawn sections and each control's measured width, observed per control so only a row that reads its control's width is redrawn by it), which `FacePageSessions` hands to every session it makes for that page and keeps for the dozen pages shown last, so what the page drew outlives an idle session's release, with the width its pages last measured (`FaceColumn`) shared by all of them; where the user was on the page (`FaceRecord`: the place, the item open beside its list, what is chosen, Find and the folds), which `FacePageSessions` keeps for every page it has made; the rows built now, the row a keyboard move waits on to take the focus when it is built, the row in focus (observed by item, so a move redraws the two rows it concerns) and the row last touched, on which a link that will not open is refused; and whether its lists are cut to eight rows (`cutsRows`: a conversation's, a card's and the phone's, never a Mac page's) |
+// Blueprint: | `FacePageSession.swift` | One page's operations, edit settlement before handing on pane values, focus and retention while descendants have work |
 
 public struct FaceItemID: Hashable, Sendable {
     public let section: String
@@ -305,6 +305,7 @@ enum FaceFocus: Hashable {
                 guard !held(field),
                       let row = Self.drawn(now.face).first(where: { $0.id == field.section })?.allRows.first(where: { $0.id == field.row }),
                       let control = row.control, let text = control.text else { return Self.unsettled("a field changed under you") }
+                guard drafts.origin(draftKey(field))?.showing == control.call?.paneShowing else { return Self.moved }
                 if control.confirm?.isEmpty == false { return Self.unsettled("\u{201C}\(row.title)\u{201D} asks you to confirm its edit first") }
                 let value = drafts.value(draftKey(field), seed: text)
                 guard let call = control.settingCall(value) else { return Self.unsettled("\u{201C}\(row.title)\u{201D} does not take that value") }
@@ -313,6 +314,7 @@ enum FaceFocus: Hashable {
                 item = form
                 guard let section = Self.drawn(now.face).first(where: { $0.id == form.section }), let block = section.block,
                       block.key == form.row, let action = paneForm(block) else { return Self.unsettled("a form changed under you") }
+                guard !action.needsConfirmation else { return Self.unsettled("a form asks you to confirm its edit first") }
                 guard submitForm(block, section: section.id, action: action, door: door) else { return Self.unsettled("a form's fields need fixing") }
             }
             await rows[item.stateKey]?.operation?.task?.value
@@ -383,6 +385,8 @@ enum FaceFocus: Hashable {
         self.record = record
         self.cutsRows = cutsRows
         children = FacePageSessions(records: record.children, cutsRows: cutsRows)
+        children.parent = self
+        drafts.emptied = { [weak self] in self?.releaseIfIdle() }
     }
 
     public var finds: Bool { !filter.isEmpty }
@@ -399,7 +403,7 @@ enum FaceFocus: Hashable {
     public func attach(_ viewer: UUID) { viewers.insert(viewer) }
     public func detach(_ viewer: UUID) { viewers.remove(viewer); releaseIfIdle() }
     public var hasUnfinishedWork: Bool {
-        drafts.hasEdits || operations.values.contains {
+        drafts.hasEdits || children.hasUnfinishedWork || drags.values.contains { $0.flight != nil } || operations.values.contains {
             $0.checking || $0.outcome == nil || $0.outcome?.unresolved == true
         }
     }
@@ -618,119 +622,4 @@ enum FaceFocus: Hashable {
     }
 
     func draftKey(_ item: FaceItemID) -> String { String(item.section.utf8.count) + ":" + item.section + item.row }
-}
-
-public protocol FaceDraftWords { var draftWords: String? { get } }
-
-@MainActor public final class FacePageSessions {
-    private static let keptDrawings = 12
-    private var sessions: [String: FacePageSession] = [:]
-    private var drawings: [String: FaceDrawing] = [:]
-    private var shown: [String] = []
-    private let column = FaceColumn()
-    private let records: FaceRecords
-    private let cutsRows: Bool
-    public var defaultNotice: ((String) -> Void)? {
-        didSet {
-            for session in sessions.values {
-                session.notice = defaultNotice
-                session.children.defaultNotice = defaultNotice
-            }
-        }
-    }
-    #if os(macOS)
-    public convenience init() { self.init(records: FaceRecords(), cutsRows: false) }
-    #else
-    public convenience init() { self.init(records: FaceRecords(), cutsRows: true) }
-    #endif
-    init(records: FaceRecords, cutsRows: Bool) { self.records = records; self.cutsRows = cutsRows }
-    public var draftWords: [String] {
-        sessions.sorted { $0.key < $1.key }.flatMap { $0.value.drafts.words + $0.value.children.draftWords }
-    }
-    public func page(_ key: String) -> FacePageSession {
-        let session = sessions[key] ?? made(key)
-        if shown.last != key {
-            shown.removeAll { $0 == key }
-            shown.append(key)
-            drawings[key] = session.drawing
-            if shown.count > Self.keptDrawings { drawings[shown.removeFirst()] = nil }
-        }
-        return session
-    }
-
-    private func made(_ key: String) -> FacePageSession {
-        let session = FacePageSession(drawing: drawings[key] ?? FaceDrawing(column: column), record: records.record(key), cutsRows: cutsRows)
-        session.notice = defaultNotice
-        session.children.defaultNotice = defaultNotice
-        sessions[key] = session
-        session.released = { [weak self, weak session] in
-            guard let self, let session, self.sessions[key] === session else { return }
-            self.sessions.removeValue(forKey: key)
-        }
-        return session
-    }
-}
-
-@MainActor @Observable public final class FaceEditDrafts {
-    @MainActor @Observable fileprivate final class DraftCell {
-        var edit: (value: Any, baseline: Any, revision: UUID)
-
-        init(value: Any, baseline: Any) { edit = (value, baseline, UUID()) }
-    }
-
-    @ObservationIgnored private var cells: [String: DraftCell] = [:]
-
-    private subscript(_ subject: String) -> DraftCell? {
-        get {
-            access(keyPath: \.[subject])
-            return cells[subject]
-        }
-        set {
-            withMutation(keyPath: \.hasEdits) {
-                withMutation(keyPath: \.[subject]) { cells[subject] = newValue }
-            }
-        }
-    }
-
-    var hasEdits: Bool {
-        access(keyPath: \.hasEdits)
-        return !cells.isEmpty
-    }
-    func revision(_ subject: String) -> UUID? { self[subject]?.edit.revision }
-    var words: [String] {
-        func text(_ value: Any) -> String? {
-            (value as? String) ?? (value as? PartFace.Value)?.stringValue ?? (value as? any FaceDraftWords)?.draftWords
-        }
-        return cells.sorted { $0.key < $1.key }.compactMap { _, cell in
-            guard let words = text(cell.edit.value), !words.isEmpty else { return nil }
-            if !(cell.edit.value is any FaceDraftWords), words == text(cell.edit.baseline) { return nil }
-            return words
-        }
-    }
-    public init() {}
-
-    public func value<Value>(_ subject: String, seed: @autoclosure () -> Value) -> Value {
-        (self[subject]?.edit.value as? Value) ?? seed()
-    }
-
-    public func baseline<Value>(_ subject: String, seed: Value) -> Value {
-        (self[subject]?.edit.baseline as? Value) ?? seed
-    }
-
-    public func set<Value>(_ value: Value, for subject: String, baseline: Value? = nil) {
-        if let cell = cells[subject] {
-            cell.edit = (value, cell.edit.baseline, UUID())
-        } else {
-            self[subject] = DraftCell(value: value, baseline: baseline ?? value)
-        }
-    }
-
-    func accept<Value>(_ subject: String, revision: UUID?, saved: Value) {
-        guard let cell = cells[subject] else { return }
-        let draft = cell.edit
-        if draft.revision == revision { clear(subject) }
-        else { cell.edit = (draft.value, saved, draft.revision) }
-    }
-
-    public func clear(_ subject: String) { if cells[subject] != nil { self[subject] = nil } }
 }

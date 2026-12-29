@@ -193,7 +193,7 @@ extension MacSyncEngine {
         do {
             (payload, digest) = try await MobileSnapshotBuilder.shared.build {
                 let bytes = try MobileSnapshotBuilder.wireBytes(data)
-                return (bytes, MacSyncSnapshotIntegrity.digest(bytes))
+                return (bytes, SHA256Hex.of(bytes))
             }
         } catch { return .failed("Snapshot state could not be compared: \(error.localizedDescription)") }
         guard expectedLifecycleGeneration == snapshotLifecycleGeneration, isActive else { return .unchanged }
@@ -214,7 +214,7 @@ extension MacSyncEngine {
                 }
                 guard revisioned else { return (payload, digest, committed == payload) }
                 let bytes = try Self.revisionedSnapshotData(payload, after: committed, readRevision: readRevision, rebuilding: rebuilding)
-                return (bytes, MacSyncSnapshotIntegrity.digest(bytes), committed == bytes)
+                return (bytes, SHA256Hex.of(bytes), committed == bytes)
             }
         } catch { return .failed("its committed revision could not be read: \(error.localizedDescription)") }
         guard expectedLifecycleGeneration == snapshotLifecycleGeneration, isActive, !Task.isCancelled else { return .unchanged }

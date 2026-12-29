@@ -127,7 +127,7 @@ public struct CognitiveEvent: Codable, Sendable, Equatable {
 
     var deduplicationKey: String {
         if !id.isEmpty { return id }
-        return [
+        return unsafe [
             kind.rawValue,
             subject.stableKey,
             String(format: "%.0f", (occurredAt.timeIntervalSince1970 * 1000).rounded(.towardZero) + 0),

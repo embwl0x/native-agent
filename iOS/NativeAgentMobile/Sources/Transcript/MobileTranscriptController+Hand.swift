@@ -5,6 +5,7 @@ import UIKit
 
 extension MobileTranscriptController {
     func goToHand(of message: String) {
+        readerTookOver()
         let sent: InHand? = knownBlocks(ofMessage: message).lazy.compactMap { block in
             if case .hand(let held) = block.kind { return held }
             return nil
@@ -32,7 +33,7 @@ extension MobileTranscriptController {
         }
         if let sent, let spot = sent.spot {
             guard sent.page == "make", let piece = sent.madePiece, let version = Int(piece.version) else {
-                return SystemToastCenter.shared.push(info: "I can’t open the copy you marked on this iPhone.")
+                return SystemToastCenter.shared.push(info: "I can’t open the copy you marked on this \(PhoneDevice.name).")
             }
             var thing = MadeThing(subject: .piece(ref: piece.reference, version: version), name: sent.line, type: "")
             thing.returning = spot
@@ -52,10 +53,12 @@ extension MobileTranscriptController {
         if let sessionKey, !sent.message.isEmpty {
             handle?.go(to: MobileTranscriptRow.key(sent.message), in: sessionKey, held: sent)
         } else {
-            withWholeDocument { [weak self] in
+            guard !documentComplete else { return SystemToastCenter.shared.push(info: "I can’t find that here.") }
+            rowWindow.destination = { [weak self] in
                 guard let self, !show(sent) else { return }
                 SystemToastCenter.shared.push(info: "I can’t find that here.")
             }
+            withWholeDocument()
         }
     }
 
@@ -89,6 +92,10 @@ extension MobileTranscriptController {
     func show(_ held: InHand) -> Bool {
         guard !pendingOpen else { return false }
         guard let block = position(of: held).map({ shown.blocks[$0] }) else { return false }
+        if let point = held.crossing, !showChange(point, in: block) {
+            SystemToastCenter.shared.push(info: "I can’t match that change to this answer now.")
+            return true
+        }
         var tableRow: Int?
         if held.kind == .row, held.point != nil {
             guard case .attachment(.table(let table)) = block.kind, let (row, point) = table.reading(of: held) else { return false }
@@ -124,6 +131,7 @@ extension MobileTranscriptController {
             look.charted = false
         }
         didMove()
+        if held.crossing != nil { revealCases(block.id) }
         return true
     }
 }

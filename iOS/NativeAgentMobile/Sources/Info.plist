@@ -20,6 +20,17 @@
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
 	<string>$(MARKETING_VERSION)</string>
+	<key>CFBundleURLTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleURLName</key>
+			<string>$(PRODUCT_BUNDLE_IDENTIFIER).widget</string>
+			<key>CFBundleURLSchemes</key>
+			<array>
+				<string>nativeagent-phone</string>
+			</array>
+		</dict>
+	</array>
 	<key>CFBundleVersion</key>
 	<string>$(CURRENT_PROJECT_VERSION)</string>
 	<key>ITSAppUsesNonExemptEncryption</key>
@@ -32,15 +43,15 @@
 	<key>NSCameraUsageDescription</key>
 	<string>Lets me take a photo from the message box, or when you say yes to my asking.</string>
 	<key>NSLocationAlwaysAndWhenInUseUsageDescription</key>
-	<string>Lets me notice when you arrive at or leave the places you turned on, and wake for a moment as you move, even while I'm closed. Only the Location sense, if you turn it on, shares this phone's position with your Mac.</string>
+	<string>Lets me notice when you arrive at or leave the places you turned on, and wake for a moment as you move, even while I'm closed. Only the Location sense, if you turn it on, shares this device's position with your Mac.</string>
 	<key>NSLocationWhenInUseUsageDescription</key>
-	<string>Lets me save a place on this phone, or share where you are when you say yes to my asking.</string>
+	<string>Lets me save a place on this device, or share where you are when you say yes to my asking.</string>
 	<key>NSMotionUsageDescription</key>
 	<string>If you turn on Motion, lets me share whether you are still, walking, running, cycling or driving, and how sure I am, with your paired Mac and the AI provider it uses.</string>
 	<key>NSFocusStatusUsageDescription</key>
 	<string>If you turn on Focus, lets me share whether it is on with your paired Mac.</string>
 	<key>NSMicrophoneUsageDescription</key>
-	<string>Lets me hear you while you hold the voice key or keep the line open.</string>
+	<string>Lets me hear you while you speak a message or keep the line open.</string>
 	<key>NSPhotoLibraryUsageDescription</key>
 	<string>Lets me take the photos you choose for our chat. If you turn on Photos today, I share only a count of the visible photos dated today with your paired Mac and the AI provider it uses. Limited Access is enough for counting.</string>
 	<key>NSAppleMusicUsageDescription</key>
@@ -48,7 +59,7 @@
 	<key>PHPhotoLibraryPreventAutomaticLimitedAccessAlert</key>
 	<true/>
 	<key>NSSpeechRecognitionUsageDescription</key>
-	<string>Lets me turn what you say into words, on this phone.</string>
+	<string>Lets me turn what you say into words, on this device.</string>
 	<key>NSSupportsLiveActivities</key>
 	<true/>
 	<key>NSUserActivityTypes</key>

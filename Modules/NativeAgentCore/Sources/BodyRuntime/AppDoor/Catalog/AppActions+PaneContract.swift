@@ -9,7 +9,7 @@ extension AppActions {
         the user moved}, contents:[the parts of a view in Make], reads:{<name>:{value,at,age,stale,past}|{error,at,age,stale,past}}, now}: age is seconds since it last read good; stale is \
         true once an every read misses 2.5 intervals or a re-read fails (error then sits beside the last good value and at), and a stale answer says \
         confirmed, the last time a read gave it; past is its recent good answers as they changed, [{at,age,value}] oldest first, at most 120 within the \
-        hour. A resting line whose read fails or goes stale says so and gives no value; one whose subject is gone says that and is done. \
+        hour. A failed or stale read still needed replaces the line. A vanished subject ends it. \
         E.g. code:"function face(i){const b=i.controls.budget??500,c=i.reads.clock;return {line:'Budget '+b,sections:[{id:'s',rows:[{id:'budget',title:'Budget',\
         control:{number:{value:b,min:0,max:2000,step:50}}},{id:'t',title:'Now',value:c.error??c.value.human}]},{id:'c',block:{kind:'chart',key:'plan',\
         chart:{mark:'line',x:'Month',y:'Spend',series:[{name:'Spend',points:[1,2,3].map(m=>[m,b*m])}]}}}]}}", reads:{clock:{action:"time.now",every:30}}.
@@ -26,11 +26,9 @@ extension AppActions {
         turn here with {pane,asked,tell,controls}. An item of the app's own drawn by of keeps its own buttons, which do what they do on its page.
         """),
         ("until", """
-        Again. Each id is its own view. The same id again stands under the new reply, its old place keeping its last drawing, and what the user set in it \
-        stands for every control the new design still has by id (settings names what stands and what starts fresh; reset:true starts all fresh). \
-        close:true closes id, or every pane here. Ending: a view ends when its line says done, its last drawing kept; on the desktop it goes back unless the \
-        user holds it or took it out; in the card once they have read it. until:"closed" stays past done. A deadline ("in 15 minutes", seconds to days, or \
-        "at <ISO time with offset>") belongs to this showing alone; showing it again cancels it unless only the glass changes. Every answer says which.
+        Showing the same id keeps the prior drawing in place and carries controls by id (see settings, reset:true starts fresh). close:true closes id or all here. \
+        A done line ends the view (on the card once read, on the desktop unless held or taken out). Code can return until:kit.all(kit.fact(i.reads,"a",v=>v.ready),…) \
+        beside sections. Yes or no means done, null waits. until:"closed" stays past done. "in 15 minutes" or "at <ISO time with offset>" ends this showing alone. Changing only the glass keeps it.
         """),
         ("work", """
         Your work. A turn.record read reads this turn and hears its moves (leave out turn), and the line is done when the turn ends: reads:{work:{action:\

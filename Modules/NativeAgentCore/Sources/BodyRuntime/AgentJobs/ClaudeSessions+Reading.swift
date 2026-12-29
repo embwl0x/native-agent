@@ -23,7 +23,7 @@ extension ClaudeSessions {
             defer { try? handle.close() }
             guard let bytes = try handle.read(upToCount: 128 * 1024 + 1), bytes.count <= 128 * 1024,
                   let row = try JSONValue.parse(bytes).objectValue,
-                  row["pid"]?.exactIntegerValue == session.pid, CodexSessions.identifier(row["sessionId"]) == session.id,
+                  row["pid"]?.exactIntegerValue == session.pid, SessionStory.identifier(row["sessionId"]) == session.id,
                   row["cwd"] == .string(session.cwd), ClaudeSessions.milliseconds(row["startedAt"]) == session.startedAt,
                   let path = row["messagingSocketPath"]?.stringValue, path.hasPrefix("/"),
                   path.rangeOfCharacter(from: .newlines.union(.controlCharacters)) == nil else {
@@ -32,7 +32,7 @@ extension ClaudeSessions {
             return ("uds:" + path, row["status"]?.stringValue)
         }
 
-        static let maxRow = 2 * 1024 * 1024
+        static let maxRow = 24 * 1024 * 1024
         private static let rowWindow = UInt64(maxRow + 64 * 1024)
 
         struct TranscriptBoundary: Codable, Sendable, Equatable {
@@ -69,7 +69,7 @@ extension ClaudeSessions {
             _ = try Self.scan(handle, before: size, budget: Self.rowWindow) { bytes, _ in
                 guard let bytes, let row = try? JSONValue.parse(bytes).objectValue,
                       let type = row["type"]?.nonblankString else { return false }
-                last = CodexSessions.identifier(row["uuid"])
+                last = SessionStory.identifier(row["uuid"])
                 return row["uuid"] == nil && type != "user" && type != "assistant"
             }
             guard let last else { throw JobDoorFailure("The loaded session has no checked transcript boundary. Nothing was sent.") }
@@ -82,14 +82,14 @@ extension ClaudeSessions {
             let cancel: @Sendable () -> Void
         }
 
-        func watchReturn(_ session: Inbox) throws -> ReturnWatch {
-            guard let pid = Int32(exactly: session.pid), kill(pid, 0) == 0 else {
+        func watchReturn(_ session: Inbox, recovering: Bool = false) throws -> ReturnWatch {
+            guard let pid = Int32(exactly: session.pid), recovering || kill(pid, 0) == 0 else {
                 throw JobRefusal("The Claude Code session closed before it could be watched. Nothing was sent.")
             }
             let events = AsyncStream<ReturnWatch.Event>.makeStream(bufferingPolicy: .bufferingNewest(1))
             let path = try transcript(session.id)
             let registry = home.appendingPathComponent(".claude/sessions/\(session.pid).json")
-            let watcher = FileChangeWatcher(paths: [path, registry], observing: nil, noFollow: true, onFailure: { _ in
+            let watcher = FileChangeWatcher(paths: recovering ? [path] : [path, registry], observing: nil, noFollow: true, onFailure: { _ in
                 events.continuation.yield(.lostSource)
                 events.continuation.finish()
             }, observed: { _, _ in events.continuation.yield(.changed) })
@@ -97,10 +97,15 @@ extension ClaudeSessions {
                 watcher.cancel()
                 throw JobRefusal("The Claude Code transcript could not be watched. Nothing was sent.")
             }
+            if recovering {
+                return ReturnWatch(events: events.stream) {
+                    events.continuation.finish()
+                    watcher.cancel()
+                }
+            }
             let exit = DispatchSource.makeProcessSource(identifier: pid, eventMask: .exit, queue: .global(qos: .utility))
             exit.setEventHandler {
                 events.continuation.yield(.closed)
-                events.continuation.finish()
             }
             exit.resume()
             return ReturnWatch(events: events.stream) {
@@ -134,7 +139,7 @@ extension ClaudeSessions {
                 recorded = peer["msg_id"] ?? row["msg_id"]
             }
 
-            var message: String? { CodexSessions.identifier(recorded) }
+            var message: String? { SessionStory.identifier(recorded) }
             var body: String? { origin["body"]?.stringValue }
             var relay: String? {
                 guard let name = origin["name"]?.stringValue, name.hasPrefix(CLI.relayNamePrefix) else { return nil }
@@ -148,12 +153,54 @@ extension ClaudeSessions {
             }
         }
 
+        @concurrent func arrival(from boundary: TranscriptBoundary, message: String?, relay: String) async throws -> (at: Date, message: String?)? {
+            var cursor = boundary.offset
+            var found: (Date, String?)?
+            _ = try scanNewRows(transcript(boundary.inbox.id), boundary: boundary, checkMarker: true, from: &cursor) { row in
+                guard let peer = PeerOpener(row), peer.matches(message: message, relay: relay, boundary: boundary) else { return true }
+                found = (Self.arrived(row), peer.message)
+                return false
+            }
+            return found
+        }
+
+        func observedSend(_ saved: AgentJob) async -> AgentJob {
+            guard turn.doorPreview == nil, saved.awaitsRelayReceipt, saved.attempt?.stop == nil,
+                  case .claude(_, let boundary?)? = saved.send, let relay = saved.transcriptRelay,
+                  (try? DataRootLife.isCurrent(saved.lifeID, in: root)) == true else { return saved }
+            let store = AgentJobStore(dataRoot: root)
+            if saved.messageStanding?.heard != true,
+               let match = try? await arrival(from: boundary, message: saved.attempt?.called, relay: relay) {
+                do {
+                    try store.update(saved.id) {
+                        guard $0.send == saved.send, $0.transcriptRelay == relay else { return }
+                        $0.relayReceived(relay, message: match.message, at: match.at, watching: false)
+                    }
+                } catch { AgentJobs.unkept(saved.id, "keep the Claude receipt", error) }
+            }
+            let current = (try? store.job(saved.id)) ?? saved
+            guard current.transcriptRelay == relay else { return saved }
+            if current.messageStanding?.heard == true, current.attempt?.sight != nil, current.state == .working, current.attempt?.stop == nil {
+                await AgentJobs.watchSend(current, root: root, close: {}) {
+                    try await AgentJobs.observe(current, watching: true, dataRoot: self.root)
+                }
+            }
+            return current
+        }
+
+        private static func arrived(_ row: Fields) -> Date {
+            guard let stamp = row["timestamp"]?.stringValue,
+                  let at = NativeTimestampFormat.parseISO8601FractionalFirst(stamp) else { return Date() }
+            return at
+        }
+
         @concurrent func finishedReply(job: String, watch: ReturnWatch?, from boundary: TranscriptBoundary, message: String?,
                                        relay: String) async throws -> AgentJobs.SendEnding {
             let session = boundary.inbox
             let path = try transcript(session.id)
             var cursor = boundary.offset
             var matched = false
+            var answering = false
             var changed = SessionStory.Changed()
             var queuedMatch = false
             var said: [String] = []
@@ -162,8 +209,15 @@ extension ClaudeSessions {
             var endingID: String?
             var tool: (id: String, request: JobPermissionRequest)?
             var lastTool: String?
+            var reporting: String?
             var assistant: String?
-            var announced = try AgentJobStore(dataRoot: root).job(job).request
+            var turnSaid: String?
+            var closing: String?
+            let store = AgentJobStore(dataRoot: root)
+            let saved = try store.job(job)
+            guard saved.transcriptRelay == relay, let attempt = saved.attempt else { throw LostSight(why: .unmatched) }
+            var tasks = Tasks(attempt.background, addressed: attempt.relay != nil)
+            var announced = saved.request
             var events = watch?.events.makeAsyncIterator()
             var event: ReturnWatch.Event = .changed
             var firstRead = true
@@ -174,18 +228,49 @@ extension ClaudeSessions {
             while true {
                 var reply: AgentJobs.SendEnding?
                 let more: Bool
+                let previous = cursor
                 do { more = try scanNewRows(path, boundary: boundary, checkMarker: firstRead, from: &cursor) { row in
                     guard row["isSidechain"] != .bool(true), row["isCompactSummary"] != .bool(true) else { return true }
                     let role = row["type"]?.stringValue
                     if !matched {
                         guard let peer = PeerOpener(row), peer.matches(message: message, relay: relay, boundary: boundary) else { return true }
+                        let arrived = Self.arrived(row)
+                        let updated = try store.update(job) {
+                            guard $0.transcriptRelay == relay, $0.attempt?.id == attempt.id else { throw LostSight(why: .unmatched) }
+                            $0.relayReceived(relay, message: peer.message, at: arrived, watching: watch != nil)
+                        }
+                        if updated.follows != nil { AgentJobs.follow(job, store: store, dataRoot: root) }
                         matched = true
                         queuedMatch = peer.queued
                         seen = Date()
                         return true
                     }
+                    if queuedMatch, let peer = PeerOpener(row), !peer.queued,
+                       peer.matches(message: message, relay: relay, boundary: boundary) {
+                        queuedMatch = false
+                        return true
+                    }
                     let origin = row["origin"]?.objectValue
                     let contents = row["message"]?.objectValue
+                    let before = tasks.work
+                    let notified = tasks.observe(row)
+                    if before != tasks.work, watch != nil { try tasks.work.record(job, attempt: attempt.id, store: store) }
+                    if notified {
+                        turnSaid = nil
+                        prior = nil
+                        endingID = nil
+                        tool = nil
+                        lastTool = nil
+                        return true
+                    }
+                    if tasks.between {
+                        if turnSaid == nil, let closing, contents?["id"] == .string(closing),
+                           let words = Self.words(contents?["content"])?.trimmedNonEmpty {
+                            turnSaid = words
+                            said.append(words)
+                        }
+                        return true
+                    }
                     func lostSight(at cause: String, _ why: AgentJob.Sight.Why) -> AgentJobs.SendEnding {
                         let source = queuedMatch ? "queued" : "incoming"
                         return lost(why, "Matched the \(source) Claude Code relay, then reached \(cause) before a verified ending. " + AgentJobs.lostSight(why))
@@ -195,7 +280,8 @@ extension ClaudeSessions {
                         return false
                     }
                     if role == "user" {
-                        if origin?["kind"] != .string("peer"), let text = Self.words(contents?["content"]),
+                        if row["isMeta"] == .bool(true), origin?["kind"] != .string("peer") { return true }
+                        if tasks.work.pending.isEmpty, origin?["kind"] != .string("peer"), let text = Self.words(contents?["content"]),
                            ["[Request interrupted by user]", "[Request interrupted by user for tool use]"].contains(text) {
                             reply = AgentJobs.SendEnding(.stopped("The Claude Code turn was interrupted."), answer: partial())
                             return false
@@ -210,15 +296,31 @@ extension ClaudeSessions {
                             guard let id = block.objectValue?["tool_use_id"]?.nonblankString else { continue }
                             if tool?.id == id { tool = nil }
                             if lastTool == id { lastTool = nil }
+                            if reporting == id, try store.job(job).attempt?.relay?.reported != nil {
+                                reply = AgentJobs.SendEnding(.finished)
+                                return false
+                            }
                         }
                         return true
                     }
                     if role == "system", row["subtype"] == .string("turn_duration") {
+                        if !tasks.work.pending.isEmpty {
+                            _ = tasks.endedTurn()
+                            if watch != nil { try tasks.work.record(job, attempt: attempt.id, store: store) }
+                            return true
+                        }
                         reply = lostSight(at: "the turn duration marker", .unreadable)
                         return false
                     }
                     guard row["isMeta"] != .bool(true), role == "assistant",
                           let contents, contents["role"] == .string("assistant") else { return true }
+                    if !answering {
+                        try store.update(job) {
+                            guard $0.transcriptRelay == relay else { throw LostSight(why: .unmatched) }
+                            $0.relayReceived(relay, message: nil, at: Date(), answering: true, watching: watch != nil)
+                        }
+                        answering = true
+                    }
                     let words = Self.words(contents["content"]).flatMap { $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : $0 }
                     let id = contents["id"]?.nonblankString
                     assistant = id ?? row["uuid"]?.nonblankString
@@ -231,6 +333,22 @@ extension ClaudeSessions {
                     }
                     let blocks = contents["content"]?.arrayValue?.compactMap(\.objectValue) ?? []
                     if contents["stop_reason"] == .string("end_turn") {
+                        let done = tasks.endedTurn()
+                        if watch != nil { try tasks.work.record(job, attempt: attempt.id, store: store) }
+                        if !done {
+                            if watch != nil, try store.job(job).attempt?.relay?.reported != nil {
+                                reply = AgentJobs.SendEnding(.finished, answer: words)
+                                return false
+                            }
+                            turnSaid = words ?? (prior?.id == id ? prior?.text : nil)
+                            closing = id
+                            if let words { said.append(words) }
+                            prior = nil
+                            tool = nil
+                            lastTool = nil
+                            assistant = nil
+                            return true
+                        }
                         if let text = words ?? (prior?.id == id ? prior?.text : nil) {
                             reply = AgentJobs.SendEnding(.finished, answer: text)
                             return false
@@ -242,6 +360,7 @@ extension ClaudeSessions {
                     for block in blocks where block["type"] == .string("tool_use") {
                         guard let key = block["id"]?.nonblankString else { continue }
                         lastTool = key
+                        if let report = attempt.relay?.report, block["input"]?.objectValue?["reply_to"] == .string(report) { reporting = key }
                         let name = block["name"]?.stringValue
                         guard name == "AskUserQuestion" || name == "ExitPlanMode" else { continue }
                         let questions = block["input"]?.objectValue?["questions"]?.arrayValue?.compactMap { $0.objectValue?["question"]?.nonblankString }
@@ -253,23 +372,36 @@ extension ClaudeSessions {
                     if let words { said.append(words) }
                     if let id, let words { prior = (id, words) }
                     return true
-                } } catch { return lost(.unreadable) }
+                } } catch {
+                    guard !Task.isCancelled, watch != nil else { return lost(.unreadable) }
+                    try await AgentJobs.gap(job, root: root, why: .unreadable, seen: seen)
+                    guard let next = await events?.next() else { return lost(.unreadable) }
+                    event = next
+                    continue
+                }
                 firstRead = false
-                if matched { seen = Date() }
+                if matched, cursor > previous { seen = Date() }
                 if var reply {
                     if case .unknown = reply.outcome { return reply }
+                    if watch == nil { reply.recovered = (attempt.id, tasks.work) }
                     reply.changed = changed.recorded
                     return reply
                 }
                 if more { continue }
-                if endingID != nil { return AgentJobs.SendEnding(.finished, changed: changed.recorded) }
+                if watch != nil, let turnSaid { try await AgentJobs.turnSaid(turnSaid, job: job, attempt: attempt.id, root: root) }
+                if endingID != nil {
+                    var ending = AgentJobs.SendEnding(.finished, changed: changed.recorded)
+                    if watch == nil { ending.recovered = (attempt.id, tasks.work) }
+                    return ending
+                }
                 if case .lostSource = event { return lost(.unreadable) }
-                guard case .changed = event, let current = try? inboxState(session),
-                      SHA256Hex.of(utf8: current.address) == boundary.addressDigest else { return lost(matched ? .gone : .unmatched) }
                 guard watch != nil else { return lost(matched ? .unreadable : .unmatched) }
-                if matched {
+                let current = try? inboxState(session)
+                if current.map({ SHA256Hex.of(utf8: $0.address) }) != boundary.addressDigest {
+                    try await AgentJobs.gap(job, root: root, why: matched ? .gone : .unmatched, seen: seen)
+                } else if matched {
                     var waiting = tool?.request
-                    if waiting == nil, current.status == "waiting", let lastTool = lastTool ?? assistant {
+                    if waiting == nil, current?.status == "waiting", let lastTool = lastTool ?? assistant {
                         waiting = .init(id: SHA256Hex.of(utf8: lastTool), title: "Waiting for input in Claude Code.", subject: nil, theirs: [])
                     }
                     if waiting != announced {
@@ -294,44 +426,60 @@ extension ClaudeSessions {
             return try Self.marker(file, at: file.seekToEnd())
         }
 
-        @concurrent func earlier(_ attempt: AgentJob.Attempt, session id: String) async throws -> Earlier {
+        @concurrent func earlier(_ attempt: AgentJob.Attempt, session id: String, job: String? = nil) async throws -> Earlier {
             guard let digest = attempt.digest, let after = attempt.after else { return .open("What it was sent after was not saved.", .unmatched) }
             let file = try open(transcript(id))
             defer { try? file.close() }
-            var message: String?, model: String?, said: [String] = []
-            var settled = false, cut = false, reached = false
-            var found: [Earlier] = []
-            let read = try Self.scan(file, before: file.seekToEnd(), budget: 24 * 1024 * 1024) { bytes, _ in
-                guard let bytes, let row = try? JSONValue.parse(bytes).objectValue else {
-                    throw JobDoorFailure("its transcript has unreadable rows")
-                }
+            var reached = false
+            var rows: [Data] = []
+            var found = false
+            let read = try Self.scan(file, before: file.seekToEnd(), budget: UInt64(Self.maxRow)) { bytes, _ in
+                guard let bytes, let row = try? JSONValue.parse(bytes).objectValue else { throw LostSight(why: .unreadable) }
                 if after != "start", row["uuid"] == .string(after) { reached = true; return false }
-                guard row["isMeta"] != .bool(true), row["isSidechain"] != .bool(true), row["isCompactSummary"] != .bool(true),
-                      let role = row["type"]?.stringValue, role == "user" || role == "assistant",
-                      let contents = row["message"]?.objectValue else { return true }
-                if role == "assistant" {
-                    let part = contents["id"]?.nonblankString
-                    if !settled, contents["stop_reason"] == .string("end_turn") { message = part; model = contents["model"]?.stringValue }
-                    settled = true
-                    if let part, part == message, let words = Self.words(contents["content"]), !words.isEmpty { said.insert(words, at: 0) }
-                    return true
+                guard row["isSidechain"] != .bool(true), row["isCompactSummary"] != .bool(true) else { return true }
+                if row["type"] == .string("user"), row["isMeta"] != .bool(true),
+                   let words = Self.words(row["message"]?.objectValue?["content"]), SHA256Hex.of(utf8: words) == digest {
+                    guard !found else { throw LostSight(why: .ambiguous) }
+                    found = true
                 }
-                guard let words = Self.words(contents["content"]) else { settled = true; return true }
-                if words.hasPrefix("[Request interrupted by user") { cut = !settled; settled = true; return true }
-                if SHA256Hex.of(utf8: words) == digest {
-                    found.append(message != nil && !said.isEmpty ? .finished(text: said.joined(separator: "\n"), model: model)
-                        : cut ? .interrupted : .open("Its turn has no saved ending.", .unreadable))
-                }
-                message = nil; model = nil; said = []; settled = false; cut = false
+                if !found { rows.append(bytes) }
                 return true
             }
-            guard reached || (after == "start" && !read.stopped && read.before == 0) else {
-                return .open("The row it was sent after is not in its transcript.", .unmatched)
+            guard reached || (after == "start" && !read.stopped && read.before == 0), found else {
+                return .open("Its message or the row it followed is missing.", .unmatched)
             }
-            guard found.count == 1, let only = found.first else {
-                return found.isEmpty ? .open("Its message is not in its transcript.", .unmatched) : .open("Its message is there more than once.", .ambiguous)
+            var tasks = Tasks(attempt.background, addressed: attempt.relay != nil)
+            var prior: (id: String, text: String)?
+            var turnSaid: String?
+            for bytes in rows.reversed() {
+                guard let row = try JSONValue.parse(bytes).objectValue else { throw LostSight(why: .unreadable) }
+                if tasks.observe(row) { prior = nil; turnSaid = nil; continue }
+                if tasks.between { continue }
+                if row["type"] == .string("system"), row["subtype"] == .string("turn_duration"), !tasks.work.pending.isEmpty {
+                    _ = tasks.endedTurn()
+                    continue
+                }
+                let contents = row["message"]?.objectValue
+                if row["type"] == .string("user"), row["isMeta"] != .bool(true), let words = Self.words(contents?["content"]) {
+                    if words.hasPrefix("[Request interrupted by user"), tasks.work.pending.isEmpty { return .interrupted }
+                    return .open("Another prompt followed it.", .ambiguous)
+                }
+                guard row["type"] == .string("assistant"), let contents else { continue }
+                let part = contents["id"]?.nonblankString
+                let text = Self.words(contents["content"]).flatMap { $0.isEmpty ? nil : $0 }
+                if contents["stop_reason"] == .string("end_turn") {
+                    guard let answer = text ?? (prior?.id == part ? prior?.text : nil) else { continue }
+                    guard tasks.endedTurn() else { turnSaid = answer; continue }
+                    if let job { try tasks.work.record(job, attempt: attempt.id, store: AgentJobStore(dataRoot: root)) }
+                    return .finished(text: answer, model: contents["model"]?.stringValue)
+                }
+                if let part, let text { prior = (part, text) }
             }
-            return only
+            if let job, tasks.work.outstanding {
+                try tasks.work.record(job, attempt: attempt.id, store: AgentJobStore(dataRoot: root))
+                try await AgentJobs.turnSaid(turnSaid, job: job, attempt: attempt.id, root: root)
+            }
+            return .open("Its work has no saved ending.", .unreadable)
         }
 
         static func verify(_ file: FileHandle, boundary: TranscriptBoundary, checkMarker: Bool) throws {
@@ -353,21 +501,20 @@ extension ClaudeSessions {
             let size = try file.seekToEnd()
             guard size >= offset else { throw JobDoorFailure("The Claude Code transcript shortened before the checked boundary.") }
             let startOffset = offset
-            let end = offset + min(size - offset, 24 * 1024 * 1024)
+            let end = offset + min(size - offset, UInt64(Self.maxRow))
             try file.seek(toOffset: offset)
             var position = offset
-            var row: Data? = Data()
-            while position < end {
+            var row = Data()
+            while position < end || (offset == startOffset && position < size) {
                 try Task.checkCancellation()
-                let count = Int(min(end - position, 64 * 1024))
+                let count = Int(min(size - position, 64 * 1024))
                 guard let bytes = try file.read(upToCount: count), bytes.count == count else {
                     throw JobDoorFailure("The Claude Code transcript shortened during the read.")
                 }
                 var start = bytes.startIndex
                 while let delimiter = bytes[start...].firstIndex(of: 10) {
-                    guard let prefix = row, prefix.count + delimiter - start <= Self.maxRow,
-                          let fields = try? JSONValue.parse(prefix + bytes[start..<delimiter]).objectValue,
-                          fields["type"]?.nonblankString != nil else {
+                    row.append(bytes[start..<delimiter])
+                    guard let fields = try? JSONValue.parse(row).objectValue, fields["type"]?.nonblankString != nil else {
                         throw JobDoorFailure("An unreadable Claude Code transcript row interrupted the return watch.")
                     }
                     if try !visit(fields) { return false }
@@ -375,17 +522,11 @@ extension ClaudeSessions {
                     start = delimiter + 1
                     row = Data()
                 }
-                if let fragment = row, fragment.count + bytes.count - start <= Self.maxRow {
-                    row = fragment + bytes[start...]
-                } else { row = nil }
+                row.append(bytes[start...])
                 position += UInt64(count)
             }
-            if end == size {
-                guard offset > startOffset else { return false }
-                return try file.seekToEnd() > size
-            }
-            guard offset > startOffset else { throw JobDoorFailure("The Claude Code transcript has no readable row in the watch window.") }
-            return true
+            guard position == size else { return true }
+            return try offset > startOffset && file.seekToEnd() > size
         }
 
         struct Evidence {
@@ -405,13 +546,13 @@ extension ClaudeSessions {
         }
 
         func evidence(_ file: FileHandle, size: UInt64, session id: String, after: JSONValue) throws -> Evidence {
-            let anchor = CodexSessions.identifier(after)
+            let anchor = SessionStory.identifier(after)
             guard anchor != nil || after == .string("start") else {
                 throw JobRefusal("Use a row UUID, message ID, or the after value from claude.send.")
             }
             var evidence = Evidence()
             var checkedRelays = 0
-            let scanned = try Self.scan(file, before: size, budget: 24 * 1024 * 1024) { bytes, offset in
+            let scanned = try Self.scan(file, before: size, budget: UInt64(Self.maxRow)) { bytes, offset in
                 guard let bytes, let row = try? JSONValue.parse(bytes).objectValue else {
                     evidence.skipped += 1
                     return true
@@ -419,7 +560,7 @@ extension ClaudeSessions {
                 if let anchor {
                     do {
                         let peer = PeerOpener(row)
-                        if try CodexSessions.identifier(row["uuid"]) == anchor || peer?.message == anchor
+                        if try SessionStory.identifier(row["uuid"]) == anchor || peer?.message == anchor
                             || (peer?.message == nil && matchesRelay(peer, session: id, message: anchor, checked: &checkedRelays)) {
                             evidence.found = true
                             evidence.anchor = offset
@@ -441,7 +582,7 @@ extension ClaudeSessions {
         }
 
         private func matchesRelay(_ peer: PeerOpener?, session: String, message: String, checked: inout Int) throws -> Bool {
-            guard let body = peer?.body, let name = peer?.relay, let relay = CodexSessions.identifier(.string(name)) else { return false }
+            guard let body = peer?.body, let name = peer?.relay, let relay = SessionStory.identifier(.string(name)) else { return false }
             guard checked < 25 else { throw JobDoorFailure("The relay evidence exceeded the read limit.") }
             checked += 1
             let handle = try open(transcript(relay))
@@ -456,7 +597,7 @@ extension ClaudeSessions {
                     unreadable = true
                     return true
                 }
-                guard CodexSessions.identifier(row["sessionId"]) == relay, row["isSidechain"] != .bool(true),
+                guard SessionStory.identifier(row["sessionId"]) == relay, row["isSidechain"] != .bool(true),
                       let content = row["message"]?.objectValue?["content"] else { return true }
                 switch row["type"]?.stringValue {
                 case "user" where toolID == nil:
@@ -525,6 +666,18 @@ extension ClaudeSessions {
             return blocks.compactMap { block in
                 block["type"] == .string("text") ? block["text"]?.stringValue : nil
             }.joined(separator: "\n")
+        }
+
+        private static let narration = Data([0x42, 0x09]) + Data("narration".utf8)
+
+        static func narrated(_ value: JSONValue?) -> String? {
+            let told = JSONValue.objectArray(value).compactMap { block -> String? in
+                guard block["type"] == .string("thinking"), let words = block["thinking"]?.nonblankString,
+                      let mark = block["signature"]?.stringValue.flatMap({ Data(base64Encoded: String($0.prefix(96))) }),
+                      mark.range(of: narration) != nil else { return nil }
+                return words
+            }
+            return told.isEmpty ? nil : told.joined(separator: "\n")
         }
 
         enum Row {

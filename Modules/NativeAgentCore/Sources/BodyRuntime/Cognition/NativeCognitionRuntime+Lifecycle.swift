@@ -52,7 +52,7 @@ extension NativeCognitionRuntime {
         await restoreProviderVitalsSnapshot()
         await startApprovalLifecycleObservationIfNeeded()
         let wakeAt = now()
-        let wakeStamp = String(format: "%.0f", wakeAt.timeIntervalSince1970.rounded(.towardZero) + 0)
+        let wakeStamp = unsafe String(format: "%.0f", wakeAt.timeIntervalSince1970.rounded(.towardZero) + 0)
         let wakeEvent = CognitiveEvent(
             id: "app-wake:\(wakeStamp)",
             kind: .appWake,
@@ -128,8 +128,8 @@ extension NativeCognitionRuntime {
         for producer in producers { producer?.cancel() }
         for producer in producers { await producer?.value }
         contextFlow.livedStories.letGo()
-        await eventReplayTask?.value
-        await replayTask?.value
+        _ = await eventReplayTask?.value
+        _ = await replayTask?.value
         settleRhythmForSleep()
         bootstrapChoresTask = nil
         studioCanonTask = nil
@@ -162,7 +162,7 @@ extension NativeCognitionRuntime {
             await joinHandoffs()
         }
         let sleepAt = now()
-        let sleepStamp = String(format: "%.0f", sleepAt.timeIntervalSince1970.rounded(.towardZero) + 0)
+        let sleepStamp = unsafe String(format: "%.0f", sleepAt.timeIntervalSince1970.rounded(.towardZero) + 0)
         let sleepEvent = CognitiveEvent(
             id: "app-sleep:\(sleepStamp)",
             kind: .appSleep,

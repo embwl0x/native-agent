@@ -39,6 +39,7 @@ struct TranscriptSettingRows: View {
 }
 
 private struct TranscriptSettingPlace: View {
+    @State private var activityTarget: WorkDetailTarget?
     let page: String
     let changes: [TranscriptChange]
     let inSight: Bool
@@ -78,6 +79,7 @@ private struct TranscriptSettingPlace: View {
         }
         .modifier(FaceObservation(demand: inSight && chatStage.shown && !quietOffscreenRead ? .key(.page(page)) : nil, reported: $issue))
         .onChange(of: snapshot?.pageRevision) { appModel.picture.keepPage(page) }
+        .workDetail($activityTarget)
     }
 
     private var slot: FaceStyle {
@@ -91,6 +93,7 @@ private struct TranscriptSettingPlace: View {
         if face?.allRows.contains(where: { $0.group.contains { $0.id == drawn.id } }) == true { row.title = change.title }
         if let control = drawn.control {
             if let was = change.was { row.detail = "It was " + (control.options?.first { $0.id == was }?.label ?? was) + "." }
+            else if change.setting == "trust.preset" { row.detail = [change.said, row.detail].compactMap { $0 }.joined(separator: " · ") }
             row.actions = nil
         }
         (row.rows, row.inline, row.expands) = (nil, nil, nil)
@@ -107,13 +110,14 @@ private struct TranscriptSettingPlace: View {
         feedback = nil
         let touched = session.takeTouched()
         Task {
-            do { try await MacFaceLinks.followOwn(link, appModel) }
+            do { try await MacFaceLinks.followOwn(link, appModel) { activityTarget = $0 } }
             catch { session.refuse(touched, error) }
         }
     }
 }
 
 private struct TranscriptSettingLines: View {
+    @State private var activityTarget: WorkDetailTarget?
     let changes: [TranscriptChange]
     let takeBack: (TranscriptChange) -> Void
     @Environment(AppModel.self) private var appModel
@@ -121,7 +125,7 @@ private struct TranscriptSettingLines: View {
     var body: some View {
         ForEach(changes, id: \.about) { change in
             HStack(alignment: .firstTextBaseline, spacing: NativeAgentSpacing.xs) {
-                Button { if let link = change.link { MacFaceLinks.open(link, appModel) } } label: {
+                Button { if let link = change.link { MacFaceLinks.open(link, appModel, card: $activityTarget) } } label: {
                     Text("\(Text(change.title).font(ShellType.labelMedium).foregroundStyle(ShellInk.text)) \u{00B7} \(change.said)")
                         .multilineTextAlignment(.leading)
                 }
@@ -134,5 +138,6 @@ private struct TranscriptSettingLines: View {
             .font(ShellType.label)
             .foregroundStyle(ShellInk.quiet)
         }
+        .workDetail($activityTarget)
     }
 }

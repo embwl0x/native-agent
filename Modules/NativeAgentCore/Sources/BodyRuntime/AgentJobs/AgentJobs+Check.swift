@@ -13,7 +13,7 @@ extension AgentJobs {
         if job.done?.command == nil {
             verdict = await check(job)
         } else if let started = job.checking {
-            verdict = .init(verdict: .cutOff, output: "This check started \(NativeTimestampFormat.fractionalZulu(started.startedAt)) and the app closed before "
+            verdict = .init(verdict: .cutOff, output: "This check started \(NativeTimestampFormat.local(started.startedAt)) and the app closed before "
                 + "it finished. It was not run again.", fromJobFolder: false, at: Date())
         } else {
             if await flights.isLeaving(dataRoot) { return nil }

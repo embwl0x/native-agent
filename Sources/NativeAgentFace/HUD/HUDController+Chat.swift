@@ -1,11 +1,20 @@
 import AppKit
+import Foundation
 import NativeAgentShared
 import SwiftUI
-// Blueprint: | `HUDController+Chat.swift` | HUD chat sizes, placement beside the card, folding, keyboard handoff and the link to the first waiting answer. Only a summons or an explicit show opens chat. |
+// Blueprint: | `HUDController+Chat.swift` | HUD chat sizes (Small keeps its preferred size and fits its grip, spacer, composer and any measured exchange to the destination display), placement beside the card, folding, keyboard handoff and the link to the first waiting answer. Only a summons or an explicit show opens chat. |
 
-struct HUDChatTop: Equatable {
-    let size: HUDChat
-    let y: CGFloat
+struct HUDHandOver {
+    let id = UUID()
+    let session: String
+    let thing: InHand?
+    let files: [String]
+
+    @MainActor func matches(_ place: String, in model: AppModel) -> Bool {
+        guard session.isEmpty || session == place else { return false }
+        if let thing { return model.hands[place].thing == thing }
+        return files.isEmpty || model.chatPendingAttachments[place]?.contains { files.contains($0.id) } == true
+    }
 }
 
 struct HUDHeard: Equatable {
@@ -35,8 +44,7 @@ extension HUDController {
     }
 
     func showAnswer(_ shown: HUDReply) {
-        guard let reply = replyWaiting, let session = appModel?.activeChatSessionId, session == heard?.session else { return }
-        guard reply == shown else { return }
+        guard let reply = replyWaiting, reply == shown, let session = heard?.session else { return }
         if NSWorkspace.shared.isVoiceOverEnabled {
             showChat()
             NSApp.activate()
@@ -79,17 +87,16 @@ extension HUDController {
             smallRight = nil
         }
         saveLayout()
-        if size == .small, !resume, let session = appModel?.activeChatSessionId {
+        if was == .away, size == .small, !resume, let session = appModel?.activeChatSessionId {
             chatTranscript.standAtNewest(in: session, on: nil)
         }
-        if size == .small, smallSize == nil, let standing = panels[.chat] {
-            let at = smallFrame()
-            if chatTop.size != .small { standing.settleLayout() }
-            if let height = exchange(on: standing, at: at) { smallSize = NSSize(width: at.width, height: max(height, at.height)) }
+        if size == .small, let standing = panels[.chat] {
+            growSmall(on: standing, at: smallFrame())
         }
         if let panel, rested != nil {
             present(panel, yielding: !focus)
             HUDMotion.fold(panel, away: false, to: drawn(panel))
+            settleOrbs()
         } else {
             if was == .away { show(.chat, yielding: !focus) }
             if let panel { settle(panel) }
@@ -119,7 +126,7 @@ extension HUDController {
         chatPutAway = reason == .deliberate
         chat = .away
         chatTyping = false
-        handedOver = false
+        handedOver = nil
         saveLayout()
         if chatRest != .small { smallSize = nil }
         if let panel, chatRest != nil {
@@ -158,13 +165,13 @@ extension HUDController {
             }
         }
         comeToChat()
-        handedOver = true
         return chat
     }
 
-    func sentWhatWasHanded() {
-        guard handedOver, let panel = panels[.chat] else { return }
-        handedOver = false
+    func sentFromChat(_ id: UUID, returning: Bool) {
+        guard handedOver?.id == id else { return }
+        handedOver = nil
+        guard returning, let panel = panels[.chat], panel.isKeyWindow else { return }
         handOn(from: panel)
     }
 
@@ -231,25 +238,28 @@ extension HUDController {
                          y: min(max((frame.maxY - card.glass.midY) / frame.height, 0), 1))
     }
 
-    func highest(in visible: NSRect) -> CGFloat { visible.height * Self.ceiling + 2 * HUDPanel.margin }
+    func highest(in visible: NSRect) -> CGFloat { (visible.height * Self.ceiling).rounded(.down) + 2 * HUDPanel.margin }
 
     private var smallOpeningSize: NSSize {
+        if let smallSize { return smallSize }
+        let saved = standings[Self.smallChat]
+        if let saved, saved.sized == true { return saved.spot.frame.size }
         let margin = 2 * HUDPanel.margin
-        return smallSize ?? NSSize(width: standings[Self.smallChat]?.spot.frame.width ?? HUDPanel.chatGlass.width + margin,
-                                   height: chatComposer + HUDChatPane.grip + margin)
+        return NSSize(width: saved?.spot.frame.width ?? HUDPanel.chatGlass.width + margin, height: HUDPanel.smallest + margin)
     }
 
-    private func smallFrame(_ size: NSSize) -> NSRect {
-        let rests = fullRests ? standings[HUDPane.chat.key]?.orb.map {
-            HUDSpot(NSRect(origin: .zero, size: size), edges: [], on: $0.home).following($0)
-        } : standings[Self.smallChat]?.spot
+    private func smallFrame(_ preferred: NSSize) -> NSRect {
+        let rests = fullRests ? standings[HUDPane.chat.key]?.orb : standings[Self.smallChat]?.spot
+        let visible = rests?.visible ?? card?.visible ?? pageVisible()
+        let size = NSSize(width: min(preferred.width, visible.width), height: min(preferred.height, highest(in: visible)))
         if let smallPath {
             let frame = smallPath.frame
             return NSRect(x: frame.minX, y: smallPath.up ? frame.minY : frame.maxY - size.height, width: frame.width, height: size.height)
         }
         guard let rests else { return besideCard(size) ?? besidePresence(size) }
-        let at = rests.placed()
-        return rests.placed(size, up: at.midY < (rests.visible ?? at).midY)
+        let spot = fullRests ? HUDSpot(NSRect(origin: .zero, size: size), edges: [], on: rests.home).following(rests) : rests
+        let at = spot.placed()
+        return spot.placed(size, up: at.midY < visible.midY)
     }
 
     func smallFrame() -> NSRect { smallFrame(smallOpeningSize) }
@@ -300,29 +310,39 @@ extension HUDController {
 
     func smallReach(_ target: NSRect) -> NSRect {
         guard let visible = Self.screen(containing: target)?.visibleFrame else { return target }
-        let height = max(highest(in: visible), target.height)
+        let height = highest(in: visible)
+        guard target.height < height else { return target }
         return target.union(smallFrame(NSSize(width: target.width, height: height)))
     }
 
     func hugChat() {
-        guard isOn, chat == .small, let panel = panels[.chat], panel.isVisible, !HUDMotion.leaving(panel), !panel.inHand else { return }
-        let now = resting(panel)
-        guard let height = exchange(on: panel, at: now), height - now.height >= 1 else { return }
-        let next = NSSize(width: now.width, height: height)
-        guard next != smallSize else { return }
-        smallSize = next
-        settle(panel)
+        guard isOn, chat == .small, let panel = panels[.chat], panel.lift.pane.shown, !staging(.chat), !HUDMotion.leaving(panel), !panel.inHand else { return }
+        if growSmall(on: panel, at: resting(panel)) { settle(panel) }
     }
 
-    private func exchange(on panel: HUDPanel, at frame: NSRect) -> CGFloat? {
-        guard chatTop.size == .small, abs(panel.paneRect.width - frame.width) < 1, let most = Self.screen(containing: frame).map({ highest(in: $0.visibleFrame) }),
-              most - frame.height >= 1, let reader = chatTranscript.controller, reader.textView.window === panel else { return nil }
-        let around = chatTop.y + reader.restingTop + max(reader.scrollView.contentInsets.bottom, chatComposer) + 2 * HUDPanel.margin
-        return min(around + reader.lastExchange(within: most), most)
+    @discardableResult
+    private func growSmall(on panel: HUDPanel, at frame: NSRect) -> Bool {
+        guard let visible = Self.screen(containing: frame)?.visibleFrame else { return false }
+        let most = highest(in: visible)
+        var preferred = smallOpeningSize
+        guard preferred.height < most else { return false }
+        let top = HUDChatPane.grip + HUDChatPane.spacer + 2 * HUDPanel.margin
+        var height = top + chatComposer
+        if height < most, let reader = chatTranscript.controller, reader.textView.window === panel,
+           reader.sessionID == appModel?.activeChatSessionId,
+           abs(reader.scrollView.frame.width + 2 * HUDPanel.margin - frame.width) < 1 {
+            height = top + reader.restingTop + max(reader.scrollView.contentInsets.bottom, chatComposer)
+            if height < most { height += reader.lastExchange(within: most - height) }
+        }
+        let demand = min(height.rounded(.up), most)
+        guard demand > preferred.height else { return false }
+        preferred.height = demand
+        smallSize = preferred
+        return demand > frame.height
     }
 
     func hugChatSoon() {
-        guard chat == .small, !chatHugs else { return }
+        guard chat == .small, !chatHugs, panels[.chat]?.lift.pane.shown == true, !staging(.chat) else { return }
         chatHugs = true
         DispatchQueue.main.async {
             MainActor.assumeIsolated {
@@ -335,7 +355,7 @@ extension HUDController {
 
     func chatResized(to frame: NSRect) {
         smallSize = frame.size
-        guard let visible = Self.screen(containing: frame)?.visibleFrame, frame.height > highest(in: visible) + 1 else { return }
+        guard let visible = Self.screen(containing: frame)?.visibleFrame, frame.height > highest(in: visible) else { return }
         chat = .full
         smallSize = nil
         standings[HUDPane.chat.key]?.folded = nil
@@ -358,7 +378,6 @@ extension HUDController {
                 }
             }
         }
-        replyWaiting = now.waiting
         judgeReading()
     }
 }

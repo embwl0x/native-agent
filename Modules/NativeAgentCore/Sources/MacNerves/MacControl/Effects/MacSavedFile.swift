@@ -129,7 +129,7 @@ struct MacSavedFile: Sendable {
         let file = Self.shown(destination)
         switch after {
         case .file(let entry) where after == before:
-            return "\(file) reads as it did before this press, last written at \(NativeTimestampFormat.plainZulu(entry.writtenAt))."
+            return "\(file) reads as it did before this press, last written at \(NativeTimestampFormat.local(entry.writtenAt))."
         case .file, .unread, .unnamed: return "\(file) could not be read both before and after this press, so it is not known to be saved."
         case .refused: return "\(file) is outside what I may read, so I can't check whether it was saved."
         case .missing: return "There is no file at \(file), so it is not known to be saved."

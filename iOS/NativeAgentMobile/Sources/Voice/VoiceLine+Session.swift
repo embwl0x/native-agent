@@ -5,36 +5,32 @@ import UIKit
 
 extension VoiceLine {
     func beginLine() {
-        isInterrupted = false
         silencedIn = nil
         heardAt = nil
         checkVoice()
         iCloudBridge.shared.startForegroundReceiving()
-        following = [Task { await followStatus() }, Task { await renewActivity() },
+        following = [Task { await followStatus() },
                      Task { await iCloudSyncEngine.shared.refreshLightweightSnapshots() }]
     }
 
-    func closeLine() {
-        guard phase != .closed else { return }
+    func closeLine(cutIn: Bool = false) {
+        clearAnswer(cutIn: cutIn)
         phase = .closed
+        words = ""
         preparation = nil
         for task in following { task.cancel() }
         following = []
-        ChatStore.shared.voiceLine = nil
-        clearAnswer()
         TalkTimings.shared.settle()
         speaks(in: nil)
-        let ending = activity?.end()
-        activity = nil
-        if UIApplication.shared.applicationState != .active { iCloudBridge.shared.stopForegroundReceiving() }
-        let held = background
-        background = .invalid
-        Task {
-            do { try await audio.rest() }
-            catch { NSLog("[VoiceLine] audio session deactivate failed: %@", error.localizedDescription) }
-            await ending?.value
-            if held != .invalid { UIApplication.shared.endBackgroundTask(held) }
+        if paused == nil {
+            ChatStore.shared.voiceLine = nil
+            activity?.end()
+            activity = nil
+        } else {
+            updateActivity()
         }
+        if UIApplication.shared.applicationState != .active { iCloudBridge.shared.stopForegroundReceiving() }
+        if finishing.isEmpty, carried == 0 { releaseBackground() }
     }
 
     func speaks(in session: String?) {
@@ -52,36 +48,39 @@ extension VoiceLine {
 
     func holdBackground() {
         backgroundIsSpent = false
-        guard background == .invalid else { return }
-        background = UIApplication.shared.beginBackgroundTask(withName: "Voice answer") { [weak self] in
+        guard background == nil else { return }
+        background = BackgroundTime("Voice answer", application: .shared) { [weak self] in
             guard let self else { return }
+            background = nil
             backgroundIsSpent = true
-            clearAnswer()
+            if phase != .closed { clearAnswer() }
             landWhatWasHeard()
             settleAnswers()
-            Task {
-                await self.carrying?.value
-                self.releaseBackground()
-            }
         }
+        if background?.active != true { background = nil }
     }
 
     func releaseBackground() {
-        guard background != .invalid else { return }
-        UIApplication.shared.endBackgroundTask(background)
-        background = .invalid
+        background?.end()
+        background = nil
+    }
+
+    func offerActivity(for take: VoiceTake) {
+        if activity != nil { updateActivity() }
+        else { _ = showActivity(for: take, required: false) }
     }
 
     func showActivity(for take: VoiceTake, required: Bool) -> Bool {
         if activity == nil {
-            let state: PhoneVoiceAttributes.ContentState = required ? .opening(take.first.uuidString) : recordingState(take.first.uuidString)
+            let initial: PhoneVoiceAttributes.ContentState? = required ? .opening(take.first.uuidString) : activityState
+            guard let state = initial else { return false }
             do {
                 guard let shown = try VoiceActivity(agentName: agentName, state: state, required: required) else { return false }
                 activity = shown
                 shown.watch { [weak self, weak shown] in
                     guard let self, let shown, self.activity === shown else { return }
                     self.activity = nil
-                    if self.take?.requiredActivity === shown { self.leave(VoiceActivity.lost) }
+                    if self.paused != nil || self.take?.requiredActivity === shown { self.leave(VoiceActivity.lost) }
                 }
             } catch {
                 notice = Notice(words: error.localizedDescription)
@@ -96,19 +95,13 @@ extension VoiceLine {
         return true
     }
 
-    private func recordingState(_ id: String) -> PhoneVoiceAttributes.ContentState {
-        guard let liveSince else { return .opening(id) }
-        return .init(take: id, operation: .finish, liveSince: liveSince, status: status)
-    }
-
     var activityState: PhoneVoiceAttributes.ContentState? {
-        guard let id = lastTake?.uuidString else { return nil }
-        switch phase {
-        case .closed: return nil
-        case .held, .open: return recordingState(id)
-        case .answering:
-            return .init(take: id, operation: speaksAnswers ? .stopVoice : nil, liveSince: nil, status: status)
-        }
+        guard let id = lastTake?.uuidString, let operation else { return nil }
+        let target: String
+        if paused != nil { target = id + "/paused" }
+        else if let question, phase == .open || question.id != id { target = id + "/" + question.id }
+        else { target = id }
+        return .init(take: target, operation: operation, liveSince: liveSince, status: status, paused: paused != nil ? true : nil)
     }
 
     func updateActivity() {
@@ -116,21 +109,9 @@ extension VoiceLine {
         activity.show(state)
     }
 
-    private func renewActivity() async {
-        while !Task.isCancelled {
-            do { try await Task.sleep(for: .seconds(60)) } catch { return }
-            updateActivity()
-        }
-    }
-
     func endFromOutside(line: String, take: String, operation: PhoneVoiceAttributes.Operation) {
         guard let activity, activity.line == line, activity.isPresent,
               let state = activityState, state.take == take, state.operation == operation else { return }
-        switch operation {
-        case .finish: finish()
-        case .stopVoice:
-            isInterrupted = true
-            stopAnswer(cutIn: true)
-        }
+        tap()
     }
 }

@@ -97,6 +97,11 @@ public enum DoctorEmbeddingDownloadCheck {
             return (CheckResult(source: "extras/coreml and extras/.coreml-download", id: id, title: title, status: "unmeasured",
                                detail: "The memory model transfer is running: \(phase)."), false, false)
         }
+        return await inspectTransfer(dataRoot: dataRoot, descriptor: descriptor, phase: phase)
+    }
+
+    private static func inspectTransfer(dataRoot: URL, descriptor: EmbeddingModelDownload.Descriptor, phase: String) async
+        -> (check: CheckResult, epochMismatch: Bool, resumableTransfer: Bool) {
         let work = dataRoot.appendingPathComponent("extras/.coreml-download/\(descriptor.sha256)")
         if FileManager.default.fileExists(atPath: work.appendingPathComponent("invalid-parts").path) {
             return (CheckResult(source: "extras/.coreml-download/\(descriptor.sha256)",

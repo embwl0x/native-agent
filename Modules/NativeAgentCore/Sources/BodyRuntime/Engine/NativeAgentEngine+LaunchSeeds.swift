@@ -98,15 +98,18 @@ extension NativeAgentEngine {
     }
 
     private static func launchHost(dataRoot: URL) -> (host: any OwnedProgramToolHost, deadlines: OperationDeadlines) {
-        let invocation = ChatToolInvocation()
-        let execution = AppActionExecution(invocation: invocation, deadlines: invocation.deadlines,
-            turnWork: .init(toolInvocation: invocation))
+        let execution = AppActionExecution()
         return (AppToolExecutor.authoredProgramHost(dataRoot: dataRoot, jobStore: AgentJobStore(dataRoot: dataRoot), turn: nil, execution: execution) { _, _, _, _ in nil },
                 execution.deadlines)
     }
 
     @concurrent static func tellNamesGone(dataRoot: URL) async {
         await Parts.tellAfterUpdate(dataRoot: dataRoot, host: launchHost(dataRoot: dataRoot).host)
+    }
+
+    static func tellVersion(_ build: NativeAgentBuildIdentity, dataRoot: URL) {
+        Attention.post(Happening(.body, subject: "app", door: "stem", who: "self",
+            words: "I'm now running NativeAgent \(build.version).", once: "shipped:app:" + build.version, settled: true), dataRoot: dataRoot)
     }
 
     private static func tellFollowedChanged(_ moved: [(id: String, from: String, to: String)], dataRoot: URL) {

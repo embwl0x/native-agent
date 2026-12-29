@@ -166,7 +166,7 @@ extension DoctorFacade {
                 })
             ]), safeDetail: safeDetail)
             let turnDetail = " \(failedIDs.count) failed turn(s) in the retained detail horizon"
-                + (newestFailure.map { ", newest at \(NativeTimestampFormat.plainZulu($0))" } ?? "") + "; \(owing) still owe(s) something; "
+                + (newestFailure.map { ", newest at \(NativeTimestampFormat.local($0))" } ?? "") + "; \(owing) still owe(s) something; "
                 + "\(failedTurns.unreadable) unreadable trace row(s)."
             let failed = malformed > 0 || failedTurns.unreadable > 0 || owing > 0
             return CheckResult(source: "activity/events.jsonl and experiences/experiences.sqlite",

@@ -322,7 +322,7 @@ public enum MacAppActGate {
     }
     static func elementRefusal(_ element: AXUIElement, context: MacOperationContext) -> MacAppActRefusal? {
         var pid: pid_t = 0
-        guard AXUIElementGetPid(element, &pid) == .success else {
+        guard unsafe AXUIElementGetPid(element, &pid) == .success else {
             return unavailable("the element no longer reports its process", next: "Look again and act on a fresh handle")
         }
         return refusal(pid: pid, looking: context.looking, context: context)

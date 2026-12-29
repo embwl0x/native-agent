@@ -16,7 +16,7 @@ extension WorkRound {
         else if !outputs.isEmpty { left = DeskLeft(.made, words: "") }
         else { return nil }
         let heard = try await ExperienceStore.at(dataRoot).experience(turn)
-        if heard?.attribution?.speaker == .myself, let answer = heard?.owes["answer"]?.evidence, answer.source == TurnRunner.transcriptRef(session, "").source {
+        if heard?.attribution?.speaker == .myself, let answer = heard?.owes["answer"]?.evidence, answer.source == DataRootPaths.transcriptSource(session) {
             left.answer = session + "/" + answer.id
         }
         return left

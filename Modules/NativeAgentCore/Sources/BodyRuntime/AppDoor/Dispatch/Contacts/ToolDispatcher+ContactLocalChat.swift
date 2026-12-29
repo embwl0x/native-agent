@@ -34,21 +34,7 @@ extension ToolDispatcher {
                 """)
         }
 
-        var messages: [LLMMessage] = []
-        if let target = invocation.liveTarget, let record = target.recordID {
-            let store = AgentConversationStore(dataRoot: dataRoot)
-            let earlier = (try store.records().first { $0.id == record }?.exchanges ?? []).filter { $0.id != target.operationID && $0.replied }
-            var room = 64 * 1024, said: [(prompt: String, reply: String)] = []
-            for exchange in try store.withWords(earlier, agent: "peer:" + contact.id).reversed() {
-                guard let prompt = exchange.prompt, let reply = exchange.reply else { continue }
-                room -= prompt.utf8.count + reply.utf8.count
-                guard room >= 0 else { break }
-                said.append((prompt, reply))
-            }
-            for exchange in said.reversed() { messages += [.user(exchange.prompt), .assistantText(exchange.reply)] }
-        }
-        messages.append(.user(message))
-
+        let messages = try localChatMessages(invocation: invocation, contact: contact, message: message)
         let loaded: [String]
         do {
             var request = URLRequest(url: models)
@@ -113,24 +99,7 @@ extension ToolDispatcher {
                 }
             }
         } catch {
-            var result = receipt
-            result["sent"] = .null
-            if Task.isCancelled || error is CancellationError {
-                result["status"] = .string("cancelled")
-                result["terminal"] = .bool(true)
-                result["detail"] = .string("The conversation was stopped.")
-            } else if let failure = ProviderFailure.report(error, work: .outcomeUnknown) {
-                Self.peerFailure(failure, into: &result)
-            } else {
-                result["status"] = .string("outcome_unknown")
-                result["terminal"] = .bool(true)
-                result["detail"] = .string("\(row.displayName)'s answer did not finish: \(ProviderFailure.diagnosticDescription(error))")
-            }
-            if !said.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                result["reply"] = .string(said)
-                result["untrusted_remote_data"] = .bool(true)
-            }
-            return .object(result)
+            return Self.interruptedLocalChat(error, receipt: receipt, row: row, said: said)
         }
         store.recordProof(peerID: contact.id, outbound: true)
         store.clearUnavailable(peerID: contact.id, before: began)
@@ -155,6 +124,45 @@ extension ToolDispatcher {
         receipt["status"] = .string("replied")
         receipt["completed"] = .bool(true)
         return .object(receipt)
+    }
+
+    private static func interruptedLocalChat(_ error: Error, receipt: [String: JSONValue], row: AgentHostRow, said: String) -> JSONValue {
+        var result = receipt
+        result["sent"] = .null
+        if Task.isCancelled || error is CancellationError {
+            result["status"] = .string("cancelled")
+            result["terminal"] = .bool(true)
+            result["detail"] = .string("The conversation was stopped.")
+        } else if let failure = ProviderFailure.report(error, work: .outcomeUnknown) {
+            Self.peerFailure(failure, into: &result)
+        } else {
+            result["status"] = .string("outcome_unknown")
+            result["terminal"] = .bool(true)
+            result["detail"] = .string("\(row.displayName)'s answer did not finish: \(ProviderFailure.diagnosticDescription(error))")
+        }
+        if !said.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            result["reply"] = .string(said)
+            result["untrusted_remote_data"] = .bool(true)
+        }
+        return .object(result)
+    }
+
+    private func localChatMessages(invocation: ChatToolInvocation, contact: AgentPeerContact, message: String) throws -> [LLMMessage] {
+        var messages: [LLMMessage] = []
+        if let target = invocation.liveTarget, let record = target.recordID {
+            let store = AgentConversationStore(dataRoot: dataRoot)
+            let earlier = (try store.records().first { $0.id == record }?.exchanges ?? []).filter { $0.id != target.operationID && $0.replied }
+            var room = 64 * 1024, said: [(prompt: String, reply: String)] = []
+            for exchange in try store.withWords(earlier, agent: "peer:" + contact.id).reversed() {
+                guard let prompt = exchange.prompt, let reply = exchange.reply else { continue }
+                room -= prompt.utf8.count + reply.utf8.count
+                guard room >= 0 else { break }
+                said.append((prompt, reply))
+            }
+            for exchange in said.reversed() { messages += [.user(exchange.prompt), .assistantText(exchange.reply)] }
+        }
+        messages.append(.user(message))
+        return messages
     }
 
     static func loadedChatModels(_ data: Data) -> [String]? {

@@ -47,28 +47,34 @@ extension ApprovalExecution {
             self.execute = execute
         }
     }
-    @discardableResult
-    public func reconcileUnappliedApprovalExecutions(
-        dataRoot: URL, records: [ApprovalRecord]
-    ) async throws -> Int {
-        let inbox = ApprovalInbox(root: dataRoot)
-        let folded = try await inbox.keepNewestAskings() + inbox.takeBackEndedAskers()
-        let executed = await Self.reconcileUnappliedApprovalExecutions(
-            kinds: approvalExecutors(turn: nil), records: records)
-        let chatTools = await reconcileUnappliedChatToolApprovalExecutions(dataRoot: dataRoot, records: records)
-        let connectors = await reconcileUnappliedConnectorActionApprovals(dataRoot: dataRoot, records: records)
-        let interrupted = await settleInterruptedApprovals(dataRoot: dataRoot, records: records)
-        try await checkpointApprovalReconciliation(dataRoot: dataRoot, records: records, retry: chatTools.failures)
-        return folded + executed + chatTools.executed + connectors + interrupted
+    struct Recovery: Sendable {
+        let folded: Int
+        let ended: Int
+        let open: Int
+
+        var summary: String { "\(ended) new endings, \(open) still open, \(folded) requests folded" }
     }
-    func settleInterruptedApprovals(dataRoot: URL, records: [ApprovalRecord]) async -> Int {
+
+    func reconcileUnappliedApprovalExecutions(dataRoot: URL, records: [ApprovalRecord]) async throws -> Recovery {
         let inbox = ApprovalInbox(root: dataRoot)
-        var settled = 0
+        let folded: Int
+        do { folded = try await inbox.keepNewestAskings() + inbox.takeBackEndedAskers() }
+        catch is CancellationError { throw CancellationError() }
+        catch { throw ToolFailureError("Could not fold approval requests: " + error.localizedDescription, effects: .unknown) }
+        await Self.reconcileUnappliedApprovalExecutions(kinds: approvalExecutors(turn: nil), records: records)
+        let retry = await reconcileUnappliedChatToolApprovalExecutions(dataRoot: dataRoot, records: records)
+        await reconcileUnappliedConnectorActionApprovals(dataRoot: dataRoot, records: records)
+        await settleInterruptedApprovals(dataRoot: dataRoot, records: records)
+        return try await checkpointApprovalReconciliation(dataRoot: dataRoot, records: records, retry: retry, folded: folded)
+    }
+
+    private func settleInterruptedApprovals(dataRoot: URL, records: [ApprovalRecord]) async {
+        let inbox = ApprovalInbox(root: dataRoot)
         for rec in records where rec.decision == "approved" && rec.executedAction == nil
             && rec.payload.objectValue?["kind"] == .string("agent_acp_live_approval") {
             guard let decided = rec.resolvedAt.flatMap(NativeTimestampFormat.parseISO8601FractionalFirst),
                   decided < AbandonedTurnReconciler.processEpoch else { continue }
-            if await ApprovalExecutionOwners.perform(rec, inbox: inbox, operation: {
+            _ = await ApprovalExecutionOwners.perform(rec, inbox: inbox, operation: {
                 let live: ApprovalRecord
                 do { live = try await inbox.get(rec.id) }
                 catch is CancellationError { return nil }
@@ -76,9 +82,8 @@ extension ApprovalExecution {
                 return Self.interruptedSettlement(action: rec.action, detail: """
                     No record confirms delivery of the approval before the previous app process ended. Whether the peer acted on the answer is unknown.
                     """)
-            }) { settled += 1 }
+            })
         }
-        return settled
     }
     static func interruptedSettlement(action: String, op: String = "approval_interrupted", fields: [String: JSONValue] = [:],
                                       detail: String? = nil) -> ApprovalExecutionOwners.Settlement {
@@ -122,24 +127,36 @@ extension ApprovalExecution {
                 return true
             }
         } catch {
+            if error is CancellationError { throw error }
             nativeLog("[approvalReconcile] scan failed: \(String(describing: error))")
-            throw error
+            throw ToolFailureError("Could not scan saved approval decisions: " + error.localizedDescription, effects: .none)
         }
     }
-    public func checkpointApprovalReconciliation(
-        dataRoot: URL, records: [ApprovalRecord], retry: Set<String> = []
-    ) async throws {
-        guard !records.isEmpty else { return }
+    private func checkpointApprovalReconciliation(
+        dataRoot: URL, records: [ApprovalRecord], retry: Set<String>, folded: Int
+    ) async throws -> Recovery {
+        guard !records.isEmpty else { return Recovery(folded: folded, ended: 0, open: 0) }
+        let refreshed: [ApprovalRecord]
+        do { refreshed = try await ApprovalInbox(root: dataRoot).list(filter: .resolved) }
+        catch is CancellationError { throw CancellationError() }
+        catch { throw ToolFailureError("Could not verify approval endings: " + error.localizedDescription, effects: .unknown) }
+        let missing = Set(records.filter { $0.executedAction == nil }.map(\.id))
+        let ended = Set(refreshed.filter { $0.executedAction != nil }.map(\.id)).intersection(missing)
+        let selected = Set(records.map(\.id))
+        let domains = approvalExecutors(turn: nil)
+        let unresolved = refreshed.filter { record in
+            selected.contains(record.id) && ((record.executedAction == nil && (record.decision == "approved"
+                || record.action.hasPrefix("connector.action.")
+                || domains.contains { executor in ExecutionEventVocabulary.matches(record.action, executor.action) }))
+                || retry.contains(record.id))
+        }.map(\.id)
+        let retainedIDs = Set(refreshed.map(\.id))
+        let awaitingEnding = refreshed.filter { record in
+            selected.contains(record.id) && record.executedAction == nil && Self.chatToolApprovalReplay(from: record) != nil
+        }
+        let open = Set(unresolved).union(awaitingEnding.map(\.id))
+        let recovery = Recovery(folded: folded, ended: ended.count, open: open.count)
         do {
-            let refreshed = try await ApprovalInbox(root: dataRoot).list(filter: .resolved)
-            let selected = Set(records.map(\.id))
-            let domains = approvalExecutors(turn: nil)
-            let unresolved = refreshed.filter { record in
-                selected.contains(record.id) && ((record.executedAction == nil && (record.decision == "approved"
-                    || domains.contains { executor in ExecutionEventVocabulary.matches(record.action, executor.action) }))
-                    || retry.contains(record.id))
-            }.map(\.id)
-            let retainedIDs = Set(refreshed.map(\.id))
             try ApprovalReconciliationCursor.saved(dataRoot).edit { cursor in
                 cursor.retry.removeAll { selected.contains($0) || !retainedIDs.contains($0) }
                 cursor.retry.append(contentsOf: unresolved)
@@ -155,17 +172,11 @@ extension ApprovalExecution {
                 }
                 cursor.boundaryIDs.formIntersection(retainedIDs)
             }
-        } catch {
-            nativeLog("[approvalReconcile] checkpoint failed: \(error)")
-            throw error
-        }
+            return recovery
+        } catch is CancellationError { throw CancellationError() }
+        catch { throw ToolFailureError("Could not save approval checkpoint (\(recovery.summary)): " + error.localizedDescription, effects: .unknown) }
     }
-    @discardableResult
-    public static func reconcileUnappliedApprovalExecutions(
-        kinds: [ApprovalExecutor],
-        records: [ApprovalRecord]
-    ) async -> Int {
-        var executed = 0
+    static func reconcileUnappliedApprovalExecutions(kinds: [ApprovalExecutor], records: [ApprovalRecord]) async {
         for kind in kinds {
             for rec in records where rec.executedAction == nil
                 && ExecutionEventVocabulary.matches(rec.action, kind.action) {
@@ -173,10 +184,8 @@ extension ApprovalExecution {
                     + "\(rec.id) (decision: \(rec.decision ?? "?"))")
                 do { try await kind.execute(rec) }
                 catch { nativeLog("[approvalReconcile] \(kind.action) failed for \(rec.id): \(error)") }
-                executed += 1
             }
         }
-        return executed
     }
     public func approvalExecutors(turn: Turn?) -> [ApprovalExecutor] {
         let client = self

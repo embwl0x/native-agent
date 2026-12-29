@@ -8,6 +8,9 @@ extension AdaptiveMemoryPromoter {
         guard let meaning = run.interpretation else {
             return AdaptiveMemoryObservation(proposals: [], extraction: .init(candidates: [], semanticStatus: .unavailable))
         }
+        for part in meaning.dropped ?? [] where run.unsettled(part) && !Task.isCancelled {
+            await acknowledge(part, run)
+        }
         let wasMarked = run.moment.partProgress[.leaned]?.settled == true
         let marked = if wasMarked { true } else if !Task.isCancelled { await settleRecalled(meaning, run) } else { false }
         let cognition = AfterTurnPart.cognition.filter { meaning.accepted($0) && run.unsettled($0) }
@@ -25,7 +28,7 @@ extension AdaptiveMemoryPromoter {
             await settleFacts(memories, run)
         }
         if !Task.isCancelled { await applyPromiseParts(meaning, run) }
-        if let rejections = meaning.rejections, !rejections.isEmpty {
+        if run.newJudgment != nil, let rejections = meaning.rejections, !rejections.isEmpty {
             Self.whyInterpretation(turn: run.turn.id, session: run.sessionId, surface: run.surface,
                 route: TurnEnvelope.current(turn: run.turn, surface: run.surface).replyRoute,
                 outcome: "judgment parts remain owed", heldTurn: run.turn, owedParts: rejections,
@@ -47,7 +50,7 @@ extension AdaptiveMemoryPromoter {
         }
         var observation = AdaptiveMemoryObservation(proposals: run.staged,
             extraction: .init(candidates: run.accepted,
-                semanticStatus: meaning.accepted(.memories) ? .succeeded : .deferred,
+                semanticStatus: meaning.accepted(.memories) ? .succeeded : meaning.dropped?.contains(.memories) == true ? .failed : .deferred,
                 semanticCandidateCount: run.decisions.count),
             savedCorrectionCount: run.savedCorrections, pendingCorrectionCount: run.pendingCorrections,
             failedCorrectionCount: run.failedCorrections, stagingFailed: run.stagingFailed || run.applicationFailed)

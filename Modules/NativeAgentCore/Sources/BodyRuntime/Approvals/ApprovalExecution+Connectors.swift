@@ -9,19 +9,11 @@ import DeskCore
 import ProviderRouting
 // Blueprint: | `ApprovalExecution+Connectors.swift` | Connector approval replay and verified execution |
 extension ApprovalExecution {
-    @discardableResult
-    public func reconcileUnappliedConnectorActionApprovals(
-        dataRoot: URL,
-        records: [ApprovalRecord]
-    ) async -> Int {
-        let client = self
-        var executed = 0
+    func reconcileUnappliedConnectorActionApprovals(dataRoot: URL, records: [ApprovalRecord]) async {
         for record in records
         where record.action.hasPrefix("connector.action.") && record.executedAction == nil {
-            _ = await client.applyResolvedConnectorAction(from: record, dataRoot: dataRoot)
-            executed += 1
+            _ = await applyResolvedConnectorAction(from: record, dataRoot: dataRoot)
         }
-        return executed
     }
     public struct ConnectorActionApprovalReplay: Sendable {
         public let actionID: String
@@ -64,7 +56,7 @@ extension ApprovalExecution {
         }
         guard record.status == "resolved", let decision = record.decision else { return false }
         guard decision == "approved" else {
-            try? await ApprovalInbox(root: dataRoot).annotateExecution(
+            return await ApprovalInbox(root: dataRoot).recordReplayOutcome(
                 record.id,
                 executedAction: .object([
                     "op": .string("connector_action_replay"),
@@ -73,13 +65,12 @@ extension ApprovalExecution {
                 ]),
                 detail: "Connector action \(decision); no connector call ran."
             )
-            return true
         }
         guard let replay = Self.connectorActionApprovalReplay(from: record),
               let descriptor = connectorActionDescriptors().first(where: {
                   $0.id == replay.actionID && $0.connectorId == replay.connectorID
               }) else {
-            try? await ApprovalInbox(root: dataRoot).annotateExecution(
+            await ApprovalInbox(root: dataRoot).recordReplayOutcome(
                 record.id,
                 executedAction: .object([
                     "op": .string("connector_action_replay"),
@@ -101,7 +92,7 @@ extension ApprovalExecution {
         case .spent:
             break
         case .alreadySpent:
-            try? await inbox.annotateExecution(
+            await inbox.recordReplayOutcome(
                 record.id,
                 executedAction: .object([
                     "op": .string("connector_action_replay"),
@@ -114,7 +105,7 @@ extension ApprovalExecution {
             )
             return false
         case .unavailable:
-            try? await inbox.annotateExecution(
+            await inbox.recordReplayOutcome(
                 record.id,
                 executedAction: .object([
                     "op": .string("connector_action_replay"),

@@ -6,7 +6,7 @@ struct PhoneGlanceWidget: Widget {
     var body: some WidgetConfiguration {
         StaticConfiguration(kind: PhoneGlance.widgetKind, provider: PhoneGlanceProvider()) { entry in
             PhoneGlanceView(glance: entry.glance)
-                .widgetURL(entry.glance?.link)
+                .widgetURL(entry.glance?.destination)
                 .containerBackground(.background, for: .widget)
         }
         .configurationDisplayName("What Waits for You")
@@ -80,7 +80,7 @@ private struct PhoneGlanceView: View {
         case .promise: "Something I said I'd bring you"
         case .result: "What you asked for is ready"
         case .rest: "Nothing waits for you"
-        case nil: "Open me on this iPhone first"
+        case nil: "Open NativeAgent to get started"
         }
     }
 
@@ -90,7 +90,7 @@ private struct PhoneGlanceView: View {
         case .promise: "bell"
         case .result: "tray.full"
         case .rest: "moon"
-        case nil: "iphone"
+        case nil: "app"
         }
     }
 

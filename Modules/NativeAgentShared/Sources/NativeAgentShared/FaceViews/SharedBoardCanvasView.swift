@@ -193,8 +193,8 @@ public struct SharedBoardCanvasView: View {
 
     public var body: some View {
         let picture = drawing
-        let hovered = hover.flatMap { geometry.hit(picture, at: camera.board($0), scale: camera.scale) }
-        let dot = joinDot(in: picture, at: hover)
+        let hovered = hoverHit(in: picture)
+        let dot = hovered?.dot
         let joining = hand.flatMap { hand -> (from: String, to: CGPoint)? in
             guard case .join(let from) = hand.kind else { return nil }
             return (from, hand.camera.board(hand.now))
@@ -282,10 +282,11 @@ public struct SharedBoardCanvasView: View {
             _ = picture.add(stroke.arguments)
         } else if let change = movement(hand) {
             if table {
-                for put in placement(hand, change) where !hidden.contains(put.id) {
-                    if let index = picture.elements.firstIndex(where: { $0.id == put.id }) {
-                        picture.elements[index].fields.merge(put.fields) { _, new in new }
-                    }
+                let puts = placement(hand, change)
+                let position = picture.positions(for: puts.count)
+                for put in puts where !hidden.contains(put.id) {
+                    guard let index = position(put.id) else { continue }
+                    picture.elements[index].fields.merge(put.fields) { _, new in new }
                 }
             } else {
                 picture = hand.document
@@ -354,8 +355,7 @@ public struct SharedBoardCanvasView: View {
                    distance(camera.view(CGPoint(x: frame.minX + $0.x * frame.width, y: frame.minY + $0.y * frame.height)), point) <= 9
                }) {
                 kind = .resize(chosen, corner)
-            } else if let hover, let dot = joinDot(in: document, at: hover), distance(camera.view(dot), point) <= 9,
-                      let source = geometry.hit(document, at: camera.board(hover), scale: camera.scale) {
+            } else if table, let source = hoverHit(in: document), let dot = source.dot, distance(camera.view(dot), point) <= 9 {
                 kind = .join(source.id)
             } else if let under, under.type != "arrow", let frame = geometry.frame(under) {
                 let rim = 8 / camera.scale
@@ -440,8 +440,11 @@ public struct SharedBoardCanvasView: View {
     private func placements(_ ids: [String], keys: Set<String>, from original: BoardDocument, _ change: BoardEdit) -> [TableElementEdit] {
         var result = original
         guard change.apply(&result) else { return [] }
+        let position = original.positions(for: ids.count)
         return ids.compactMap { id in
-            guard let element = result.element(id), element != original.element(id) else { return nil }
+            guard let index = position(id) else { return nil }
+            let element = result.elements[index]
+            guard element != original.elements[index] else { return nil }
             return TableElementEdit(.put, id, element.fields.filter { keys.contains($0.key) })
         }
     }
@@ -455,10 +458,11 @@ public struct SharedBoardCanvasView: View {
         ])
     }
 
-    private func joinDot(in picture: BoardDocument, at hover: CGPoint?) -> CGPoint? {
-        guard table, changeable, tool == .select, let hover else { return nil }
+    private func hoverHit(in picture: BoardDocument) -> (id: String, dot: CGPoint?)? {
+        guard let hover else { return nil }
         let spot = camera.board(hover)
-        return geometry.hit(picture, at: spot, scale: camera.scale).flatMap { geometry.joinDot($0, at: spot) }
+        guard let hit = geometry.hit(picture, at: spot, scale: camera.scale) else { return nil }
+        return (hit.id, table && changeable && tool == .select ? geometry.joinDot(hit, at: spot) : nil)
     }
 
     private func join(_ from: String, at point: CGPoint, in picture: BoardDocument, camera: BoardCamera, seen: Int) {

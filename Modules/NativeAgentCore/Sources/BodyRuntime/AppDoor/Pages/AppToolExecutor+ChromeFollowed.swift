@@ -28,13 +28,22 @@ extension AppToolExecutor {
     }
 
     static func chromeFollowed(_ obj: [String: JSONValue], snapshot: JSONValue?) -> [String: JSONValue] {
-        guard case .object(let later)? = snapshot?.objectValue?["followed"], let id = later["actionId"], id == obj["receipt"]?.objectValue?["id"] else { return obj }
+        guard let frame = snapshot?.objectValue, var receipt = obj["receipt"]?.objectValue,
+              case .int(let tab)? = receipt["tabId"], frame["tabId"] == .int(tab),
+              case .int(let sequence)? = receipt["userSequence"], frame["userSequence"] == .int(sequence),
+              let later = frame["followed"]?.objectValue, let id = later["actionId"]?.nonblankString, receipt["id"] == .string(id) else { return obj }
         var result = obj
         if let opened = later["opened"] { result["opened"] = opened }
         guard ["none_seen", "target_gone", "navigation_started"].contains(obj["consequence"]?.stringValue ?? "none_seen"),
               let consequence = later["consequence"], consequence != .string("none_seen") else { return result }
-        for key in ["consequence", "dialog", "url", "movedTo", "transitionQualifiers", "targetChange"] { result[key] = later[key] ?? result[key] }
-        if obj["outcome"] == .string("succeeded"), let seen = later["verification"], var receipt = obj["receipt"]?.objectValue {
+        if consequence == .string("state_changed") || consequence == .string("dialog_opened") {
+            guard obj["outcome"] == .string("succeeded"), later["verification"] == .string("verified"),
+                  consequence == .string("state_changed") ? later["targetChange"]?.objectValue?.isEmpty == false : later["dialog"]?.stringValue != nil
+            else { return result }
+            if consequence == .string("state_changed") { result["targetChanged"] = .bool(true) }
+        }
+        for key in ["consequence", "dialog", "url", "documentId", "movedTo", "transitionQualifiers", "targetChange"] { result[key] = later[key] ?? result[key] }
+        if obj["outcome"] == .string("succeeded"), let seen = later["verification"] {
             receipt["verification"] = seen
             result["verification"] = seen; result["receipt"] = .object(receipt)
         }
@@ -86,7 +95,8 @@ extension AppToolExecutor {
                 + (obj["open_note"]?.stringValue ?? "That tab was not opened; open the address to read it.")
         case "target_gone":
             return "\(verb.lowercased()) unverified: the page acknowledged it and the control is gone, which a redraw also does. Check before repeating it."
-        default: return "\(verb.lowercased()) unverified: the page acknowledged it. Check before repeating it."
+        default:
+            return "\(verb) reached the control. Its effect is unconfirmed. Check the page before repeating it."
         }
     }
 }

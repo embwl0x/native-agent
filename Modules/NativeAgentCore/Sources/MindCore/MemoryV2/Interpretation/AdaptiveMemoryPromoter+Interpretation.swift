@@ -37,7 +37,7 @@ extension AdaptiveMemoryPromoter {
         let speaker = Self.otherSpeaker(recordedTurn.attribution, standing: recordedTurn.standingAgentName,
             envelope: TurnEnvelope.fromPersistedMetadata(recordedTurn.envelope), surface: recordedTurn.surface,
             words: recordedTurn.user, attested: recordedTurn.userSpeakerAttested == true)
-        if !held {
+        if !held, recordedTurn.heardWaits?.isEmpty ?? true {
             guard speaker == nil, recordedTurn.standingAgentName == nil, let liveRoot, self.memory === memory,
                   SessionConversation.kind(sessionId, dataRoot: liveRoot, includingArchived: true)?.isPersonConversation == true else {
                 Self.whyInterpretation(turn: turnId ?? origin?.runId ?? origin?.messageId ?? momentID, session: sessionId, surface: surface,
@@ -196,7 +196,7 @@ extension AdaptiveMemoryPromoter {
                 guard let recorded = moment.input?.turn else {
                     throw ToolFailureError("The moment has no recorded turn for its completed acts.", effects: .none)
                 }
-                completedActs = try await Self.completedActs(recorded, dataRoot: momentDoor.dataRoot)
+                completedActs = try await MemoryManagerAct.completedActs(recorded, dataRoot: momentDoor.dataRoot)
             } catch {
                 if Self.isCancellation(error) {
                     return AdaptiveMemoryObservation(proposals: [], extraction: .init(candidates: [], semanticStatus: .failed,
@@ -222,9 +222,10 @@ extension AdaptiveMemoryPromoter {
         let assistant = assistantMessage.trimmingCharacters(in: .whitespacesAndNewlines)
         let personWords = recordedShare == .whole ? (moment.input?.turn).map(Self.settlementWords) ?? "" : ""
         var replyDelivered = false
-        if run.judging, recordedShare == .whole, let recorded = moment.input?.turn {
+        if recordedShare == .whole, let recorded = moment.input?.turn,
+           run.judges(.promises) || run.judges(.settled) || run.judges(.cares) || run.judges(.memories) {
             replyDelivered = await self.replyDelivered(recorded)
-            if run.judges(.promises), let runID = recorded.runId, recorded.repliedAt != nil,
+            if run.judges(.promises) || run.judges(.settled), let runID = recorded.runId, recorded.repliedAt != nil,
                let envelope = TurnEnvelope.fromPersistedMetadata(recorded.envelope),
                AgentBridgeCompletionRoute.Kind(surface: envelope.replyRoute.surface) == .callerResult,
                let heard = envelope.answerExperienceID {
@@ -236,7 +237,9 @@ extension AdaptiveMemoryPromoter {
                         run.callerReply = answer.face?.words.trimmedNonEmpty
                     }
                 } catch {
-                    run.blockJudgment(.promises, because: "Caller delivery could not be read: " + error.localizedDescription)
+                    for part in [AfterTurnPart.promises, .settled] {
+                        run.blockJudgment(part, because: "Caller delivery could not be read: " + error.localizedDescription)
+                    }
                 }
             }
         }
@@ -252,6 +255,11 @@ extension AdaptiveMemoryPromoter {
                     openMoments = items.filter(MyQueue.carries)
                 } else {
                     openMoments = items.filter { MyQueue.entry($0) != nil }
+                }
+                if recordedShare == .whole, let heard = moment.input?.turn?.heardWaits, !heard.isEmpty {
+                    let ids = Set(heard)
+                    let current = items.filter { ids.contains($0.handle) && MyQueue.entry($0) != nil }
+                    openMoments = current + openMoments.filter { !ids.contains($0.handle) }
                 }
                 openMomentsUnavailable = nil
             } catch {
@@ -418,7 +426,11 @@ extension AdaptiveMemoryPromoter {
                     replyToContact = PeerDataTaint.sourceName(momentDoor.dataRoot, "peer:" + id)?.trimmedNonEmpty
                 } else { replyToContact = nil }
                 let query = MemoryV2RecallRequest(text: "\(user)\n\(assistant)", topK: MemoryManagerLane.recallTopK, surface: surface)
-                let recalled = try await memory.recall(query, recordingUsage: false) { names in
+                func evidence(_ record: MemoryRecord) -> MemoryManagerExistingMemory {
+                    MemoryManagerExistingMemory(id: record.id, content: record.text,
+                        correctionSubject: record.extras?.objectValue?["correction_subject"]?.stringValue, kind: record.memoryKind, metadata: record.extras)
+                }
+                let recalled = try await memory.recallPage(query) { names in
                     let speaker: String?
                     if let attribution {
                         speaker = attribution.speakerName(dataRoot: momentDoor.dataRoot, user: names.user, agent: names.agent)
@@ -430,11 +442,7 @@ extension AdaptiveMemoryPromoter {
                     let reply = MemoryRecallQueryExpansion.rewrite(assistant, speaker: names.agent, addressee: addressed)
                     guard incoming != nil || reply != nil || anchor != nil else { return nil }
                     return ([incoming ?? user] + (anchor.map { [$0] } ?? []) + [reply ?? assistant]).joined(separator: "\n")
-                }.scored.map {
-                    MemoryManagerExistingMemory(id: $0.record.id, content: $0.record.text,
-                        correctionSubject: $0.record.extras?.objectValue?["correction_subject"]?.stringValue,
-                        kind: $0.record.memoryKind)
-                }
+                }.hits.map { evidence($0.memory.record) }
                 let now = Date()
                 let eligible = try await memory.standingMemoryCandidates().filter {
                     $0.status == "active"
@@ -449,10 +457,7 @@ extension AdaptiveMemoryPromoter {
                     .sorted(by: { $0.createdAt > $1.createdAt }).prefix(24) where record.pinned != true {
                     standingRecords.append(record)
                 }
-                existing = standingRecords.map { record in
-                    MemoryManagerExistingMemory(id: record.id, content: record.text,
-                        correctionSubject: record.extras?.objectValue?["correction_subject"]?.stringValue, kind: record.memoryKind)
-                }
+                existing = standingRecords.map(evidence)
                 standing = existing.count
                 let plans = owner
                     ? try await memory.standingPlans(shownTo: surface).prefix(MemoryManagerLane.planCap).map {
@@ -487,7 +492,7 @@ extension AdaptiveMemoryPromoter {
     }
 
     private func readShown(_ run: MemoryInterpretationRun) async {
-        guard run.judging, run.recordedShare == .whole, !run.careWake, run.storedMeaning?.recalled == nil,
+        guard run.judging, run.recordedShare == .whole, !run.careWake, run.storedMeaning == nil,
               let shown = run.moment.input?.turn?.recalled else { return }
         do {
             run.recalled = AskedRecall(shown, standing: try await run.momentDoor.stillShown(shown.memories, run.surface))
@@ -516,7 +521,7 @@ extension AdaptiveMemoryPromoter {
             assistantMessage: assistant,
             existing: existing,
             standing: standing,
-            pendingTargets: pendingRows.map { MemoryManagerExistingMemory(id: $0.id, content: $0.content) },
+            pendingTargets: pendingRows.map { MemoryManagerExistingMemory(id: $0.id, content: $0.content, metadata: $0.metadata) },
             personName: fromReply ? "NativeAgent" : recorded?.attribution?.personLabel ?? speaker ?? originalHumanName,
             standingAgent: standingAgent, appAuthored: fromReply, took: origin?.took,
             occurredAt: origin?.occurredAt,

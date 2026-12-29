@@ -1,4 +1,5 @@
 import Foundation
+import NativeAgentShared
 import NativeAgentCore
 import PersistenceCore
 // Blueprint: | `CognitiveSubstrate+Values.swift` | `CognitiveSubstrate`: the marks the app's own machinery leaves in saved text, stable ids and saved values read back |
@@ -39,12 +40,8 @@ extension CognitiveSubstrate {
     }
 
     func stableDigest(_ text: String) -> String {
-        var hash: UInt64 = 1_469_598_103_934_665_603
-        for byte in text.utf8 {
-            hash ^= UInt64(byte)
-            hash &*= 1_099_511_628_211
-        }
-        return String(format: "%012llu", hash % 1_000_000_000_000)
+        let hash = StableHash.fnv1a64(text, seed: 1_469_598_103_934_665_603)
+        return unsafe String(format: "%012llu", hash % 1_000_000_000_000)
     }
 
     func dateValue(_ value: JSONValue?) -> Date? {

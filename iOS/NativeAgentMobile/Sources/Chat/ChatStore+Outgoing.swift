@@ -3,8 +3,6 @@ import NativeAgentShared
 // Blueprint: | `ChatStore+Outgoing.swift` | What becomes of each message the user wrote here: what stopped one and starts it again, how far it got by its own record, and what the user wants of it |
 
 extension ChatStore {
-    var currentPairing: String? { iCloudSyncEngine.shared.pairingFingerprint }
-
     func outgoingSend(_ id: UUID) -> OutgoingSend? { outgoing.first { $0.id == id } }
 
     func outgoingSend(_ run: String) -> OutgoingSend? { UUID(uuidString: run).flatMap { outgoingSend($0) } }
@@ -36,7 +34,10 @@ extension ChatStore {
         outgoing.filter { $0.pull == nil && isInSelectedConversation($0) && ($0.reached != .taken || canDeliverQueuedSend($0)) }
     }
 
-    func canDeliverQueuedSend(_ queued: OutgoingSend) -> Bool { queued.pairingFingerprint == currentPairing }
+    func canDeliverQueuedSend(_ queued: OutgoingSend) -> Bool {
+        iCloudSyncEngine.shared.pairingStore?.repairPaused != true && waitingForRepairRead != queued.pairingFingerprint
+            && queued.pairingFingerprint == currentPairing
+    }
 
     func belongsElsewhere(_ queued: OutgoingSend) -> Bool {
         currentPairing.map { $0 != queued.pairingFingerprint } ?? false
@@ -53,14 +54,12 @@ extension ChatStore {
         }
     }
 
-    func isBehindAnswer(_ send: OutgoingSend) -> Bool {
-        send.isBehind && send.reached != .taken && isLoading
-    }
-
     var queuedSendsForSelectedSession: [OutgoingSend] {
-        let here = outgoing.filter { $0.pull != .away && $0.reached != .taken && isInSelectedConversation($0) && !belongsElsewhere($0) }
-        return here.filter { send in send.stopped.map(needsUser) == true || isBehindAnswer(send) }
-            + outgoing.filter { $0.pull != .away && belongsElsewhere($0) }
+        outgoing.filter { send in
+            guard belongsElsewhere(send) || isInSelectedConversation(send) else { return false }
+            return send.withdrawal != nil || send.isHeldBack || belongsElsewhere(send)
+                || (send.reached != .taken && (send.stopped.map(needsUser) == true || send.waitsItsTurn))
+        }.sorted { ($0.withdrawal != nil) && $1.withdrawal == nil }
     }
 
     func queueActionTitle(for send: OutgoingSend) -> String {
@@ -69,7 +68,12 @@ extension ChatStore {
     }
 
     func queueLine(for send: OutgoingSend, wait: MacWait?) -> String? {
-        if send.pull == .aside { return "I’m checking whether I can take this back." }
+        if send.withdrawal == .failed {
+            let change = send.pull == .away ? "the removal" : "Stop"
+            return "I couldn’t save \(change). This message could still send if the app restarts."
+        }
+        if send.withdrawal == .saving { return "I’m saving this change on your \(PhoneDevice.name)." }
+        if send.isHeldBack { return send.awaitingContact ? "I’ll check again when I can reach iCloud." : nil }
         if !belongsElsewhere(send) {
             if let stop = send.stopped, needsUser(stop) { return stop.line }
             guard let wait, send.pull == nil else { return nil }
@@ -81,6 +85,7 @@ extension ChatStore {
     }
 
     func outgoingCauseEnded(_ signal: OutgoingSignal) {
+        if signal == .path || signal == .contact || signal == .account { iCloudSyncEngine.shared.resumeStops() }
         guard let pairing = currentPairing else { return }
         if let restorationTask {
             Task {
@@ -89,6 +94,12 @@ extension ChatStore {
                 outgoingCauseEnded(signal)
             }
             return
+        }
+        if waitingForRepairRead == pairing, PhoneHand.shared.standing == .here, PhoneHand.shared.isWhole,
+           signal == .contact || signal == .conversation {
+            waitingForRepairRead = nil
+            outgoingCauseEnded(.pairing)
+            scheduleQueuedSendDrain()
         }
         if signal == .account {
             guard iCloudBridge.shared.accountFailure == nil, outgoing.contains(where: { $0.stopped?.cause == .account }) else { return }
@@ -117,6 +128,7 @@ extension ChatStore {
             catch { return }
             guard let self, !Task.isCancelled else { return }
             cloudRest = nil
+            iCloudSyncEngine.shared.resumeStops()
             settleOutgoing()
             advance()
         }
@@ -127,7 +139,7 @@ extension ChatStore {
         guard isRestored, !outgoing.isEmpty else { return }
         var rows: [OutgoingSend] = [], owing: [UUID] = [], isChanged = false
         for send in outgoing {
-            guard canDeliverQueuedSend(send), inFlightSends[send.id] == nil else {
+            guard send.withdrawal == nil, canDeliverQueuedSend(send), inFlightSends[send.id] == nil else {
                 rows.append(send)
                 continue
             }
@@ -139,9 +151,15 @@ extension ChatStore {
             }
             rows.append(row)
             if owesStep { owing.append(row.id) }
-            if row.reached != send.reached || row.stopped != send.stopped || row.pull != send.pull { isChanged = true }
+            if row.reached != send.reached || row.stopped != send.stopped || row.pull != send.pull
+                || row.awaitingContact != send.awaitingContact { isChanged = true }
         }
-        if isChanged { outgoing = rows }
+        if isChanged {
+            outgoing = rows
+            if errorBanner == Self.stopping, !isLoading, takenHere.isEmpty, !rows.contains(where: { $0.pull == .aside && isInSelectedConversation($0) }) {
+                errorBanner = nil
+            }
+        }
         for id in owing { begin(id) }
     }
 
@@ -155,51 +173,110 @@ extension ChatStore {
             row.pull = nil
             return (row, false)
         }
-        let standing = PhoneHand.shared.standing, piece: ConversationPiece?
-        if send.pull != nil, standing != .here { return (send, false) }
-        do { piece = try PhoneHand.shared.became(send.id, in: session) }
-        catch { return (send, false) }
-        guard let piece else {
-            guard standing == .here else { return (send, false) }
+        let hand = PhoneHand.shared
+        if send.pull != nil, hand.standing != .here { return (send, false) }
+        guard let state = try? hand.messageState(send.id, in: session) else { return (send, false) }
+        let piece: ConversationPiece
+        switch state {
+        case .present(let current): piece = current
+        case .marked:
+            row.reached = .marked
+            if row.pull == nil { row.pull = .aside; row.stopped = OutgoingStop(cause: .user) }
+            row.awaitingContact = false
+            return (row, false)
+        case .absent:
+            guard hand.standing == .here else { return (send, false) }
+            if send.reached == .marked {
+                guard hand.isWhole else { return (send, false) }
+                if send.pull != .again { withdrawRun(send.id) }
+                guard send.pull != .away else { return (nil, false) }
+                if send.pull == .again {
+                    let fresh = send.anew()
+                    ownRuns[fresh.id.uuidString] = withdrawRun(send.id)
+                    noteReleased(send.id.uuidString)
+                    return (fresh, false)
+                }
+                row.withdrawn = true
+                row.preparedMessage = nil
+                row.pull = nil
+                row.awaitingContact = false
+                row.reached = .waiting
+                return (row, false)
+            }
+            if send.reached == .taken { return (send.pull == nil || hand.isWhole ? nil : send, false) }
             if send.pull != nil { return (send, true) }
-            if send.reached == .taken { return (nil, false) }
             if send.reached == .accepted { row.reached = .leaving }
             return (row, false)
         }
-        guard let asked = piece.asked, asked.isOpen, !asked.isSaved || send.pull == .aside else { return (nil, false) }
+        guard let asked = piece.asked else {
+            guard piece.record == nil, piece.isUntaken else { return (nil, false) }
+            row.reached = .accepted
+            return (row, send.pull != nil)
+        }
+        if !asked.isOpen || (asked.isSaved && send.pull != .aside) {
+            if isInSelectedConversation(send) {
+                if send.pull == .away { errorBanner = "I had already begun on that message." }
+                if send.pull == .aside, asked.ending == nil { errorBanner = "That message went through before Stop arrived." }
+            }
+            return (nil, false)
+        }
         if asked.isUntaken {
             row.reached = .accepted
             if send.pull == nil { row.stopped = nil }
             return (row, send.pull != nil || asked.during ?? .waits != send.duringReply)
         }
         row.reached = .taken
-        guard send.pull != .aside else { return (row, true) }
+        if send.pull == .aside {
+            if !send.stopFiled, !send.awaitingContact {
+                requestStop(in: session, runs: [send.id.uuidString], pairing: send.pairingFingerprint)
+            }
+            return (row, false)
+        }
         if send.pull == .away, isInSelectedConversation(send) { errorBanner = "I had already begun on that message." }
         row.pull = nil
         row.stopped = nil
         return (row, false)
     }
 
-    func setDownWaiting(in sessionID: String?) {
+    func setDownWaiting(in sessionID: String?) -> Set<String> {
         let key = queueSessionKey(sessionID)
-        outgoing = outgoing.map { send in
-            guard send.reached != .taken, !send.isHeldBack, queueSessionKey(send.sessionID) == key, canDeliverQueuedSend(send),
-                  send.stopped?.cause != .content, send.stopped?.cause != .mac else { return send }
-            var row = send
-            row.stopped = OutgoingStop(cause: .user, detail: send.stopped?.cause == .user ? send.stopped?.detail : nil)
-            row.pull = send.mayBeInCloud || inFlightSends[send.id] != nil ? .aside : nil
-            row.awaitingContact = false
-            return row
+        var runs = Set<String>()
+        let pairing = currentPairing
+        var rows = outgoing
+        for i in rows.indices {
+            let send = rows[i]
+            guard !send.isHeldBack, send.withdrawal == nil, queueSessionKey(send.sessionID) == key,
+                  send.pairingFingerprint == pairing, !send.isSetDown,
+                  send.stopped?.cause != .content, send.stopped?.cause != .mac else { continue }
+            rows[i].stopped = OutgoingStop(cause: .user)
+            if send.preparing {
+                rows[i].preparedMessage = nil
+                rows[i].reached = .waiting
+                rows[i].preparing = false
+            } else if send.mayBeInCloud {
+                rows[i].pull = .aside
+                runs.insert(send.id.uuidString)
+            }
+            rows[i].savingWithdrawal()
         }
-        settleOutgoing()
+        if rows.contains(where: { $0.withdrawal == .saving }) { outgoing = rows }
+        return runs
     }
 
     func removeQueuedSend(_ id: UUID) {
-        guard let send = outgoingSend(id), send.reached != .taken else { return }
-        guard send.mayBeInCloud || inFlightSends[id] != nil, canDeliverQueuedSend(send) else { return removeOutgoing(id) }
+        guard let send = outgoingSend(id), send.reached != .taken, send.withdrawal == nil, !send.isHeldBack else { return }
         voiceLine?.stopAnswer(for: id.uuidString)
-        updateOutgoing(id) { $0.pull = .away; $0.awaitingContact = false }
-        settleOutgoing()
+        let local = send.preparing || !send.mayBeInCloud || belongsElsewhere(send)
+        if local { noteReleased(id.uuidString) }
+        updateOutgoing(id) { row in
+            if local {
+                row.reached = .waiting
+                row.preparedMessage = nil
+                row.preparing = false
+            }
+            row.pull = .away
+            row.savingWithdrawal()
+        }
     }
 
     func isUnplaced(_ send: OutgoingSend) -> Bool { send.reached == .waiting && send.sessionID == nil && !belongsElsewhere(send) }

@@ -51,18 +51,19 @@ extension AgentJobs {
                 if smallValue(job) != nil { _ = try place(at: index) { $0.value = seen.value } }
                 else { _ = try place(at: index) { $0.valueInReport = longValue(job) } }
             }
-            _ = try place(at: index) { $0.valueError = seen.valueError }
-            if rows[index].valueInReport == nil { _ = try place(at: index) { $0.valueInReport = seen.valueInReport } }
-            _ = try place(at: index) { $0.uncertain = seen.uncertain }
+            if let error = seen.valueError { _ = try place(at: index) { $0.valueError = error } }
+            if rows[index].valueInReport == nil, let note = seen.valueInReport { _ = try place(at: index) { $0.valueInReport = note } }
+            if let uncertain = seen.uncertain { _ = try place(at: index) { $0.uncertain = uncertain } }
         }
         var whole: [AgentJob] = []
         for (index, job) in ended.enumerated() {
             let seen = views[index]
-            let parts: [(inout JobEntry) -> Void] = [
-                { $0.steeredBy = seen.steeredBy }, { $0.steeredByTrusted = seen.steeredByTrusted },
-                { $0.detail = seen.detail }, { $0.check = seen.check }, { $0.ranAs = seen.ranAs }, { $0.as = seen.as },
-                { $0.deliverables = seen.deliverables },
-            ]
+            func part<Value>(_ key: WritableKeyPath<JobEntry, Value?>) -> ((inout JobEntry) -> Void)? {
+                guard let value = seen[keyPath: key] else { return nil }
+                return { $0[keyPath: key] = value }
+            }
+            let parts = [part(\.steeredBy), part(\.steeredByTrusted), part(\.detail), part(\.check),
+                         part(\.ranAs), part(\.as), part(\.deliverables)].compactMap { $0 }
             if seen.report?.truncated != true, try place(at: index, { row in
                 for part in parts { part(&row) }
                 row.report = seen.report
@@ -85,7 +86,7 @@ extension AgentJobs {
                 if let accept = seen.acceptWith { _ = try place(at: index) { $0.acceptWith = accept } }
                 else if let judgment = job.judgment { _ = try place(at: index) { $0.judgment = judgment } }
             }
-            _ = try place(at: index) { $0.continueWith = seen.continueWith }
+            if let next = seen.continueWith { _ = try place(at: index) { $0.continueWith = next } }
         }
         return (rows, whole)
     }

@@ -4,7 +4,14 @@ import PersistenceCore
 // Blueprint: | `WorkRows.swift` | `WorkRows`: what is new, changed, taken out or gone between two answers to the same read, row by row and field by field; how long ago is left out, except in a value the agent chose to watch, and so are the fields the read's owner says are only about the looking (`AppAction.looked`) |
 
 enum WorkRows {
-    private static let names = ["id", "handle", "uuid", "ref_id", "ref", "url", "path", "key", "name", "title", "subject", "sha"]
+    private static let names = ["id", "handle", "uuid", "ref_id", "ref", "job", "tab_id", "url", "path", "key", "name", "title", "subject", "sha"]
+
+    static func window(_ value: JSONValue) -> [String: JSONValue]? {
+        value.objectValue?.filter { key, _ in
+            ["page", "offset", "start", "skip", "limit", "row_cap", "coverage", "gaps", "window_id", "window_pid",
+             "tab_id", "document_id", "scope", "find"].contains(key) || key.hasSuffix("_offset") && !key.hasPrefix("next_")
+        }
+    }
 
     static func rollingLists(in answer: JSONValue, for call: [String: JSONValue]?) -> Set<String> {
         guard call?["action"] == .string("github.read"), call?["args"]?.objectValue?["since"] == nil,
@@ -12,26 +19,59 @@ enum WorkRows {
         return ["talk", "commits", "runs", "threads", "releases"]
     }
 
-    static func news(in now: JSONValue, since before: JSONValue?, primary: String?, looked: Set<String>, matching: Bool, partial: Bool, watching: Bool = false, pages: Set<String>? = nil) -> String? {
-        let now = without(looked, now), before = before.map { without(looked, $0) }
-        guard let before else { return "No earlier comparison. " + text(primary.flatMap { now.objectValue?[$0] } ?? now) }
+    static func news(in now: JSONValue, since before: JSONValue?, primary: String?, looked: Set<String>, matching: Bool, partial: Bool, watching: Bool = false, pages: Set<String>? = nil, action: String? = nil) -> String? {
+        func comparable(_ value: JSONValue) -> JSONValue {
+            let clean = without(looked, value)
+            guard !watching, var fields = clean.objectValue else { return clean }
+            if action == "chrome.snapshot", let page = fields["sense_page"]?.stringValue,
+               let end = page.range(of: "\nvia sense ", options: .backwards) {
+                let source = page[end.lowerBound...].replacingOccurrences(of: #" · used \d+×"#, with: "", options: .regularExpression)
+                fields["sense_page"] = .string(String(page[..<end.lowerBound]) + source)
+                return .object(fields)
+            }
+            return clean
+        }
+        let now = comparable(now), before = before.map(comparable)
+        guard var before else { return "No earlier comparison. " + text(primary.flatMap { now.objectValue?[$0] } ?? now) }
         guard matching else {
             let visible = (now.objectValue ?? [:]).filter { $0.value.arrayValue != nil }.keys.sorted()
             return visible.isEmpty ? "Coverage changed" : "Coverage changed. Lists in view: " + visible.joined(separator: ", ")
+        }
+        if action == "agent.jobs", !watching, let rows = now.objectValue?["now"]?.arrayValue,
+           var old = before.objectValue, let prior = old["now"]?.arrayValue, rows != prior {
+            old["now"] = .array(matchingAges(prior, to: rows))
+            before = .object(old)
         }
         guard now != before else { return nil }
         var lines: [String] = []
         var current = now, previous = before
         if let fields = now.objectValue, let old = before.objectValue {
+            if action == "chrome.snapshot", !partial {
+                var omit: Set<String> = ["bytes", "source_bytes"]
+                for key in ["text", "sense_page"] {
+                    guard let text = fields[key]?.stringValue, let was = old[key]?.stringValue else { continue }
+                    omit.insert(key)
+                    guard text != was else { continue }
+                    for change in NativeChromeNews.textChanges(was.components(separatedBy: "\n"), text.components(separatedBy: "\n")) {
+                        let label = change.added ? "now" : "removed"
+                        lines.append("\(key) line \(change.line) \(label): \(change.text)")
+                    }
+                }
+                let rest = news(in: .object(fields.filter { !omit.contains($0.key) }), since: .object(old.filter { !omit.contains($0.key) }),
+                                primary: nil, looked: [], matching: true, partial: false)
+                if let rest { lines.append(rest) }
+                return lines.isEmpty ? nil : lines.joined(separator: "\n")
+            }
             let lists = Set(fields.keys).union(old.keys).filter {
                 $0 != primary && (fields[$0]?.arrayValue != nil || old[$0]?.arrayValue != nil)
             }
-            for key in lists.sorted() where !same(fields[key], old[key]) {
+            for key in lists.sorted() where !same(fields[key], old[key], watching: watching) {
                 guard let rows = fields[key]?.arrayValue, let prior = old[key]?.arrayValue else {
-                    lines.append(key + " coverage changed")
+                    if primary == nil, let value = fields[key] { lines.append(key + " now: " + text(value)) }
+                    else { lines.append(key + " coverage changed") }
                     continue
                 }
-                let delta = changes(rows, since: prior, partial: pages?.contains(key) ?? partial, watching: watching)
+                let delta = changes(rows, since: prior, partial: pages?.contains(key) ?? partial, watching: watching, whole: primary == nil)
                 if primary == nil, !delta.isEmpty {
                     lines.append(key + "\n" + delta.map(\.line).joined(separator: "\n"))
                     continue
@@ -47,7 +87,7 @@ enum WorkRows {
                 previous = .object(old.filter { !lists.contains($0.key) })
             }
         }
-        if watching ? !alike(current, previous) : !same(current, previous) {
+        if !same(current, previous, watching: watching) {
             if let after = read(current), let earlier = read(previous) {
                 let delta = changes(after, since: earlier, partial: partial, watching: watching)
                 if delta.isEmpty, current.arrayValue != nil { lines.append("Order changed") }
@@ -55,6 +95,16 @@ enum WorkRows {
             } else { lines.append(text(current)) }
         }
         return lines.isEmpty ? nil : lines.joined(separator: "\n")
+    }
+
+    private static func matchingAges(_ prior: [JSONValue], to rows: [JSONValue]) -> [JSONValue] {
+        func reading(_ row: JSONValue) -> JSONValue {
+            guard let line = row.stringValue else { return row }
+            let age = #"( · (?:seen|new to view|changed|was [^\n]{1,46})) · \d+[smhd](?:\d+m)? ago"#
+            return .string(line.replacingOccurrences(of: age, with: "$1", options: .regularExpression))
+        }
+        var fresh = Dictionary(grouping: rows.reversed(), by: reading)
+        return prior.map { fresh[reading($0)]?.popLast() ?? $0 }
     }
 
     private static func without(_ looked: Set<String>, _ value: JSONValue) -> JSONValue {
@@ -66,7 +116,7 @@ enum WorkRows {
         }
     }
 
-    private static func changes(_ after: [JSONValue], since earlier: [JSONValue], partial: Bool, watching: Bool) -> [(id: String?, line: String)] {
+    private static func changes(_ after: [JSONValue], since earlier: [JSONValue], partial: Bool, watching: Bool, whole: Bool = false) -> [(id: String?, line: String)] {
         var exact = Dictionary(grouping: earlier.indices, by: { earlier[$0] })
         var matched = Set<Int>()
         let open = after.filter { row in
@@ -85,7 +135,7 @@ enum WorkRows {
             guard let name = name(row), let fields = row.objectValue,
                   let at = named[name]?.popLast(), let was = earlier[at].objectValue else { fresh.append(row); continue }
             matched.insert(at)
-            moved.append((name, fields, Set(fields.keys).union(was.keys).filter { !same(fields[$0], was[$0]) }))
+            moved.append((name, fields, Set(fields.keys).union(was.keys).filter { !same(fields[$0], was[$0], watching: watching) }))
         }
         let left = earlier.indices.filter { !matched.contains($0) }.map { earlier[$0] }
         var literals = Set<String>()
@@ -112,11 +162,12 @@ enum WorkRows {
             if !out.isEmpty { parts.append((partial ? "not shown: " : "no longer has: ") + out.joined(separator: ", ")) }
             lines.append((row.name, "  \(row.name) \(parts.joined(separator: "; "))"))
         }
-        for row in left.prefix(watching ? left.count : 12) {
+        let shown = watching || whole ? left.count : 12
+        for row in left.prefix(shown) {
             let id = label(row)
             lines.append((id, (partial ? "  outside this page: " : "  gone: ") + (id ?? String(text(row).prefix(120)))))
         }
-        if !watching, left.count > 12 { lines.append((nil, "and \(left.count - 12) more")) }
+        if left.count > shown { lines.append((nil, "and \(left.count - shown) more")) }
         return lines
     }
 
@@ -126,8 +177,9 @@ enum WorkRows {
         return fields.sorted { $0.key < $1.key }.map { .object(["name": .string($0.key), "value": $0.value]) }
     }
 
-    private static func same(_ a: JSONValue?, _ b: JSONValue?) -> Bool {
-        switch (a, b) {
+    private static func same(_ a: JSONValue?, _ b: JSONValue?, watching: Bool = false) -> Bool {
+        if watching { return a == b }
+        return switch (a, b) {
         case let (.array(rows)?, .array(old)?):
             rows.elementsEqual(old) { same($0, $1) }
         case let (.object(fields)?, .object(old)?):
@@ -135,11 +187,6 @@ enum WorkRows {
         default:
             a == b || isAge(a) && isAge(b)
         }
-    }
-
-    private static func alike(_ a: JSONValue, _ b: JSONValue) -> Bool {
-        guard let chosen = a.objectValue, let old = b.objectValue, chosen.count == old.count else { return a == b }
-        return chosen.allSatisfy { key, value in value.scalarText == nil ? same(value, old[key]) : value == old[key] }
     }
 
     private static func isAge(_ value: JSONValue?) -> Bool {

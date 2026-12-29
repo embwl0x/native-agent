@@ -2,7 +2,7 @@ import Foundation
 import NativeAgentShared
 import NativeAgentCore
 
-// Blueprint: | `MacBackgroundSight.swift` | `MacBackgroundSight.resolve`: Exact identities precede partial names; preserve ambiguity and source failures; `names`: what an exact app name is; `choice`: ambiguous candidates by name and bundle id |
+// Blueprint: | `MacBackgroundSight.swift` | `MacBackgroundSight.resolve`: Exact identities precede partial names; preserve ambiguity and source failures; `names`: what an exact app name is; `choice`: ambiguous candidates by name and bundle id; `isSelf`: whether a name is NativeAgent's exactly |
 
 public enum MacBackgroundSight {
     public enum Resolution: Sendable, Equatable {
@@ -82,6 +82,12 @@ public enum MacBackgroundSight {
         return .notRunning(candidates: candidateNames(apps))
     }
 
+    public static func isSelf(_ name: String) -> Bool {
+        defaultMacAXElementSource().runningApps().contains {
+            PersonOnlyWindows.isOwnProcess($0.processIdentifier) && names(name, name: $0.name, bundleIdentifier: $0.bundleIdentifier)
+        }
+    }
+
     static func candidateNames(_ apps: [MacAXAppInfo]) -> [String] {
         let names = Set(apps.filter { $0.isDockApp && !PersonOnlyWindows.isOwnProcess($0.processIdentifier) }.map(\.name))
             .sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
@@ -112,10 +118,8 @@ public enum MacBackgroundSight {
             return "The installed-app index is not ready or the matching app's classification is unavailable, so I can't resolve \"\(name)\" without guessing. "
                 + "Use the running app's exact name or bundle identifier, or try again once Spotlight has gathered the apps."
         case .selfProcess:
-            return "\"\(name)\" is NativeAgent itself, and this app's own window can never be "
-                + "captured through Mac control: its UI is for the user only. "
-                + "Use app (desk.read, mind.inner_state, agent.introspect) for our own state, and "
-                + "screen only for another app's window."
+            return "\"\(name)\" is NativeAgent itself: its controls are the user's to press. mac.look app:\"NativeAgent\" shows its windows; "
+                + "app (desk.read, mind.inner_state, agent.introspect) reads my own state."
         case .notRunning(let candidates):
             guard !candidates.isEmpty else {
                 return "Nothing called \"\(name)\" is running, so there is no window of it to read."

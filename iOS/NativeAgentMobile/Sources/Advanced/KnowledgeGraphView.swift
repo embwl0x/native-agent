@@ -100,11 +100,11 @@ private struct PhoneGraphReading {
 
 @MainActor private struct PhoneGraphFaceOwner: MobileLocalFaceOwner {
     let query: String
-    var waitingOn: String { "this iPhone's graph" }
+    var waitingOn: String { "this \(PhoneDevice.name)'s graph" }
 
     func readFace(_ request: FaceReadRequest) async throws -> PartFace {
         guard let snapshot = iCloudSyncEngine.shared.knowledgeGraph else {
-            throw PartCallError(code: "graph_not_received", message: "Waiting for a published Knowledge Graph on this iPhone.")
+            throw PartCallError(code: "graph_not_received", message: "Waiting for a published Knowledge Graph on this \(PhoneDevice.name).")
         }
         return try await Self.project(snapshot: snapshot, query: query, request: request)
     }
@@ -159,7 +159,7 @@ private struct PhoneGraphReading {
                 section.revision = revision
                 section.more?.read = .init("phone.graph.read", ["query": .string(query)])
                 if query.isEmpty, snapshot.total > entities.count {
-                    section.footer = "This iPhone received \(entities.count) of \(snapshot.total) entities; the rest remain on your Mac."
+                    section.footer = "This \(PhoneDevice.name) received \(entities.count) of \(snapshot.total) entities; the rest remain on your Mac."
                 }
                 if entities.isEmpty {
                     section.rows = [.init(id: "empty", title: query.isEmpty ? "No entities in the received graph." : "No matching entities.",
@@ -259,7 +259,7 @@ struct KnowledgeGraphView: View {
     private var input: PhoneGraphInput { .init(snapshot: sync.knowledgeGraph, query: searchText, item: nil) }
 
     var body: some View {
-        AlivePage(title: "Knowledge Graph", line: "The graph received on this iPhone.", freshnessGroup: "knowledge_graph") {
+        AlivePage(title: "Knowledge Graph", line: "The graph received on this \(PhoneDevice.name).", freshnessGroup: "knowledge_graph") {
             MobileLocalFaceRows(face: shownFace, owner: owner, session: session, open: open)
         }
         .safeAreaInset(edge: .bottom, spacing: 0) {
@@ -277,7 +277,7 @@ struct KnowledgeGraphView: View {
         guard let reading, sync.knowledgeGraph != nil else {
             return .init(sections: [.init(id: "waiting", style: .waiting,
                 rows: [.init(id: "waiting", title: sync.knowledgeGraph == nil
-                    ? "Waiting for a published Knowledge Graph on this iPhone." : "Searching this iPhone's graph…", tone: .quiet)])])
+                    ? "Waiting for a published Knowledge Graph on this \(PhoneDevice.name)." : "Searching this \(PhoneDevice.name)'s graph…", tone: .quiet)])])
         }
         switch reading.result {
         case .success(let face): return .init(sections: face.sections, detail: face.detail)
@@ -345,7 +345,7 @@ private struct PhoneGraphItemPage: View {
         guard let reading, reading.input == input else {
             return .init(sections: [.init(id: "waiting", style: .waiting,
                 rows: [.init(id: "waiting", title: sync.knowledgeGraph == nil
-                    ? "Waiting for a published Knowledge Graph on this iPhone." : "Reading this iPhone's graph entity…", tone: .quiet)])])
+                    ? "Waiting for a published Knowledge Graph on this \(PhoneDevice.name)." : "Reading this \(PhoneDevice.name)'s graph entity…", tone: .quiet)])])
         }
         switch reading.result {
         case .success(let face): return .init(sections: face.sections)

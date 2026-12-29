@@ -33,6 +33,6 @@ public struct KnowledgeGraphMaintenanceActions: Sendable {
 
     private func liveIndexer() async throws -> KnowledgeGraphIndexer {
         let storage = try await MemoryStore.resolvedStorage(dataRoot: dataRoot)
-        return try KnowledgeGraphIndexer(memorySQLitePath: await storage.path)
+        return try KnowledgeGraphIndexer(memorySQLitePath: storage.path)
     }
 }

@@ -1,6 +1,6 @@
 import NativeAgentShared
 import UIKit
-// Blueprint: | `MobileTranscriptController+EditMenu.swift` | The phone transcript's edit menu: reply to selected words or a saved answer, copy code, copy a message as text or Markdown, read aloud and answer again, with the same reading and stop on the transcript for VoiceOver |
+// Blueprint: | `MobileTranscriptController+EditMenu.swift` | The phone transcript's edit menu: reply to selected words or a saved answer, copy code, copy a message as text or Markdown, read aloud and answer again, with reading, stop and a single spoken response to a saved reply for VoiceOver |
 
 extension MobileTranscriptController {
     private func actionable(_ block: TranscriptBlock) -> ChatMessage? {
@@ -16,7 +16,7 @@ extension MobileTranscriptController {
         return message
     }
 
-    func replyReadingActions() -> [UIAccessibilityCustomAction] {
+    func replyActions() -> [UIAccessibilityCustomAction] {
         guard isSeen, let sessionKey else { return [] }
         if actions.isReading {
             return [UIAccessibilityCustomAction(name: "Stop reading") { [weak self] _ in
@@ -25,10 +25,20 @@ extension MobileTranscriptController {
                 return true
             }]
         }
-        guard actions.canReadAloud else { return [] }
+        let line = VoiceLine.shared
+        if line.phase == .held, let take = line.take {
+            return [UIAccessibilityCustomAction(name: PhoneVoiceAttributes.Operation.finish.label) { [weak self, weak take] _ in
+                guard let self, isSeen, self.sessionKey == sessionKey, let take, line.take === take, line.phase == .held else { return false }
+                line.finish()
+                return true
+            }]
+        }
+        let box = PhoneRoom.shared.composer
+        let destination = line.operation == nil && line.permission == nil && !ChatSample.isOn && box?.ready == true ? box?.destination() : nil
+        guard actions.canReadAloud || destination != nil else { return [] }
         let targets = readingActions(above: readingBottom) { id in
             guard let reply = self.messages[id] else { return false }
-            return reply.savedID != nil && !reply.isStreaming && reply.matter == nil && reply.text.trimmedNonEmpty != nil
+            return reply.savedID != nil && !reply.isStreaming && reply.matter == nil && (destination != nil || reply.text.trimmedNonEmpty != nil)
         }
         var result: [UIAccessibilityCustomAction] = []
         for (index, target) in targets.enumerated() {
@@ -39,6 +49,17 @@ extension MobileTranscriptController {
                     return readReply(id, in: sessionKey, continuing: continuing)
                 }
             }
+            if let box, let destination, let reply = messages[id], let held = replyTarget(reply, in: sessionKey),
+               box.draft.inHand == nil || box.draft.inHand == held {
+                let name = targets.count == 1 ? "Say one message" : "Say one message in reply to \(index + 1) of \(targets.count)"
+                result.append(UIAccessibilityCustomAction(name: name) { [weak self, weak box] _ in
+                    guard let self, isSeen, self.sessionKey == sessionKey, ChatStore.shared.shownConversation == sessionKey,
+                          let box, box === PhoneRoom.shared.composer, box.stillShowing(destination), box.ready, let current = messages[id],
+                          replyTarget(current, in: sessionKey) == held else { return false }
+                    return line.sayOneMessage(from: box, replyingTo: held)
+                })
+            }
+            guard actions.canReadAloud, messages[id]?.text.trimmedNonEmpty != nil else { continue }
             result.append(action(target.name, continuing: false))
             if let message = messages[id], actions.canContinue(message) {
                 let name = targets.count == 1 ? "Continue reading" : "Continue reading reply \(index + 1) of \(targets.count)"
@@ -55,6 +76,11 @@ extension MobileTranscriptController {
         return actions.readAloud(reply, continuing)
     }
 
+    private func replyTarget(_ message: ChatMessage, in session: String) -> InHand? {
+        guard let id = message.savedID, message.role == .assistant, message.matter == nil, !message.isStreaming else { return nil }
+        return InHand(.message, line: InHand.line(message.text), message: id, session: session)
+    }
+
     func textView(_ textView: UITextView, editMenuForTextIn range: NSRange, suggestedActions: [UIMenuElement]) -> UIMenu? {
         guard let position = block(atCharacter: range.location), position < shown.blocks.count else {
             return UIMenu(children: suggestedActions)
@@ -68,7 +94,7 @@ extension MobileTranscriptController {
             })
         }
         if let message = actionable(target) {
-            if let sessionKey, let id = message.savedID, message.role == .assistant, message.matter == nil, !message.isStreaming {
+            if let sessionKey, let answer = replyTarget(message, in: sessionKey) {
                 let arrow = UIImage(systemName: TranscriptDirection.rightToLeft ? "arrowshape.turn.up.right" : "arrowshape.turn.up.left")
                 func reply(_ title: String, to held: InHand) -> UIAction {
                     UIAction(title: title, image: arrow) { _ in
@@ -77,12 +103,12 @@ extension MobileTranscriptController {
                     }
                 }
                 if var held = selection(range, inAnswer: target.messageID) {
-                    held.message = id
+                    held.message = answer.message
                     held.session = sessionKey
                     held.line = InHand.line(held.line)
                     ours.append(reply("Reply to selection", to: held))
                 }
-                ours.append(reply("Reply", to: InHand(.message, line: InHand.line(message.text), message: id, session: sessionKey)))
+                ours.append(reply("Reply", to: answer))
             }
             ours.append(UIAction(title: "Copy message", image: UIImage(systemName: "doc.on.doc")) { [weak self] _ in
                 self?.copyMessage(message.id.uuidString)
@@ -123,6 +149,7 @@ extension MobileTranscriptController {
 
     func copyMessage(_ id: String, markdown: Bool = false, selection: NSRange? = nil) {
         guard let sessionKey, ChatStore.shared.shownConversation == sessionKey else { return }
+        rowWindow.cancelSelection()
         if !markdown, selection == nil, !pageContains(id),
            let row = ConversationShelf.shared.room(sessionKey).records.last(where: { $0.mobileMessageID.uuidString == id && $0.role == "assistant" }),
            let words = TranscriptSaid.copyAnswer(row) {
@@ -134,8 +161,9 @@ extension MobileTranscriptController {
         if let selection {
             ranges = [selection]
         } else {
-            if !documentComplete, printedRows == nil, oldestKnown?.messageID == id {
-                withWholeDocument { [weak self] in self?.copyMessage(id, markdown: markdown) }
+            if !documentComplete, printedRows == nil, oldestKnown?.messageID == id || newestKnown?.messageID == id {
+                rowWindow.copy = { [weak self] in self?.copyMessage(id, markdown: markdown) }
+                withWholeDocument()
                 return
             }
             guard holdWholeMessage(id) else {

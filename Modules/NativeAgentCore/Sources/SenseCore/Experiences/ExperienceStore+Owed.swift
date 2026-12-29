@@ -1,7 +1,7 @@
 import Foundation
 import GRDB
 import PersistenceCore
-// Blueprint: | `ExperienceStore+Owed.swift` | Queued writes as values; one storage refuses stays owed in `owed_writes.jsonl` and lands first; an unreadable journal holds every newer write durably behind it |
+// Blueprint: | `ExperienceStore+Owed.swift` | Ordered writes, appended durably for replay or held in memory with a visible gap until saved, and the exact debt a copy needs |
 
 extension ExperienceStore {
     public enum Write: Codable, Sendable, Equatable {
@@ -19,7 +19,7 @@ extension ExperienceStore {
         }
     }
 
-    struct OwedWrite: Encodable, Sendable {
+    struct OwedWrite: Encodable, Equatable, Sendable {
         let id: String
         let queue: String
         let writes: [Write]
@@ -44,20 +44,20 @@ extension ExperienceStore {
 
     func commit(_ writes: [Write], queue: String) {
         drainOwed()
-        guard let entries = loadOwed() else {
-            owe(writes, queue: queue, cause: "owed_writes.jsonl is unreadable, so the order of earlier writes is unknown")
+        guard let entries = pendingWrites else {
+            enqueue(writes, queue: queue, cause: "The order of earlier experience writes is unknown.")
             return
         }
         if !entries.isEmpty {
             let queues = Set(Write.queues(queue, writes))
             if let held = entries.last(where: { !queues.isDisjoint(with: $0.queues) }) {
-                owe(writes, queue: queue, cause: held.cause)
+                enqueue(writes, queue: queue, cause: held.cause)
                 return
             }
         }
         do { try apply(writes) }
         catch let refused as LawError { Self.log("experience write refused: %@", refused.localizedDescription) }
-        catch { owe(writes, queue: queue, cause: error.localizedDescription) }
+        catch { enqueue(writes, queue: queue, cause: error.localizedDescription) }
     }
 
     func requireLandedWrites(queue: String) throws {
@@ -68,9 +68,11 @@ extension ExperienceStore {
     }
 
     func drainOwed() {
-        guard !drainingOwed, let entries = loadOwed(), !entries.isEmpty else { return }
+        guard !drainingOwed else { return }
         drainingOwed = true
         defer { drainingOwed = false }
+        guard let entries = loadOwed() else { return }
+        guard !entries.isEmpty || needsCompaction else { return }
         var kept: [OwedWrite] = [], held = Set<String>()
         for (index, entry) in entries.enumerated() {
             let queues = entry.queues
@@ -87,7 +89,18 @@ extension ExperienceStore {
                 kept.append(entry)
             }
         }
-        if kept.count != entries.count { saveOwed(kept) }
+        if kept.count != entries.count || needsCompaction {
+            owedWrites = kept
+            volatile.removeAll()
+            needsCompaction = true
+            do {
+                try replace(kept)
+                needsCompaction = false
+                reportDebt(nil)
+            } catch { reportDebt("I couldn’t finish saving the remaining experience writes. " + error.localizedDescription) }
+        } else if !volatile.isEmpty {
+            persist()
+        }
     }
 
     private func apply(_ writes: [Write]) throws {
@@ -119,62 +132,103 @@ extension ExperienceStore {
     }
 
     func owe(_ writes: [Write], queue: String, cause: String) {
-        let entry = OwedWrite(id: UUID().uuidString.lowercased(), queue: queue, writes: writes, cause: cause)
-        guard var entries = loadOwed() else { return hold(entry) }
-        if entries.last(where: { $0.queue == queue })?.writes == writes { return }
-        entries.append(entry)
+        _ = loadOwed()
+        enqueue(writes, queue: queue, cause: cause)
+    }
+
+    private func enqueue(_ writes: [Write], queue: String, cause: String) {
+        if (pendingWrites ?? volatile).last(where: { $0.queue == queue })?.writes == writes { return }
+        volatile.append(OwedWrite(id: UUID().uuidString.lowercased(), queue: queue, writes: writes, cause: cause))
         Self.log("experience write owed: %@", cause)
-        saveOwed(entries)
+        persist()
     }
 
     private var heldURL: URL { path.deletingLastPathComponent().appendingPathComponent("owed_writes.held.jsonl") }
 
-    private func hold(_ entry: OwedWrite) {
+    private var pendingWrites: [OwedWrite]? {
+        guard let owedWrites else { return nil }
+        return volatile.isEmpty ? owedWrites : owedWrites + volatile
+    }
+
+    private static func missing(_ newer: [OwedWrite], after saved: [OwedWrite]) throws -> [OwedWrite] {
+        var known: [String: OwedWrite] = [:]
+        for entry in saved { known[entry.id] = entry }
+        return try newer.filter { entry in
+            if let old = known[entry.id] {
+                guard old == entry else { throw CocoaError(.fileReadCorruptFile) }
+                return false
+            }
+            known[entry.id] = entry
+            return true
+        }
+    }
+
+    private func persist() {
+        guard !volatile.isEmpty else { return }
+        let url = owedWrites == nil ? heldURL : owedURL
         do {
-            if try Self.readOwed(heldURL)?.last(where: { $0.queue == entry.queue })?.writes == entry.writes { return }
-            try DurableFiles.appendOwnedBytes(try Self.owedLines([entry]), to: heldURL, durable: true)
-            Self.log("experience write held behind unreadable owed_writes.jsonl: %@", entry.cause)
+            var pending = volatile
+            if owedWrites == nil || owedGap != nil {
+                let disk = try Self.readOwed(url) ?? []
+                if let owedWrites, !needsCompaction, !disk.starts(with: owedWrites) { throw CocoaError(.fileReadCorruptFile) }
+                pending = try Self.missing(volatile, after: disk)
+            }
+            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try DurableFiles.appendOwnedBytes(try Self.owedLines(pending), to: url, durable: true)
+            owedWrites?.append(contentsOf: volatile)
+            volatile.removeAll()
+            if owedWrites != nil, !needsCompaction { reportDebt(nil) }
+            if owedWrites == nil, let cause = unreadableJournal { reportDebt(cause) }
         } catch {
-            failed("A write waiting behind the unreadable experiences/owed_writes.jsonl could not be kept in owed_writes.held.jsonl and is lost: "
-                + error.localizedDescription)
-            Self.log("experience write lost behind unreadable owed_writes.jsonl: %@", error.localizedDescription)
+            reportDebt("I still have experience writes only in memory. I couldn’t save them in \(url.lastPathComponent). " + error.localizedDescription)
         }
     }
 
     private func loadOwed() -> [OwedWrite]? {
-        if let owedWrites { return owedWrites }
-        let entries: [OwedWrite], held: [OwedWrite]?
+        if let pendingWrites { return pendingWrites }
         do {
-            entries = try Self.readOwed(owedURL, whole: true) ?? []
-            held = try Self.readOwed(heldURL)
-        } catch {
-            if !owedUnreadable {
-                owedUnreadable = true
-                failed("experiences/owed_writes.jsonl is unreadable, so the order of earlier writes is unknown; newer writes wait in "
-                    + "owed_writes.held.jsonl until it reads again: " + error.localizedDescription)
-                Self.log("owed experience writes unreadable: %@", error.localizedDescription)
+            var entries = try Self.readOwed(owedURL) ?? []
+            if let held = try Self.readOwed(heldURL) {
+                entries += try Self.missing(held, after: entries)
+                try replace(entries)
+                try FileManager.default.removeItem(at: heldURL)
+                try DurableFiles.syncDirectory(heldURL.deletingLastPathComponent())
             }
+            if !volatile.isEmpty {
+                let missing = try Self.missing(volatile, after: entries)
+                needsCompaction = missing.count != volatile.count
+                volatile = missing
+            } else { reportDebt(nil) }
+            unreadableJournal = nil
+            owedWrites = entries
+            return pendingWrites
+        } catch {
+            unreadableJournal = "I couldn’t read or join the owed experience writes. New writes wait in owed_writes.held.jsonl. " + error.localizedDescription
+            if volatile.isEmpty { reportDebt(unreadableJournal) }
+            else { persist() }
             return nil
         }
-        owedUnreadable = false
-        guard let held else {
-            owedWrites = entries
-            return entries
-        }
-        let landed = Set(entries.map(\.id))
-        let merged = entries + held.filter { !landed.contains($0.id) }
-        if saveOwed(merged) {
-            do { try FileManager.default.removeItem(at: heldURL) } catch CocoaError.fileNoSuchFile {}
-            catch { Self.log("owed_writes.held.jsonl landed in owed_writes.jsonl but stays: %@", error.localizedDescription) }
-        }
-        return merged
     }
 
-    private static func readOwed(_ url: URL, whole: Bool = false) throws -> [OwedWrite]? {
-        var data: Data
-        do { data = try Data(contentsOf: url) } catch CocoaError.fileReadNoSuchFile { return nil }
-        if !whole, let last = data.last, last != 0x0A { data = data[..<(data.lastIndex(of: 0x0A).map { $0 + 1 } ?? data.startIndex)] }
-        return try data.split(separator: 0x0A).map { try decoder.decode(SavedOwedWrite.self, from: Data($0)).owed }
+    private static func bytes(_ url: URL) throws -> Data? {
+        do { return try DurableFiles.openRegularFeed(url).readToEnd() ?? Data() }
+        catch CocoaError.fileReadNoSuchFile { return nil }
+    }
+
+    private static func readOwed(_ url: URL) throws -> [OwedWrite]? {
+        guard let data = try bytes(url) else { return nil }
+        var entries: [OwedWrite] = [], sound = Data(), damaged = 0
+        for line in data.split(separator: 10) {
+            do {
+                entries.append(try decoder.decode(SavedOwedWrite.self, from: Data(line)).owed)
+                sound += line + [10]
+            } catch { damaged += 1 }
+        }
+        if damaged > 0 {
+            try DurableFiles.writeDataAtomicDurable(sound, to: url, replacingDamaged: true)
+            Self.log("%d unreadable line(s) of %@ are kept in a damaged copy beside it; the rest goes on", damaged, url.lastPathComponent)
+        }
+        return entries
     }
 
     private static func owedLines(_ entries: [OwedWrite]) throws -> Data {
@@ -183,20 +237,28 @@ extension ExperienceStore {
         return try entries.reduce(into: Data()) { $0 += try encoder.encode($1) + Data([0x0A]) }
     }
 
-    @discardableResult
-    private func saveOwed(_ entries: [OwedWrite]) -> Bool {
-        owedWrites = entries
-        do {
-            if entries.isEmpty {
-                do { try FileManager.default.removeItem(at: owedURL) } catch CocoaError.fileNoSuchFile {}
-            } else {
-                try DurableFiles.writeDataAtomicDurable(try Self.owedLines(entries), to: owedURL)
-            }
-            return true
-        } catch {
-            failed("Owed experience writes could not be saved: " + error.localizedDescription)
-            Self.log("owed experience writes could not be saved: %@", error.localizedDescription)
-            return false
+    private func replace(_ entries: [OwedWrite]) throws {
+        if entries.isEmpty {
+            do { try FileManager.default.removeItem(at: owedURL) } catch CocoaError.fileNoSuchFile {}
+            try DurableFiles.syncDirectory(owedURL.deletingLastPathComponent())
+        } else {
+            try DurableFiles.writeDataAtomicDurable(try Self.owedLines(entries), to: owedURL)
         }
+    }
+
+    func replayFiles() throws -> [String: Data] {
+        drainOwed()
+        guard let owedWrites, volatile.isEmpty, !needsCompaction, owedGap == nil else {
+            throw PersistenceCoreError.ioFailure(owedGap ?? "I still have experience writes only in memory.")
+        }
+        var files: [String: Data] = [:]
+        var saved: [OwedWrite] = []
+        for url in [owedURL, heldURL] {
+            guard let bytes = try Self.bytes(url) else { continue }
+            saved += try bytes.split(separator: 10).map { try Self.decoder.decode(SavedOwedWrite.self, from: Data($0)).owed }
+            files["experiences/" + url.lastPathComponent] = bytes
+        }
+        guard saved == owedWrites else { throw PersistenceCoreError.ioFailure("The saved experience writes changed before I could copy them.") }
+        return files
     }
 }

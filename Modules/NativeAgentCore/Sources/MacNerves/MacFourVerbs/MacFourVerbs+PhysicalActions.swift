@@ -85,65 +85,61 @@ extension MacFourVerbs {
         "webarea", "scrollarea",
     ]
 
-    func performPhysical(
-        _ verb: PhysicalVerb,
-        target: String,
-        destination: String?,
-        destinationApp: String? = nil,
-        seconds: Double?,
-        holding: String?,
-        button: String?,
-        attention: BurstAttention?,
-        carried: Sighting? = nil,
-        turn: Turn, context: MacOperationContext
-    ) async -> MacFourVerbsReply {
-        if verb == .hold, Self.keySpec(target) != nil, holding != nil {
+    private func performKey(_ verb: PhysicalVerb, target: String, seconds: Double?, holding: String?, attention: BurstAttention?,
+                            carried: Sighting?, turn: Turn, context: MacOperationContext) async -> MacFourVerbsReply {
+        if verb == .hold, holding != nil {
             return MacFourVerbsReply(
                 ok: false,
                 text: "A keyboard hold already keeps its key set down; include all keys in that target instead of a second held-key set.",
                 detail: ["error": .string("nested_hold_not_supported")]
             )
         }
-        if verb == .key || (verb == .hold && Self.keySpec(target) != nil) {
-            let spec = Self.keySpec(target) ?? target.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !spec.isEmpty else {
-                return MacFourVerbsReply(ok: false, text: "Which key or chord should I use?")
-            }
-            let before: Sighting?
-            let expectedFocus: MacAXWindowIdentity.Focus?
-            let sighted: Sighted
-            if let held = context.keyBurst?.initial { sighted = held }
-            else if let carried { sighted = .seen(carried) }
-            else { sighted = await sight(part: nil, turn: turn, context: context) }
-            let firstKey = context.keyBurst?.initial == nil
-            context.keyBurst?.initial = sighted
-            switch sighted {
-            case .blind(let reply):
-                guard Self.showsNoWindow(reply.detail) else { return reply }
-                before = nil
-                if firstKey {
-                    expectedFocus = (context.seat?.pid ?? MacKeyFront.app()?.pid).flatMap { MacAXWindowIdentity.Focus.read(pid: $0, context: context) }
-                    context.keyBurst?.windowlessFocus = expectedFocus
-                } else { expectedFocus = context.keyBurst?.windowlessFocus }
-            case .seen(let seen):
-                before = seen
-                expectedFocus = seen.inputFocus
-            }
-            var body: [String: JSONValue] = [
-                "gesture": .string(verb == .hold ? "hold_key" : "key"),
-                "keys": .string(spec),
-            ]
-            if let seconds { body["seconds"] = .double(seconds) }
-            if let holding { body["holding"] = .string(holding) }
-            let context = context.with(\.keyFocus, KeyFocus(expected: expectedFocus, window: before?.window))
-            return await performHand(
-                body: body,
-                description: verb == .hold ? "Held \(target)." : "Pressed \(target).",
-                attention: attention,
-                before: before,
-                turn: turn, context: context)
+        let spec = Self.keySpec(target) ?? target.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !spec.isEmpty else {
+            return MacFourVerbsReply(ok: false, text: "Which key or chord should I use?")
         }
+        let before: Sighting?
+        let expectedFocus: MacAXWindowIdentity.Focus?
+        let sighted: Sighted
+        if let held = context.keyBurst?.initial { sighted = held }
+        else if let carried { sighted = .seen(carried) }
+        else { sighted = await sight(part: nil, turn: turn, context: context) }
+        let firstKey = context.keyBurst?.initial == nil
+        context.keyBurst?.initial = sighted
+        switch sighted {
+        case .blind(let reply):
+            guard Self.showsNoWindow(reply.detail) else { return reply }
+            before = nil
+            if firstKey {
+                expectedFocus = (context.seat?.pid ?? MacKeyFront.app()?.pid).flatMap { MacAXWindowIdentity.Focus.read(pid: $0, context: context) }
+                context.keyBurst?.windowlessFocus = expectedFocus
+            } else { expectedFocus = context.keyBurst?.windowlessFocus }
+        case .seen(let seen):
+            before = seen
+            expectedFocus = seen.inputFocus
+        }
+        var body: [String: JSONValue] = [
+            "gesture": .string(verb == .hold ? "hold_key" : "key"),
+            "keys": .string(spec),
+        ]
+        if let seconds { body["seconds"] = .double(seconds) }
+        if let holding { body["holding"] = .string(holding) }
+        let context = context.with(\.keyFocus, KeyFocus(expected: expectedFocus, window: before?.window))
+        return await performHand(
+            body: body,
+            description: verb == .hold ? "Held \(target)." : "Pressed \(target).",
+            attention: attention,
+            before: before,
+            turn: turn, context: context)
+    }
 
+    private enum PointerSight {
+        case refused(MacFourVerbsReply)
+        case ready(Sighting, reobserved: Bool)
+    }
+
+    private func pointerSight(_ verb: PhysicalVerb, target: String, destination: String?, destinationApp: String?,
+                              carried: Sighting?, turn: Turn, context: MacOperationContext) async -> PointerSight {
         var before: Sighting
         let needsFreshVisual = carried.map { carried in
             ([target] + (destinationApp == nil ? destination.map { [$0] } ?? [] : [])).contains { name in
@@ -156,14 +152,14 @@ extension MacFourVerbs {
         let sighted: Sighted = if let carried, !needsFreshVisual { .seen(carried) }
             else { await sight(part: nil, pid: carried?.pid, turn: turn, context: context) }
         switch sighted {
-        case .blind(let reply): return reply
+        case .blind(let reply): return .refused(reply)
         case .seen(let seen): before = seen
         }
         let acquisition = await reacquireSight(for: target, sighting: &before, turn: turn, context: context) {
             if case .none = Self.resolve(target, among: $0) { return true }
             return false
         }
-        if let reply = acquisition.reply { return reply }
+        if let reply = acquisition.reply { return .refused(reply) }
         var reobservedAfterTransientMiss = acquisition.samples > 0
         if !reobservedAfterTransientMiss,
            verb == .drag,
@@ -174,8 +170,33 @@ extension MacFourVerbs {
                       case .none = Self.resolve(destination, among: $0) else { return false }
                 return true
             }
-            if let reply = acquisition.reply { return reply }
+            if let reply = acquisition.reply { return .refused(reply) }
             reobservedAfterTransientMiss = acquisition.samples > 0
+        }
+        return .ready(before, reobserved: reobservedAfterTransientMiss)
+    }
+
+    func performPhysical(
+        _ verb: PhysicalVerb,
+        target: String,
+        destination: String?,
+        destinationApp: String? = nil,
+        seconds: Double?,
+        holding: String?,
+        button: String?,
+        attention: BurstAttention?,
+        carried: Sighting? = nil,
+        turn: Turn, context: MacOperationContext
+    ) async -> MacFourVerbsReply {
+        if verb == .key || (verb == .hold && Self.keySpec(target) != nil) {
+            return await performKey(verb, target: target, seconds: seconds, holding: holding, attention: attention,
+                                    carried: carried, turn: turn, context: context)
+        }
+        let before: Sighting, reobservedAfterTransientMiss: Bool
+        switch await pointerSight(verb, target: target, destination: destination, destinationApp: destinationApp,
+                                  carried: carried, turn: turn, context: context) {
+        case .refused(let reply): return reply
+        case .ready(let seen, let reobserved): before = seen; reobservedAfterTransientMiss = reobserved
         }
         let source: ActTarget
         switch Self.resolve(target, among: before.targets, exactly: ![.hover, .move].contains(verb)) {
@@ -394,7 +415,7 @@ extension MacFourVerbs {
         let geometry = frame.geometry
         let imageEnd = place.to.flatMap { geometry.projectedPoint(imageX: $0.x, imageY: $0.y) }.flatMap { point in
             var count: UInt32 = 0
-            return CGGetDisplaysWithPoint(CGPoint(x: point.x, y: point.y), 0, nil, &count) == .success && count > 0 ? point : nil
+            return unsafe CGGetDisplaysWithPoint(CGPoint(x: point.x, y: point.y), 0, nil, &count) == .success && count > 0 ? point : nil
         }
         guard let shown = geometry.capture else {
             return refused("That image has no capture identity; look again with pixels:true before pointing.",

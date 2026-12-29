@@ -10,11 +10,11 @@ struct TraceFilters: Sendable {
     static let limitField = DoorFieldDescriptor.int("limit", "Rows to give: a model's page is 10 unless asked, at most 50; a script gets every match, or as many as limit says.")
     static let offsetField = DoorFieldDescriptor.int("offset", "Copy from next_call.")
     static let beforeField = DoorFieldDescriptor.string("before", "Through a local day, ISO time or epoch seconds. Copy from next_call.")
-    static let sinceField = DoorFieldDescriptor.string("since", "From a local day or ISO time with zone, across the retained window.", format: "date-time")
+    static let sinceField = DoorFieldDescriptor.string("since", "From a local day, a length like 3h or an ISO time with zone, across the retained window.", format: "date-time")
     static let completedTurnsField = DoorFieldDescriptor.int("completed_turns", "Last N completed, failed or cancelled turns. Up to 50 for a model.")
     static let kindField = DoorFieldDescriptor.string("kind", "Event kind substring, e.g. tool.dispatch or turn.terminal.")
     static let nameField = DoorFieldDescriptor.string("name", "One exact action, e.g. mac.clipboard_read.")
-    static let statusField = DoorFieldDescriptor.string("status", "Exact status.")
+    static let statusField = DoorFieldDescriptor.string("status", "Exact status as a row says it, e.g. failed, refused or cancelled.")
     static let effectsOnlyField = DoorFieldDescriptor.bool("effects_only",
         "Successful non-reads without previews or explicit no-effect results. Check the state to verify an effect persists.")
     static let scopeField = DoorFieldDescriptor.choice("scope", ["conversation", "all"], "Calling conversation or all, including background activity.")
@@ -75,8 +75,12 @@ struct TraceFilters: Sendable {
 
     func start() throws -> Date? {
         guard let since = wire["since"]?.stringValue else { return nil }
-        guard let date = Self.time(since, end: false) else {
-            throw ToolFailureError("since takes a local day or ISO time with a timezone.", argumentPath: "since", effects: .none)
+        return try Self.start(since)
+    }
+
+    static func start(_ since: String) throws -> Date {
+        guard let date = time(since, end: false) else {
+            throw ToolFailureError("since takes a local day, a length like 3h or an ISO time with a timezone.", argumentPath: "since", effects: .none)
         }
         return date
     }

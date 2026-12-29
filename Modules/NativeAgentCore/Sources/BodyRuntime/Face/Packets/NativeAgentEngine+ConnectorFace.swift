@@ -37,8 +37,8 @@ extension NativeAgentEngine {
     @MainActor func connectorsFaceBody() -> PartFaces.Body {
         { [weak self] item in
             guard let self else { throw PartCallError(code: "connectors_closed", message: "Connectors closed. Open it again.") }
-            if item == "iphone.senses-guide" { return PhoneSensesGuide.steps }
-            if let words = try await agentConnectionText(item) { return words }
+            if item == "iphone.senses-guide" { return (PhoneSensesGuide.steps, nil) }
+            if let words = try agentConnectionText(item) { return (words, nil) }
             guard let snapshot = await pages.standing(page: "connectors") else {
                 throw PartCallError(code: "connectors_unread", message: "Connectors has not been read yet. Read Connectors again.")
             }
@@ -53,7 +53,7 @@ extension NativeAgentEngine {
                 throw PartCallError(code: "row_not_in_reading",
                     message: "This Connectors reading does not include that row. Read Connectors again for current rows and any unavailable sections.")
             }
-            return PartFace(title: face.title, sections: sections).text(door: true)
+            return (PartFace(title: face.title, sections: sections).text(door: true), nil)
         }
     }
 

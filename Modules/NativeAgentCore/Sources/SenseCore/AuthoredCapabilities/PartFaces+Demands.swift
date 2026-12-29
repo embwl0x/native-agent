@@ -5,6 +5,18 @@ import PersistenceCore
 // Blueprint: | `PartFaces+Demands.swift` | Held item and body demands, request-scoped reads and document projection, and whether the app itself decides what a page's rows do (`decides`) |
 
 extension PartFaces {
+    public typealias DemandRead = @Sendable (PartFace.Call) async throws -> JSONValue
+    public typealias Body = @MainActor @Sendable (_ item: String) async throws -> (text: String, revision: String?)
+    public typealias Item = @Sendable (_ item: String, _ request: FaceReadRequest) async throws -> PartFace
+    package typealias SourcedItem = @Sendable (_ item: String, _ request: FaceReadRequest) async throws
+        -> (face: PartFace, sources: [String: [String]])
+    struct ItemDemand: Sendable {
+        let page: String
+        let item: String
+        let request: FaceReadRequest
+        let snapshot: PartFaceSnapshot
+    }
+
     public func reads(_ read: @escaping DemandRead, project: @escaping Call) {
         demandRead = read; documentProjection = project
     }
@@ -57,9 +69,10 @@ extension PartFaces {
         func same(_ shown: String?) -> Bool { shown.map(normalized) == wanted }
         if let row = rows.first(where: { same($0.id) }) { return (row.id, row.open) }
         if let section = sections.first(where: { same($0.id) }) { return (section.id, nil) }
-        if let row = rows.first(where: { same($0.title) }) { return (row.id, row.open) }
-        guard let section = sections.first(where: { same($0.title) }) else { return nil }
-        return (section.id, nil)
+        let matches = rows.filter { same($0.title) }.map { ($0.id, $0.open) }
+            + sections.filter { same($0.title) }.map { ($0.id, nil as String?) }
+        guard let target = matches.first, matches.allSatisfy({ $0 == target }) else { return nil }
+        return target
     }
 
     public func shownText(page id: String, item: String, rows: Bool, includeAccountBalance: Bool = false,
@@ -162,7 +175,7 @@ extension PartFaces {
                     let drawn = snapshot?.drawnFace
                     let read = drawn?.allRows.first(where: { $0.id == item })?.read
                         ?? drawn?.sections.first(where: { $0.id == item })?.more?.read
-                    guard read == expecting else {
+                    guard expecting.matches(read) else {
                         throw PartCallError(code: "stale_read", message: "This native read changed. Open its current page before reading it.")
                     }
                 }
@@ -177,7 +190,7 @@ extension PartFaces {
             guard let read = keys.rows[item]?.read else {
                 throw PartCallError(code: "no_read", message: "The \(id) page declares no item or collection read for \(item).")
             }
-            if let expecting = request.expectedCall, expecting != read {
+            if let expecting = request.expectedCall, !expecting.matches(read) {
                 throw PartCallError(code: "stale_read", message: "This read changed. Open its current page before reading it.")
             }
             var args = read.args
@@ -219,14 +232,25 @@ extension PartFaces {
         return try PartFace.Keys(packet: source.input).rows[item]?.read != nil
     }
 
-    public func body(page id: String, item: String, expecting: PartFace.Call? = nil, reading: (@Sendable ([String]) -> Void)? = nil,
+    public func body(page id: String, item: String, expecting: PartFace.Call? = nil, revision: String? = nil,
+                     reading: (@Sendable ([String]) -> Void)? = nil,
                      readUsing: DemandRead? = nil) async throws -> String {
-        if let body = bodies[rootPage(id)] { return try await body(item) }
+        func checked(_ text: String, _ actual: String?) throws -> String {
+            if let revision, actual != revision {
+                throw PartCallError(code: "stale_read", message: "This document changed. Open its current page before reading it.")
+            }
+            return text
+        }
+        if let body = bodies[rootPage(id)] {
+            let answer = try await body(item)
+            return try checked(answer.text, answer.revision)
+        }
         _ = await standing(page: rootPage(id))
         if let snapshot = currentSnapshot(id), let section = snapshot.drawnFace?.sections.first(where: { $0.block?.key == item }),
            let text = section.block?.text {
+            let words = try checked(text, section.block?.revision)
             reading?(snapshot.sources(in: [section]))
-            return text
+            return words
         }
         guard let snapshot = currentSnapshot(id) else {
             throw PartCallError(code: "page_unread", message: "The \(id) page has not returned its document declarations.")
@@ -239,7 +263,7 @@ extension PartFaces {
         guard let version = snapshot.version, let read = keys.rows[item]?.read else {
             throw PartCallError(code: "no_body", message: "The \(id) page declares no document read for \(item).")
         }
-        if let expecting, expecting != read {
+        if let expecting, !expecting.matches(read) {
             throw PartCallError(code: "stale_read", message: "This document's read changed. Open its current page before reading it.")
         }
         let bound = try await projectedRead(read, page: id, source: source, version: version, keys: keys, readUsing: readUsing)
@@ -247,7 +271,7 @@ extension PartFaces {
               let text = block.text else {
             throw PartCallError(code: "bad_face", message: "The document read completed, but face(input.read) supplied no text for \(item).")
         }
-        return text
+        return try checked(text, block.revision)
     }
 
     private func projectedRead(_ read: PartFace.Call, page id: String, source: Source, version: String, keys: PartFace.Keys,

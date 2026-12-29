@@ -45,10 +45,10 @@ public struct PhoneAlert: Sendable {
             if let count = info[prefix + "count"].flatMap(Int.init), count > 1 {
                 body = kind == "answers" ? "\(count) answers are ready" : "I left you \(count) updates in Inbox."
             } else { body = "I left you an update in Inbox." }
-        case "notification_preparation_failed": body = "I couldn’t read where this leads, so it only opens the app."
-        case "reply_waiting": body = "I kept your reply on this iPhone. Check Chat for its status."
-        case "reply_unsaved": body = "I couldn’t save your reply on this iPhone."
-        case "launch_test": body = "I can send notifications on this iPhone."
+        case "notification_preparation_failed": body = "Open NativeAgent to find this update."
+        case "reply_waiting": body = "I kept your reply on this \(PhoneDevice.name). Check Chat for its status."
+        case "reply_unsaved": body = "I couldn’t save your reply on this \(PhoneDevice.name)."
+        case "launch_test": body = "I can send notifications on this \(PhoneDevice.name)."
         default: body = unknown
         }
     }

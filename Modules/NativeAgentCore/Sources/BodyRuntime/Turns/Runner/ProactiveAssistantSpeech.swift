@@ -2,6 +2,7 @@ import Foundation
 import NativeAgentShared
 import NativeAgentCore
 import PersistenceCore
+import SenseCore
 
 // Blueprint: | `ProactiveAssistantSpeech.swift` | `speakProactively`; Locked deduplicated speech and destination reconciliation |
 
@@ -116,6 +117,9 @@ enum ProactiveSpeechState {
 }
 
 extension TurnRunner {
+    struct CrossedPost: Error {
+        let words: [String]
+    }
 
     public nonisolated static func proactiveSpeechIdempotencyKey(
         scope: String,
@@ -132,6 +136,7 @@ extension TurnRunner {
         idempotencyKey: String,
         sessionId: String,
         attachments: [MultimodalAttachment] = [],
+        meeting: Turn? = nil,
         turn: Turn
     ) async throws -> ProactiveSpeechOutcome {
         let trimmed = content.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -140,11 +145,15 @@ extension TurnRunner {
         let claimKey = ProactiveSpeechClaim.storageKey(idempotencyKey, sessionId: resolvedSession)
         let statePath = ProactiveSpeechState.path(dataRoot: dataRoot)
 
+        let speech = meeting.map { ChatTurnSteering.Speech(into: resolvedSession, from: $0) }
+        defer { speech?.leave() }
+        try await speech?.enter(stoppingAt: ChatCancelFlag.stop(on: turn))
         return try await DurableFiles.withFileLock(statePath) {
             let existing = try await DurableFiles.readJSON(statePath, ifMissing: .object([:]))
             var rows = try ProactiveSpeechState.rows(existing)
             let previous = try rows[caller.rawValue].map { try ProactiveSpeechClaim($0) }
             let destination: ProactiveSpeechClaim.Destination
+            let claim: JSONValue?
             if let previous, previous.recentKeys.contains(claimKey) {
                 guard let recorded = previous.destinations[claimKey] else {
                     throw ProactiveSpeechError.duplicateDestinationUnavailable
@@ -157,12 +166,13 @@ extension TurnRunner {
                 }
                 if let committed { return .duplicate(sessionId: recorded.sessionId, messageRunId: recorded.runId, messageId: committed) }
                 destination = recorded
+                claim = nil
             } else {
                 destination = .init(sessionId: resolvedSession, runId: UUID().uuidString)
                 let next = (previous ?? ProactiveSpeechClaim(recentKeys: []))
                     .appending(key: claimKey, sessionId: destination.sessionId, runId: destination.runId)
                 rows[caller.rawValue] = next.jsonValue
-                try await DurableFiles.writeJSON(.object(rows), to: statePath)
+                claim = .object(rows)
             }
             let messageId = UUID().uuidString
             try await appendMessage(
@@ -173,9 +183,21 @@ extension TurnRunner {
                 attachments: attachments,
                 source: caller.rawValue,
                 mechanicalRow: .attentionNotice,
+                beforeAppend: {
+                    if let meeting, let met = meeting[SessionStrand.Met.self] {
+                        let news = try await met.read(meeting, in: destination.sessionId)
+                        let words = try news.lines(in: turn.dataRoot)
+                        if !words.isEmpty {
+                            met.record(news)
+                            throw CrossedPost(words: words)
+                        }
+                    }
+                    if let claim { try await DurableFiles.writeJSON(claim, to: statePath) }
+                },
                 proactiveSpeechIdempotencyKey: idempotencyKey,
                 messageId: messageId,
                 turn: turn)
+            turn[SessionStrand.Met.self]?.posted(destination.runId)
             return .posted(sessionId: destination.sessionId, messageRunId: destination.runId, messageId: messageId)
         }
     }
@@ -190,7 +212,7 @@ extension TurnRunner {
     private static func readProactiveSpeechCommitment(
         dataRoot: URL, sessionId: String, matches: @Sendable (HistoryChatMessage) throws -> Bool
     ) async throws -> String? {
-        let path = dataRoot.appendingPathComponent("chat/messages/\(sessionId).jsonl")
+        let path = DataRootPaths.liveTranscript(sessionId, in: dataRoot)
         return try await DurableFiles.withFileLock(path) {
             do {
                 _ = try FileManager.default.attributesOfItem(atPath: path.path)

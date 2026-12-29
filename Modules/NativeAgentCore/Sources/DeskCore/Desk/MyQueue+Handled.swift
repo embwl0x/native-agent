@@ -2,7 +2,8 @@ import Foundation
 import NativeAgentCore
 import NativeAgentShared
 import PersistenceCore
-// Blueprint: | `MyQueue+Handled.swift` | Keep on a piece of work the reach of what woke it, the wait its accepted moment answered, the revision its turn handled and how its round ended; an aimed round that landed nothing leaves the user its question, and an own thing whose second round in a row landed nothing is let go |
+import SenseCore
+// Blueprint: | `MyQueue+Handled.swift` | Keep on a piece of work the reach of what woke it, the wait its accepted moment answered, the revision its turn handled and how its round ended; a silent round waits on its evidence without asking the user or ending the work |
 
 extension MyQueue {
     package static func narrow(_ handle: String, peers: [String], elevated: [String], access: ICloudChatFileAccessPolicy.Ceiling,
@@ -22,7 +23,7 @@ extension MyQueue {
         }
     }
 
-    package static func handled(_ handle: String, moments: [String], by turn: String?, admitted: String?, round: DeskRound? = nil,
+    package static func handled(_ handle: String, moments: [Experience], by turn: String?, admitted: String?, round: DeskRound? = nil,
                                 store: DeskStore) async throws -> Bool {
         try await DurableFiles.withFileLock(store.opsPath) {
             let held = try await store.readHeldUnlocked()
@@ -34,13 +35,29 @@ extension MyQueue {
                 }
                 return false
             }
-            let ended = item.takesRounds ? round : nil
+            let ended = item.takesRounds || round?.quietTurn != nil || item.round?.quietTurn != nil ? round : nil
             let outcome = ended?.ended(at: "", after: item.round).outcome
             var ops: [DeskOp] = []
-            if var step = item.step, let wait = step.causalWait, outcome == .stopped
-                || wait.trigger.arrivesOnce && moments.contains(where: { $0.hasPrefix(causalPrefix(handle, wait)) }) {
-                step.causalWait = nil
-                ops.append(DeskOp(handle: handle, body: .addRef(ref: DeskRef(kind: .step(step)))))
+            if var step = item.step, let wait = step.causalWait {
+                let prefix = causalPrefix(handle, wait)
+                let arrival = moments.first { $0.happening?.kind == .moment && $0.happening?.once.hasPrefix(prefix) == true }
+                if outcome == .stopped || wait.trigger.arrivesOnce && arrival != nil {
+                    let declared = step.declaredWait != nil
+                    step.declaredWait = nil
+                    if outcome != .stopped, step.ends != .once, step.userRow?.userMessage == true {
+                        guard let arrival, let source = arrival.cause.last else { throw CocoaError(.fileReadCorruptFile) }
+                        if declared {
+                            step.filedAt = arrival.at
+                        } else {
+                            let position = try ExperienceStore.at(store.dataRoot).heardPosition(source)
+                            step.filedAt = position.at
+                            step.filedRow = position.row
+                        }
+                    } else {
+                        step.causalWait = nil
+                    }
+                    ops.append(DeskOp(handle: handle, body: .addRef(ref: DeskRef(kind: .step(step)))))
+                }
             }
             var revised = false
             if let admitted {
@@ -59,7 +76,7 @@ extension MyQueue {
             reduction.apply(ops[...])
             let state = store.inCurrentLife(reduction.state, life: try DataRootLife.current(in: store.dataRoot))
             let after = state.items.first { $0.handle == handle }
-            if outcome == .nothing, !revised, let after, after.step?.owedToPerson == true, isAgents(after, in: state, dataRoot: store.dataRoot),
+            if outcome == .nothing, ended?.quietTurn == nil, !revised, let after, after.step?.owedToPerson == true, isAgents(after, in: state, dataRoot: store.dataRoot),
                let question = after.aimQuestion(in: store.dataRoot) {
                 let ask = DeskOp(handle: handle, body: .setStatus(status: .blocked, blockedReason: question, waitingOn: "owner",
                     progress: nil, assignee: nil, laneOf: nil))
@@ -73,7 +90,7 @@ extension MyQueue {
                 try DeskStore.validateHierarchyTransition(close, in: held.now)
                 ops.insert(close, at: 0)
             }
-            try await store.commitUnlocked(ops, feed: held.feed, atomicBatch: dry)
+            try await store.commitUnlocked(ops, feed: held.feed)
             return revised || after?.goesOn == true
         }
     }

@@ -33,7 +33,9 @@ extension ChatStore {
             }
         }
         for run in finished.sorted() { ended(run, with: answer(run)) }
-        if errorBanner == Self.stopping, new.openRuns.isEmpty, takenHere.isEmpty, new.readError == nil { errorBanner = nil }
+        if errorBanner == Self.stopping, new.openRuns.isEmpty, takenHere.isEmpty, new.readError == nil {
+            errorBanner = old.openRuns.contains { answer($0)?.completionState == "completed" } ? "I finished before Stop arrived." : nil
+        }
     }
 
     private func ended(_ run: String, with answer: ChatMessage?) {

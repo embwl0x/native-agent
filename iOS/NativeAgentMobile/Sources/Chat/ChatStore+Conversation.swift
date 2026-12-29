@@ -6,13 +6,15 @@ enum OwnMessageState: Equatable, Sendable {
     case carrying(Int), notSent, unconfirmed, cloudStorage
     case waiting(MacWait, saved: Bool)
 
+    private static let kept = "I’ve kept this on your \(PhoneDevice.name). "
+
     var line: String {
         switch self {
         case .carrying(let percent): "\(percent)%"
         case .notSent: "Not sent"
         case .unconfirmed: "Delivery unconfirmed"
         case .cloudStorage: OutgoingStop(cause: .cloudStorage).line
-        case .waiting(let wait, let saved): (saved ? "I’ve kept this on your iPhone. " : "") + wait.line
+        case .waiting(let wait, let saved): (saved ? Self.kept : "") + wait.line
         }
     }
 
@@ -36,10 +38,10 @@ extension ChatStore {
         let saved = room.messages.map { Self.dressed($0, sends[$0.id]) }
         var waiting = room.untaken.compactMap { message in
             guard let send = sends[message.id] else { return message }
-            return send.isHeldBack || isBehindAnswer(send) ? nil : Self.dressed(message, send)
+            return send.isHeldBack || send.waitsItsTurn ? nil : Self.dressed(message, send)
         }
         waiting += mine.compactMap { send in
-            guard !send.isHeldBack, !send.isSetDown, !send.suppressRemoteUserAppend, !isBehindAnswer(send),
+            guard !send.isHeldBack, !send.isSetDown, !send.suppressRemoteUserAppend, !send.waitsItsTurn,
                   !room.holds(send.id.uuidString) else { return nil }
             return ChatMessage.pending(id: send.id, run: send.id.uuidString, text: send.text, handed: send.handed, held: send.inHand,
                                        attachments: Self.summaries(send.attachments), at: send.createdAt)
@@ -141,19 +143,18 @@ extension ChatStore {
         return room.messages.first { $0.role == .user && $0.id.uuidString == run && $0.attachments.isEmpty }
     }
 
-    func sendNow(messageId: UUID, client: PairedMacClient) {
-        guard let note = transcriptPage.messages.first(where: { $0.id == messageId }), let words = refused(note) else { return }
-        send(text: words.text, handed: words.handed, inHand: words.inHand, client: client, controls: .phone)
+    func sendNow(messageId: UUID, client: PairedMacClient) -> Bool {
+        guard let note = transcriptPage.messages.first(where: { $0.id == messageId }), let words = refused(note),
+              case .accepted = send(text: words.text, handed: words.handed, inHand: words.inHand, client: client, controls: .phone) else { return false }
+        return true
     }
 
-    var regenerationTarget: (id: UUID, sessionID: String, prompt: String)? {
-        let room = self.room, messages = room.messages
-        guard room.openRuns.isEmpty, room.untaken.isEmpty, !isSwitchingSession, let sessionID = selectedSessionID,
-              let assistantIndex = messages.lastIndex(where: { $0.role == .assistant }),
-              let user = messages[..<assistantIndex].last(where: { $0.role == .user }) else { return nil }
-        let id = messages[assistantIndex].id
-        let prompt = user.text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !prompt.isEmpty, room.publishedIDs.contains(id) else { return nil }
-        return (id, sessionID, prompt)
+    var regenerationTarget: (id: UUID, sessionID: String, question: UUID)? {
+        let room = self.room
+        guard room.openRuns.isEmpty, room.untaken.isEmpty, !isSwitchingSession, !transcriptPage.hasNewer,
+              let sessionID = selectedSessionID, let answer = room.consecutiveMessages.last, answer.role == .assistant,
+              let question = answer.retryQuestion, room.publishedIDs.contains(answer.id), room.readError == nil,
+              !outgoing.contains(where: { $0.replacementAssistantMessageID == answer.id && canDeliverQueuedSend($0) }) else { return nil }
+        return (answer.id, sessionID, question)
     }
 }

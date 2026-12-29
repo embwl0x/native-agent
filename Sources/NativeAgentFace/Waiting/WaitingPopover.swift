@@ -12,7 +12,6 @@ private struct WaitingPopover: View {
     let press: WaitingPress
     @Environment(AppModel.self) private var appModel
     @State private var height: CGFloat = 0
-    @State private var seen: [String: PartFace.Row] = [:]
     private enum Place { case back, summary }
     @AccessibilityFocusState private var reading: Place?
     @FocusState private var back: Bool
@@ -21,12 +20,6 @@ private struct WaitingPopover: View {
     private var page: PartFaceSnapshot? { appModel.face.slot(.page("inbox")).value(as: PartFaceSnapshot.self) }
 
     private var today: PartFaceSnapshot? { appModel.face.slot(.page("today")).value(as: PartFaceSnapshot.self) }
-
-    private struct Sight: Equatable {
-        let ended: Bool
-        let content: CGFloat
-        let frame: CGFloat
-    }
 
     var body: some View {
         let list = appModel.waitingList
@@ -59,16 +52,7 @@ private struct WaitingPopover: View {
                              leaf: { FacePageView.leaf($0) }, reading: page?.pageRevision)
                         .onGeometryChange(for: CGFloat.self, of: { $0.size.height }) { height = $0 }
                 }
-                .readingPieces(enabled: matter == nil) { appModel.sawNews($0) }
-                .onScrollGeometryChange(for: Sight.self, of: { geometry in
-                    Sight(ended: geometry.contentSize.height > 0 && geometry.visibleRect.maxY >= geometry.contentSize.height - 1,
-                          content: geometry.contentSize.height, frame: geometry.containerSize.height)
-                }) { _, now in
-                    guard now.ended, matter == nil else { return }
-                    for row in news.flatMap(\.rows) where row.id.hasPrefix("news:") && !row.id.hasPrefix(KnownWord.piecePrefix) || row.id.hasPrefix("ending:") {
-                        seen[row.id] = row
-                    }
-                }
+                .readingPieces(enabled: matter == nil, includingNews: true) { appModel.sawNews($0) }
                 .frame(height: min(max(height, Self.shortest), Self.tallest))
             }
         }
@@ -88,7 +72,6 @@ private struct WaitingPopover: View {
         .onChange(of: list) { _, now in
             if let opened = press.opened, !now.matters.contains(where: { $0.id == opened }) { press.show(nil) }
         }
-        .onDisappear { appModel.sawNews(Array(seen.values)) }
     }
 
     private var news: [PartFace.Section] { today?.drawnFace?.news ?? [] }

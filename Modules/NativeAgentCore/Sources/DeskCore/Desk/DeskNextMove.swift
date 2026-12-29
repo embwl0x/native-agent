@@ -16,6 +16,7 @@ package enum DeskNextMove: Equatable, Sendable {
         case liveStep
         case lastStep(String)
         case review
+        case change
         case conditions
         case stopped
         case unavailable
@@ -40,6 +41,8 @@ package enum DeskNextMove: Equatable, Sendable {
         } else if let state, let dataRoot, let decision = MyQueue.PursuitReturn(item, in: state.items),
                   (try? decision.pending(dataRoot: dataRoot)) == true {
             self = .event(.lastStep(decision.lane.alias))
+        } else if item.waitsForChange {
+            self = .event(.change)
         } else if let step, !item.goesOn || step.following?.released == false {
             switch MyQueue.When(step.when, card: step.card) {
             case .ownTurn?: self = .agent
@@ -94,12 +97,13 @@ package enum DeskNextMove: Equatable, Sendable {
         case .event(.liveStep): "when the last live step ends"
         case .event(.lastStep(let alias)): "now: desk." + alias + " ended"
         case .event(.review): "when it changes"
+        case .event(.change): "when the work or what I read changes"
         case .event(.conditions): "when the block clears"
         case .event(.moment(let moment)):
             switch moment {
             case .ownTurn: "now"
             case .userWrites, .userHere, .userAway: moment.row?.words
-            case .news(let words): (entry.map { MyQueue.releaseNotes(for: $0).isEmpty } == false ? "released by news about " : "news about ") + words
+            case .news(let words): (entry.map { MyQueue.releaseNotes(for: $0).isEmpty } == false ? "released by " : "") + MyQueue.news(words)
             case .signal(let name): (entry.map { MyQueue.releaseNotes(for: $0).isEmpty } == false ? "released by the signal " : "the signal ") + name
             case .afterCard(let card): "card " + card + (entry.map { MyQueue.cardIsReleased($0, card: card) } == true ? " settled" : " settling")
             case .at(let date): date > now ? MyQueue.shown(date) : "its time came " + MyQueue.shown(date)
@@ -114,11 +118,13 @@ package enum DeskNextMove: Equatable, Sendable {
         case .agent: "now"
         case .owner: "waiting on owner"
         case .other(let name, _): "waiting on " + name
+        case .event(.moment(.news(let words))): MyQueue.news(words)
         case .event(.moment(let moment)): moment.stored + (moment.card.map { " " + $0 } ?? "")
         case .event(.cause(let trigger)): trigger.words
         case .event(.liveStep): "last step ending"
         case .event(.lastStep(let alias)): "desk." + alias + " ended"
         case .event(.review): "review when changed"
+        case .event(.change): "waiting for a change"
         case .event(.conditions): "blocked"
         case .event(.stopped): "stopped"
         case .event(.unavailable): "unavailable"
@@ -136,5 +142,12 @@ extension DeskItem {
         waitingOn = nil
         blockedReason = nil
         if status == .blocked { status = .next }
+    }
+}
+
+extension DeskState {
+    func move(for item: DeskItem, dataRoot: URL) -> DeskNextMove {
+        let plan = DeskSequencing.compute(self).byHandle[item.handle]
+        return DeskNextMove(item, in: self, plan: plan, dataRoot: dataRoot)
     }
 }

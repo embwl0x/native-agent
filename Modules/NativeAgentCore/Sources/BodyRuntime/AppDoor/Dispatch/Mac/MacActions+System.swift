@@ -21,6 +21,9 @@ private struct MacVolumeArgs: MacWireArgs {
         level = try door.numberLiteral(Self.levelField)
         adjust = try door.numberLiteral(Self.adjustField)
         muted = try door.bool(Self.mutedField)
+        guard MacVolumeRequest.accepts(level: level != nil, adjust: adjust != nil) else {
+            throw DoorDecodeError(path: "$.adjust", accepted: "omitted when level is given")
+        }
     }
 
     var wire: [String: JSONValue] {
@@ -33,7 +36,7 @@ private struct MacVolumeArgs: MacWireArgs {
 }
 
 private struct MacSystemInfoArgs: MacWireArgs {
-    static let checkUpdatesField = DoorFieldDescriptor.bool("check_updates", "List macOS software updates instead of system information; never installs anything.")
+    static let checkUpdatesField = DoorFieldDescriptor.bool("check_updates", "List macOS software updates; never installs anything.")
     static let appField = DoorFieldDescriptor.string("app", """
         Exact installed app name or full .app path; read CFBundleShortVersionString and build directly without launching it.
         """)
@@ -42,15 +45,15 @@ private struct MacSystemInfoArgs: MacWireArgs {
         an ordinary system read.
         """)
     static let personField = DoorFieldDescriptor.bool("person", """
-        Only read whether the user is here and how long since their own input; instant, nothing else is read.
+        Whether the user is here and how long since their own input; instant.
         """)
     static let listeningField = DoorFieldDescriptor.bool("listening", """
-        Only list the local TCP ports processes are listening on, each with its pid and process name; no network request is made.
+        List the local TCP ports processes are listening on, each with its pid and process name; no network request is made.
         """)
-    static let frontField = DoorFieldDescriptor.bool("front", "Only the frontmost app, bundle ID and PID, without reading the screen.")
+    static let frontField = DoorFieldDescriptor.bool("front", "The frontmost app, bundle ID and PID, without reading the screen.")
     static let busyField = DoorFieldDescriptor.bool("busy", "Sample for ~1s. Show resource leaders by app tree, external transfers, my tree and my automatic backup loop.")
     static let processField = DoorFieldDescriptor.string("process", "Sample individual processes by app or process name substring, PID as text or * for all.")
-    static let portField = DoorFieldDescriptor.int("port", "Only read which process is listening on this local TCP port.", minimum: 1, maximum: 65_535)
+    static let portField = DoorFieldDescriptor.int("port", "Which process is listening on this local TCP port.", minimum: 1, maximum: 65_535)
     static let doorFields: [DoorFieldDescriptor] = [checkUpdatesField, appField, speedTestField, personField, listeningField, portField,
                                                     frontField, busyField, processField]
 
@@ -108,7 +111,7 @@ extension MacActions {
             ActionDescriptor(MacNoArgs.self,
                 name: "location_read", answers: PlaceFix.self,
                 run: { context, _ in
-                    try await context.client.dispatchUserLocation(invocation: context.invocation)
+                    try await context.client.dispatchUserLocation(invocation: context.invocation, device: context.turn[ICloudPhoneRoute.Sender.self])
                 }, toolClass: .read, capabilities: [.toolCall],
                 description: "Read a fresh paired-iPhone observation or this Mac's fix, with source and age. Without a device fix, read the user's saved home or time zone. A time zone alone leaves the location unknown."
             ),
@@ -139,10 +142,10 @@ extension MacActions {
                 description: """
                     Read macOS, disk (Data), system_disk (sealed System), memory, top five CPU/memory processes, power, local addresses, \
                     connected VPN services, Wi-Fi and user presence. partial_failures names gaps. No screen or guide needed. Full Mac system access required. \
-                    Separate reads: front:true for the front app. busy:true for CPU, footprint, disk I/O, downloads and uploads by app, \
-                    including my work. process filters by name or PID and shows individual processes. person:true for the user's own input only \
-                    (away after 300s). app for installed version. listening:true for TCP listeners or port for one. check_updates:true for macOS \
-                    updates only (30s). Only on request, speed_test:true adds networkQuality throughput and responsiveness (uses bandwidth, 20s). \
+                    Name any of these to read just those, together in one answer: front:true for the front app. busy:true for CPU, \
+                    footprint, disk I/O, downloads and uploads by app, including my work. process filters by name or PID and shows \
+                    individual processes. person:true for the user's own input (away after 300s). app for installed version. \
+                    listening:true for TCP listeners or port for one. check_updates:true for macOS updates (30s). Only on request, speed_test:true adds networkQuality throughput and responsiveness (uses bandwidth, 20s). \
                     Other system reads send no probes.
                     """
             ),

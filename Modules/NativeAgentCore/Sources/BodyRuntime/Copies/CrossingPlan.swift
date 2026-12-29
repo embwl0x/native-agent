@@ -1,7 +1,8 @@
 import Darwin
 import Foundation
 import MindCore
-// Blueprint: | `CrossingPlan.swift` | The paths a restore will write and the room they need, charged where the download, staged life, database changes and scratch actually land |
+import NativeAgentShared
+// Blueprint: | `CrossingPlan.swift` | The paths a restore will write, matching local drafts to staged pairs, and the room they need, charged where the download, staged life, database changes and scratch actually land |
 
 struct CrossingPlan {
     private struct Volume {
@@ -87,9 +88,35 @@ struct CrossingPlan {
         private(set) var changes: Int64 = 0
         private(set) var left: [String] = []
 
-        init(root: URL, life: NextLife, local: Bool) throws {
+        private(set) var carriedSelections: Set<String> = []
+
+        init(root: URL, life: NextLife, local: Bool, staged: URL? = nil, planned: Set<String> = []) throws {
             self.root = root
+            if local, life.covering(MacChatFiles.held) {
+                for draft in try MacChatFiles.drafts(root, passingUnreadable: true) where draft.local != nil && draft.mimeType != ChatAttachmentTypeResolver.folderMIME {
+                    try carry(draft, staged: staged, planned: planned)
+                }
+            }
             try visit("", life: life, local: local, taking: false)
+        }
+
+        private mutating func carry(_ draft: MacChatFiles.DraftFile, staged: URL?, planned: Set<String>) throws {
+            let pair = try MacChatFiles.pair(draft.id, in: root, matching: draft)
+            if pair.allSatisfy(planned.contains) { return }
+            if let staged, try CopyFiles.exists(staged.appendingNativeRelativePath(MacChatFiles.held + "/" + draft.id)) {
+                guard try MacChatFiles.pair(draft.id, in: staged, matching: draft) == pair,
+                      try pair.allSatisfy({ path in
+                          try CopyFiles.digest(root.appendingNativeRelativePath(path)) == CopyFiles.digest(staged.appendingNativeRelativePath(path))
+                      }) else { throw CopyFiles.error(409, "The copy holds a different file for your draft’s \(draft.name).") }
+                return
+            }
+            guard carriedSelections.insert(draft.id).inserted else { return }
+            bytes = try CrossingPlan.sum(bytes, 8192)
+            for path in pair {
+                guard let info = try CopyFiles.entry(root.appendingNativeRelativePath(path)) else { throw CocoaError(.fileNoSuchFile) }
+                items.append(Item(path: path, mode: info.st_mode))
+                bytes = try CrossingPlan.sum(bytes, max(4096, info.st_size))
+            }
         }
 
         private mutating func visit(_ path: String, life: NextLife, local: Bool, taking: Bool) throws {
@@ -107,6 +134,7 @@ struct CrossingPlan {
                 guard child != "life-id", CopyLaw.standing(of: child) != .rebuilt else { continue }
                 let covered = life.covering(child)
                 if !local && !covered { continue }
+                if local, covered, child == MacChatFiles.held { continue }
                 do {
                     guard let info = try CopyFiles.entry(url.appendingPathComponent(name)) else { continue }
                     let type = info.st_mode & S_IFMT

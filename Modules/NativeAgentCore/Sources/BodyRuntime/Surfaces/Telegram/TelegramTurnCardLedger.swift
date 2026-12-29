@@ -42,6 +42,7 @@ actor TelegramTurnCardLedger {
 
     private let saved: Kept<Envelope>
     private let maximumRecords: Int
+    private var changed = false
 
     init(fileURL: URL, maximumRecords: Int = 64) {
         saved = .at(fileURL, empty: Envelope(), form: .json([.prettyPrinted, .sortedKeys]) {
@@ -66,6 +67,7 @@ actor TelegramTurnCardLedger {
                 )
             }
         )
+        changed = true
         try saved.edit { ledger in
             let prior = ledger.cards.first { $0.turnId == safeRecord.turnId }
             if let prior, prior.chatId == safeRecord.chatId, prior.messageId == safeRecord.messageId,
@@ -82,6 +84,11 @@ actor TelegramTurnCardLedger {
                 return $0.updatedAt < $1.updatedAt
             }
         }
+    }
+
+    func takeChange() -> Bool {
+        defer { changed = false }
+        return changed
     }
 
     func remove(turnId: UUID) throws {

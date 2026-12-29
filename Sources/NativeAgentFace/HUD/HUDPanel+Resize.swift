@@ -91,8 +91,8 @@ extension HUDPanel {
         guard var going = resize else { return }
         going.now = going.sides.resized(going.frame, dx: point.x - going.point.x, dy: point.y - going.point.y, in: going.visible,
                                         least: Self.minSize(pane))
+        guard going.now != resize?.now else { return }
         if going.link == nil {
-            guard going.now != going.frame else { return }
             stage(on: going.sides.reach(going.frame, in: going.visible))
             going.link = displayLink(target: self, selector: #selector(stepResize(_:)))
             going.link?.add(to: .main, forMode: .common)

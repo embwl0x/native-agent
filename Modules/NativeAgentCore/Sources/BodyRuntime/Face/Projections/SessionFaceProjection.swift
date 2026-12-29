@@ -76,7 +76,7 @@ actor SessionFaceProjection {
         guard var next = list, let query = searchObservers[viewID]?.query else { return nil }
         let sought = FindWords(query)
         let matching = Set(words.compactMap { id, text in
-            [text.sidebarTitle, text.sidebarPreview].contains { sought?.first(in: $0) != nil } ? id : nil
+            [text.title, text.sidebarTitle, text.sidebarPreview].contains { sought?.first(in: $0) != nil } ? id : nil
         })
         next.rows = next.rows.filter { matching.contains($0) }
         next.working = next.working.filter { matching.contains($0) }

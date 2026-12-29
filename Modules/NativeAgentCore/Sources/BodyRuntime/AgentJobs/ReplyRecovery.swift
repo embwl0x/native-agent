@@ -21,7 +21,7 @@ struct ReplyRecovery: EventDeadlineLoopRunner {
     init(dataRoot: URL) { self.dataRoot = dataRoot }
 
     private enum Work: String, CaseIterable, Sendable {
-        case receipts, routes, telegram, slack, results, conversations, notices
+        case routes, receipts, telegram, slack, results, conversations, notices
     }
 
     private actor Signals {
@@ -42,6 +42,7 @@ struct ReplyRecovery: EventDeadlineLoopRunner {
             deadlines[work] = next
             if work == .receipts { launching = false }
         }
+        func waitingOnDesk(_ work: Work) { deadlines[work] = nil }
         func failed(_ work: Work, at now: Date) { deadlines[work] = now }
         func checkRollups(_ remaining: Bool) { rollups = remaining }
         func next() -> Date? { deadlines.values.min() }
@@ -84,7 +85,9 @@ struct ReplyRecovery: EventDeadlineLoopRunner {
                 }
                 await signals.completed(work, next: next)
             } catch is CancellationError { return .skipped(reason: "Reply recovery cancelled", healthNeutral: true) }
-            catch {
+            catch is DeskHoldConflict where work == .receipts || work == .telegram || work == .slack {
+                await signals.waitingOnDesk(work)
+            } catch {
                 failures.append("\(work.rawValue): \(error.localizedDescription)")
                 if work != .results { await signals.failed(work, at: now) }
             }
@@ -100,9 +103,11 @@ struct ReplyRecovery: EventDeadlineLoopRunner {
                 (EventDeadlinePhysiology.storeAndFileEvents(paths: [], notifications: [PickupChanged.name]), []),
                 (EventDeadlinePhysiology.storeAndFileEvents(paths: [], notifications: [ResultsChanged.name]), [.results]),
                 (EventDeadlinePhysiology.storeAndFileEvents(paths: [
-                    dataRoot.appendingPathComponent("chat/sessions.json"), dataRoot.appendingPathComponent("user_prefs.json"),
+                    DataRootPaths.chatSessionIndex(in: dataRoot), dataRoot.appendingPathComponent("user_prefs.json"),
                     PhoneReceipts.url(dataRoot: dataRoot)
                 ], notifications: [.NSSystemTimeZoneDidChange, .NSSystemClockDidChange]), [.routes, .conversations]),
+                (EventDeadlinePhysiology.storeAndFileEvents(paths: DeskStore(dataRoot: dataRoot).holdPaths),
+                    [.receipts, .telegram, .slack]),
                 (EventDeadlinePhysiology.storeAndFileEvents(paths: [SlackInboundDeliveryJournal.path(dataRoot: dataRoot)]),
                     [.routes, .slack]),
                 (EventDeadlinePhysiology.storeAndFileEvents(paths: [

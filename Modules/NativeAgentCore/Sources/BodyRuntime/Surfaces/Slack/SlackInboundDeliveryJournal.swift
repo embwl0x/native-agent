@@ -48,8 +48,12 @@ struct SlackPreparedReply: Codable, Equatable, Sendable {
     var uploads: [SlackPreparedUpload]
     let fingerprint: String
     var notes: [String]? = nil
+    var noticeFiles: [Int]? = nil
+    var failedBeforeAnswer: Bool? = nil
 
-    static func make(text raw: String, uploads: [SlackPreparedUpload]) -> SlackPreparedReply {
+    var confirmedPhase: SlackInboundDeliveryPhase { failedBeforeAnswer == true ? .failedBeforeAnswer : .delivered }
+
+    static func make(text raw: String, uploads: [SlackPreparedUpload], failedBeforeAnswer: Bool = false) -> SlackPreparedReply {
         let text = TurnSecretRedactor.redactText(raw)
         let uploadIdentity = uploads
             .map { "\($0.path)\u{1F}\($0.name)\u{1F}\($0.mime)" }
@@ -58,30 +62,47 @@ struct SlackPreparedReply: Codable, Equatable, Sendable {
         return SlackPreparedReply(
             text: text,
             uploads: uploads,
-            fingerprint: SHA256Hex.encode(digest)
+            fingerprint: SHA256Hex.encode(digest), failedBeforeAnswer: failedBeforeAnswer
         )
     }
 
-    var parts: [Part] {
+    private var passages: [Part] {
         TranscriptPlace.passages(text, places: uploads.map(\.wordsBefore)).flatMap { passage -> [Part] in
             switch passage {
             case .words(let words): SlackWebAPI.messageParts(words).map(Part.words)
             case .thing(let index): [.file(index)]
             }
-        } + (notes ?? []).map(Part.words)
+        }
     }
 
+    private func notice(_ index: Int) -> String? {
+        guard uploads.indices.contains(index), let note = uploads[index].ending?.note(uploads[index].name, door: "Slack") else { return nil }
+        return TurnSecretRedactor.redactText(note)
+    }
+
+    var notices: [String] { (notes ?? []) + (noticeFiles ?? []).compactMap(notice) }
+    var parts: [Part] { passages + notices.map(Part.words) }
     var textParts: [String] { parts.compactMap(\.text) }
     var hasUnconfirmedFile: Bool { uploads.contains { $0.ending?.isUnconfirmed == true } }
 
-    mutating func sendAgain() {
+    mutating func sendAgain(said: Int) {
+        guard hasUnconfirmedFile else { return }
+        let spoken = max(0, said - passages.count { $0.text != nil })
+        let order = passages.compactMap { part -> Int? in
+            if case .file(let index) = part, notice(index) != nil { return index }
+            return nil
+        }
+        let indexed = noticeFiles ?? []
+        let pending = (order.filter { !indexed.contains($0) } + indexed).suffix(max(0, notices.count - spoken))
+        notes = Array(notices.prefix(spoken))
+        noticeFiles = pending.filter { uploads.indices.contains($0) && uploads[$0].ending?.isUnconfirmed != true }
         for index in uploads.indices where uploads[index].ending?.isUnconfirmed == true { uploads[index].ending = nil }
     }
 
     func ended(_ index: Int, _ ending: CarriedFile) -> SlackPreparedReply {
         var reply = self
         reply.uploads[index].ending = ending
-        if let note = ending.note(uploads[index].name, door: "Slack") { reply.notes = (notes ?? []) + [TurnSecretRedactor.redactText(note)] }
+        if reply.notice(index) != nil { reply.noticeFiles = (noticeFiles ?? []) + [index] }
         return reply
     }
 
@@ -140,6 +161,10 @@ struct SlackInboundDeliveryRecord: Codable, Equatable, Sendable {
     }
 
     mutating func readUploads() {
+        if let failedBeforeAnswer, prepared != nil, prepared?.failedBeforeAnswer == nil {
+            prepared?.failedBeforeAnswer = failedBeforeAnswer
+            self.failedBeforeAnswer = nil
+        }
         for index in 0..<(confirmedUploadCount ?? 0) { prepared?.uploads[index].ending = .went }
         confirmedUploadCount = nil
     }
@@ -154,7 +179,21 @@ struct SlackInboundDeliveryRecord: Codable, Equatable, Sendable {
         phase == .prepared && lastRejection != nil && lastRejection?.preparedFingerprint == prepared?.fingerprint
     }
 
-    var holdsAdmission: Bool { !phase.isTerminal && !awaitsResend }
+    var takesInput: Bool { !inbound.isAnswer && resolvedRetryInbound?.isAnswer != true }
+    var holdsAdmission: Bool { !phase.isTerminal && !awaitsResend && (phase != .claimed || takesInput) }
+
+    mutating func prepare(_ reply: SlackPreparedReply, priorVerdict: String?, now: Date) throws {
+        switch priorVerdict {
+        case nil: phase = .prepared
+        case "completed": phase = reply.confirmedPhase
+        case "sent_unconfirmed": phase = .sentUnconfirmed
+        default: throw SlackInboundJournalError.malformed
+        }
+        prepared = reply
+        dispatchStartedAt = nil
+        updatedAt = now
+        outcomeDetail = nil
+    }
 }
 
 enum SlackInboundClaimOutcome: Sendable, Equatable {
@@ -240,7 +279,9 @@ public actor SlackInboundDeliveryJournal {
     public nonisolated static func failedReplyClaims(dataRoot: URL) throws -> [(path: URL, at: String)] {
         let path = path(dataRoot: dataRoot)
         guard let file = try loadFile(path: path) else { return [] }
-        return file.records.filter { $0.phase == .failedBeforeAnswer }.map {
+        return file.records.filter {
+            $0.phase == .failedBeforeAnswer || $0.phase == .sentUnconfirmed && $0.prepared?.failedBeforeAnswer == true
+        }.map {
             (path: path, at: NativeTimestampFormat.plainZulu($0.updatedAt))
         }
     }
@@ -279,27 +320,33 @@ public actor SlackInboundDeliveryJournal {
             guard handlers.active.insert(key).inserted else { return }
             Task(priority: .userInitiated) {
                 await operation()
-                await self.releaseHandler(eventId: eventId)
+                self.releaseHandler(eventId: eventId)
             }
         }
     }
 
-    func reserveReply(_ inbound: SlackInboundMessage, reply: SlackPreparedReply, runId: String,
-                      sessionId: String) throws -> SlackInboundDeliveryRecord {
+    func reserveReply(_ inbound: SlackInboundMessage, reply: SlackPreparedReply?, runId: String,
+                      sessionId: String, priorVerdict: String?) throws -> SlackInboundDeliveryRecord {
         try CredentialFileLock.withLock(path) {
             var file = try load()
-            if let record = file.records.first(where: { $0.inbound.eventId == inbound.eventId }) {
-                guard record.assistantRunId == runId, record.assistantSessionId == sessionId,
-                      record.prepared?.fingerprint == reply.fingerprint, record.inbound.channelId == inbound.channelId,
-                      record.inbound.threadTs == inbound.threadTs else { throw SlackInboundJournalError.malformed }
-                return record
+            if let index = file.records.firstIndex(where: { $0.inbound.eventId == inbound.eventId }) {
+                let record = file.records[index]
+                guard record.inbound == inbound else { throw SlackInboundJournalError.malformed }
+                if record.phase != .claimed {
+                    guard record.assistantRunId == runId, record.assistantSessionId == sessionId,
+                          reply == nil || record.prepared == nil || record.prepared?.fingerprint == reply?.fingerprint
+                    else { throw SlackInboundJournalError.malformed }
+                    return record
+                }
+                file.records.remove(at: index)
             }
-            guard file.records.count(where: \.holdsAdmission) < pendingCap else { throw SlackInboundJournalError.saturated(pendingCap) }
-            let record = SlackInboundDeliveryRecord(lifeID: try DataRootLife.current(in: dataRoot), inbound: inbound,
-                phase: .prepared,
-                prepared: reply, dispatchStartedAt: nil, updatedAt: Date(),
-                outcomeDetail: nil,
-                assistantRunId: runId, assistantSessionId: sessionId)
+            guard priorVerdict != nil || file.records.count(where: \.holdsAdmission) < pendingCap else {
+                throw SlackInboundJournalError.saturated(pendingCap)
+            }
+            var record = SlackInboundDeliveryRecord(lifeID: try DataRootLife.current(in: dataRoot), inbound: inbound,
+                phase: .generating, prepared: nil, dispatchStartedAt: nil, updatedAt: Date(), outcomeDetail: nil,
+                assistantRunId: runId, assistantSessionId: sessionId, assistantOriginRunId: runId)
+            if let reply { try record.prepare(reply, priorVerdict: priorVerdict, now: Date()) }
             file.records.append(record)
             try save(file)
             return record
@@ -335,15 +382,10 @@ public actor SlackInboundDeliveryJournal {
         }
     }
 
-    func prepare(eventId: String, reply: SlackPreparedReply, failedBeforeAnswer: Bool = false,
-                 now: Date = Date()) throws -> SlackInboundDeliveryRecord {
+    func prepare(eventId: String, reply: SlackPreparedReply, priorVerdict: String? = nil) throws -> SlackInboundDeliveryRecord {
         try mutate(eventId: eventId) { record in
-            record.phase = .prepared
-            record.prepared = reply
-            record.dispatchStartedAt = nil
-            record.updatedAt = now
-            record.outcomeDetail = nil
-            record.failedBeforeAnswer = failedBeforeAnswer
+            let saved = record.prepared ?? reply
+            try record.prepare(saved, priorVerdict: priorVerdict, now: Date())
         }
     }
 
@@ -400,7 +442,8 @@ public actor SlackInboundDeliveryJournal {
 
     func markDelivered(eventId: String, now: Date = Date()) throws -> SlackInboundDeliveryRecord {
         try mutate(eventId: eventId) { record in
-            record.phase = record.failedBeforeAnswer == true ? .failedBeforeAnswer : .delivered
+            guard let reply = record.prepared else { throw SlackInboundJournalError.malformed }
+            record.phase = reply.confirmedPhase
             record.updatedAt = now
             record.outcomeDetail = nil
         }
@@ -470,7 +513,7 @@ public actor SlackInboundDeliveryJournal {
             }),
                   let index = file.records.indices.filter({ index in
                       let record = file.records[index]
-                      return record.phase == .interrupted && record.prepared == nil
+                      return record.takesInput && record.phase == .interrupted && record.prepared == nil
                           && record.claimedByRetryEventId == nil && !previouslyRetried.contains(record.inbound.eventId)
                           && !supersededSources.contains(record.resolvedRetryInbound?.eventId ?? record.inbound.eventId)
                           && record.inbound.sessionKey == inbound.sessionKey && record.inbound.userId == inbound.userId
@@ -494,7 +537,7 @@ public actor SlackInboundDeliveryJournal {
 
     func settleUnconfirmed(eventId: String) throws -> SlackInboundDeliveryRecord {
         try mutate(eventId: eventId) {
-            $0.phase = $0.failedBeforeAnswer == true ? .failedBeforeAnswer : .sentUnconfirmed
+            $0.phase = .sentUnconfirmed
             $0.updatedAt = Date()
         }
     }
@@ -540,10 +583,11 @@ public actor SlackInboundDeliveryJournal {
                 file.records[original].phase = .prepared
                 file.records[original].dispatchStartedAt = nil
                 file.records[original].previewCreationUnknown = nil
-                file.records[original].prepared?.sendAgain()
-                file.records[command].phase = file.records[command].failedBeforeAnswer == true ? .failedBeforeAnswer : .delivered
+                file.records[command].phase = .delivered
                 file.records[command].outcomeDetail = nil
             }
+            let said = file.records[original].confirmedTextCount
+            file.records[original].prepared?.sendAgain(said: said)
             file.records[original].outcomeDetail = nil
             file.records[original].updatedAt = now
             file.records[command].updatedAt = now
@@ -553,13 +597,14 @@ public actor SlackInboundDeliveryJournal {
         }
     }
 
-    func prepareSuccessor(eventId: String, response: SlackPreparedReply, runId: String, sessionId: String) throws {
+    func prepareSuccessor(eventId: String, response: SlackPreparedReply, runId: String, sessionId: String, priorVerdict: String?) throws {
         _ = try mutate(eventId: eventId) {
             if let priorRun = $0.assistantRunId { $0.settledAssistantRuns = ($0.settledAssistantRuns ?? [:])
                 .merging([priorRun: $0.phase.rawValue], uniquingKeysWith: { first, _ in first }) }
             $0.assistantOriginRunId = $0.assistantOriginRunId ?? $0.assistantRunId
             $0.assistantRunId = runId; $0.assistantSessionId = sessionId
-            $0.prepared = response; $0.phase = .prepared; $0.failedBeforeAnswer = false; $0.dispatchStartedAt = nil; $0.updatedAt = Date()
+            try $0.prepare(response, priorVerdict: priorVerdict, now: Date())
+            $0.lastRejection = nil
             $0.confirmedText = nil; $0.confirmedUploadCount = nil
             $0.confirmedTextPartCount = nil; $0.completedWithoutPostTurnID = nil
             $0.previewMessageTs = nil; $0.previewCreationUnknown = nil
@@ -624,17 +669,21 @@ public actor SlackInboundDeliveryJournal {
     private func save(_ source: File) throws {
         guard source.records.allSatisfy(\.hasValidUploadProgress) else { throw SlackInboundJournalError.malformed }
         var file = source
-        let terminal = file.records
-            .filter { $0.phase.isTerminal }
-            .sorted { $0.updatedAt > $1.updatedAt }
-        if terminal.count > terminalCap {
-            let referenced = try ReplyCompletionLedger.unsettledAnswerRuns(dataRoot: dataRoot)
-            let protected = terminal.filter { record in
-                !Set(record.settledAssistantRuns?.keys.map { $0 } ?? [])
-                    .union([record.assistantRunId, record.assistantOriginRunId].compactMap { $0 }).isDisjoint(with: referenced)
+        if file.records.count > terminalCap {
+            var terminal = file.records.filter { $0.phase.isTerminal }
+            if terminal.count > terminalCap {
+                let referenced = try ReplyCompletionLedger.unsettledAnswerRuns(dataRoot: dataRoot)
+                terminal.sort { $0.updatedAt > $1.updatedAt }
+                file.records.removeAll { $0.phase.isTerminal }
+                var ordinary: [SlackInboundDeliveryRecord] = []
+                for record in terminal {
+                    if record.assistantRunId.map(referenced.contains) == true || record.assistantOriginRunId.map(referenced.contains) == true
+                        || record.settledAssistantRuns?.keys.contains(where: referenced.contains) == true {
+                        file.records.append(record)
+                    } else if ordinary.count < terminalCap { ordinary.append(record) }
+                }
+                file.records += ordinary
             }
-            let unresolved = file.records.filter { !$0.phase.isTerminal }
-            file.records = unresolved + protected + terminal.filter { !protected.contains($0) }.prefix(terminalCap)
         }
         file.pendingLimit = pendingCap
         let directory = path.deletingLastPathComponent()

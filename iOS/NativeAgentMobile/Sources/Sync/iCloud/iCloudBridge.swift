@@ -64,14 +64,15 @@ final class iCloudBridge {
     @ObservationIgnored var onTransportSucceeded: (() -> Void)?
     @ObservationIgnored var onAccountRecovered: (() -> Void)?
     var isRefreshing = false
-    @ObservationIgnored var isRefreshOwed = false
+    @ObservationIgnored var pendingPages: Data?
+    @ObservationIgnored var readAfterSend = false
     @ObservationIgnored var foregroundReceiveTask: Task<Void, Never>?
     @ObservationIgnored var foregroundPresenceTask: Task<Void, Never>?
     @ObservationIgnored var foregroundReceiveID: UUID?
     @ObservationIgnored var foregroundPresenceID: UUID?
-    @ObservationIgnored var foregroundCatchUpTask: Task<Void, Never>?
-    @ObservationIgnored var longRead: Task<DeviceSyncDrainResult, Never>?
-    @ObservationIgnored var longReadFailure: DeviceSyncDrainResult?
+    @ObservationIgnored var foregroundPairing: Data?
+    var foregroundCatchUpTask: Task<Void, Never>?
+    @ObservationIgnored var foregroundNap: Task<Void, any Error>?
     @ObservationIgnored var deviceIncomingSetupTask: Task<Void, Never>?
     @ObservationIgnored private(set) var setupGeneration = 0
 
@@ -92,12 +93,12 @@ final class iCloudBridge {
         }
     }
 
-    var pairingSecretForPhoneRequests: Data? { pairingStore?.iCloudPairingSecret }
+    var pairingSecretForPhoneRequests: Data? { pairingStore?.repairPaused == true ? nil : pairingStore?.iCloudPairingSecret }
 
     @discardableResult
     func pollIncomingNow(recovery: DeviceSyncRecovery = .init()) async -> Bool {
         guard recovery.isActive, deviceTransport != nil else { return false }
-        return await drainDeviceTransport(recovery: recovery)
+        return await drainDeviceTransportResult(recovery: recovery).result.dispatchedCount > 0
     }
 
     func take(_ msg: BridgeMessage) async -> Bool {
@@ -165,13 +166,10 @@ final class iCloudBridge {
         stopForegroundReceiving()
         deviceIncomingSetupTask?.cancel()
         deviceIncomingSetupTask = nil
-        longRead?.cancel()
-        longRead = nil
-        longReadFailure = nil
         NotificationCenter.default.removeObserver(self)
         deviceTransport = nil
         isRefreshing = false
-        isRefreshOwed = false
+        pendingPages = nil
         pairingKeyRead = nil
         accountFailureGeneration &+= 1
         accountFailure = nil

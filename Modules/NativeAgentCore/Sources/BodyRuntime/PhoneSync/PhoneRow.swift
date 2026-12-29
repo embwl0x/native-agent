@@ -11,13 +11,15 @@ enum PhoneRow {
         var face: TranscriptRowFace?
     }
 
-    static let form = 7
+    static let form = 10
 
     private static let viewByteLimit = 48 * 1024
     private static let unprepared = "This row could not be prepared for the phone."
 
     static func draw(_ message: ChatMessage, as id: String, root: URL, from sources: PhoneSources, answering ask: ReturnedWords?)
         -> (row: ChatMessageRecord, read: [PhoneSources.Source: String]?) {
+        var message = message
+        message.metadata?.shown = nil
         var read: [PhoneSources.Source: String] = [:]
         func reads(_ source: PhoneSources.Source) { read[source] = sources.now(source) ?? PhoneSources.unread }
         var row = ChatMessageRecord(id: id, sessionId: message.sessionId, role: message.role,
@@ -49,7 +51,13 @@ enum PhoneRow {
             }
             let said = try redacted(Said(metadata: metadata(of: message, root: root), face: shown)).decoded(as: Said.self)
             (row.metadata, row.face) = (said.metadata, said.face)
-            for (index, attachment) in attachments.enumerated() { row.metadata?.attachments?[index].preview = attachment.preview }
+            if let choice = row.metadata?.readOn, !choice.matches(row.content) || choice != message.metadata?.readOn {
+                row.metadata?.readOn = nil
+            }
+            if let saved = row.metadata?.answerEdge,
+               !saved.matches(row.content) || saved != message.metadata?.answerEdge {
+                row.metadata?.answerEdge = nil
+            }
             let views = message.metadata?.views ?? []
             for view in views { reads(.view(view)) }
             row.viewFacesJSON = try drawn(views.compactMap { sources.views[$0.showing] })
@@ -95,6 +103,7 @@ enum PhoneRow {
 
     private static func face(of message: ChatMessage, sendWord: (String) -> String?, deskTitle: (String) -> String?) -> TranscriptRowFace {
         var face = TranscriptRowFace.read(message, sendWord: sendWord, deskTitle: deskTitle)
+        if message.role == "user", let outcome = message.metadata?.crossedOutcome { face.under = [outcome] }
         if message.role == "system", message.content == TranscriptGap.words { face.quiet = true }
         face.changes = face.changes?.map { change in
             var change = change

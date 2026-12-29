@@ -39,9 +39,8 @@ public enum NativeAgentMotion {
     public static let pressScale: CGFloat = 0.96
     public static let pressScaleGlyph: CGFloat = 0.88
     public static let pressScaleRow: CGFloat = 0.985
-    public static let settleSpringResponse = 0.4
-    public static let settleSpringDamping = 0.7
 
+    public static let hudSnap = Spring(response: 0.4, dampingRatio: 0.7)
     public static let hudGlide = Spring.smooth(duration: springDuration)
     public static let hudArrival = Spring(response: 0.38, dampingRatio: 0.62)
     public static let hudArrivalScale: CGFloat = 0.92
@@ -79,7 +78,7 @@ public enum NativeAgentMotion {
         #if os(macOS)
         NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
         #else
-        UIAccessibility.isReduceMotionEnabled
+        unsafe UIAccessibility.isReduceMotionEnabled
         #endif
     }
 
@@ -106,17 +105,17 @@ public enum NativeAgentMotion {
         return CGFloat(elapsed * elapsed * (3 - 2 * elapsed))
     }
 
-    public static var fade: AnyTransition { .opacity.animation(crossfade) }
+    public static var fade: AnyTransition { unsafe (.opacity.animation(crossfade)) }
 
     public static var fadeIn: AnyTransition { .asymmetric(insertion: fade, removal: .identity) }
 
     @MainActor public static func reveal(reduceMotion: Bool? = nil, anchor: UnitPoint = .top) -> AnyTransition {
-        reduceMotion ?? reducesMotion ? fade : .opacity.combined(with: .scale(scale: arrivalScale, anchor: anchor))
+        unsafe reduceMotion ?? reducesMotion ? fade : .opacity.combined(with: .scale(scale: arrivalScale, anchor: anchor))
             .animation(springCurve)
     }
 
     @MainActor public static func pop(reduceMotion: Bool? = nil, anchor: UnitPoint = .center, from scale: CGFloat = popScale) -> AnyTransition {
-        reduceMotion ?? reducesMotion ? fade : .asymmetric(
+        unsafe reduceMotion ?? reducesMotion ? fade : .asymmetric(
             insertion: .opacity.combined(with: .scale(scale: scale, anchor: anchor)).animation(popCurve),
             removal: .opacity.combined(with: .scale(scale: arrivalScale, anchor: anchor)).animation(quickCurve))
     }

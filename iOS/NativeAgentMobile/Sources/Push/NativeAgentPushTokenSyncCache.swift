@@ -29,7 +29,7 @@ struct NativeAgentPushTokenSyncCache {
         guard let data = stored as? Data else {
             throw SyncError.persistence(
                 """
-                    The saved APNS registration cache is not data. Repair NativeAgentMobile.lastSyncedAPNSToken in the phone's \
+                    The saved APNS registration cache is not data. Repair NativeAgentMobile.lastSyncedAPNSToken in the \(PhoneDevice.name)'s \
                     preferences; its value is retained.
                     """)
         }

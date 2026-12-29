@@ -38,7 +38,7 @@ extension AgentHostConfigWriter {
             let existing = try messagingAllow(data, rules: rules, syntax: syntax).rules
             let added = rules.filter { !existing.contains($0) }
             guard !added.isEmpty else { return nil }
-            if configuration.checking == true {
+            if configuration.mode == .verifyExisting {
                 throw ToolFailureError("This contact's messaging allowances in \(path) need reconciliation. Connect it again to add its two messaging tools.",
                     effects: .none, owner: allowanceOwner, nextCall: ToolFailureError.call("app", [
                         "action": .string("agent.connect"), "args": .object(["name": .string("peer:" + peerID)])]))
@@ -77,7 +77,7 @@ extension AgentHostConfigWriter {
                 original: try JSONEntrySplice.member(data, path: [claudeSessionInboundKey]), settingsPath: path)
         }) { data, configuration in
             guard try !acceptsClaudeSessionInbound(data) else { return nil }
-            if configuration.checking == true {
+            if configuration.mode == .verifyExisting {
                 throw ToolFailureError("Claude Code's crossSessionInbound in \(path) is missing or does not accept messages. Reconnect Claude Code and approve the setting.",
                     effects: .none, owner: path, nextCall: ToolFailureError.call("app", [
                         "action": .string("agent.connect"), "args": .object(["name": .string("peer:" + peerID)])]))
@@ -94,7 +94,7 @@ extension AgentHostConfigWriter {
             let restored = try JSONEntrySplice.setMember(data, path: [claudeSessionInboundKey], value: owner.original)
             return (restored, false, owner.original == nil)
         }
-        if configuration.checking == nil { try removeBackups(path: path, recordURL: recordURL) }
+        if configuration.mode == .write { try removeBackups(path: path, recordURL: recordURL) }
     }
 
     private static let claudeSessionInboundKey = "crossSessionInbound"

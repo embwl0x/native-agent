@@ -6,12 +6,11 @@ import Observation
 import QuartzCore
 import SwiftUI
 import UIKit
-// Blueprint: | `MobileTranscriptController.swift` | The phone's glass on the Shared reader core: text view and scroll, press calls, the window of latest rows it holds and grows as the reader nears the top, earlier rows laid out one slice a frame with the reader's place held, a growing answer's words taken straight from the shelf (`grow`), its first paint counted from the process launch, and action links; own-message state changes spoken to VoiceOver |
+// Blueprint: | `MobileTranscriptController.swift` | The phone transcript’s text view, scroll and layout, standing on the foot below it and gliding to a kept end, press submissions, live growth, first paint, VoiceOver and action links |
 
 @MainActor
 final class MobileTranscriptController: TranscriptReaderCore, UITextViewDelegate, UIGestureRecognizerDelegate {
     static let maxLagBytes = 4_800
-    static let windowRows = 64
 
     let textView: MobileTranscriptTextView
     let attachments = TranscriptAttachments()
@@ -33,21 +32,14 @@ final class MobileTranscriptController: TranscriptReaderCore, UITextViewDelegate
     var messages: [String: ChatMessage] { data.messages }
     private(set) var lastAssistantID: String?
     var data = TranscriptAttachmentData(messages: [:], asked: [:], inbox: .init())
-    private var tailRow: String?
     private(set) var stands: TranscriptStands?
-    private var rowStep = 0
-    private var rowLimit = 0
-    private var heldIDs: Set<String> = []
-    private var heldRows = 0
-    private(set) var printedRows: Int?
-    private(set) var documentComplete = false
-    private var completeActions: [@MainActor () -> Void] = []
+    var rowWindow = RowWindow()
     private var historyOwed = false
-    private var wholeRequested = false
     private var issue: String?
     private var historyTask: Task<Void, Never>?
 
     private var containerWidth: CGFloat = 0
+    private var footHeight: CGFloat = 0
     private var reduceMotion = false
     private var viewportSize = CGSize.zero
     private var scrollingToEnd = false
@@ -80,7 +72,7 @@ final class MobileTranscriptController: TranscriptReaderCore, UITextViewDelegate
 
     private func configureView() {
         textView.controller = self
-        textView.accessibilityCustomActionsBlock = { [weak self] in self?.replyReadingActions() }
+        textView.accessibilityCustomActionsBlock = { [weak self] in self?.replyActions() }
         textView.delegate = self
         textView.semanticContentAttribute = TranscriptDirection.rightToLeft ? .forceRightToLeft : .forceLeftToRight
         textView.isEditable = false
@@ -120,6 +112,7 @@ final class MobileTranscriptController: TranscriptReaderCore, UITextViewDelegate
 
     func dismantle() {
         mounted = false
+        rowWindow.cancel()
         NotificationCenter.default.removeObserver(self)
         releasePressReader()
         historyTask?.cancel()
@@ -155,7 +148,8 @@ final class MobileTranscriptController: TranscriptReaderCore, UITextViewDelegate
             pendingLive = nil
         }
         submitInput()
-        setBottomInset(bottomInset)
+        footHeight = bottomInset
+        if bottomInset > textView.contentInset.bottom || !awaitsSent { standOnFoot() }
         if pendingOpen { open() }
     }
 
@@ -221,7 +215,7 @@ final class MobileTranscriptController: TranscriptReaderCore, UITextViewDelegate
                     await self.geometryTask?.value
                     guard !Task.isCancelled, self.mounted, self.readerID == id else { break }
                     let row = live.id.uuidString
-                    guard row == self.tailRow, await press.live(reader: id, rowID: row, text: live.text) else {
+                    guard row == self.rowWindow.tailRow, await press.live(reader: id, rowID: row, text: live.text) else {
                         self.pendingLive = nil
                         if self.pendingInput == nil { self.pendingInput = self.requestedInput }
                         continue
@@ -229,30 +223,31 @@ final class MobileTranscriptController: TranscriptReaderCore, UITextViewDelegate
                     continue
                 }
                 self.pendingInput = nil
-                guard let count = Int(exactly: ceil(geometry.viewportHeight / max(1, geometry.scale))) else {
+                guard let opening = self.rowWindow.open(geometry) else {
                     self.handle?.issue = "The transcript viewport has an invalid height. Resize the conversation."
                     break
                 }
-                let opening = max(1, count)
-                if self.rowStep == 0 {
-                    self.rowStep = max(Self.windowRows, opening)
-                    self.rowLimit = self.rowStep
-                }
-                let prepared = await MobileTranscriptPreparation.prepare(next, openingParagraphs: opening, rowLimit: self.rowLimit,
-                                                                         holding: self.heldIDs)
+                let prepared = await MobileTranscriptPreparation.prepare(next, openingParagraphs: opening, rowLimit: self.rowWindow.limit,
+                                                                         holding: self.rowWindow.heldIDs)
                 guard !Task.isCancelled, self.mounted, self.readerID == id else { break }
                 await self.geometryTask?.value
                 guard !Task.isCancelled, self.mounted, self.readerID == id else { break }
                 self.lastAssistantID = prepared.lastAssistantID
                 self.data = prepared.attachments
-                self.tailRow = prepared.tailRow
+                self.rowWindow.tailRow = prepared.tailRow
                 self.stands = prepared.stands
                 self.handle?.stands(prepared.stands)
-                self.heldIDs = prepared.held
-                self.heldRows = prepared.heldRows
+                self.rowWindow.hold(prepared)
                 self.attachments.update(self.data, columnWidth: self.containerWidth)
                 self.log("press.submit reader=%@ groups=%ld", id.uuidString, prepared.input.groups.count)
-                await press.update(reader: id, input: prepared.input)
+                var input = prepared.input
+                if self.pendingOpen, let handle = self.handle, handle.owesStanding, handle.sought == nil,
+                   case .line(let since, let marker, let host) = prepared.stands, let answer = since.first,
+                   handle.isStanding(at: since, in: input.session) {
+                    input.openingAt = host
+                    input.openingLine = (marker, answer)
+                }
+                await press.update(reader: id, input: input)
                 guard !Task.isCancelled, self.mounted, self.readerID == id else { break }
                 self.settleStanding()
             }
@@ -262,10 +257,9 @@ final class MobileTranscriptController: TranscriptReaderCore, UITextViewDelegate
     }
 
     private func requestEarlier() {
-        guard mounted, issue == nil, !documentComplete, printedRows == rowLimit, rowStep > 0,
+        guard mounted, issue == nil, rowWindow.canExtend,
               shown.blocks.isEmpty || (!pendingOpen && readingTop <= textView.bounds.height) else { return }
-        let held = max(rowLimit, heldRows)
-        rowLimit = held + min(Int.max - held, rowStep)
+        rowWindow.extend()
         resubmit()
     }
 
@@ -273,18 +267,7 @@ final class MobileTranscriptController: TranscriptReaderCore, UITextViewDelegate
         requestedInput?.messages.contains { $0.id.uuidString == id } == true
     }
 
-    var hasPendingDocumentCommand: Bool { !completeActions.isEmpty }
-
-    func withWholeDocument(_ action: @escaping @MainActor () -> Void) {
-        guard !documentComplete else { action(); return }
-        completeActions.append(action)
-        guard !wholeRequested, rowStep > 0 else { return }
-        wholeRequested = true
-        rowLimit = Int.max
-        resubmit()
-    }
-
-    private func resubmit() {
+    func resubmit() {
         if pendingInput == nil { pendingInput = requestedInput }
         pendingLive = nil
         submitInput()
@@ -292,12 +275,12 @@ final class MobileTranscriptController: TranscriptReaderCore, UITextViewDelegate
 
     private func releasePressReader() {
         stopFollowing()
-        let task = inputTask, geometry = geometryTask, id = readerID, press = owner.press
+        let task = inputTask, geometry = geometryTask, id = readerID, owner = self.owner
         task?.cancel()
         Task {
             await task?.value
             await geometry?.value
-            await press.remove(reader: id)
+            await owner.close(id)
         }
         inputTask = nil
         geometryTask = nil
@@ -310,16 +293,8 @@ final class MobileTranscriptController: TranscriptReaderCore, UITextViewDelegate
         releasePressReader()
         requestedInput = nil
         landingOnLatest = false
-        tailRow = nil
+        rowWindow = RowWindow()
         stands = nil
-        rowStep = 0
-        rowLimit = 0
-        heldIDs = []
-        heldRows = 0
-        printedRows = nil
-        documentComplete = false
-        completeActions = []
-        wholeRequested = false
         issue = nil
         historyOwed = false
         layoutOffset = nil
@@ -328,6 +303,7 @@ final class MobileTranscriptController: TranscriptReaderCore, UITextViewDelegate
         readMarks = [:]
         openingStarted = PhoneLaunch.hasPainted ? CACurrentMediaTime() : nil
         sessionKey = key
+        owner.opened(key)
         firstPaintOwed = true
         clearDocument()
         pendingOpen = true
@@ -345,6 +321,7 @@ final class MobileTranscriptController: TranscriptReaderCore, UITextViewDelegate
         let side = floor((width - column) / 2)
         let inset = UIEdgeInsets(top: TranscriptMetrics.documentInset, left: side, bottom: TranscriptMetrics.documentInset, right: side)
         guard column != containerWidth || textView.textContainerInset != inset else { return }
+        forgetFits()
         keepingPlace(editStart: lengths.count, removed: 0, inserted: 0) {
             textView.textContainerInset = inset
             textView.textContainer.size = CGSize(width: column, height: .greatestFiniteMagnitude)
@@ -409,18 +386,35 @@ final class MobileTranscriptController: TranscriptReaderCore, UITextViewDelegate
             let needed = documentEnd(last)
             if textView.contentSize.height < needed { textView.contentSize = CGSize(width: textView.contentSize.width, height: needed) }
             stand(atOffsetY: maxOffsetY)
-            layout.textViewportLayoutController.layoutViewport()
+            layViewport()
             guard let laidOutEnd = lastLaidOutFragmentFrame() else { return }
             let residual = documentEnd(laidOutEnd) - readingBottom
             if abs(residual) > 0.5 {
                 stand(atOffsetY: textView.contentOffset.y + residual)
-                layout.textViewportLayoutController.layoutViewport()
+                layViewport()
             }
         }
     }
 
+    private func layViewport() {
+        UIView.performWithoutAnimation { layout.textViewportLayoutController.layoutViewport() }
+    }
+
+    override var glides: Bool { !reduceMotion && !readerHolds && UIView.inheritedAnimationDuration == 0 && isSeen }
+
+    override func glide(_ distance: CGFloat) {
+        guard abs(distance) > 0.5 else { return }
+        let glide = CASpringAnimation(perceptualDuration: NativeAgentMotion.springDuration, bounce: 0)
+        glide.keyPath = "bounds.origin.y"
+        glide.isAdditive = true
+        glide.fromValue = -min(max(distance, -textView.drawnAbove), textView.drawnAbove)
+        glide.toValue = 0
+        textView.layer.add(glide, forKey: nil)
+    }
+
     override var textOrigin: CGPoint { CGPoint(x: textView.textContainerInset.left, y: textView.textContainerInset.top) }
     override var holdsScroll: Bool { readerHolds || super.holdsScroll }
+    override var holdsAnswers: Bool { PhoneRoom.shared.composer?.isFocused != true }
     override var hasMoreLayout: Bool { historyOwed && layoutOffset != nil }
 
     override func shiftScroll(by shift: CGFloat) {
@@ -479,9 +473,10 @@ final class MobileTranscriptController: TranscriptReaderCore, UITextViewDelegate
     override func open() {
         guard pendingOpen, !shown.blocks.isEmpty, textView.bounds.height > 0, containerWidth > 0 else { return }
         pendingOpen = false
-        landAtEnd()
-        following = true
-        standWhereRead()
+        if !standWhereRead() {
+            following = true
+            landAtEnd()
+        }
         didMove()
         placeHostedViews()
         goToSought()
@@ -502,12 +497,9 @@ final class MobileTranscriptController: TranscriptReaderCore, UITextViewDelegate
     }
 
     func didDraw() {
-        guard mounted, !pendingOpen, version > 0, paintedVersion != version else { return }
+        guard mounted, !pendingOpen, version > 0 else { return }
+        guard paintedVersion != version else { return reportRead() }
         paintedVersion = version
-        if landingOnLatest, requestedInput?.hasNewer == false, let last = requestedInput?.messages.last, knowsMessage(last.id.uuidString) {
-            landingOnLatest = false
-            if handle?.sought == nil { goToLatest() }
-        }
         if firstPaintOwed {
             firstPaintOwed = false
             PhoneLaunch.hasPainted = true
@@ -526,7 +518,7 @@ final class MobileTranscriptController: TranscriptReaderCore, UITextViewDelegate
         didMove()
     }
 
-    override func didMove() { didMove(engaged: false) }
+    override func didSettle() { didMove(engaged: false) }
 
     func didMove(engaged: Bool, through bottom: CGFloat? = nil) {
         if let handle, handle.isAtEnd != atEnd { handle.isAtEnd = atEnd }
@@ -553,10 +545,19 @@ final class MobileTranscriptController: TranscriptReaderCore, UITextViewDelegate
         }
     }
 
-    func scrollViewWillBeginDragging(_ scrollView: UIScrollView) {
+    func cancelDestination() {
+        rowWindow.destination = nil
         landingOnLatest = false
+    }
+
+    func readerTookOver() {
+        invalidateSight()
         handle?.endSeek()
         handle?.owesStanding = false
+    }
+
+    func scrollViewWillBeginDragging(_ scrollView: UIScrollView) {
+        readerTookOver()
         grown = false
         answer = nil
         releaseLayoutPlace()
@@ -571,6 +572,7 @@ final class MobileTranscriptController: TranscriptReaderCore, UITextViewDelegate
     }
 
     func scrollViewDidScrollToTop(_ scrollView: UIScrollView) {
+        readerTookOver()
         readerRested()
     }
 
@@ -579,7 +581,8 @@ final class MobileTranscriptController: TranscriptReaderCore, UITextViewDelegate
     }
 
     func readerScrolled() {
-        guard !selfMoving, !pendingOpen else { return }
+        guard !selfMoving, !pendingOpen, !isApplyingStep else { return }
+        readerTookOver()
         if textView.isScrollAnimating {
             following = false
             didMove()
@@ -638,6 +641,15 @@ final class MobileTranscriptController: TranscriptReaderCore, UITextViewDelegate
     override func placeHosted(_ frames: [String: CGRect], quotes: [String: QuoteHeader]) {
         attachments.place(frames, in: textView)
         placeQuotes(quotes, in: textView)
+        placeEdges(in: textView)
+    }
+
+    override var takesChange: Bool { sessionKey != nil && !ChatSample.isOn }
+    override func askAboutChange(_ held: InHand) {
+        guard let sessionKey else { return }
+        var checked = held
+        checked.session = sessionKey
+        PhoneRoom.shared.ask(.about(checked))
     }
 
     override func copyQuote(_ text: String) {
@@ -657,42 +669,42 @@ final class MobileTranscriptController: TranscriptReaderCore, UITextViewDelegate
 
     override func didTake(_ step: TranscriptPressStep) {
         readMarks = step.readMarks
-        documentComplete = step.complete
-        printedRows = step.pageRows
+        rowWindow.take(step)
         log("press.apply reader=%@ version=%ld edits=%ld blocks=%ld", readerID.uuidString, step.version, step.edits.count, shown.blocks.count)
     }
 
     override func didLay(_ step: TranscriptPressStep) {
         textView.setNeedsDisplay()
-        guard step.issue == nil else {
-            completeActions = []
-            wholeRequested = false
-            return
+        standOnFoot()
+        guard step.issue == nil else { rowWindow.cancel(); return }
+        if landingOnLatest, printedRows != nil || documentComplete, requestedInput?.hasNewer == false,
+           let last = requestedInput?.messages.last, knowsMessage(last.id.uuidString) {
+            landingOnLatest = false
+            if handle?.sought == nil { goToLatest() }
         }
-        if documentComplete { wholeRequested = false }
-        if documentComplete, !completeActions.isEmpty {
-            let queued = completeActions
-            completeActions = []
-            for action in queued { action() }
-        }
+        settleCommands()
         if handle?.owesStanding == true { settleStanding() }
         requestEarlier()
     }
 
     override func stepFailed(issue: String, cause: String) {
-        completeActions = []
-        wholeRequested = false
-        self.issue = issue
-        handle?.issue = issue
+        standOnFoot()
+        rowWindow.cancel()
+        pressIssue(issue)
         log("press.rejected reader=%@ cause=%@", readerID.uuidString, cause, level: .error)
     }
 
 
-    private func setBottomInset(_ bottom: CGFloat) {
-        guard textView.contentInset.bottom != bottom else { return }
+    private var awaitsSent: Bool {
+        guard following, !pendingOpen, let sent = requestedInput?.messages.last(where: { $0.role == .user }) else { return false }
+        return !knowsMessage(sent.id.uuidString)
+    }
+
+    private func standOnFoot() {
+        guard textView.contentInset.bottom != footHeight else { return }
         keepingPlace(editStart: lengths.count, removed: 0, inserted: 0) {
-            textView.contentInset.bottom = bottom
-            textView.verticalScrollIndicatorInsets.bottom = bottom
+            textView.contentInset.bottom = footHeight
+            textView.verticalScrollIndicatorInsets.bottom = footHeight
         }
     }
 
@@ -710,9 +722,17 @@ final class MobileTranscriptController: TranscriptReaderCore, UITextViewDelegate
     override var revealBottom: CGFloat? { isSeen ? readingBottom : nil }
 
     func visibilityChanged() {
-        guard isSeen else { return finishReveal() }
+        guard isSeen else {
+            invalidateSight()
+            rowWindow.cancelSelection()
+            return finishReveal()
+        }
         goToSought()
         reportRead()
+    }
+
+    func textViewDidChangeSelection(_ textView: UITextView) {
+        if !isApplyingStep, !selfMoving { rowWindow.cancelSelection() }
     }
 
     func textView(_ textView: UITextView, primaryActionFor textItem: UITextItem, defaultAction: UIAction) -> UIAction? {
@@ -742,13 +762,18 @@ final class MobileTranscriptController: TranscriptReaderCore, UITextViewDelegate
 
 
     func goToLatest() {
-        guard !pendingOpen else { return }
+        cancelDestination()
+        rowWindow.cancelSelection()
         following = true
         answer = nil
         if requestedInput?.hasNewer == true {
-            rowLimit = rowStep
+            rowWindow.latest()
             landingOnLatest = true
             return
+        }
+        if pendingOpen || printedRows == nil && !documentComplete {
+            landingOnLatest = true
+            if pendingOpen { return }
         }
         landAtEnd()
         didMove(engaged: true)
@@ -760,7 +785,7 @@ final class MobileTranscriptController: TranscriptReaderCore, UITextViewDelegate
     }
 
     func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
-        !attachments.hosts(touch.view) && !quoteButtons.contains { touch.view?.isDescendant(of: $0) == true }
+        !attachments.hosts(touch.view) && !(quoteButtons + edgeViews).contains { touch.view?.isDescendant(of: $0) == true }
     }
 
     func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,

@@ -160,8 +160,8 @@ extension DurableFiles {
         regularFileOnly: Bool = false
     ) async throws -> JSONLTailReadReceipt {
         let source = try Self.tailPhysicalLines(path, limit: limit, maxBytes: maxBytes, regularFileOnly: regularFileOnly)
-        let read = source ?? ([], 0, false, false)
-        let tail = read.lines.dropFirst(read.leadingFragment ? 1 : 0)
+        let read = source ?? ([], 0, false)
+        let tail = read.lines
         var rows: [JSONValue] = []
         rows.reserveCapacity(tail.count)
         var malformedJSONRowCount = 0
@@ -187,9 +187,9 @@ extension DurableFiles {
         limit: Int,
         maxBytes: Int?,
         regularFileOnly: Bool = false
-    ) throws -> (lines: [Data], bytesRead: Int, truncatedToByteWindow: Bool, leadingFragment: Bool)? {
+    ) throws -> (lines: [Data], bytesRead: Int, truncatedToByteWindow: Bool)? {
         guard limit > 0, maxBytes.map({ $0 > 0 }) ?? true else {
-            return ([], 0, false, false)
+            return ([], 0, false)
         }
         let handle: FileHandle
         do { handle = try regularFileOnly ? openRegularFeed(path) : FileHandle(forReadingFrom: path) }
@@ -197,17 +197,18 @@ extension DurableFiles {
         defer { try? handle.close() }
         let size = Int(try handle.seekToEnd())
         if size == 0 {
-            return ([], 0, false, false)
+            return ([], 0, false)
         }
 
         let lowerBound = size - min(size, maxBytes ?? size)
         var offset = size
         var chunks: [Data] = []
         var delimitersNeeded = limit
-        var foundStart = false
-        while offset > lowerBound {
+        var fragment = false
+        while offset > 0 {
             try Task.checkCancellation()
-            let count = min(64 * 1024, offset - lowerBound)
+            let checkingBoundary = offset == lowerBound
+            let count = checkingBoundary ? 1 : min(64 * 1024, offset - lowerBound)
             offset -= count
             var chunk = Data(count: count)
             try unsafe chunk.withUnsafeMutableBytes { raw in
@@ -221,6 +222,10 @@ extension DurableFiles {
                     }
                     filled += n
                 }
+            }
+            if checkingBoundary {
+                fragment = chunk.first != 10
+                break
             }
             let skipFinalLF = chunks.isEmpty && chunk.last == 10
             let start = unsafe chunk.withUnsafeBytes { (raw: UnsafeRawBufferPointer) -> Int? in
@@ -245,15 +250,13 @@ extension DurableFiles {
             }
             if let start {
                 chunks.append(chunk[start...])
-                foundStart = true
                 break
             }
             chunks.append(chunk)
         }
         var data = chunks.removeLast()
         for chunk in chunks.reversed() { data.append(chunk) }
-        let parts = physicalJSONLLines(data)
-        return (parts, size - offset, lowerBound > 0,
-                offset > 0 && !foundStart && !parts.isEmpty)
+        if fragment { data = data.drop { $0 != 10 }.dropFirst() }
+        return (physicalJSONLLines(data), size - offset, lowerBound > 0)
     }
 }

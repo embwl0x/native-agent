@@ -17,7 +17,7 @@ extension ChatStore {
             do { try await takeKeptReplies() }
             catch {
                 guard !isOnlyKept(reply.id) else { throw error }
-                errorBanner = "I couldn’t read another saved reply on this iPhone."
+                errorBanner = "I couldn’t read another saved reply on this \(PhoneDevice.name)."
             }
         }
         guard let row = outgoingSend(reply.id), canDeliverQueuedSend(row), row.stopped == nil else { return }

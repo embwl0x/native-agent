@@ -50,7 +50,7 @@ extension DeskStore {
     }
 
     private func clearPendingCompactionUnlocked() throws {
-        guard unlink(pendingCompactionPath.path) == 0 else {
+        guard unsafe unlink(pendingCompactionPath.path) == 0 else {
             throw DeskError.journalUnavailable(path: pendingCompactionPath.path, reason: "Cannot clear pending compaction.")
         }
         try DurableFiles.syncDirectory(deskDir)
@@ -69,7 +69,7 @@ extension DeskStore {
     }
 
     private func publishRetainedJournalUnlocked() throws {
-        guard rename(stagedPreviousOpsPath.path, previousOpsPath.path) == 0 else {
+        guard unsafe rename(stagedPreviousOpsPath.path, previousOpsPath.path) == 0 else {
             throw DeskError.journalUnavailable(path: stagedPreviousOpsPath.path, reason: "Cannot publish the retained Desk journal.")
         }
         try DurableFiles.syncDirectory(deskDir)

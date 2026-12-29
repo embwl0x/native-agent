@@ -38,20 +38,20 @@ extension ICloudIncomingTurnForwarder {
             metadata.merge(evidence, uniquingKeysWith: { _, new in new })
             _ = try await sync.bridge.sendChatMessage(text: "", sessionID: resolvedSessionID, correlationID: msg.id,
                 metadata: metadata, messageID: publicationID)
-            await port.completed(sessionID: resolvedSessionID)
+            port.completed(sessionID: resolvedSessionID)
             return true
         } catch {
             nativeLog("[iCloudBridge] no-post msg %@ settlement not sent: %@", msg.id, "\(error)")
             do {
                 let state = try await sync.bridge.retainedNoPostState(id: publicationID, correlationID: msg.id)
                 if state == "completed" {
-                    await port.completed(sessionID: resolvedSessionID)
+                    port.completed(sessionID: resolvedSessionID)
                     return true
                 }
                 if state == "publication_owed" { return true }
-                await sync.bridge.noteNoPostDeliveryFailure(messageID: msg.id, cause: error.localizedDescription)
+                sync.bridge.noteNoPostDeliveryFailure(messageID: msg.id, cause: error.localizedDescription)
             } catch {
-                await sync.bridge.noteNoPostDeliveryFailure(messageID: msg.id, cause: error.localizedDescription)
+                sync.bridge.noteNoPostDeliveryFailure(messageID: msg.id, cause: error.localizedDescription)
             }
             return false
         }

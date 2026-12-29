@@ -549,6 +549,9 @@ extension MemoryStorage {
                 CREATE INDEX tombstone_words ON tombstones(words_hash);
                 """)
         }
+        m.registerMigration("standing_plans", foreignKeyChecks: .immediate) { db in
+            try db.execute(sql: "CREATE INDEX memories_plans ON memories(id) WHERE \(Self.planPredicate)")
+        }
         return m
     }
 

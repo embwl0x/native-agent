@@ -86,6 +86,7 @@ public final class MacScreenWatch: NSObject, SCStreamOutput, SCStreamDelegate, S
         var settlementTask: Task<Void, Never>?
         var pending: Capture?
         var newest: Frame?
+        var captured = 0
         var sequence = 0
         var delivered = 0
         var seen = 0
@@ -98,6 +99,7 @@ public final class MacScreenWatch: NSObject, SCStreamOutput, SCStreamDelegate, S
         var verdict = 0
         var waiters: [UUID: CheckedContinuation<Void, Never>] = [:]
         var ended: String?
+        var endedAt: Double?
         var failure: SenseFailure?
         var spent = false
         var operations = 0
@@ -324,6 +326,7 @@ public final class MacScreenWatch: NSObject, SCStreamOutput, SCStreamDelegate, S
         let (stopCapture, idle) = state.withLock { state -> ((@Sendable () -> Void)?, Bool) in
             guard state.ended == nil, !state.spent else { return (nil, false) }
             state.spent = true
+            state.endedAt = ProcessInfo.processInfo.systemUptime
             let stopCapture = state.stopCapture.take()
             state.inspectionTask?.cancel()
             state.pending = nil
@@ -380,6 +383,7 @@ public final class MacScreenWatch: NSObject, SCStreamOutput, SCStreamDelegate, S
             guard state.ended == nil else { return nil }
             guard reason != "window_uninspected" || (!state.spent && !Task.isCancelled) else { return nil }
             state.ended = reason
+            state.endedAt = state.endedAt ?? ProcessInfo.processInfo.systemUptime
             state.failure = failure
             defer {
                 state.stopCapture = nil
@@ -409,13 +413,14 @@ public final class MacScreenWatch: NSObject, SCStreamOutput, SCStreamDelegate, S
 
     public var summary: JSONValue {
         state.withLock { state in
-            let frames = state.sequence
+            let frames = state.captured
+            let elapsed = (state.endedAt ?? ProcessInfo.processInfo.systemUptime) - started
             return .object(["app": .string(app), "frames": .int(Int64(frames)), "seen": .int(Int64(state.seen)),
                 "skipped": .int(Int64(frames - state.seen)), "queries": .int(Int64(state.queries)), "hands": .int(Int64(state.hands)),
-                "ended": .string(state.ended ?? "open"),
+                "ended": .string(state.ended ?? (state.spent ? "budget_spent" : "open")),
                 "failure": state.failure.map { .string($0.message) } ?? .null,
                 "remedy": state.failure?.remedy ?? .null,
-                "seconds": .double(((ProcessInfo.processInfo.systemUptime - started) * 10).rounded() / 10)])
+                "seconds": .double((elapsed * 10).rounded() / 10)])
         }
     }
 }

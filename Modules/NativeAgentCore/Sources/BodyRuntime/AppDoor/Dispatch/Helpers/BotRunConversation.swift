@@ -2,10 +2,20 @@ import Foundation
 import MacNerves
 import MindCore
 import NativeAgentCore
+import NativeAgentShared
 import PersistenceCore
-// Blueprint: | `BotRunConversation.swift` | Preserve the initiating turn’s steering and recognize a requested check returned whole in its asking turn |
+// Blueprint: | `BotRunConversation.swift` | Join only the same addressed check under the same permissions and recognize its whole answer in the asking turn |
 
 public enum BotRunConversation {
+    struct Occupied: Error {
+        let row: AgentConversationRecord?
+    }
+
+    static func queued(_ receipt: BotRunReceipt, bot: UUID) throws -> JSONValue {
+        guard receipt.accepted else { throw BotRunQueue.busy }
+        return try BotRun(run: receipt.runID, bot: bot).answer(status: "queued")
+    }
+
     typealias Dispatch = @Sendable () async throws -> JSONValue
 
     public static func enqueueRequestedCheck(botID: UUID, dataRoot: URL) async throws -> UUID {
@@ -16,8 +26,7 @@ public enum BotRunConversation {
         let result = try await dispatch(turn: turn, invocation: invocation, input: BotRunOnceArgs(id: botID.uuidString), surface: "chat",
                                scope: bot.sessionID, dataRoot: dataRoot) {
                 let receipt = try BotRunQueue(dataRoot: dataRoot).enqueue(bot: botID, steeringSources: [], scope: .init(ancestry: invocation.botAncestry))
-                return try BotRun(run: receipt.runID, bot: botID)
-                    .answer(status: receipt.accepted ? "queued" : "joined")
+                return try queued(receipt, bot: botID)
             }
         guard case .object(let fields) = result, fields["automatic_return"] == .bool(true),
               case .string(let raw)? = fields["id"], let requestID = UUID(uuidString: raw) else {
@@ -48,39 +57,30 @@ public enum BotRunConversation {
         }
         let store = AgentConversationStore(dataRoot: dataRoot)
         let agent = "bot-run:" + bot.id.uuidString
-        if let old = try store.find(scopeSessionID: scope, agent: agent, label: "Requested check"),
-           ["sending", "waiting"].contains(old.phase) || old.deliveryState == "delivering" {
-            if old.automaticRead {
-                guard case .string(let request)? = old.readInput?["message_id"], let requestID = UUID(uuidString: request) else {
-                    throw ToolFailureError("""
-                        The earlier check has no exact run reference. Inspect the helper's saved work; no second check was queued.
-                        """, effects: .none)
-                }
-                var run = BotRun(run: requestID, bot: bot.id, detail: "I’ll bring the result back here and save it on the shelf. No second run.")
-                run.agentName = bot.name
-                run.automaticReturn = true
-                run.returnSession = old.scopeSessionID
-                return try run.answer(status: "joined")
-            }
-            _ = try store.update(id: old.id, operationID: old.operationID) {
-                $0.phase = "attention"; $0.deliveryState = "interrupted"
-                $0.receipt = .object(["status": .string("interrupted"),
-                    "detail": .string("The earlier check's queue acknowledgement was interrupted. No run was repeated.")])
-            }
-            return .object(["status": .string("interrupted"), "agent_name": .string(bot.name),
-                "detail": .string("""
-                    The earlier check's queue acknowledgement was interrupted. Its result is not confirmed, and no new run was queued. Check the \
-                    bot's saved work before requesting another check.
-                    """)])
+        let replyRoute = turn.replyRoute?.stringFields
+        let identity: JSONValue = .array([
+            input.question.map(JSONValue.string) ?? .null, .int(Int64(bot.briefVersion)), PeerDataTaint.carriedRecord(turn: turn),
+            .string(turn.fileAccessCeiling.signatureMaterial),
+            .array(invocation.botAncestry.map(\.uuidString).sorted().map(JSONValue.string))
+        ])
+        func signature(_ operation: String, run: UUID) throws -> JSONValue {
+            .string(try JSONValue.array([.string(operation), .string(run.uuidString), identity]).serializedSHA256())
         }
-        let replyRoute = turn.replyRoute.map { route in
-            ["surface": route.surface, "destinationId": route.destinationId,
-             "threadId": route.threadId, "sourceKey": route.sourceKey,
-             "replyTo": route.replyTo, "correlationId": route.correlationId].compactMapValues { $0 }
+        let row: AgentConversationRecord
+        do {
+            row = try store.begin(scopeSessionID: scope, agent: agent, name: bot.name,
+                label: "Requested check", fresh: false, sourceSurface: surface, fingerprint: nil, replyRoute: replyRoute,
+                steeredBy: turn.peerSteering?.checkpointSources ?? [], cause: turn.id, ownWork: turn.ownWork)
+        } catch let occupied as Occupied {
+            guard let old = occupied.row, old.automaticRead, old.sourceSurface == surface, old.replyRoute == replyRoute,
+                  let check = old.requestedCheck, check.bot == bot.id,
+                  try old.readInput?["request"] == signature(old.operationID, run: check.run) else { throw BotRunQueue.busy }
+            var run = BotRun(run: check.run, bot: bot.id, detail: "I’ll bring this same check back here. No second run.")
+            run.agentName = bot.name
+            run.automaticReturn = true
+            run.returnSession = scope
+            return try run.answer(status: "joined")
         }
-        let row = try store.begin(scopeSessionID: scope, agent: agent, name: bot.name,
-            label: "Requested check", fresh: false, sourceSurface: surface, fingerprint: nil, replyRoute: replyRoute, steeredBy: turn.peerSteering?.checkpointSources ?? [],
-            cause: turn.id, ownWork: turn.ownWork)
         let result: JSONValue
         do { result = try await perform() }
         catch {
@@ -99,7 +99,7 @@ public enum BotRunConversation {
         }
         let reply = ToolResult(result)
         guard case .object(let fields) = result, let status = fields["status"]?.stringValue, reply.status == status,
-              ["queued", "joined"].contains(status),
+              status == "queued",
               case .string(let returnedBot)? = fields["bot_id"], UUID(uuidString: returnedBot) == bot.id,
               case .string(let request)? = fields["id"], let requestID = UUID(uuidString: request) else {
             do {
@@ -112,11 +112,12 @@ public enum BotRunConversation {
         var run = BotRun(run: requestID, bot: bot.id, detail: "I’ll bring the result back here and save it on the shelf.")
         run.automaticReturn = true
         do {
+            let key = try signature(row.operationID, run: requestID)
             _ = try store.update(id: row.id, operationID: row.operationID) {
                 $0.phase = "waiting"; $0.automaticRead = true; $0.nextReadAt = Date()
                 $0.name = bot.name
                 $0.conversationID = "bot:" + bot.id.uuidString
-                $0.readInput = ["agent": .string("bot:" + bot.id.uuidString), "message_id": .string(requestID.uuidString)]
+                $0.readInput = ["agent": .string("bot:" + bot.id.uuidString), "message_id": .string(requestID.uuidString), "request": key]
                 $0.receipt = result
             }
             run.agentName = bot.name

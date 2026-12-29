@@ -1,9 +1,8 @@
 // Blueprint: | `page-agent+order.js` | The one descent through a page in reading order, its columns, and the regions a read is about |
 
 globalThis.__nativeAgentOrder = (page, survey) => {
-  const { composedParent, elementShadowRoot, isPageContentElement, elementKind, isModal, normalizedText, finite, pageError } = page;
+  const { composedParent, elementShadowRoot, isPageContentElement, elementKind, openModals, normalizedText, finite, pageError } = page;
   const { computedStyle, boundingRect, isVisible, insideNavigation, inPageChrome, isReadinessControlText, overlayOf, standsIn, protectedField } = survey;
-  const MODALS = "dialog, [role=dialog][aria-modal=true], [role=alertdialog][aria-modal=true]";
   const MAINS = "main, [role=main], [role=feed]";
   const ARTICLES = "article, [role=article], [role=document], [itemprop~=articleBody]";
 
@@ -44,14 +43,14 @@ globalThis.__nativeAgentOrder = (page, survey) => {
         + Math.max(0, view.left - box.right, box.left - view.right),
       y: finite(box.top - view.top + view.scrollY), x: finite(box.left - view.left + view.scrollX),
     });
-    const columnPrefix = readingColumnPrefixes(geometry, overlayFor);
+    const prefix = readingPrefixes(geometry, overlayFor);
     const position = function* (element) {
-      const columns = yield* columnPrefix(element), place = geometry(boundingRect(element));
+      const groups = yield* prefix(element), place = geometry(boundingRect(element));
       const complementary = insideNavigation(element) || inPageChrome(element);
       return { scrollX: view.scrollX, scrollY: view.scrollY,
         ...(overlayFor(element) ? { overlay: true } : {}),
         ...(complementary ? { complementary: true } : {}),
-        ...place, flow: [...columns, Number(complementary), place.distance, place.y, place.x], ordinal: 0 };
+        ...place, flow: [...groups, Number(complementary), place.distance, place.y, place.x], ordinal: 0 };
     };
     const compare = (a, b) => compareReadingPosition(a.position, b.position) || a.order - b.order;
     const offer = function* (element) {
@@ -87,11 +86,14 @@ globalThis.__nativeAgentOrder = (page, survey) => {
       const key = [position.overlay === true, position.complementary === true, ...position.flow].join(":");
       position.ordinal = coincident.get(key) ?? 0;
       coincident.set(key, position.ordinal + 1);
-      if (!start || compareReadingPosition(position, start) >= 0) {
+      const inWindow = () => !start || compareReadingPosition(position, start) >= 0;
+      while (entries.length >= maximum && inWindow()) {
         positions.set(element, position);
-        if (entries.length >= maximum) { next = element; return; }
-        entries.push(entry);
-      } else if (elementKind(element) === "heading") passed.push(entry);
+        next = element;
+        yield;
+      }
+      if (inWindow()) { positions.set(element, position); entries.push(entry); }
+      else if (elementKind(element) === "heading") passed.push(entry);
       if (!isPageContentElement(element) || elementKind(element) === "image") return;
       const shadow = elementShadowRoot(element);
       if (shadow) {
@@ -102,18 +104,26 @@ globalThis.__nativeAgentOrder = (page, survey) => {
     };
     const work = (function* () {
       for (const root of roots) yield* offer(root);
-      while (heap.length && !next) yield* visit(take());
+      while (heap.length) yield* visit(take());
     })();
     function advance(until = Infinity) {
       view = readingViewport(target);
-      while (!work.next().done) if (until < Infinity && performance.now() >= until) return false;
+      while (!next && !work.next().done) if (!next && until < Infinity && performance.now() >= until) return false;
       return true;
     }
     function finish() {
       const inOrder = list => list.sort(compare).map(entry => entry.element);
       return { elements: inOrder(entries), passed: inOrder(passed), positions, shadowRoots, truncated: next !== null, nextElement: next };
     }
-    return { advance, finish, shadowRoots };
+    function resumeAt(position) {
+      start = position;
+      next = null;
+      const first = entries.findIndex(entry => compareReadingPosition(entry.position, start) >= 0);
+      for (const entry of entries.splice(0, first < 0 ? entries.length : first)) {
+        if (elementKind(entry.element) === "heading") passed.push(entry);
+      }
+    }
+    return { advance, finish, resumeAt, shadowRoots };
   }
 
   function walkNow(roots, target, options) {
@@ -126,8 +136,9 @@ globalThis.__nativeAgentOrder = (page, survey) => {
   // Their shared place in the page precedes the prose-ranked column and its
   // own positions. That same key travels with a fold, so more finishes a
   // column rather than returning to rows beside it at the same height.
-  function readingColumnPrefixes(geometry, overlayFor) {
+  function readingPrefixes(geometry, overlayFor) {
     const prefixes = new WeakMap(), groups = new WeakMap(), prose = new WeakMap();
+    let region = 0;
     function* proseSize(root) {
       if (prose.has(root)) return prose.get(root);
       const stack = [root];
@@ -145,8 +156,31 @@ globalThis.__nativeAgentOrder = (page, survey) => {
       prose.set(root, size);
       return size;
     }
+    const around = items => geometry(items.reduce((extent, { box }) => ({ left: Math.min(extent.left, box.left), right: Math.max(extent.right, box.right),
+      top: Math.min(extent.top, box.top), bottom: Math.max(extent.bottom, box.bottom) }), { left: Infinity, right: -Infinity, top: Infinity, bottom: -Infinity }));
+    const lead = (parent, place, rank) => [Number(insideNavigation(parent) || inPageChrome(parent)), place.distance, place.y, place.x, rank];
+    // A row's cells are read in the row's order, each whole. A table says that order in its
+    // source; a grid may place its cells anywhere, so there it is the order on screen.
+    function* cellRanks(row) {
+      const cells = [];
+      for (const element of row.children) {
+        yield;
+        if (elementKind(element) === "cell" && !overlayFor(element) && isVisible(element)) cells.push({ element, box: boundingRect(element) });
+      }
+      if (row.tagName !== "TR") {
+        const beside = Math.max(...cells.map(({ box }) => box.top)) < Math.min(...cells.map(({ box }) => box.bottom));
+        cells.sort((a, b) => (beside ? 0 : a.box.top - b.box.top) || a.box.left - b.box.left);
+      }
+      const place = around(cells);
+      return new Map(cells.map(({ element }, rank) => [element, lead(row, place, rank)]));
+    }
     function* columns(parent) {
       if (groups.has(parent)) return groups.get(parent);
+      if (elementKind(parent) === "row") {
+        const cells = yield* cellRanks(parent);
+        groups.set(parent, cells);
+        return cells;
+      }
       const ranks = new Map(), candidates = [];
       let lefts = -Infinity, rights = Infinity;
       for (const element of [...parent.children, ...(elementShadowRoot(parent)?.children ?? [])]) {
@@ -191,9 +225,7 @@ globalThis.__nativeAgentOrder = (page, survey) => {
       }
       for (const { items } of [...closed, ...open]) {
         if (items.length < 2) continue;
-        const extent = items.reduce((extent, { box }) => ({ left: Math.min(extent.left, box.left), right: Math.max(extent.right, box.right),
-          top: Math.min(extent.top, box.top), bottom: Math.max(extent.bottom, box.bottom) }), { left: Infinity, right: -Infinity, top: Infinity, bottom: -Infinity });
-        const place = geometry(extent);
+        const place = around(items);
         // Vertically stacked siblings beside one rail are one column, too.
         const lanes = [];
         let near = [];
@@ -207,7 +239,7 @@ globalThis.__nativeAgentOrder = (page, survey) => {
           yield;
         }
         lanes.sort((a, b) => b.prose - a.prose || a.left - b.left);
-        lanes.forEach((lane, rank) => lane.items.forEach(({ element }) => ranks.set(element, [0, place.distance, place.y, place.x, rank])));
+        lanes.forEach((lane, rank) => lane.items.forEach(({ element }) => ranks.set(element, lead(parent, place, rank))));
       }
       groups.set(parent, ranks);
       return ranks;
@@ -218,7 +250,14 @@ globalThis.__nativeAgentOrder = (page, survey) => {
       while (current && !prefixes.has(current)) { waiting.push(current); current = composedParent(current); }
       while (waiting.length) {
         const next = waiting.pop(), parent = composedParent(next);
-        prefixes.set(next, parent ? [...prefixes.get(parent), ...((yield* columns(parent)).get(next) ?? [])] : []);
+        const path = parent ? [...prefixes.get(parent), ...((yield* columns(parent)).get(next) ?? [])] : [];
+        const navigation = insideNavigation(next), chrome = inPageChrome(next);
+        if ((navigation && (!parent || !insideNavigation(parent))) || (chrome && (!parent || !inPageChrome(parent)))
+          || next.matches("menu, [role=menu], [role=tree]")
+          || ((navigation || chrome) && next.matches("ul, ol, details, [role=list], [role=group]"))) {
+          path.push(...lead(next, geometry(boundingRect(next)), region++));
+        }
+        prefixes.set(next, path);
       }
       return prefixes.get(element);
     };
@@ -236,7 +275,7 @@ globalThis.__nativeAgentOrder = (page, survey) => {
   function readingScope(scope, walk, { viewportRoot = null, overlayFor = overlayOf } = {}) {
     if (!["page", "main_content"].includes(scope)) throw pageError("invalid_snapshot_scope", "Read the page or its semantic main content.");
     const roots = [document, ...new Set(walk.shadowRoots)];
-    const modals = roots.flatMap(root => [...root.querySelectorAll(MODALS)]).filter(element => isModal(element) && isVisible(element));
+    const modals = openModals(roots);
     const around = [];
     if (viewportRoot) for (let parent = viewportRoot; parent; parent = composedParent(parent)) around.push(parent);
     const regions = contentRegions(roots, around);

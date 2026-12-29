@@ -19,7 +19,7 @@ struct OutgoingStop: Codable, Equatable, Sendable {
         case .service: "I couldn’t confirm delivery. Tap Send to try again."
         case .account: MacWait.account.line
         case .cloudStorage: "iCloud was full. Retry this message when there’s room."
-        case .phoneStorage: detail ?? "This iPhone couldn't save this. Free some space, then tap Send."
+        case .phoneStorage: detail ?? "This \(PhoneDevice.name) couldn't save this. Free some space, then tap Send."
         case .content: detail ?? "This can't be sent as it is. Remove it and send it another way."
         case .pairing: "Waiting for your Mac's pairing. Check Connection in Settings."
         case .mac: detail ?? "Your Mac didn't take this. Tap Send to try again."

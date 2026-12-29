@@ -29,6 +29,7 @@ actor ZoneHand {
         var text = ""
         var shown: [PersistedAttachment] = []
         var files: [ZoneMessage.File]?
+        var uploads: [Int: Upload] = [:]
         var isReady = true
         var presence = PhoneTurnPresence()
         var place: Double?
@@ -37,12 +38,23 @@ actor ZoneHand {
         var hasEnded = false
         var kept: SpokenBoundary?
         var urgent = false
+        var sentProse = false
+        var preparing = false
 
         var name: String { ZoneName.message(id, in: session) }
+
+        mutating func append(_ delta: String) -> Bool {
+            let first = times.firstWord == nil && delta.contains { !$0.isWhitespace }
+            if first { times.firstWord = Date(); urgent = true }
+            text += delta
+            _ = presence.receive(.delta(delta))
+            isOwed = true
+            return first
+        }
     }
 
     private enum Layer: String, CaseIterable {
-        case newest, files, now, pages
+        case newest, files, now, pages, outcomes
 
         var operation: String {
             switch self {
@@ -50,6 +62,7 @@ actor ZoneHand {
             case .files: "conversation files"
             case .now: ZoneHand.nowOperation
             case .pages: ZoneHand.pagesOperation
+            case .outcomes: "phone outcomes"
             }
         }
     }
@@ -67,11 +80,12 @@ actor ZoneHand {
     var laying: String?
     var titles: [String: String]?
     var live: [String: LiveAnswer] = [:]
-    var taking: Set<String> = []
+    var arrivals: [Arrival] = []
+    var messagesChanged = true
     var ended: Set<String> = []
     var speaking: [String: (session: String, opening: UUID)] = [:]
     var growingSave: Task<Void, Never>?
-    var growingBatch: Task<Void, any Error>?
+    var growingBatch: (names: Set<String>, save: Task<Void, any Error>)?
     var growingRest: Task<Void, Never>?
     var waiting: [String: [CheckedContinuation<Void, any Error>]] = [:]
     var order: [String] = []
@@ -82,12 +96,15 @@ actor ZoneHand {
     private var tap: Task<Void, Never>?
     private var changes: [NotificationCenter.ObservationToken] = []
     var letters: Task<Void, Never>?
+    var lettersChanged = true
+    var cleanupDue = true
     var sendingRequests: Set<String> = []
     var importedRequests = false
     var requestsChanged = true
     private var generation = 0
     private var naps: [String: Task<Void, Never>] = [:]
-    private var woken: Set<String> = []
+    private var parked: [String: CheckedContinuation<Void, Never>] = [:]
+    var woken: Set<String> = []
 
     init(sync: DeviceSync) { self.sync = sync }
 
@@ -119,8 +136,7 @@ actor ZoneHand {
             center.addObserver(for: DeskFacade.PageRead.self) { [weak self] _ in await self?.titlesMayDiffer() },
             center.addObserver(for: WaitingList.DidChange.self) { [weak self] _ in await self?.wake("now") },
             center.addObserver(for: ForPerson.DidChange.self) { [weak self] _ in await self?.wake("now") },
-            center.addObserver(for: ChatTurnCompleted.self) { [weak self] _ in Task { await self?.wake() } },
-            center.addObserver(for: ChatCancelFlag.InFlightDidChange.self) { [weak self] _ in await self?.wake("read") }
+            center.addObserver(for: ChatCancelFlag.InFlightDidChange.self) { [weak self] _ in await self?.admissionChanged() }
         ]
     }
 
@@ -137,6 +153,11 @@ actor ZoneHand {
         failWaiting(CancellationError())
         letters?.cancel()
         for nap in naps.values { nap.cancel() }
+        for wait in parked.values { wait.resume() }
+        parked.removeAll()
+        naps.removeAll()
+        woken.removeAll()
+        arrivals.removeAll()
     }
 
     func isCurrent(_ mine: Int) -> Bool { isRunning && mine == generation }
@@ -147,22 +168,34 @@ actor ZoneHand {
     }
 
     func wake(_ loop: String) {
-        woken.insert(loop)
-        naps[loop]?.cancel()
+        if let wait = parked.removeValue(forKey: loop) { wait.resume() }
+        else if let nap = naps[loop] { nap.cancel() }
+        else { woken.insert(loop) }
     }
 
-    private func rest(_ loop: String, for seconds: TimeInterval, after failure: (any Error)?) async {
+    func rest(_ loop: String, for seconds: TimeInterval? = nil, after failure: (any Error)? = nil) async {
+        let mine = generation
         if let asked = failure.flatMap(DeviceSyncError.retryAfter) {
             do { try await Task.sleep(for: .seconds(asked)) } catch {}
-            woken.remove(loop)
+            if isCurrent(mine) { woken.remove(loop) }
             return
         }
         guard woken.remove(loop) == nil else { return }
+        guard let seconds else {
+            await withCheckedContinuation { parked[loop] = $0 }
+            return
+        }
         let nap = Task { do { try await Task.sleep(for: .seconds(seconds)) } catch {} }
         naps[loop] = nap
         await nap.value
+        guard isCurrent(mine) else { return }
         naps[loop] = nil
         woken.remove(loop)
+    }
+
+    func retentionDue() {
+        cleanupDue = true
+        wake("lay")
     }
 
     func phoneLooks() {
@@ -176,10 +209,12 @@ actor ZoneHand {
         while isCurrent(mine) {
             var failure: (any Error)?
             do {
-                if let road = try await currentRoad() {
+                try await sync.bridge.prepareRead()
+                if let road = try await currentRoad(), isCurrent(mine) {
+                    if !isHeldKnown, try road.store.isWhole { try await takeWhatWaits(road) }
                     let found = try await readWhatChanged(road)
-                    if !isHeldKnown { try await settleHeld(road) }
-                    try await takeWhatWaits(road)
+                    guard self.road === road else { continue }
+                    if messagesChanged { try await takeWhatWaits(road) }
                     await sync.bridge.noteRead(found)
                 }
             } catch {
@@ -196,7 +231,6 @@ actor ZoneHand {
             var isOwed = false, failure: (any Error)?
             do {
                 if let road = try await currentRoad(), try await isAwaited(road) {
-                    defer { wake("newest") }
                     isOwed = try await layWhatIsOwed(road, generation: mine)
                 }
                 else { failWaiting(DeviceSyncError.notConfigured) }
@@ -207,7 +241,7 @@ actor ZoneHand {
                 await note("conversation", error)
             }
             guard isCurrent(mine) else { return }
-            await rest("lay", for: isOwed ? NAMacPresence.receiveInterval : NAMacPresence.beat, after: failure)
+            await rest("lay", for: isOwed ? NAMacPresence.receiveInterval : nil, after: failure)
         }
     }
 
@@ -222,7 +256,7 @@ actor ZoneHand {
                 await note(layer.operation, error)
             }
             guard isCurrent(mine) else { return }
-            await rest(layer.rawValue, for: isOwed ? NAMacPresence.receiveInterval : NAMacPresence.beat, after: failure)
+            await rest(layer.rawValue, for: isOwed ? NAMacPresence.receiveInterval : nil, after: failure)
         }
     }
 
@@ -232,11 +266,12 @@ actor ZoneHand {
         case .files: return try await layFilesOwed(road)
         case .now: try await layNow(road)
         case .pages: try await layPages(road)
+        case .outcomes: return try await sync.bridge.publishOwedOutcomes()
         }
         return false
     }
 
-    private func note(_ operation: String, _ error: any Error) async {
+    func note(_ operation: String, _ error: any Error) async {
         guard !(error is CancellationError) else { return }
         await sync.bridge.recordSendResult(operation: operation, error: error)
         nativeLog("[iCloudBridge] %@ failed: %@", operation, error.localizedDescription)
@@ -270,7 +305,13 @@ actor ZoneHand {
     }
 
     private func enter(_ opened: Road) {
+        for arrival in arrivals { wake(arrival.key) }
+        arrivals.removeAll()
+        messagesChanged = true
+        let changedPairing = road?.zone != opened.zone
         road = opened
+        cleanupDue = true
+        lettersChanged = true
         requestsChanged = true
         isWatched = false
         watchTried = nil
@@ -278,6 +319,7 @@ actor ZoneHand {
         isIndexDirty = true
         titles = nil
         for run in live.keys {
+            if changedPairing { live[run]?.sentProse = false }
             live[run]?.place = nil
             live[run]?.isOwed = true
         }
@@ -317,7 +359,7 @@ actor ZoneHand {
     }
 
     func isAwaited(_ road: Road) async throws -> Bool {
-        let devices = Set(try road.store.things(.device).map(\.name))
+        let devices = try road.store.deviceNames()
         guard let phones = await sync.pairedPhones.checkedPhones() else { return !devices.isEmpty }
         let removed = phones.filter { $0.status == .removed }.map { ZoneName.device($0.id) }
         return phones.contains { $0.status != .removed } || !devices.subtracting(removed).isEmpty

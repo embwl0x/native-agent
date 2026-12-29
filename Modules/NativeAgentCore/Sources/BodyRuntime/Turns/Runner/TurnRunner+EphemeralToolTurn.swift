@@ -9,6 +9,12 @@ import ProviderRouting
 // Blueprint: | `TurnRunner+EphemeralToolTurn.swift` | Part and ephemeral turns stamp heard and answer births through success and failure |
 
 extension TurnRunner {
+    private static func privateThought(_ id: String, from parent: Turn) -> Turn {
+        var thought = parent.derived(id: id, run: id)
+        thought[ChatTurnSteering.Speech.self] = nil
+        return thought
+    }
+
     public func runPartToolTurn(messages: [LLMMessage], surface requestedSurface: String? = nil, turn: Turn, work: ChatTurnWork,
         call: LLMCall) async throws -> String {
         let surface = requestedSurface ?? call.surface
@@ -48,7 +54,7 @@ extension TurnRunner {
                 face: Self.face(text(last), [], from: "self"), addressedTo: ["self"], owes: ["answer": .init(to: "caller")], steeredBy: turn.steeringStamp())
             let began = ExperienceStore.record(root, thought, [.begin(heard)])
             await began.value
-            let turn = turn.derived(id: thought, run: thought)
+            let turn = Self.privateThought(thought, from: turn)
             let observation = ToolLoopTraceObservation()
             var produced: TurnEngineResult?
             let outcome: Result<TurnEngineResult, any Error>
@@ -117,7 +123,7 @@ extension TurnRunner {
         let runId = Turn.mintID()
         let parentID = turn.id
         let projectionSessionId = "ephemeral:\(surface):\(runId)"
-        let thoughtTurn = turn.derived(id: runId, run: runId).with(\.session, nil)
+        let thoughtTurn = Self.privateThought(runId, from: turn).with(\.session, nil)
         let prepare = { [self] (turn: Turn) async throws in
             let context = try await engine.buildTurnContext(
                 surface: surface,
@@ -132,7 +138,7 @@ extension TurnRunner {
                 userMessage: message,
                 sessionId: projectionSessionId,
                 fromUser: fromUser,
-                reminders: { await LivedMomentContext.reminders(in: context, among: $0) },
+                history: { cares, _ in (await LivedMomentContext.reminders(in: context, among: cares), nil) },
                 turn: turn)
             let contextWithCognition = await Self.contextByAppendingCognitiveCapsule(
                 to: context,

@@ -6,14 +6,14 @@ import NativeAgentShared
 enum MobileIntentRuntime {
     private static var retainedPairing: PairingStore?
 
-    static func prepare() throws {
+    private static func prepare() async throws {
         let bridge = iCloudBridge.shared
         if bridge.pairingStore == nil {
             retainedPairing = PairingStore()
             bridge.pairingStore = retainedPairing
         }
         guard let pairing = bridge.pairingStore, pairing.usesICloudTransport else {
-            throw failure("Open NativeAgent and pair this iPhone with your Mac first.")
+            throw failure("Open NativeAgent and pair this \(PhoneDevice.name) with your Mac first.")
         }
         iCloudSyncEngine.shared.pairingStore = pairing
         ChatRuntimeControls.primeDeviceSourceKey()
@@ -21,11 +21,12 @@ enum MobileIntentRuntime {
         guard bridge.usesCloudKitDeviceTransport else {
             throw failure("CloudKit is unavailable. Open NativeAgent to check the connection.")
         }
+        await bridge.deviceIncomingSetupTask?.value
+        await iCloudSyncEngine.shared.resumeStorage()
     }
 
     static func agent() async throws -> MobileAgentEntity {
-        try prepare()
-        await iCloudBridge.shared.deviceIncomingSetupTask?.value
+        try await prepare()
         await iCloudSyncEngine.shared.refreshLightweightSnapshots()
         let sync = iCloudSyncEngine.shared
         guard let fingerprint = AgentNameCache.fingerprint(sync.pairingStore?.iCloudPairingSecret),
@@ -42,8 +43,7 @@ enum MobileIntentRuntime {
     }
 
     static func reply(to text: String, sessionID: String? = nil, expectedPairing: String) async throws -> String {
-        try prepare()
-        await iCloudBridge.shared.deviceIncomingSetupTask?.value
+        try await prepare()
         await ChatStore.shared.restored()
         guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             throw failure("Enter a message to send.")
@@ -62,40 +62,38 @@ enum MobileIntentRuntime {
             guard !(error is CancellationError), OutgoingStop(error).mayHaveArrived else { throw error }
             unsure = error
         }
+        var delay = unsure.flatMap(DeviceSyncError.retryAfter)
         while true {
+            if let delay { try await Task.sleep(for: .seconds(delay)) }
             try Task.checkCancellation()
-            guard AgentNameCache.fingerprint(iCloudBridge.shared.pairingStore?.iCloudPairingSecret) == expectedPairing else {
-                throw failure("This iPhone's pairing changed before I answered. Look for the answer on the Mac you asked.")
+            try checkPairing(expectedPairing)
+            delay = 1
+            do { try await PhoneHand.shared.read() }
+            catch SyncError.busy { continue }
+            catch {
+                guard !(error is CancellationError), OutgoingStop(error).cause == .connection else { throw error }
+                delay = DeviceSyncError.retryAfter(error) ?? delay
+                continue
             }
-            if try await hasRead() {
-                guard let asked = try PhoneHand.shared.became(id, in: session)?.asked else {
-                    throw unsure ?? failure("Your message was taken out of the conversation before I answered it.")
-                }
-                unsure = nil
-                if let answer = try answer(to: id.uuidString, asked, in: session) { return answer }
+            let result = try await ConversationShelf.shared.terminalAnswer(to: id, in: session)
+            try Task.checkCancellation()
+            try checkPairing(expectedPairing)
+            guard let result else {
+                throw unsure ?? failure("Your message was taken out of the conversation before I answered it.")
             }
-            try await Task.sleep(for: .seconds(1))
+            unsure = nil
+            if let answer = try answer(result.reply, ending: result.ending) { return answer }
         }
     }
 
-    private static func hasRead() async throws -> Bool {
-        do {
-            try await PhoneHand.shared.read()
-            return true
-        } catch SyncError.busy {
-            return false
-        } catch {
-            guard OutgoingStop(error).cause == .connection else { throw error }
-            return false
+    private static func checkPairing(_ expected: String) throws {
+        guard AgentNameCache.fingerprint(iCloudBridge.shared.pairingStore?.iCloudPairingSecret) == expected else {
+            throw failure("This \(PhoneDevice.name)'s pairing changed before I answered. Look for the answer on the Mac you asked.")
         }
     }
 
-    private static func answer(to id: String, _ asked: ConversationRoom.Asked?, in session: String) throws -> String? {
-        if let run = asked?.joined, run != id {
-            return try answer(to: run, UUID(uuidString: run).flatMap { try PhoneHand.shared.became($0, in: session)?.asked }, in: session)
-        }
-        let reply = try PhoneHand.shared.answer(to: id, in: session)
-        if let ending = asked?.ending {
+    private static func answer(_ reply: ChatMessage?, ending: ZoneMessage.Ending?) throws -> String? {
+        if let ending {
             let partial = reply?.text.trimmedNonEmpty
             guard ending.state != "silent" else { return partial ?? "" }
             throw failure([partial, ending.words.trimmedNonEmpty ?? "The reply may have ended early."].compactMap { $0 }.joined(separator: "\n\n"))
@@ -108,14 +106,17 @@ enum MobileIntentRuntime {
     }
 
     static func pendingApprovals(requireCurrentRead: Bool) async throws -> [ApprovalRequest] {
-        try prepare()
-        await iCloudBridge.shared.deviceIncomingSetupTask?.value
-        if requireCurrentRead { try await PhoneHand.shared.askForPages() }
-        await iCloudBridge.shared.refreshFromNow()
+        try await prepare()
         let sync = iCloudSyncEngine.shared
+        let pairing = sync.pairingStore?.iCloudPairingSecret
+        if requireCurrentRead { try await PhoneHand.shared.askForPages() }
+        let checked = await iCloudBridge.shared.drainDeviceTransportResult().checked
         let current = await sync.refreshApprovalsSnapshot()
         if requireCurrentRead {
-            guard let current else { throw failure("The current approvals snapshot is unavailable.") }
+            guard let pairing, pairing == sync.pairingStore?.iCloudPairingSecret,
+                  sync.inboxSnapshotIsCurrent(.core, checked: checked), let current else {
+                throw failure("The current approvals snapshot is unavailable.")
+            }
             return current.filter { $0.outcome == .pending }
         }
         guard sync.approvalsSnapshotLoaded else { throw failure("Approvals have not synced from the Mac yet.") }
@@ -123,14 +124,13 @@ enum MobileIntentRuntime {
     }
 
     static func decide(id: String, approve: Bool, shown: String, pairing: String) async throws -> String? {
-        try prepare()
-        await iCloudBridge.shared.deviceIncomingSetupTask?.value
+        try await prepare()
         await iCloudSyncEngine.shared.refreshApprovalsSnapshot()
         if !iCloudSyncEngine.shared.approvals.contains(where: { $0.id == id && $0.outcome == .pending }) {
             _ = try await pendingApprovals(requireCurrentRead: true)
         }
         guard let request = iCloudSyncEngine.shared.approvals.first(where: { $0.id == id }) else {
-            throw failure("This request hasn't reached this iPhone yet. It opens when your Mac sends it. Decide it there.")
+            throw failure("This request hasn't reached this \(PhoneDevice.name) yet. It opens when your Mac sends it. Decide it there.")
         }
         guard request.outcome == .pending else { throw failure("\(request.title): \(request.decisionSummary). Nothing was sent.") }
         guard request.canDecideOnPhone else {

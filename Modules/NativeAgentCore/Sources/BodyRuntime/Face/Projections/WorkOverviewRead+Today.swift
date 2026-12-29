@@ -7,7 +7,7 @@ extension WorkOverviewRead {
     static func todaySessionIDs(_ sessions: [NativeAgentShared.ChatSession]) -> [String] {
         sessions
             .filter { $0.archived != true }
-            .sorted { ($0.updatedAt ?? $0.createdAt) > ($1.updatedAt ?? $1.createdAt) }
+            .recentFirst()
             .prefix(WorkOverviewRead.sessionsScanned)
             .map(\.id)
     }

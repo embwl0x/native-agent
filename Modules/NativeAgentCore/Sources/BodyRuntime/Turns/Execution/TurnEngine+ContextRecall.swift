@@ -70,7 +70,7 @@ extension TurnEngine {
     }
 
     func recallMemories(_ gathering: ContextGathering, surface: String, sessionID: String?, recallQueryOverride: String?,
-        recallHistory: [SessionHistoryPromptRenderer.Renderable]?, preparedContextTurn: ContextPreparedTurn?, crossSessionRecall: Bool)
+        recallQuery: String, preparedContextTurn: ContextPreparedTurn?, crossSessionRecall: Bool)
         async throws -> (remPins: [REMPin], recalled: [MemoryRecallHit], servedContextMemoryIDs: [String], contextFlowMemoryAtomCount: Int?) {
         let queryMessage = gathering.queryMessage, turnBudget = gathering.turnBudget
         let remStartNs = DispatchTime.now().uptimeNanoseconds
@@ -94,8 +94,6 @@ extension TurnEngine {
         gathering.trace.setCount("budget.recallRowLimit", turnBudget.recallRowLimit)
         gathering.trace.setCount("budget.memoryBlockChars", turnBudget.memoryBlockChars)
         try Task.checkCancellation()
-        gathering.trace.setFlag("history.recallQueryBuilt", false)
-        gathering.trace.setCount("history.recallQueryChars", 0)
         var recalled: [MemoryRecallHit] = []
         var servedContextMemoryIDs: [String] = []
         var contextFlowMemoryAtomCount: Int?
@@ -105,28 +103,9 @@ extension TurnEngine {
             }
             servedContextMemoryIDs = preparedContextTurn.selectedMemoryRecordIDs
         } else if let memory, crossSessionRecall {
-            let expandedRecallQuery: String?
-            if let query = recallQueryOverride ?? gathering.recallSubject {
-                expandedRecallQuery = query
-            } else if let recallHistory, let sessionID {
-                expandedRecallQuery = await gathering.trace.measure(.recallQuery) {
-                    SessionHistoryPromptRenderer.recallQuery(
-                        userMessage: queryMessage, renderables: recallHistory, sessionID: sessionID
-                    )
-                }
-                gathering.trace.setFlag("history.recallQueryBuilt", true)
-                gathering.trace.setCount("history.recallQueryChars", expandedRecallQuery?.count ?? 0)
-            } else {
-                expandedRecallQuery = nil
-            }
-            let recallQuery = expandedRecallQuery?
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            let effectiveRecallQuery: String
-            if let recallQuery, !recallQuery.isEmpty { effectiveRecallQuery = recallQuery }
-            else { effectiveRecallQuery = queryMessage }
             do {
                 recalled = try await memory.recall(
-                    effectiveRecallQuery,
+                    recallQueryOverride ?? recallQuery,
                     k: turnBudget.recallRowLimit,
                     persona: MemoryV2Defaults.personaID,
                     surface: surface,

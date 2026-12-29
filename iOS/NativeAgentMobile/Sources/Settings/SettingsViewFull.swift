@@ -1,6 +1,7 @@
 import Observation
 import SwiftUI
 import Foundation
+import CryptoKit
 import UIKit
 import NativeAgentShared
 // Blueprint: | `SettingsViewFull.swift` | Device settings, appearance and release version; shared refresh/availability; push diagnostics in Status; a phone setting whose write throws while its readback still shows the earlier value is answered as a refusal, said once |
@@ -49,15 +50,15 @@ struct SettingsViewFull: View {
 
     var presentation = Presentation.page
     var opensConnection = false
+    @Environment(\.scenePhase) private var scenePhase
     @Environment(\.dismiss) private var dismiss
     @Environment(\.faceRouter) private var router
     @Environment(PairingStore.self) private var pairingStore
     @Environment(PairedMacClient.self) private var bridgeClient
     @State private var store = SettingsStore()
+    @State private var phoneCode: String?
     @State private var showRePairSheet = false
     @State private var pushedFace: MobileFaceDestination?
-    @AppStorage(NativeAgentAppearance.storageKey) private var appearanceRawValue = NativeAgentAppearance.system.rawValue
-    @AppStorage(HazeColor.key) private var hazeRawValue = HazeColor.defaultValue.rawValue
     private var session: FacePageSession { store.sync.pageSessions.page("phone-settings") }
     private var localControls: [PhoneLocalSetting] {
         [NativeAgentAppearance.settingControl, HazeColor.settingControl]
@@ -65,7 +66,7 @@ struct SettingsViewFull: View {
 
     var body: some View {
         ScrollViewReader { proxy in
-            AlivePage(title: "Settings", line: "This iPhone, its link to the Mac, and the Mac's own settings.") {
+            AlivePage(title: "Settings", line: "This \(PhoneDevice.name), its link to the Mac, and the Mac's own settings.") {
                 FaceView(face: appearanceFace, door: localDoor, session: session)
                 Section("Connection") { MacStatusDetail().aliveListRow().id("connection") }
                 FaceView(face: connectionFace, door: localDoor, session: session)
@@ -84,10 +85,16 @@ struct SettingsViewFull: View {
             }
             .onAppear { if opensConnection { proxy.scrollTo("connection", anchor: .top) } }
         }
+        .task(id: pairingStore.iCloudPairingSecret) {
+            phoneCode = nil
+            guard pairingStore.isICloudSigned, let key = try? await PhoneSigningIdentity.shared.key(), !Task.isCancelled else { return }
+            phoneCode = NAPairingConfirmation.code(for: DeviceApprovalSignature.deviceID(publicKey: key.publicKey.rawRepresentation))
+        }
         .task {
             await PhoneAlerts.shared.readPermission()
             await store.refresh()
         }
+        .onChange(of: scenePhase) { if scenePhase == .active { Task { await PhoneAlerts.shared.readPermission() } } }
         .refreshable { await store.refresh() }
         .fullScreenCover(isPresented: $showRePairSheet) {
             PairingView(onSkip: { showRePairSheet = false }, onPaired: {
@@ -116,7 +123,7 @@ struct SettingsViewFull: View {
             return .init(id: control.id, title: control.label, detail: row.unavailableReason, control: drawn)
         }
         return .init(sections: [
-            .init(id: "appearance", title: "Appearance", footer: "System follows this iPhone's appearance. Haze is the light behind every screen.",
+            .init(id: "appearance", title: "Appearance", footer: "System follows this \(PhoneDevice.name)'s appearance. Haze is the light behind every screen.",
                 rows: rows)
         ])
     }
@@ -132,10 +139,10 @@ struct SettingsViewFull: View {
             if !store.sync.availableSettingsFields.contains(.health) {
                 healthRows.append(.init(id: "health-read", title: "The latest health snapshot could not be read.", detail: "Showing the last known report."))
             }
-        } else { healthRows = [.init(id: "waiting", title: store.isLoading ? "Loading health snapshot…" : "No health report has reached this iPhone.")] }
-        let rows: [PartFace.Row] = [.init(id: "refresh", title: "Connection", actions: [.init(id: "check", label: "Refresh connection",
+        } else { healthRows = [.init(id: "waiting", title: store.isLoading ? "Loading health snapshot…" : "No health report has reached this \(PhoneDevice.name).")] }
+        let rows: [PartFace.Row] = [.init(id: "refresh", title: "Connection", detail: phoneCode.map { "This \(PhoneDevice.name)’s code is " + $0 }, actions: [.init(id: "check", label: "Refresh connection",
             call: .init("phone.connection.refresh"))]),
-            .init(id: "pair", title: pairingStore.isICloudSigned ? "Pair with Mac" : "Set up Mac connection", actions: [
+            .init(id: "pair", title: pairingStore.isICloudSigned ? NAPairingConfirmation.purpose : "Set up Mac connection", actions: [
                 .init(id: "pair", label: "Pair with Mac", call: .init("phone.connection.pair"))]),
             .init(id: "repair", title: "Connection repair", actions: [.init(id: "repair", label: "Repair connection",
                 call: .init("phone.connection.repair"), unavailable: pairingStore.isRepairingConnection ? "Repair is already running." : nil)])]
@@ -168,13 +175,13 @@ struct SettingsViewFull: View {
 
     private var localDoor: ClosureFaceDoor {
         ClosureFaceDoor(open: { link in
-            if case .page(let page, nil)? = FaceLink(link) { pushedFace = .page(page) } else { router.open(link) { pushedFace = $0 } }
-        }, waitingOn: "this iPhone's settings or the Mac connection") { submission in
+            router.open(link) { pushedFace = $0 }
+        }, waitingOn: "this \(PhoneDevice.name)'s settings or the Mac connection") { submission in
             do {
                 if submission.expectedCall.action == "phone.setting" {
                     guard let id = submission.expectedCall.args["id"]?.stringValue,
                           let control = localControls.first(where: { $0.id == id }), let write = control.write else {
-                        throw PhoneLocalSetting.refusal("Read this iPhone setting before changing it.")
+                        throw PhoneLocalSetting.refusal("Read this \(PhoneDevice.name) setting before changing it.")
                     }
                     if !submission.checking {
                         let before = try control.read()
@@ -202,7 +209,12 @@ struct SettingsViewFull: View {
                 case "phone.connection.repair":
                     try await bridgeClient.repairConnection()
                     showRePairSheet = true
+                case "phone.alerts.settings":
+                    guard let url = URL(string: UIApplication.openNotificationSettingsURLString), await UIApplication.shared.open(url) else {
+                        throw PhoneLocalSetting.refusal("I couldn’t open Settings. Go to Settings → Notifications → NativeAgent.")
+                    }
                 case "phone.connection.refresh":
+                    iCloudBridge.shared.setup()
                     let pairing = await pairingStore.refreshFromCloudKit()
                     _ = await iCloudBridge.shared.pollIncomingNow()
                     let result = await store.refresh()

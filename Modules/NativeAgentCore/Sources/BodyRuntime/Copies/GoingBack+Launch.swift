@@ -36,10 +36,13 @@ extension GoingBack {
             sync()
             try NextLife.exchange(next, with: root)
         } catch {
-            taken = life
-            taken.carrying = true
-            taken.trouble = error.localizedDescription
-            do { try taken.save(in: next) } catch { nativeLog("[going-back] the reason could not be saved: %@", error.localizedDescription) }
+            let cause = error.localizedDescription
+            do {
+                guard var saved = try NextLife.read(in: next), saved.id == life.id else { throw CocoaError(.fileReadCorruptFile) }
+                saved.carrying = true
+                saved.trouble = cause
+                try saved.save(in: next)
+            } catch { nativeLog("[going-back] the reason could not be saved: %@", error.localizedDescription) }
             return await say("I could not go back to how I was \(CopyWords.moment(life.at)): \(error.localizedDescription) I am as I was before; nothing was changed. "
                 + "What I prepared is still there: open Copies of me to try again or let it go.", key: life.id.uuidString.lowercased() + ":trouble", root: root)
         }

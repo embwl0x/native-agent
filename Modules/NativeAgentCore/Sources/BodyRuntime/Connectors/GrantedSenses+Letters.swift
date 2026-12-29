@@ -7,6 +7,12 @@ import SenseCore
 // Blueprint: | `GrantedSenses+Letters.swift` | Mail's own index and Messages through its own reader, as the granted senses hold them: what came in lately, each with its sender as the one who said it, its own id, the address it came from and what it answers |
 
 extension GrantedSenses {
+    static func sent(header: String?, from: String?) -> ActConsequences.Change? {
+        guard let header = header.map(Happening.Letter.named)?.trimmedNonEmpty,
+              let address = from.flatMap(Happening.Letter.address) else { return nil }
+        return .init("mail", object: header, version: address)
+    }
+
     static let messagesFile = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Messages/chat.db")
     private static let lettersAtOnce = 400
     private static let messagesAtOnce = 30
@@ -41,7 +47,8 @@ extension GrantedSenses {
     @concurrent static func mail(held: Held?, at now: Date) async throws -> Reading {
         let day: TimeInterval = 86_400
         var rows: [[JSONValue]] = [], page: [[JSONValue]] = []
-        let recent = since(held, at: now, slack: day).timeIntervalSince1970
+        let arrivals = since(held, at: now, slack: day)
+        let recent = arrivals.timeIntervalSince1970
         let retention = 2 * day
         let pending = held?.marks.values.compactMap { mark -> TimeInterval? in
             guard mark.awaiting != nil, let end = mark.ends, end > now else { return nil }
@@ -86,7 +93,7 @@ extension GrantedSenses {
                     mail: .init(row: number, header: header, account: account)),
                 ends: Date(timeIntervalSince1970: received).addingTimeInterval(retention)))
         }
-        return Reading(items: items, at: now)
+        return Reading(items: items, at: now, actsSince: arrivals)
     }
 
     @concurrent static func messages(held: Held?, at now: Date, dataRoot: URL) async throws -> Reading {

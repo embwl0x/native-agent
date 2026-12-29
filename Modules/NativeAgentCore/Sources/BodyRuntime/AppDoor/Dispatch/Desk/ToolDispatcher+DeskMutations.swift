@@ -6,7 +6,7 @@ import DeskCore
 import SenseCore
 import MacNerves
 import MindCore
-// Blueprint: | `ToolDispatcher+DeskMutations.swift` | `ToolDispatcher`; raw mutation admission; checked waits and close |
+// Blueprint: | `ToolDispatcher+DeskMutations.swift` | `ToolDispatcher`; admit Desk edits and confirm saved work and closures |
 
 func nonblankDoorText(_ text: String?) -> String? {
     text.trimmedNonEmpty == nil ? nil : text
@@ -40,7 +40,6 @@ extension ToolDispatcher {
     static func nameLedWait(tool: String, input: [String: JSONValue], dataRoot: URL) -> ToolFailureError? {
         let named: (field: String, party: String)?
         switch tool {
-        case "desk_wait": named = input["on"]?.stringValue.map { ("on", $0) }
         case "desk_set_status":
             let status = (input["status"]?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             if status.lowercased().hasPrefix("waiting on ") { named = ("status", String(status.dropFirst("waiting on ".count))) }
@@ -52,7 +51,7 @@ extension ToolDispatcher {
         return nameLedWait(named.field)
     }
 
-    private func deskRefusal(_ reason: String, extra: [String: JSONValue] = [:]) -> JSONValue {
+    func deskRefusal(_ reason: String, extra: [String: JSONValue] = [:]) -> JSONValue {
         var fields = extra
         fields["status"] = .string("refused")
         fields["reason"] = .string(reason)
@@ -82,23 +81,9 @@ extension ToolDispatcher {
         do { return AgentScreen.peerName(identity: try AgentContactIdentity(dataRoot: dataRoot)) } catch { return { $0 } }
     }
 
-    func deskConfirm(_ store: DeskStore, ops: [DeskOp], handle: String, prefix: String, telling: String? = nil) async throws -> JSONValue {
-        let state: DeskState
-        do { state = try await store.liveState() }
-        catch {
-            return deskCommittedFailure(ops, handle: handle, ToolFailureError(
-                "\(prefix) committed for \(handle), but its current Desk state could not be read: \(error.localizedDescription)",
-                effects: .occurred, owner: "Desk",
-                code: "desk_confirmation_unavailable", instruction: "Read this handle before repeating the mutation."))
-        }
-        let item = state.items.first { $0.handle == handle }
-        let label: String
-        if let item {
-            let state = item.stateWords
-            label = "\(item.alias) \(item.kind.rawValue) " + (state == prefix ? "" : "(\(state)) ") + item.displayTitle(dataRoot: dataRoot, peerName: deskPeerName())
-        } else {
-            label = handle
-        }
+    func deskConfirm(_ item: DeskItem, ops: [DeskOp], prefix: String, telling: String? = nil) throws -> JSONValue {
+        let state = item.stateWords, handle = item.handle
+        let label = "\(item.alias) \(item.kind.rawValue) " + (state == prefix ? "" : "(\(state)) ") + item.displayTitle(dataRoot: dataRoot, peerName: deskPeerName())
         guard !ops.isEmpty else {
             return try DeskReceipt(handle: handle, confirmation: "\(prefix): \(label)").answer(status: "ok")
         }
@@ -116,11 +101,6 @@ extension ToolDispatcher {
         "desk_set_status", "desk_wait", "desk_update_item", "desk_note", "desk_add_ref", "desk_set_cadence", "desk_set_notify",
         "desk_close", "desk_blocked_on", "desk_defer", "desk_work_log",
     ]
-
-    func deskHeld(_ handle: String) async throws -> JSONValue? {
-        guard let conflict = try await deskStore().runHold(handle) else { return nil }
-        return conflict.refusal(handle)
-    }
 
     func resolveDeskHandle(_ input: [String: JSONValue], in state: DeskState) throws -> String {
         guard case .string(let raw)? = input["handle"] else {
@@ -223,12 +203,9 @@ extension ToolDispatcher {
             return conflict.refusal()
         }
         let item = result.item
-        let plan = result.reusedEquivalent || item.parent != nil || item.deferUntil != nil
-            ? DeskSequencing.compute(items: state.items.filter { $0.handle != item.handle } + [item], now: Date()).byHandle[item.handle] : nil
-        let move = DeskNextMove(item, in: state, plan: plan, dataRoot: dataRoot)
+        let move = result.move
         let told = "\(item.alias) \(item.kind.rawValue) \(item.project) · \(item.title)"
-        let changed = !result.reusedEquivalent || park != nil || result.noteOp != nil
-        var receipt: [String: JSONValue] = ["effects": .string(changed ? "occurred" : "none")]
+        var receipt: [String: JSONValue] = ["effects": .string(result.changed ? "occurred" : "none")]
         if let op = result.noteOp { receipt["_desk_ops"] = deskOpsEvidence([op]) }
         let saved = note == nil ? "" : result.noteOp == nil ? " · note already there" : " · note saved"
         return try DeskAdded(handle: item.handle, alias: item.alias, disposition: result.reusedEquivalent ? "existing" : "created",
@@ -246,8 +223,8 @@ extension ToolDispatcher {
         }
         let store = deskStore()
         do {
-            let op = try await store.appendWorkReceipt(handle, receipt: receipt)
-            return try await deskConfirm(store, ops: [op], handle: handle, prefix: "work logged")
+            let edit = try await store.appendWorkReceipt(handle, receipt: receipt)
+            return try deskConfirm(edit.item, ops: [edit.op], prefix: "work logged")
         } catch let e as DeskError {
             return deskRefusal(e.errorDescription ?? "\(e)")
         }
@@ -324,6 +301,7 @@ extension ToolDispatcher {
             laneOf = nil
         }
         let store = deskStore()
+        let continuation: (DeskContinuationTurn, String)?
         if input.remainingWork != nil {
             guard !status.isTerminal, let remaining = input.remainingWork.trimmedNonEmpty else {
                 throw deskInvalid("remaining_work", reason: "remaining_work must be nonblank and attached to a nonterminal status. Nothing was changed.")
@@ -331,8 +309,8 @@ extension ToolDispatcher {
             guard let journal = invocation.deskContinuation else {
                 throw deskInvalid("remaining_work", reason: "remaining_work requires an accepted turn and an exact reply route. Nothing was changed.")
             }
-            try await journal.attach(handle: handle, remainingWork: remaining)
-        }
+            continuation = (journal, remaining)
+        } else { continuation = nil }
         if status.isTerminal {
             let open = DeskStore.descendants(of: handle, in: state).filter { !$0.status.isTerminal }
             if !open.isEmpty {
@@ -346,18 +324,16 @@ extension ToolDispatcher {
         }
         let started = Date()
         let sight = status == .done ? await WorkRound.sight(handle, turn: turn)[handle] : nil
-        let op = try await store.setStatus(
-            handle,
-            status: status,
-            blockedReason: blockedReason,
-            waitingOn: waitingOn,
-            progress: progress,
-            assignee: assignee,
-            laneOf: laneOf,
-            note: sight?.words, chosenRead: sight?.read,
-            sources: turn.steeringStamp(sources: PeerDataTaint.carried(turn: turn).sources)
-        )
-        var ops = [op]
+        let sources = turn.steeringStamp(sources: PeerDataTaint.carried(turn: turn).sources)
+        @Sendable func setStatus() async throws -> DeskStore.Edit {
+            try await store.setStatus(handle, status: status, blockedReason: blockedReason, waitingOn: waitingOn,
+                progress: progress, assignee: assignee, laneOf: laneOf, note: sight?.words, chosenRead: sight?.read, sources: sources)
+        }
+        let saved: DeskStore.Edit
+        if let (journal, remaining) = continuation {
+            saved = try await journal.attach(handle: handle, remainingWork: remaining, changing: setStatus)
+        } else { saved = try await setStatus() }
+        var ops = [saved.op]
         if let waitNote {
             do { ops.append(try await store.appendNote(handle, text: waitNote)) }
             catch {
@@ -374,109 +350,12 @@ extension ToolDispatcher {
         let receipt: JSONValue
         if let confirmation { receipt = try deskCommitted(ops, DeskReceipt(handle: handle, confirmation: confirmation)) }
         else {
-            receipt = try await deskConfirm(store, ops: ops, handle: handle,
+            receipt = try deskConfirm(saved.item, ops: ops,
                 prefix: (inlineWaitingOn != nil ? waitingOn : nil).map { "waiting on " + $0 } ?? "status set", telling: sight?.words)
         }
         guard status.isTerminal || waitingOn == "owner" || assignee == "owner" else { return receipt }
         return await judgingLinkedWork(receipt, ops: ops, started: started, turn: turn)
     }
-
-    func impl_desk_wait(invocation: ChatToolInvocation, turn: Turn, surface: String, input: DeskWaitArgs, state: DeskState) async throws -> JSONValue {
-        let handle = try deskString(input.handle, "handle")
-        let store = deskStore()
-        let note = input.note.trimmedNonEmpty
-        guard let current = state.items.first(where: { $0.handle == handle }), !current.status.isTerminal else {
-            throw deskInvalid("handle", reason: "Name an open Desk item or queue step.")
-        }
-        if case .string(let raw)? = input.on, let party = raw.trimmedNonEmpty {
-            if OwnerAttentionPolicy.leadsWithOwnerName(party, dataRoot: dataRoot) { throw Self.nameLedWait("on") }
-            if party.lowercased() == "agent" {
-                let byTap = if case .tap? = turn.personAct?.by { true } else { false }
-                let directed: Date? = await byTap ? turn.startedAt : turn.originPrincipal == "person" ? turn.personsAsk?()?.at ?? turn.startedAt : nil
-                let steer = PeerDataTaint.carried(turn: turn, surface: surface)
-                let saved = try await store.takeBack(current, directed: directed, note: note, peers: steer.sources, fileAccess: turn.fileAccessCeiling)
-                let move = saved.move
-                return try deskCommitted(saved.ops, DeskReceipt(handle: handle, confirmation: "Handed back to me · " + move.condition,
-                    nextMove: move.who, when: move.condition))
-            }
-            if OwnerAttentionPolicy.canonicalWaitingOn(party, dataRoot: dataRoot) == "owner" {
-                return try await impl_desk_set_status(invocation: invocation, turn: turn, input: DeskSetStatusArgs(waiting: handle, on: "owner", note: note),
-                    state: state, confirmation: "Held for the user. Review their next message and use desk.wait with on:\"agent\" when answered.")
-            }
-        }
-        let since = DeskClock.nowISO(Date())
-        if let source = input.source {
-            let bound = try await QueueSourceTime.bind(source, field: "on", dataRoot: dataRoot)
-            return try await impl_desk_wait(for: .at(bound.date), sourceTime: bound.source,
-                since: since, on: handle, note: note, turn: turn, surface: surface, store: store)
-        }
-        if let cause = input.cause {
-            return try await impl_desk_wait(for: DeskWaitReading.checked(cause, field: "on", dataRoot: dataRoot, turn: turn),
-                since: since, on: handle, note: note, turn: turn, surface: surface, store: store)
-        }
-        let values = input.on?.values ?? []
-        let ids = values.compactMap(\.trimmedNonEmpty)
-        let correction = """
-            desk.wait takes on: agent for my own time, owner (or the user's exact name, User, or human) for a user wait, a contact's name or a conversation id \
-            for the next message there, \
-            a Desk handle/number, an experience id (card, message, delivery or repair), a list of those dependency ids, \
-            or one cause that brings the item back: \(DeskStep.CausalWait.Trigger.forms). note is optional.
-            """
-        guard !ids.isEmpty, ids.count == values.count else { throw ToolFailureError(correction, argumentPath: "$.on", effects: .none, code: "invalid_input") }
-        var blockers: [String] = [], settled: [String] = []
-        for id in ids {
-            if let item = try state.matching(id, field: "on").first { blockers.append(item.handle); continue }
-            var found = try await DeskWaitReading.experience(id.hasPrefix("approval:") ? String(id.dropFirst("approval:".count)) : id, dataRoot: dataRoot)
-            if found == nil { found = try await DeskWaitReading.experience("interaction:" + id, dataRoot: dataRoot) }
-            guard let experience = found else {
-                if ids.count == 1, case .string? = input.on {
-                    if let cause = try await DeskWaitReading.named(id, dataRoot: dataRoot, turn: turn) {
-                        return try await impl_desk_wait(for: cause, since: since, on: handle, note: note, turn: turn, surface: surface, store: store)
-                    }
-                    if id.contains(where: \.isLetter), !id.lowercased().hasPrefix("desk."),
-                       id.contains(where: \.isWhitespace) || id.allSatisfy({ $0.isLetter || "-'.".contains($0) }) {
-                        throw DeskWaitReading.refusal("on")
-                    }
-                }
-                throw ToolFailureError("Unknown condition \(id). " + correction, argumentPath: "$.on", effects: .none, code: "invalid_input")
-            }
-            if experience.isOpen { blockers.append("exp:" + experience.id) } else { settled.append(id) }
-        }
-        let ops = try await store.setBlockedOn(handle, blockers: blockers, waiting: true, note: note)
-        return try deskCommitted(ops, DeskReceipt(handle: handle, confirmation: blockers.isEmpty ? "Conditions were already settled."
-            : "Wait committed." + (settled.isEmpty ? "" : " Already settled: " + settled.joined(separator: ", "))))
-    }
-
-
-    private func impl_desk_wait(for cause: DeskStep.CausalWait.Trigger, sourceTime: DeskStep.SourceTime? = nil,
-                                since: String, on handle: String, note: String?, turn: Turn, surface: String,
-                                store: DeskStore) async throws -> JSONValue {
-        let steer = PeerDataTaint.carried(turn: turn, surface: surface)
-        let (entry, change) = try await MyQueue.setCausalWait(cause, sourceTime: sourceTime, since: since, on: handle, peers: steer.sources,
-            fileAccess: turn.fileAccessCeiling, turn: turn.id, store: store, checking: nil)
-        let declared = entry.step.causalWait?.trigger ?? cause
-        let why = entry.step.following.map { " · " + $0.reason() } ?? ""
-        let confirmation = "desk.\(entry.item.alias) returns on \(declared.words)\(why), once unblocked."
-        let receipt = DeskReceipt(handle: entry.item.handle, confirmation: confirmation, waitFor: declared.json)
-        if let note {
-            let op: DeskOp
-            do { op = try await store.appendNote(entry.item.handle, text: note, author: "agent") }
-            catch {
-                let failure = ToolFailureError(
-                    "The wait on desk.\(entry.item.alias) is saved: it comes back when \(declared.words) arrives. "
-                        + "Saving its note did not confirm: \(error.localizedDescription)",
-                    effects: change == .reused ? .unknown : .occurred, owner: "Desk",
-                    nextCall: ToolFailureError.call("app", ["action": .string("desk.read"), "args": .object(["handle": .string(entry.item.handle)])]),
-                    code: "desk_note_unconfirmed",
-                    instruction: "The wait stands. Read this handle; add the note again only if the read does not show it.")
-                return .object(JSONValue.objectOrEmpty(ChatToolOutcome.failure(error: failure, tool: "desk"))
-                    .merging(["wait_for": declared.json, "handle": .string(entry.item.handle)]) { $1 })
-            }
-            return try deskCommitted([op], receipt)
-        }
-        return try receipt.answer(status: "ok", ["effects": .string(change == .reused ? "none" : "occurred")])
-    }
-
 
     func impl_desk_update_item(input: DeskUpdateItemArgs) async throws -> JSONValue {
         let handle = try deskString(input.handle, "handle")
@@ -486,8 +365,8 @@ extension ToolDispatcher {
             throw deskInvalid("title", reason: "desk_update_item: provide at least one of title/summary")
         }
         let store = deskStore()
-        let op = try await store.updateTitle(handle, title: title, summary: summary)
-        return try await deskConfirm(store, ops: [op], handle: handle, prefix: "updated")
+        let edit = try await store.updateTitle(handle, title: title, summary: summary)
+        return try deskConfirm(edit.item, ops: [edit.op], prefix: "updated")
     }
 
 
@@ -505,8 +384,8 @@ extension ToolDispatcher {
         let ref = DeskRef(kind: try DeskRefKind(request: input.refKind, fields: input.fields))
         try deskRequireMadeThing(ref)
         let store = deskStore()
-        let op = try await store.addRef(handle, ref: ref)
-        return try await deskConfirm(store, ops: [op], handle: handle, prefix: DeskPiece.makeRef(ref) == nil ? "ref added (\(ref.kind.token))" : "piece laid")
+        let edit = try await store.addRef(handle, ref: ref)
+        return try deskConfirm(edit.item, ops: [edit.op], prefix: DeskPiece.makeRef(ref) == nil ? "ref added (\(ref.kind.token))" : "piece laid")
     }
 
     private func deskRequireMadeThing(_ ref: DeskRef) throws {
@@ -541,8 +420,8 @@ extension ToolDispatcher {
             refreshSources: deskCSV(input.refreshSources)
         )
         let store = deskStore()
-        let op = try await store.setCadence(handle, cadence: cadence)
-        return try await deskConfirm(store, ops: [op], handle: handle, prefix: "cadence \(mode.rawValue)")
+        let edit = try await store.setCadence(handle, cadence: cadence)
+        return try deskConfirm(edit.item, ops: [edit.op], prefix: "cadence \(mode.rawValue)")
     }
 
 
@@ -638,7 +517,7 @@ extension ToolDispatcher {
                                            ops: [op], started: started, turn: turn)
     }
 
-    private func deskCommitted(_ ops: [DeskOp], _ receipt: DeskReceipt, telling: String? = nil) throws -> JSONValue {
+    func deskCommitted(_ ops: [DeskOp], _ receipt: DeskReceipt, telling: String? = nil) throws -> JSONValue {
         var told = receipt
         if let telling { told.confirmation = [receipt.confirmation, telling].compactMap { $0 }.joined(separator: " ") }
         return try told.answer(status: "ok", ["effects": .string("occurred"), "_desk_ops": deskOpsEvidence(ops)])
@@ -662,57 +541,6 @@ extension ToolDispatcher {
         })
     }
 
-
-
-    func impl_desk_blocked_on(input: DeskBlockedOnArgs, state: DeskState) async throws -> JSONValue {
-        let handle = try deskString(input.handle, "handle")
-        let refs = deskCSV(input.blockedOn)
-        let blockers = try refs.map { try resolveDeskRef($0, in: state, field: "blocked_on") }
-        let store = deskStore()
-        let ops: [DeskOp]
-        do {
-            ops = try await store.setBlockedOn(handle, blockers: blockers)
-        } catch let e as DeskError {
-            return deskRefusal(e.errorDescription ?? "\(e)")
-        }
-        let aliases = blockers.map { h in state.items.first { $0.handle == h }?.alias ?? h }
-        let prefix = blockers.isEmpty
-            ? "blockers cleared"
-            : "blocked-on \(aliases.joined(separator: ","))"
-        return try await deskConfirm(store, ops: ops, handle: handle, prefix: prefix)
-    }
-
-
-    func impl_desk_defer(input: DeskDeferArgs) async throws -> JSONValue {
-        let handle = try deskString(input.handle, "handle")
-        let raw = input.until.trimmedNonEmpty
-        let until: String? = (raw?.isEmpty == false) ? raw : nil
-        let day = until.flatMap(DeskClock.parseDay)
-        if let until, day == nil, DeskClock.parseISO(until) == nil {
-            throw deskInvalid("until", reason: "until must be yyyy-MM-dd or an ISO timestamp.")
-        }
-        let store = deskStore()
-        let settled: (prefix: String, ops: [DeskOp])
-        do {
-            settled = try await DurableFiles.withFileLock(store.opsPath) { () async throws -> (prefix: String, ops: [DeskOp]) in
-                if let until,
-                   let entry = try await MyQueue.entry(handle, store: store), entry.item.project == MyQueue.project, entry.step.action == nil,
-                   case .at? = MyQueue.when(entry) {
-                    var step = entry.step
-                    step.sourceTime = nil
-                    step.when = "at " + (day.map { DeskClock.nowISO($0) } ?? until)
-                    let updated = try await MyQueue.update(entry, step: step, store: store)
-                    if updated.item.deferUntil != nil { _ = try await store.setDeferUntil(handle, until: nil) }
-                    return ("moved to \(until)", [])
-                }
-                let op = try await store.setDeferUntil(handle, until: until)
-                return (until.map { "deferred until \($0)" } ?? "defer cleared", [op])
-            }
-        } catch let error where error is DeskError || error is MyQueue.Superseded {
-            return deskRefusal(error.localizedDescription)
-        }
-        return try await deskConfirm(store, ops: settled.ops, handle: handle, prefix: settled.prefix)
-    }
 
 
     private func deskKind(_ text: String?, _ key: String) throws -> DeskKind {

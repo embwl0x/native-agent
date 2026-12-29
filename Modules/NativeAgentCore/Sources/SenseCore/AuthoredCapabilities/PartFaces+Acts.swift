@@ -5,6 +5,47 @@ import PersistenceCore
 // Blueprint: | `PartFaces+Acts.swift` | Drawn-call admission: a tap's call runs while its row still offers that call (an ask's `page.ask` matched to the face as shown), protected entry, inverse receipts and effect reconciliation |
 
 extension PartFaces {
+    public typealias Run = @Sendable (_ call: PartFace.Call, _ tap: Tap) async throws -> FaceActOutcome
+    public struct Tap: Sendable, Equatable {
+        public let page: String
+        public let row: String
+        public let action: String
+        public let door: String
+        public let device: String?
+        public let chat: String?
+        public let decided: Bool
+        public let renderer: UUID?
+        public let inHand: InHand?
+        public let shown: ShownRequest?
+        public let showing: String?
+        public let formRevision: String?
+        public func checkFormRevision(_ current: String?) throws {
+            guard current == formRevision else {
+                throw PartCallError(code: "form_conflict", message: "This form changed while it was being edited. Keep your draft and read its current values.")
+            }
+        }
+        public init(page: String, row: String, action: String, door: String, device: String?, chat: String?, decided: Bool, renderer: UUID? = nil,
+                    inHand: InHand? = nil, shown: ShownRequest? = nil, showing: String? = nil, formRevision: String? = nil) {
+            self.page = page; self.row = row; self.action = action; self.door = door; self.device = device; self.chat = chat
+            self.decided = decided
+            self.renderer = renderer
+            self.inHand = inHand
+            self.shown = shown
+            self.showing = showing
+            self.formRevision = formRevision
+        }
+    }
+    struct UndoKey: Hashable {
+        let page: String; let row: String; let door: String; let device: String?; let renderer: UUID?
+    }
+    struct Inverse {
+        let operation: UUID
+        let call: PartFace.Call
+        let tap: Tap
+        let part: String
+        let version: String?
+    }
+
     public func saveKeyringForm(page id: String, row: String, action: String, revision: String?,
                                 expecting: PartFace.Call, secret: String) async throws -> FaceActOutcome {
         let (name, field) = try await keyringField(page: id, row: row, action: action, revision: revision, expecting: expecting)
@@ -45,7 +86,7 @@ extension PartFaces {
               form.kind == "form", form.protected == true, form.doors == ["mac"], form.revision == revision,
               let receiver = form.receiver, receiver.hasPrefix("keyring:"),
               let submit = form.submit?.first(where: { $0.id == action }), submit.unavailable == nil,
-              submit.call == expecting, expecting.action == receiver, expecting.args.isEmpty else {
+              expecting.matches(submit.call), expecting.action == receiver, expecting.args.isEmpty else {
             throw PartCallError(code: "stale_secret_form", message: "This protected form changed. Keep the entry and read its current page.")
         }
         let name = String(receiver.dropFirst("keyring:".count))
@@ -116,7 +157,7 @@ extension PartFaces {
         let undoKey = UndoKey(page: id, row: row, door: door, device: device, renderer: renderer)
         if let undoOf {
             guard action == "undo", value == nil, values == nil, let inverse = inverses[undoKey], inverse.operation == undoOf,
-                  expecting == inverse.call, currentSnapshot(id)?.part == inverse.part, currentSnapshot(id)?.version == inverse.version else {
+                  inverse.call.matches(expecting), currentSnapshot(id)?.part == inverse.part, currentSnapshot(id)?.version == inverse.version else {
                 throw PartCallError(code: "undo_unavailable", message: "This can no longer be undone here; nothing changed.")
             }
             inverses.removeValue(forKey: undoKey)
@@ -159,9 +200,9 @@ extension PartFaces {
             if let doors = form.doors, !doors.contains(door) {
                 throw PartCallError(code: "other_door", message: "This form runs from \(doors.joined(separator: " or ")).")
             }
-            guard form.revision == formRevision else {
-                throw PartCallError(code: "form_conflict", message: "This form changed while it was being edited. Keep your draft and read its current values.")
-            }
+            let tap = Tap(page: id, row: row, action: action, door: door, device: device, chat: chat, decided: decided, renderer: renderer,
+                          showing: transient?.version, formRevision: formRevision)
+            try tap.checkFormRevision(form.revision)
             guard let submit = form.submit?.first(where: { $0.id == action }), let call = submit.call else {
                 throw PartCallError(code: "stale_form", message: "This form no longer offers that; nothing was sent.")
             }
@@ -169,7 +210,7 @@ extension PartFaces {
                 throw PartCallError(code: "other_door", message: "This submit action is unavailable from this door.")
             }
             if let reason = submit.unavailable { throw PartCallError(code: "action_unavailable", message: reason) }
-            guard let expecting, expecting == call else {
+            guard let expecting, call.matches(expecting) else {
                 throw PartCallError(code: "stale_form", message: "This form changed just before that, so nothing was sent. Check it, then send it again if you still want to.")
             }
             let issues = form.formIssues(values: values)
@@ -177,9 +218,7 @@ extension PartFaces {
                 return FaceActOutcome(failure: WireFailure(code: "invalid_form_values", message: "Check the marked form fields.",
                     cause: nil, effects: .none, fields: issues), effects: .none)
             }
-            let submitted = PartFace.Call(call.action, values.merging(call.args) { _, fixed in fixed })
-            let tap = Tap(page: id, row: row, action: action, door: door, device: device, chat: chat, decided: decided, renderer: renderer,
-                          showing: transient?.version)
+            let submitted = PartFace.Call(call.action, values.merging(call.actionArguments) { _, fixed in fixed })
             return await perform(submitted, tap: tap, operation: operation, undoKey: undoKey, run: run)
         }
         guard formRevision == nil else {
@@ -215,7 +254,7 @@ extension PartFaces {
             }
             (call, decided) = (made, held.1)
         }
-        if let expecting, expecting != call {
+        if let expecting, !call.matches(expecting) {
             throw PartCallError(code: "stale_row", message: "This changed just before that, so nothing was done. Try again if you still want to.")
         }
         inverses = inverses.filter {
@@ -260,7 +299,7 @@ extension PartFaces {
                 if let number = control?.number, call.sets(row: row) {
                     outcome.committed = [FaceCommittedField(id: "value", value: .double(number.value))]
                 } else if let control, let submitted = call.args["value"], case .string(let value) = submitted,
-                          control.settingCall(value) == call, let text = control.text {
+                          call.matches(control.settingCall(value)), let text = control.text {
                     outcome.committed = [FaceCommittedField(id: "value", value: .string(text))]
                 }
             }
@@ -296,7 +335,7 @@ extension PartFaces {
         }
         let sections = (read.levers ?? []) + (read.keyLevers ?? []) + (read.drawnFace?.sections ?? [])
         let rows = sections.flatMap(\.allRows).filter { $0.id == row }
-        if values == nil, let value, let control = rows.compactMap(\.control).first, control.settingCall(value) == expecting,
+        if values == nil, let value, let control = rows.compactMap(\.control).first, expecting.matches(control.settingCall(value)),
            let saved = control.saved {
             if control.reads(value) {
                 return FaceActOutcome(words: "It is saved as you set it.", effects: .known, accepted: true,

@@ -11,13 +11,12 @@ import DeskCore
 
 extension AppToolExecutor {
     @MainActor
-    func readMake(ref: String?, offset: Int = 0, partsFrom: Int = 0, turn: Turn) async -> JSONValue {
+    func readMake(ref: String?, offset: Int = 0, partsFrom: Int = 0) async -> JSONValue {
         let studio = MakeStudio(dataRoot: securityCenter.dataRoot)
         do {
             return try await Task.detached(priority: .userInitiated) {
                 guard let ref else { return try studio.shelfPage(offset: offset) }
                 let found = try (ref.isEmpty ? studio.newestMeta() : studio.readMeta(ref))
-                if let found, let newest = found.versions.last { turn.seePiece(found.ref, version: newest.n) }
                 guard let meta = found else {
                     return Self.failure("unknown_ref", ref.isEmpty ? "Nothing is in Make yet." : "No Make ref is called \(ref).",
                         extra: ["try_instead": .object(["page": .string("make")]), "remedy": .object(["kind": .string("correct_route"),
@@ -31,6 +30,12 @@ extension AppToolExecutor {
                 instruction: "Repair the named Make metadata or storage error, then read the shelf again; no empty shelf was established.",
                 next: ["page": .string("make")], effects: .none)
         }
+    }
+
+    static func sawMake(_ read: JSONValue?, turn: Turn) {
+        guard let fields = read?.objectValue, fields["status"] == .string("ok"),
+              let ref = fields["ref"]?.stringValue, case .int(let version)? = fields["version"] else { return }
+        turn.seePiece(ref, version: Int(version))
     }
 
     private func findMake(_ input: [String: JSONValue], reach: Reach) async -> JSONValue {
@@ -114,14 +119,16 @@ extension AppToolExecutor {
     func runMake(verb: String, input: [String: JSONValue], surface: String, turn: Turn, execution: AppActionExecution) async -> JSONValue {
         let root = securityCenter.dataRoot
         let studio = MakeStudio(dataRoot: root)
-        var ref = input["ref"]?.scalarText?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+        let ref = input["ref"]?.scalarText?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
         if verb == "read" {
             if let address = input["evidence"]?.stringValue {
-                return await Self.readEvidence(address, input: input, studio: studio, turn: turn, execution: execution)
+                return await Self.readEvidence(address, input: input, studio: studio, surface: surface, turn: turn, execution: execution)
             }
             let looks = ["find", "kind", "since", "until"].contains { input[$0]?.scalarText?.trimmedNonEmpty != nil }
             if looks { return await findMake(input, reach: turn.reach) }
-            return await readMake(ref: ref, partsFrom: input["from"]?.integerValue.map { Int(clamping: $0) } ?? 0, turn: turn)
+            let read = await readMake(ref: ref, partsFrom: input["from"]?.integerValue.map { Int(clamping: $0) } ?? 0)
+            Self.sawMake(read, turn: turn)
+            return read
         }
         if verb == "export" {
             do {
@@ -168,6 +175,13 @@ extension AppToolExecutor {
         guard ref != MakeStudio.tableRef else {
             return Self.failure("table_actions_required", "Change the table with piece.put, piece.cross or piece.remove. Nothing was written.")
         }
+        return await addToMake(studio, input: input, ref: ref, basis: basis, surface: surface, turn: turn)
+    }
+
+    private func addToMake(_ studio: MakeStudio, input: [String: JSONValue], ref: String, basis: MakeStudio.Basis,
+                           surface: String, turn: Turn) async -> JSONValue {
+        let root = studio.dataRoot
+        var ref = ref, basis = basis
         let path = input["path"]?.scalarText?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         var file: URL
         var making: MakeStudio.Making?
@@ -257,12 +271,12 @@ extension AppToolExecutor {
             }
             if let selection = input["checked"] {
                 do { coming.evidence = try Self.selectedEvidence(selection, surface: surface, turn: turn) }
+                catch let refusal as ToolFailureError { return ChatToolOutcome.failure(error: refusal, tool: "app") }
                 catch { return Self.failure("invalid_evidence", error.localizedDescription) }
             }
             let added = try studio.add(file, ref: ref.isEmpty ? nil : ref,
                 prompt: input["prompt"]?.scalarText, model: input["model"]?.scalarText, personEdit: turn.personEdit, making: making, coming: coming,
                 reason: Self.reason(input["for"], turn: turn, newPiece: ref.isEmpty), basis: basis, keeping: await DeskStore(dataRoot: root).chosenVersions())
-            turn.seePiece(added.ref, version: added.version.n)
             if added.appended, added.version.personEditOf != nil {
                 AbilityStore(dataRoot: root).signal("make.changed", ["ref": .string(added.ref), "version": .int(Int64(added.version.n))])
             }
@@ -276,7 +290,9 @@ extension AppToolExecutor {
             if let behind = Self.leftBehind((page?.left ?? []) + (await studio.picturesMissing(added.ref, added.version))) {
                 (answer.leftOut, answer.detail) = (behind.named, behind.words)
             }
-            return try answer.answer(status: "ok")
+            let result = try answer.answer(status: "ok")
+            turn.seePiece(added.ref, version: added.version.n)
+            return result
         } catch let refusal as MakeStudio.Refusal {
             return Self.refused(refusal, ref: ref)
         } catch {
@@ -342,21 +358,6 @@ extension AppToolExecutor {
                 detail: closed["detail"]?.stringValue ?? "Crossed off on the table: \(crossedItem) is closed.").answer(status: nil, closed)
         }
         return result
-    }
-
-    @MainActor
-    func runAgentJob(input: [String: JSONValue], surface: String, turn: Turn) async throws -> JSONValue {
-        if input["codex_thread"] != nil, turn.untrustedSteering {
-            return AgentJobs.refused("untrusted_steering", "Only a trusted turn can resume a saved Codex chat.", path: "codex_thread")
-        }
-        let root = agentJobs.dataRoot
-        let origin = SecurityOriginContext.currentTurn(turn: turn, surface: surface)
-        let ceiling = await SecurityCenter(dataRoot: root).drivenAgentLaunchPermission(origin: origin, turn: turn)
-        let steering = PeerDataTaint.carried(turn: turn, surface: surface)
-        let limits = (peers: steering.sources, elevated: steering.elevated, fileAccess: turn.fileAccessCeiling)
-        return try await AgentJobs.commission(input.filter { !$0.key.hasPrefix("__") }, session: turn.verifiedSessionID ?? input["__session_id"]?.scalarText,
-            surface: surface, ceiling: ceiling, limits: limits, origin: origin, verified: turn.verifiedSessionID, turn: turn, service: agentJobs,
-            register: Self.jobRegistrar(dataRoot: root))
     }
 
     public static func jobRegistrar(dataRoot: URL) -> AgentJobRegistrar {

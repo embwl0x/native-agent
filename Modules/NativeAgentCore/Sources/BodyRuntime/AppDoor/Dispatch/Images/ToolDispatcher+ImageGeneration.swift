@@ -209,7 +209,7 @@ extension ToolDispatcher {
                 let destination = baseDir.appendingPathComponent(filename, isDirectory: false)
                 path = destination
                 try image.data.write(to: destination, options: .withoutOverwriting)
-                _ = chmod(destination.path, 0o600)
+                _ = unsafe chmod(destination.path, 0o600)
                 var row = raster.evidence(size: request.size, format: request.outputFormat)
                 row.merge([
                     "index": .int(Int64(image.index)),
@@ -274,7 +274,7 @@ extension ToolDispatcher {
                 let byteSize = try source.resourceValues(forKeys: [.fileSizeKey]).fileSize
                 guard let byteSize, byteSize > 0 else { throw ImageGenerationToolError.invalidImageData }
                 try FileManager.default.moveItem(at: source, to: destination)
-                _ = chmod(destination.path, 0o600)
+                _ = unsafe chmod(destination.path, 0o600)
                 var row = measured
                 row.merge([
                     "index": .int(originalIndex),

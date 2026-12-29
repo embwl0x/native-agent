@@ -29,7 +29,7 @@ extension MacControl {
         }
         let path = NativeAgentWorkspaceRoot.fileSpelling((request.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines))
         var isDirectory: ObjCBool = false
-        guard path.hasPrefix("/"), FileManager.default.fileExists(atPath: path, isDirectory: &isDirectory), isDirectory.boolValue else {
+        guard path.hasPrefix("/"), unsafe FileManager.default.fileExists(atPath: path, isDirectory: &isDirectory), isDirectory.boolValue else {
             return refused("folder_missing",
                 "There is no folder at \(MacActClosedLoop.receiptText(path) ?? "that path"). text is the folder alone; the file's name is typed into the name field.")
         }
@@ -213,11 +213,11 @@ private final class MacSavePanelFieldSource: MacAXEffectObserverSource {
                     let observation = unsafe MacSavePanelFieldObservation(refcon: refcon)
                     for (element, kind) in [(field, kAXValueChangedNotification), (sheet, kAXUIElementDestroyedNotification)] {
                         var owner: pid_t = 0
-                        if AXUIElementGetPid(element, &owner) != .success { owner = pid }
+                        if unsafe AXUIElementGetPid(element, &owner) != .success { owner = pid }
                         var observer = observation.observer(for: owner)
                         if observer == nil {
                             let status = unsafe AXObserverCreate(owner, { _, _, kind, refcon in
-                                guard let refcon else { return }
+                                guard let refcon = unsafe refcon else { return }
                                 let callback = unsafe Unmanaged<MacSavePanelCallback>.fromOpaque(refcon).takeUnretainedValue()
                                 callback.receive(MacAXEffectNotification(kind: kind as String, at: Date()))
                             }, &observer)

@@ -107,8 +107,8 @@ extension AppToolExecutor {
             var call: [String: JSONValue] = [:]
             if !item.isEmpty { call["action"] = .string(item) }
             if case .object(let args)? = input["args"] {
-                let taken = ["text", "fields", "conversation", "expects_reply"]
-                if let stray = args.keys.sorted().first(where: { !taken.contains($0) }) {
+                let taken = AgentWorkspace.homeArguments
+                if let stray = args.keys.sorted().first(where: { !taken.contains($0) && !($0 == "fields" && args[$0] == .null) }) {
                     return Self.failure("unknown_arg",
                         "A home item's args are \(taken.joined(separator: ", ")), not \(stray). Nothing was read or done.",
                         extra: ["argument_path": .string("args.\(stray)"), "remedy": .object(["kind": .string("correct_arguments"), "instruction": .string(
@@ -207,13 +207,15 @@ extension AppToolExecutor {
         return nil
     }
     @MainActor
-    private func doorRoutePageRead(_ route: AppDoorRoute, page: String, item: String, resolved: QuietToolPage) async throws -> JSONValue {
+    private func doorRoutePageRead(_ route: AppDoorRoute, page: String, item requestedItem: String, resolved source: QuietToolPage) async throws -> JSONValue {
         let input = route.input, root = route.root, scope = route.scope
         let surface = route.surface, turn = route.turn, execution = route.execution
-        if item == "actions" { return try await doorReadActionCatalog(resolved, asked: page, root: root, turn: turn) }
+        if requestedItem == "actions" { return try await doorReadActionCatalog(source, asked: page, root: root, turn: turn) }
         let offset: Int64 = if case .int(let value)? = input["args"]?.objectValue?["offset"] { value } else { 0 }
-        let result = Self.doorItemRead(try await doorRead(page: resolved, item: item, offset: Int(offset), surface: surface,
-            turn: turn, execution: execution, opening: true), page: resolved, item: item)
+        let opened = try await doorRead(page: source, item: requestedItem, offset: Int(offset), surface: surface,
+                                        turn: turn, execution: execution, opening: true)
+        let resolved = opened.page, item = opened.item
+        let result = Self.doorItemRead(opened.result, page: resolved, item: item)
         guard case .object(var read) = result, read["status"] == .string("ok") || read["status"] == .string("partial") else { return result }
         if resolved.id == "tools", item != "census", !item.hasPrefix("repairs:") {
             read["stopped_run_ids"] = .array(try await Self.doorStoreRead { try PartRunStore.waitingIDs(root: root).map(JSONValue.string) })
@@ -224,7 +226,7 @@ extension AppToolExecutor {
         if turn.doorPreview == nil, input[Self.doorScriptKey] != .bool(true), !scope.isEmpty {
             try await AgentWorkspaceNavigation.shared.rememberDoorPage(resolved.id, dataRoot: root, scope: scope)
         }
-        read["version"] = try read["version"] ?? .string(Self.doorVersion(asked: resolved.id, item: item, read))
+        read["version"] = try opened.version(read)
         let overview = resolved.id == "providers" && item.isEmpty && !turn.reach.isCode
         if let accounts = read["accounts"]?.arrayValue, let settings = read["settings"]?.arrayValue {
             read["settings"] = .array(settings.map { setting in
@@ -247,7 +249,7 @@ extension AppToolExecutor {
             })
             read["models_read"] = .string("Open providers with item <account id> for account.models and usage, or <setting id> for choices.")
         }
-        if page != resolved.id, read["resolved"] == nil { read["resolved"] = .string(resolved.id) }
+        if page != resolved.id || requestedItem != item { read["resolved"] = .string(opened.address) }
         if item.isEmpty, let items = Self.doorItemReads[resolved.id] {
             read["item_reads"] = .array(items.sorted { $0.key < $1.key }.map { .string("\($0.key): \($0.value)") })
         }
@@ -278,6 +280,7 @@ extension AppToolExecutor {
             ])
         }
         Self.addDoorPageGuides(actions, page: resolved.id, to: &read)
+        if resolved.id == "make" { Self.sawMake(read["item"], turn: turn) }
         return Self.pageReadResult(page: resolved.id, fields: read)
     }
 
@@ -295,6 +298,20 @@ extension AppToolExecutor {
         }
         let (actions, catalogue) = try await Self.doorPageActions(page.id, hasSettings: hasSettings, dataRoot: root, turn: turn)
         read["actions"] = .array(actions.map { .string($0.line) })
+        let availability = try await AppActions.Availability(actions, root: root)
+        if let failure = availability.failure {
+            read["status"] = .string("partial")
+            read["readiness"] = failure
+        }
+        var blocked: [String: [JSONValue]] = [:]
+        for action in actions {
+            if let reason = availability.blocker(action) { blocked[reason, default: []].append(.string(action.id)) }
+        }
+        if !blocked.isEmpty {
+            read["blockers"] = .array(blocked.sorted { $0.key < $1.key }.map { reason, ids in
+                .object(["ids": .array(ids), "blocker": .string(reason)])
+            })
+        }
         let hands = actions.compactMap { action in catalogue.hand(for: action.id).map { (action.id, $0.standing) } }
         if !hands.isEmpty { read["hands"] = .object(Dictionary(hands, uniquingKeysWith: { first, _ in first })) }
         let preview = try actions.first { $0.irreversible && $0.page != "*" }.map { try $0.arguments.projection($0).example }

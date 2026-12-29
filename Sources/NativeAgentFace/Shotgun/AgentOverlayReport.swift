@@ -34,7 +34,7 @@ enum AgentOverlayReport {
             let numbers = Set(shown.values)
             guard numbers != sent else { return }
             guard let appModel = ApplicationLifetime.shared.appModel else { throw FaceWireError.disconnected }
-            try FaceWindowReply.check(await appModel.client.act(.reportOverlayWindows(numbers: numbers.sorted())))
+            try await appModel.client.act(.reportOverlayWindows(numbers: numbers.sorted())).checkedAcknowledgement()
             sent = numbers
         }
         tail = report

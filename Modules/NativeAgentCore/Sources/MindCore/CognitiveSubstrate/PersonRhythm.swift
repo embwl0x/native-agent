@@ -303,6 +303,6 @@ public struct PersonRhythm: Codable, Sendable, Equatable {
     public static func time(_ minute: Int) -> String {
         guard (0..<1440).contains(minute) else { return "time unavailable" }
         let hour = minute / 60
-        return String(format: "%d:%02d %@", (hour + 11) % 12 + 1, minute % 60, hour < 12 ? "AM" : "PM")
+        return unsafe String(format: "%d:%02d %@", (hour + 11) % 12 + 1, minute % 60, hour < 12 ? "AM" : "PM")
     }
 }

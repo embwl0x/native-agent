@@ -17,16 +17,9 @@ struct ClaudeCodeJobDoor: JobRunner {
             return try await open(job, session: job.attempt.id, after: "start", arguments: ["--session-id", job.attempt.id])
         }
         guard let session = job.session else { throw JobRefusal("its session was not saved.") }
+        guard earlier.interrupted else { return JobDoors.recorded(job) }
         let sources = ClaudeSessions.Sources(home: InstallPaths.current.home, root: dataRoot,
                                              turn: Turn(root: dataRoot, session: job.commission.session))
-        if !earlier.interrupted {
-            switch try await sources.earlier(earlier, session: session) {
-            case .finished(let text, let model): return JobDoors.imported(job, report: text, model: model)
-            case .interrupted:
-                return JobDoors.open(job, run: JobDoorRun {}) { out, _ in out.send(.ended(.stopped("its turn was interrupted"))) }
-            case .open(let why, let lost): throw LostSight(why: lost, detail: why)
-            }
-        }
         return try await open(job, session: session, after: sources.lastMarker(session), arguments: ["--resume", session])
     }
 
@@ -46,6 +39,7 @@ struct ClaudeCodeJobDoor: JobRunner {
                        run: JobDoorRun) async {
         let name = job.contact.name
         var opened = session, model: String?, report: String?, said: [String] = [], cut = false
+        var tasks = ClaudeSessions.Tasks()
         var outcome: JobOutcome?, theirs = false
         var cause = "it exited before it reported a result"
         do {
@@ -61,6 +55,11 @@ struct ClaudeCodeJobDoor: JobRunner {
             }
             for try await message in process.lines {
                 let fields = message.objectValue ?? [:]
+                if fields["parent_tool_use_id"]?.nonblankString != nil, fields["type"] != .string("control_request"),
+                   fields["type"] != .string("control_cancel_request") { continue }
+                let before = tasks.work
+                _ = tasks.observe(fields)
+                if tasks.work != before { try tasks.work.record(job.job, attempt: job.attempt.id, store: job.attempt.store) }
                 switch fields["type"]?.stringValue {
                 case "system"? where fields["subtype"]?.stringValue == "init":
                     model = fields["model"]?.stringValue ?? model
@@ -68,9 +67,8 @@ struct ClaudeCodeJobDoor: JobRunner {
                         opened = id
                         AgentJobs.keep(job.job, store: job.attempt.store) { $0.session = id }
                     }
-                    out.send(.accepted)
-                    out.send(.working(note: "Working in \(folder.path)."))
                 case "assistant"?:
+                    if fields["session_id"] == .string(opened) { out.send(.accepted) }
                     for block in fields["message"]?.objectValue?["content"]?.arrayValue ?? [] {
                         let part = block.objectValue ?? [:]
                         if part["type"]?.stringValue == "text", let words = part["text"]?.nonblankString { said.append(words) }
@@ -98,6 +96,16 @@ struct ClaudeCodeJobDoor: JobRunner {
                                     read: measured.cacheReadInputTokens, created: measured.cacheCreationInputTokens)
                             }
                         }
+                    }
+                    guard fields["session_id"] == .string(opened) else { continue }
+                    if fields["subtype"] == .string("success") { out.send(.accepted) }
+                    let complete = tasks.endedTurn()
+                    try tasks.work.record(job.job, attempt: job.attempt.id, store: job.attempt.store)
+                    guard complete else {
+                        if fields["subtype"] == .string("success") {
+                            try await AgentJobs.turnSaid(fields["result"]?.stringValue, model: model, job: job.job, attempt: job.attempt.id, root: dataRoot)
+                        }
+                        continue
                     }
                     let text = fields["result"]?.stringValue
                     if fields["is_error"]?.boolValue == true || fields["subtype"]?.stringValue != "success" {

@@ -33,7 +33,7 @@ extension TranscriptDocumentController {
         switch try await client.act(.readSittings(session: sessionID)) {
         case .sittings(let sittings): return sittings
         case .failed(let failure), .refused(let failure): throw failure
-        default: throw TranscriptFaceReply.unexpected
+        default: throw FaceActReply.unexpectedTranscript
         }
     }
 

@@ -15,13 +15,13 @@ public actor MemoryIndexer {
     }
 
     public func indexRecord(id: String, text: String, kind: String?, validTo: String?) async throws {
-        try MemoryStorage.validateTemporalEvidence(id: id, validFrom: nil, validTo: validTo, observedAt: nil)
-        guard MemoryRecordDisclosurePolicy.isTemporallyEligible(validTo: validTo, at: Date()) else {
+        let bounds = try MemoryStorage.validateTemporalEvidence(id: id, validFrom: nil, validTo: validTo, observedAt: nil)
+        guard bounds.contains(Date()) else {
             try await remove(id: id)
             return
         }
         let item = Self.makeItem(id: id, text: text, kind: kind,
-                                 expirationDate: validTo.flatMap(MemoryRecallScoring.parseTimestamp), domain: domain)
+                                 expirationDate: bounds.end, domain: domain)
         try await client.index([item])
     }
 

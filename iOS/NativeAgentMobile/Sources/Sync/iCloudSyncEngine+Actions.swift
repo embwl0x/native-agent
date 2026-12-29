@@ -5,8 +5,13 @@ import NativeAgentShared
 // Blueprint: | `iCloudSyncEngine+Actions.swift` | Signed submissions, verified response settlement and event-held action waits |
 
 extension iCloudSyncEngine {
-    private func beginSendAction(transaction: String) throws {
-        guard pairingStore?.isRepairingConnection != true else {
+    private func allowedDuringRepair(_ action: String) -> Bool {
+        pairingStore?.isRepairingConnection != true && (pairingStore?.connectionRepairPending != true
+            || action == "pairDevice" || action == NAPairingConfirmation.acknowledgement)
+    }
+
+    private func beginSendAction(transaction: String, action: String) throws {
+        guard allowedDuringRepair(action) else {
             throw SyncError.busy("Connection repair is in progress.")
         }
         guard sendingTransactions.insert(transaction).inserted else {
@@ -15,11 +20,11 @@ extension iCloudSyncEngine {
     }
 
     @discardableResult
-    func sendAction(_ action: InboxAction, intentionalNewRequest: Bool = false, showUnconfirmedNotice: Bool = true,
+    func sendAction(_ action: InboxAction, intentionalNewRequest: Bool = false, showUnconfirmedNotice: Bool = true, retainedOnly: Bool = false,
                     observeDispatch: (@MainActor (String?) -> Void)? = nil,
                     onTransportAccepted: (() -> Void)? = nil) async throws -> String {
         let requestedTransaction = action.transactionId ?? action.msgId
-        try beginSendAction(transaction: requestedTransaction)
+        try beginSendAction(transaction: requestedTransaction, action: action.action)
         var retainedTransaction: String?
         defer {
             sendingTransactions.remove(requestedTransaction)
@@ -40,21 +45,36 @@ extension iCloudSyncEngine {
         deviceAction.devicePublicKey = deviceKey.publicKey.rawRepresentation.base64EncodedString()
 
         guard lifecycle == lifecycleGeneration, secret == pairingStore?.iCloudPairingSecret else { throw SyncError.notSigned }
-        guard iCloudBridge.shared.usesCloudKitDeviceTransport else { throw SyncError.notSetup }
+        guard action.action == "cancelChat" || iCloudBridge.shared.usesCloudKitDeviceTransport else { throw SyncError.notSetup }
+        try await openMailbox()
+        try Task.checkCancellation()
+        guard lifecycle == lifecycleGeneration, secret == pairingStore?.iCloudPairingSecret,
+              pairingStore?.isRepairingConnection != true else { throw SyncError.notSigned }
         let prepared = try await retainedCloudKitAction(
-            deviceAction, secret: secret, intentionalNewRequest: intentionalNewRequest
+            deviceAction, secret: secret, intentionalNewRequest: intentionalNewRequest, retainedOnly: retainedOnly
         )
-        let (action, signedData, wasRetained) = prepared
+        let (action, letter, wasRetained) = prepared
         if wasRetained { observeDispatch?(action.msgId) }
         guard lifecycle == lifecycleGeneration, secret == pairingStore?.iCloudPairingSecret else { throw SyncError.notSigned }
         let transactionId = action.transactionId ?? action.msgId
         if transactionId != requestedTransaction {
-            try beginSendAction(transaction: transactionId)
+            try beginSendAction(transaction: transactionId, action: action.action)
             retainedTransaction = transactionId
+        }
+        if wasRetained, !retainedOnly, try await pollResponse(msgId: action.msgId, expectedAction: action.action) != nil {
+            return action.msgId
+        }
+        if let until = uncertainStops[action.msgId], until > Date() {
+            ChatStore.shared.waitForCloud(until: until)
+            throw SyncError.responseUnconfirmed("I’ll send Stop again when iCloud is ready.")
+        }
+        if action.action == "cancelChat" {
+            ChatStore.shared.filedStop(action, pairing: AgentNameCache.fingerprint(secret))
         }
         do {
             try await writeTransaction(id: transactionId, action: action.action, state: "queued", attempts: 1, msgId: action.msgId)
         } catch {
+            if action.action == "cancelChat" { uncertainStops[action.msgId] = .distantPast }
             if wasRetained {
                 throw SyncError.responseUnconfirmed("""
                     The original action remains unresolved, and its local receipt could not be saved: \(error.localizedDescription). Check the Mac before \
@@ -64,18 +84,18 @@ extension iCloudSyncEngine {
             throw error
         }
 
-        if try await pollResponse(msgId: action.msgId, expectedAction: action.action) != nil {
+        if !wasRetained, action.action != "cancelChat", try await pollResponse(msgId: action.msgId, expectedAction: action.action) != nil {
             return action.msgId
         }
         guard lifecycle == lifecycleGeneration, secret == pairingStore?.iCloudPairingSecret else { throw SyncError.notSigned }
         var accepted = false
         observeDispatch?(action.msgId)
         do {
-            try await iCloudBridge.shared.sendActionEnvelope(
-                signedData,
-                actionID: action.msgId
-            )
+            guard allowedDuringRepair(action.action) else { throw SyncError.busy("Connection repair is in progress.") }
+            try await iCloudBridge.shared.sendActionEnvelope(letter)
             accepted = true
+            if retainedOnly, action.action == "cancelChat" { iCloudBridge.shared.sendAccepted() }
+            uncertainStops[action.msgId] = nil
             guard secret == pairingStore?.iCloudPairingSecret, pairingStore?.isRepairingConnection != true else {
                 throw SyncError.responseUnconfirmed("""
                     The connection was repaired while this action was sending, so whether the Mac ran it is unknown. Check the Mac before \
@@ -96,7 +116,8 @@ extension iCloudSyncEngine {
                 syncError = sendError.localizedDescription
                 throw sendError
             }
-            if !wasRetained && !accepted && !(sendError is DeviceSyncSendOutcomeUnknown) {
+            let stop = action.action == "cancelChat"
+            if !stop && !wasRetained && !accepted && !(sendError is DeviceSyncSendOutcomeUnknown) {
                 observeDispatch?(nil)
                 try await persistTerminalSendFailure(
                     transactionID: transactionId,
@@ -106,10 +127,15 @@ extension iCloudSyncEngine {
                 try await retirePendingCloudKitAction(msgId: action.msgId)
                 throw sendError
             }
+            let until = DeviceSyncError.retryAfter(sendError).map { Date().addingTimeInterval($0) }
+            if stop, !accepted {
+                uncertainStops[action.msgId] = until ?? .distantPast
+                if let until { ChatStore.shared.waitForCloud(until: until) }
+            }
             do {
                 try await writeTransaction(
                     id: transactionId, action: action.action, state: "outcome_unknown",
-                    attempts: 1, error: sendError.localizedDescription
+                    attempts: 1, error: sendError.localizedDescription, retryAfter: until
                 )
             } catch {
                 let message = """
@@ -118,6 +144,12 @@ extension iCloudSyncEngine {
                     """
                 syncError = message
                 throw SyncError.responseUnconfirmed(message)
+            }
+            if stop || action.action == "faceAction" {
+                if try await pollResponse(msgId: action.msgId, expectedAction: action.action) != nil { return action.msgId }
+                throw SyncError.responseUnconfirmed(stop
+                    ? "I’ve kept Stop for this work and will check when I reconnect."
+                    : "I couldn’t confirm what your Mac did. Check the request before deciding again.")
             }
             if showUnconfirmedNotice {
                 syncError = "Couldn't confirm it arrived — waiting for the original action's response. Retry keeps the same action."
@@ -206,7 +238,7 @@ extension iCloudSyncEngine {
             throw SyncError.persistence("iCloud response could not be verified — pairing key is missing.")
         }
         guard decoded["signature"] != nil else {
-            throw SyncError.persistence("Unsigned iCloud response rejected. Re-pair iPhone with the current Mac app.")
+            throw SyncError.persistence("Unsigned iCloud response rejected. Re-pair \(PhoneDevice.name) with the current Mac app.")
         }
         if !signatureVerified {
             if settlesAnswersFromPreviousPairing {
@@ -218,9 +250,10 @@ extension iCloudSyncEngine {
                 )
                 return nil
             } else {
-                throw SyncError.persistence("iCloud response signature mismatch. Re-pair iPhone with the current Mac app.")
+                throw SyncError.persistence("iCloud response signature mismatch. Re-pair \(PhoneDevice.name) with the current Mac app.")
             }
         }
+        uncertainStops[msgId] = nil
         var verified = decoded
         verified.removeValue(forKey: "signature")
         if let createdAt = verified["createdAt"],
@@ -229,6 +262,9 @@ extension iCloudSyncEngine {
         }
         verified["result_class"] = InboxAction.responseResultClass(verified)
         let state = InboxAction.responseTransactionState(verified)
+        if responseAction == "cancelChat", state == "failed" {
+            ChatStore.shared.errorBanner = verified["message"] ?? verified["error"] ?? "Your Mac couldn’t stop that work."
+        }
         do {
             try await writeTransaction(
                 id: transactionId,
@@ -268,7 +304,7 @@ extension iCloudSyncEngine {
         if status == "orphaned" {
             throw SyncError.macRejected(
                 response["message"]
-                    ?? "This privileged Mac action was orphaned before it could run. Re-run it from iPhone."
+                    ?? "This privileged Mac action was orphaned before it could run. Re-run it from \(PhoneDevice.name)."
             )
         }
         if status == "pending_approval" || status == "approval_required" {
@@ -289,19 +325,20 @@ extension iCloudSyncEngine {
     }
 
     private static var askedOfAnEarlierPairing: String {
-        "This iPhone's pairing changed while it waited, so whether this was done is unknown. Check the Mac you asked."
+        "This \(PhoneDevice.name)'s pairing changed while it waited, so whether this was done is unknown. Check the Mac you asked."
     }
 
     func awaitResponse(
         msgId: String,
-        expectedAction: String? = nil
+        expectedAction: String? = nil,
+        hurried: Bool = true
     ) async throws -> [String: String] {
         let generation = lifecycleGeneration
         let pairing = pairingStore?.iCloudPairingSecret
         let waiters = ActionResponseWaiters.shared
-        waiters.arm(msgId)
+        waiters.arm(msgId, hurried: hurried)
         defer { waiters.disarm(msgId) }
-        await iCloudBridge.shared.pollIncomingNow()
+        var checked = false
         try Task.checkCancellation()
         while true {
             if let material = pairingStore?.material, material != .unavailable, material.secret != pairing {
@@ -313,6 +350,10 @@ extension iCloudSyncEngine {
                 guard generation == lifecycleGeneration else { throw CancellationError() }
                 return resp
             }
+            if !checked {
+                checked = true
+                Task { await iCloudBridge.shared.readReplies() }
+            }
             guard await waiters.wait(msgId) else {
                 if let material = pairingStore?.material, material != .unavailable, material.secret != pairing {
                     throw SyncError.responseUnconfirmed(Self.askedOfAnEarlierPairing)
@@ -323,35 +364,65 @@ extension iCloudSyncEngine {
         }
     }
 
-    @discardableResult
-    func cancelChat(
-        sessionId: String?,
-        source: String? = nil,
-        sourceKey: String?,
-        runIDs: [String] = []
-    ) async throws -> String {
-        var payload: [String: String] = [:]
-        if let sessionId, !sessionId.isEmpty {
-            payload["sessionId"] = sessionId
+    func resumeStops() {
+        guard !checkingStops, !uncertainStops.isEmpty, let secret = pairingStore?.iCloudPairingSecret,
+              allowedDuringRepair("cancelChat"), transactionDir != nil, iCloudBridge.shared.usesCloudKitDeviceTransport else { return }
+        checkingStops = true
+        Task {
+            defer { checkingStops = false }
+            for (id, until) in uncertainStops {
+                guard secret == pairingStore?.iCloudPairingSecret, allowedDuringRepair("cancelChat") else { return }
+                if until > Date() { ChatStore.shared.waitForCloud(until: until); continue }
+                do {
+                    if let reply = try await pollResponse(msgId: id, expectedAction: "cancelChat") {
+                        _ = try requireSuccessfulActionResponse(reply)
+                        continue
+                    }
+                    guard let action = try await pendingCloudKitAction(msgId: id), action.action == "cancelChat",
+                          let session = action.payload["sessionId"]?.trimmedNonEmpty,
+                          let named = action.payload["runId"]?.trimmedNonEmpty,
+                          !named.split(separator: ",").isEmpty, let transaction = action.transactionId,
+                          UUID(uuidString: transaction) != nil else {
+                        uncertainStops[id] = nil
+                        continue
+                    }
+                    guard secret == pairingStore?.iCloudPairingSecret, uncertainStops[id] != nil,
+                          !sendingTransactions.contains(transaction) else { continue }
+                    guard let date = NativeTimestampFormat.parseISO8601FractionalFirst(action.createdAt),
+                          Date().timeIntervalSince(date) <= 24 * 60 * 60 else {
+                        uncertainStops[id] = nil
+                        syncError = "I couldn’t confirm Stop before it expired. Check your Mac."
+                        continue
+                    }
+                    let targets = named.split(separator: ",").map(String.init)
+                    if targets.allSatisfy({ run in
+                        guard let uuid = UUID(uuidString: run), PhoneHand.shared.hold?.secret == secret,
+                              let state = try? PhoneHand.shared.messageState(uuid, in: session) else { return false }
+                        switch state {
+                        case .marked: return true
+                        case .present(let piece): return piece.asked?.isOpen == false
+                        case .absent: return false
+                        }
+                    }) {
+                        uncertainStops[id] = nil
+                        continue
+                    }
+                    try await BackgroundTime.hold("NativeAgent Stop") { _ = try await sendAction(action, retainedOnly: true) }
+                } catch { syncError = error.localizedDescription }
+            }
         }
-        let namedRuns = runIDs.filter { !$0.isEmpty }
-        if !namedRuns.isEmpty {
-            payload["runId"] = namedRuns.joined(separator: ",")
+    }
+
+    func cancelChat(sessionId: String, runIDs: [String]) async throws {
+        guard let session = sessionId.trimmedNonEmpty, !runIDs.isEmpty,
+              runIDs.allSatisfy({ $0.trimmedNonEmpty != nil && !$0.contains(",") }) else {
+            throw SyncError.unsupported("I couldn’t identify the work to stop.")
         }
-        if let source, !source.isEmpty {
-            payload["source"] = source
-        }
-        if let sourceKey, !sourceKey.isEmpty {
-            payload["sourceKey"] = sourceKey
-        }
-        guard !payload.isEmpty else {
-            throw SyncError.unsupported("No chat session or device source key is available to cancel")
-        }
+        let payload = ["sessionId": session, "runId": runIDs.joined(separator: ","), "source": "ios_icloud"]
         let action = InboxAction.make(action: "cancelChat", payload: payload)
-        let result = try requireSuccessfulActionResponse(
-            await sendActionAndWait(action)
-        )
-        return result["status"] ?? result["result"] ?? ""
+        let id = try await BackgroundTime.hold("NativeAgent Stop") { try await sendAction(action) }
+        let response = try await awaitResponse(msgId: id, expectedAction: action.action)
+        _ = try requireSuccessfulActionResponse(response)
     }
 
     @discardableResult

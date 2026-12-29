@@ -101,7 +101,7 @@ extension PersonaEngine {
             } else {
                 text = try JSONValue.object(Self.profileFields(normalized)).serialize(pretty: true)
             }
-            try Self.atomicWriteText(text, to: profileURL)
+            try Self.atomicWriteBytes(Data(text.utf8), to: profileURL)
             await self.publishDerivedPersonaChange(profileURL, reason: "persona_profile_saved")
 
             return normalized
@@ -215,10 +215,6 @@ extension PersonaEngine {
             obj[key] = value
         }
         return obj
-    }
-
-    package static func atomicWriteText(_ content: String, to path: URL) throws {
-        try atomicWriteBytes(Data(content.utf8), to: path)
     }
 
     static func atomicWriteBytes(_ bytes: Data, to path: URL) throws {

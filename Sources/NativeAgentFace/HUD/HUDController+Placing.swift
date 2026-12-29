@@ -4,15 +4,15 @@ import AppKit
 import NativeAgentShared
 
 extension HUDController {
-    func place(_ panel: HUDPanel) {
+    func place(_ panel: HUDPanel, at handoff: NSRect? = nil) {
         if folded(panel) {
             let whole = panel.pane == .chat ? key(.chat) == Self.smallChat ? smallFrame() : fullFrame()
                 : standing(panel.pane)?.spot.placed(HUDPanel.resizable(panel.pane) ? nil : panel.frame.size)
             if let whole { panel.setFrame(whole, display: false) }
-            HUDMotion.fold(panel, away: true, to: drawn(panel))
+            settleOrbs(folding: panel)
         } else {
             panel.given = nil
-            let frame = drawn(panel)
+            let frame = handoff ?? drawn(panel)
             if standing(panel.pane) == nil { panel.given = HUDSpot(frame, on: Self.screen(containing: frame)) }
             if panel.frame != frame { panel.setFrame(frame, display: false) }
         }

@@ -60,12 +60,15 @@ struct A2AJobDoor: JobRunner {
         let first: AgentA2AWire.Result
         do { first = try await Self.exchange(request, link: link, contact: job.contact, task: nil) }
         catch AgentA2AWire.WireError.remote(code: _, message: let message) {
+            AgentJobs.keep(job.job, store: job.attempt.store) { $0.attempt?.refusedAt = Date() }
             let (stream, continuation) = AsyncThrowingStream<JobEvent, Error>.makeStream()
             JobDoorOut(continuation, contact: job.contact).send(.ended(.failed("\(name) refused the job: \(message)"), theirs: true))
             return JobRun(events: stream, halt: { _ in })
         }
         let task = first.kind == "task" ? first.taskID : nil
         AgentJobs.keep(job.job, store: job.attempt.store) {
+            $0.received(at: Date(), answering: first.state == "working")
+            if first.state == "rejected" { $0.attempt?.refusedAt = Date() }
             $0.session = task
             $0.attempt?.called = task ?? first.messageID
         }
@@ -129,7 +132,7 @@ struct A2AJobDoor: JobRunner {
         var link = opened, latest = first
         if first != nil { out.send(.accepted) }
         var asking: String?, said = "", unreadable = ""
-        var stopped = earlier?.stopSent.map { "The stop was sent \(NativeTimestampFormat.fractionalZulu($0)). " + (earlier?.stopAnswer ?? "No answer to it was recorded.") }
+        var stopped = earlier?.stopSent.map { "The stop was sent \(NativeTimestampFormat.local($0)). " + (earlier?.stopAnswer ?? "No answer to it was recorded.") }
         var pause: Duration = .seconds(5)
         var rests = first != nil, asked = earlier?.stopSent != nil
         let store = job.attempt.store
@@ -175,6 +178,12 @@ struct A2AJobDoor: JobRunner {
                 }
                 latest = try await exchange(try AgentA2AWire.taskRequest(taskID: task, interface: current.interface), link: current,
                                             contact: job.contact, task: task)
+                if let latest, said != latest.state {
+                    AgentJobs.keep(job.job, store: store) {
+                        $0.received(at: Date(), answering: latest.state == "working")
+                        if latest.state == "rejected" { $0.attempt?.refusedAt = Date() }
+                    }
+                }
                 if !unreadable.isEmpty { unreadable = ""; out.send(.working(note: "Its task is \(latest?.state ?? "read") again.")) }
             } catch AgentA2AWire.WireError.remote(code: -32001, message: let message) {
                 return out.send(.ended(.unknown("\(name) no longer has task \(task) (\(message)), so how it ended is unknown.", lost: .gone)))

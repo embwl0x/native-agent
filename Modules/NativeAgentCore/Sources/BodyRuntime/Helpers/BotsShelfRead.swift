@@ -9,11 +9,10 @@ public struct DeskMissedBot: Identifiable, Equatable, Sendable {
     public let line: String
     public let dueAt: Date
 
-    public static func load(root: URL, timing: BotRunnerScheduler.BotSchedule) throws -> [DeskMissedBot] {
+    static func load(timing: BotRunnerScheduler.BotSchedule) -> [DeskMissedBot] {
         let missed = timing.missed
         guard !missed.isEmpty else { return [] }
-        let bots = try BotDefinitionStore(dataRoot: root).list()
-        return bots.compactMap { bot in
+        return timing.definitions.compactMap { bot in
             guard bot.cadence != .manual, let run = missed[bot.id] else { return nil }
             return DeskMissedBot(id: bot.id, name: bot.name,
                                  line: "Missed · \(run.words).", dueAt: run.dueAt)
@@ -27,9 +26,8 @@ public struct DeskTimedBot: Identifiable, Equatable, Sendable {
     public let line: String
     public let nextRun: Date?
 
-    public static func load(root: URL, timing: BotRunnerScheduler.BotSchedule) throws -> [DeskTimedBot] {
-        let bots = try BotDefinitionStore(dataRoot: root).list()
-        return bots.filter { $0.automaticHold == nil && $0.cadence != .manual }.map { bot in
+    static func load(timing: BotRunnerScheduler.BotSchedule) -> [DeskTimedBot] {
+        return timing.definitions.filter { $0.automaticHold == nil && $0.cadence != .manual }.map { bot in
             DeskTimedBot(id: bot.id, name: bot.name, line: bot.scheduleWords + ".", nextRun: timing.dates[bot.id])
         }
     }
@@ -64,12 +62,13 @@ public struct BotsShelfRecord: Identifiable, Equatable, Sendable {
         case partlyChecked = "Partly checked"
         case failed = "Failed", stopped = "Stopped", interrupted = "Interrupted", ready = "Ready"
     }
-    public var status: Status {
+    public var status: Status { status(using: standing) }
+    private func status(using summary: @autoclosure () -> HelperStanding) -> Status {
         if running { return .running }
         if queued { return .queued }
         if needsModelChoice { return .needsModelChoice }
         if definition.paused { return .paused }
-        guard let told = standing.told else { return .new }
+        guard let told = summary().told else { return .new }
         switch told.runtimeStatus {
         case .waitingForApproval: return .waitingForApproval
         case .waitingOnPerson: return .waitingOnPerson
@@ -79,8 +78,9 @@ public struct BotsShelfRecord: Identifiable, Equatable, Sendable {
         case .completed: return told.completedWithIncompleteCoverage ? .partlyChecked : .ready
         }
     }
-    public var statusWord: String {
-        let current = status
+    public var statusWord: String { statusWord(using: standing) }
+    func statusWord(using summary: @autoclosure () -> HelperStanding) -> String {
+        let current = status(using: summary())
         if definition.scheduleEnded, [.ready, .new, .paused].contains(current) { return "On demand" }
         return current.rawValue
     }
@@ -137,9 +137,8 @@ public struct BotsShelfRecord: Identifiable, Equatable, Sendable {
         let shelf = ShelfStore(dataRoot: root)
         let stored = try shelf.entriesByBot()
         let runs = try BotRunQueue(dataRoot: root).shelfRuns()
-        let bots = try BotDefinitionStore(dataRoot: root).list()
-        let events = try BotEventStore(dataRoot: root).lastEvents(for: Set(bots.map(\.id)))
-        return bots.map { bot in
+        let events = try BotEventStore(dataRoot: root).lastEvents(for: Set(timing.definitions.map(\.id)))
+        return timing.definitions.map { bot in
             let entries = stored[bot.id] ?? []
             let event = events[bot.id]
             return BotsShelfRecord(definition: bot, entries: entries,

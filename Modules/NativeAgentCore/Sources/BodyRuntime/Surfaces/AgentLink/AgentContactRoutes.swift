@@ -137,9 +137,9 @@ public struct AgentContactRoutes: Sendable {
                 switch response {
                 case .json(let status, let value, let onSent, let onFailed):
                     Self.writeA2AJSON(conn, status: status, object: value, onSent: { Task { await onSent?() } }, onFailed: onFailed)
-                case .stream(let events, let metadata, let onSent, let settle):
+                case .stream(let events, let metadata, let onSent, let unfinished, let settle):
                     AgentContactSSE.write(conn, id: "rest", events: events, version: "1.0", rest: true,
-                        metadata: metadata, onSent: onSent, settle: settle)
+                        metadata: metadata, onSent: onSent, unfinished: unfinished, settle: settle)
                 }
             }
             return true
@@ -168,9 +168,9 @@ public struct AgentContactRoutes: Sendable {
                 switch response {
                 case .json(let object, let onSent, let onFailed):
                     BridgeCore.writeJSON(conn, status: 200, obj: object, onSent: { Task { await onSent?() } }, onFailed: onFailed)
-                case .stream(let id, let events, let version, let metadata, let onSent, let settle):
+                case .stream(let id, let events, let version, let metadata, let onSent, let unfinished, let settle):
                     AgentContactSSE.write(conn, id: id, events: events, version: version,
-                        metadata: metadata, onSent: onSent, settle: settle)
+                        metadata: metadata, onSent: onSent, unfinished: unfinished, settle: settle)
                 }
             }
         case "/agent/card":
@@ -197,11 +197,11 @@ public struct AgentContactRoutes: Sendable {
             }
             Task {
                 let tasks = self.tasks()
-                let result = await peerReplyReceipt(requestID: requestID, sessionID: sessionID,
-                    offset: Self.peerInteger(json["offset"]) ?? 0, maxChars: Self.peerInteger(json["max_chars"]) ?? 8000,
-                    principal: principal, tasks: tasks)
                 do {
-                    let held = try AgentContactHeldResponse(principal: principal, dataRoot: dataRoot, via: "/agent/reply")
+                    let held = try AgentContactHeldResponse(principal: principal, dataRoot: dataRoot, via: "/agent/reply", reading: requestID)
+                    let result = await peerReplyReceipt(requestID: requestID, sessionID: sessionID,
+                        offset: Self.peerInteger(json["offset"]) ?? 0, maxChars: Self.peerInteger(json["max_chars"]) ?? 8000,
+                        held: held, principal: principal, tasks: tasks)
                     let fetched = Self.fetched(result.receipt, task: result.task, tasks: tasks)
                     BridgeCore.writeJSON(conn, status: result.receipt["status"] as? String == "invalid_request" ? 400 : 200,
                         obj: held.adding(to: result.receipt), onSent: { fetched?(); held.settle(true) }, onFailed: { held.settle(false) })
@@ -216,7 +216,7 @@ public struct AgentContactRoutes: Sendable {
             }
             let json = try? JSONSerialization.jsonObject(with: body) as? [String: Any]
             do {
-                let held = try AgentContactHeldResponse(principal: principal, dataRoot: dataRoot, via: "/agent/message")
+                let held = try AgentContactHeldResponse(principal: principal, dataRoot: dataRoot, via: "/agent/message", reading: json?["request_id"] as? String)
                 handleContactMessage(conn: conn, json: json, tasks: self.tasks(),
                     peer: peerTurnContext(principal: principal, protocolName: "agent-message", requestBody: body), held: held)
             } catch {
@@ -261,24 +261,26 @@ public struct AgentContactRoutes: Sendable {
          "authentication": ["scheme": "bearer", "required": true],
          "message": ["method": "POST", "path": "/agent/message", "text_field": "text", "session_field": "sessionId",
                      "request_field": "request_id", "delivery": "durable_enqueue", "omitted_session": "contact_conversation"],
-         "reply": ["method": "POST", "path": "/agent/reply", "request_field": "request_id", "session_field": "session_id", "maximum_chars": 16000],
+         "reply": ["method": "POST", "path": "/agent/reply", "request_field": "request_id", "session_field": "session_id", "prose": "whole"],
          "authorship": "agent", "surface": "agent-bridge"]
     }
 
     func handleContactMessage(conn: NWConnection, json: [String: Any]?,
-                              tasks: AgentContactTasks, peer: PeerTurnContext, held: AgentContactHeldResponse,
+                              tasks: AgentContactTasks, peer: PeerTurnContext, held initial: AgentContactHeldResponse?,
                               mcp: (naming: (conversation: String, name: String)?, reportedThread: UUID?,
                                     wait: (seconds: Int, progressToken: NativeAgentMCPWire.ID?),
                                     project: NativeAgentMCPWire.MessageProjection)? = nil) {
-        func reply(_ status: Int, _ object: [String: Any]) {
-            let response = mcp?.project(status, object, held.mcp) ?? held.adding(to: object)
+        func reply(_ status: Int, _ object: [String: Any], carrying held: AgentContactHeldResponse?, task: AgentContactTask? = nil) {
+            let response = mcp?.project(status, object, held?.mcp ?? ([], 0)) ?? held?.adding(to: object) ?? object
             let carriedHeld = mcp == nil || response["error"] == nil
+            let fields: [String: Any]? = mcp == nil ? object : NativeAgentMCPWire.replyFields(response)
+            let fetched = fields.flatMap { Self.fetched($0, task: task, tasks: tasks) }
             BridgeCore.writeJSON(conn, status: mcp == nil ? status : 200,
-                      obj: response, onSent: { held.settle(carriedHeld) }, onFailed: { held.settle(false) })
+                obj: response, onSent: { fetched?(); held?.settle(carriedHeld) }, onFailed: { held?.settle(false) })
         }
         guard let json,
               ClaudeBridgeMessageRuntime.validGenericAgentMessage(json), let text = json["text"] as? String else {
-            reply(400, ["status": "rejected", "detail": "The message is invalid. Work: nothing ran."]); return
+            reply(400, ["status": "rejected", "detail": "The message is invalid. Work: nothing ran."], carrying: initial); return
         }
         let principal = peer.principal
         let requested = json["sessionId"] as? String
@@ -287,10 +289,10 @@ public struct AgentContactRoutes: Sendable {
         let stored = protocolSession ? requested.map { prefix + $0 }
             : ClaudeBridgeMessageRuntime.genericAgentSessionID(requested: requested, owner: principal.id)
         guard let stored, stored.hasPrefix(prefix) else {
-            reply(403, ["status": "rejected", "detail": "This conversation belongs to another contact. Work: nothing ran."]); return
+            reply(403, ["status": "rejected", "detail": "This conversation belongs to another contact. Work: nothing ran."], carrying: initial); return
         }
         let context = String(stored.dropFirst(prefix.count))
-        let session = protocolSession ? context : stored
+        let requestedSession = protocolSession ? context : stored
         let request = json["request_id"] as? String ?? UUID().uuidString
         var message = NativeAgentA2AWire.Send(rpcID: request, context: context, request: request,
             clientMessageID: request, parts: [.text(text)])
@@ -300,21 +302,41 @@ public struct AgentContactRoutes: Sendable {
             do {
                 let task = try await tasks.send(send, principal: principal, digest: peer.bodyDigest, protocolName: peer.protocolName,
                     naming: mcp?.naming, reportedThread: mcp?.reportedThread)
+                let session = protocolSession ? task.context : prefix + task.context
+                let held: AgentContactHeldResponse?
+                var issue: String?
+                if let naming = mcp?.naming {
+                    do {
+                        held = try AgentContactHeldResponse(principal: principal, dataRoot: tasks.dataRoot,
+                            via: "agent_message", conversation: naming.conversation, reading: request)
+                    } catch {
+                        held = nil
+                        issue = NativeAgentSecretRedactor.redactText(error.localizedDescription)
+                    }
+                } else { held = initial }
+                var ack = ["status": "ok", "ack": "enqueued", "requestId": request,
+                           "sessionId": session, "task_id": task.id]
+                ack["held_error"] = issue
                 if let answered = task.answeredHeldSend {
-                    reply(200, ["status": "completed", "ack": "completed", "requestId": request, "sessionId": session,
-                        "task_id": task.id, "reply_to": answered, "detail": HeldSends.answeredNote(answered)])
+                    ack["status"] = "completed"
+                    ack["ack"] = "completed"
+                    ack["reply_to"] = answered
+                    ack["detail"] = HeldSends.answeredNote(answered)
+                    reply(200, ack, carrying: held)
                     return
                 }
-                let ack = ["status": "ok", "ack": "enqueued", "requestId": request,
-                    "sessionId": session, "task_id": task.id]
-                guard let mcp, mcp.wait.seconds > 0 else { reply(200, ack); return }
-                let contents = held.mcp
-                await Self.writeWaitedReply(conn: conn, ack: ack, taskID: task.id, requestID: request, sessionID: session,
-                    owner: principal.id, tasks: tasks, wait: mcp.wait,
-                    project: { mcp.project($0, $1, contents) }, settle: held.settle)
+                if let mcp, mcp.wait.seconds > 0, !task.state.terminal {
+                    await Self.writeWaitedReply(conn: conn, ack: ack, held: held, taskID: task.id, requestID: request,
+                        sessionID: session, owner: principal.id, tasks: tasks, wait: mcp.wait, project: mcp.project)
+                    return
+                }
+                var receipt: [String: Any] = ack
+                receipt.merge(Self.contactReply(task, requestID: request, sessionID: session, offset: 0, maxChars: 8000,
+                    door: protocolSession ? "agent_reply" : "/agent/reply", held: held)) { _, result in result }
+                reply(200, receipt, carrying: held, task: task)
             } catch {
-                reply(409, ["status": "rejected", "requestId": request, "sessionId": session,
-                    "detail": (error as? AgentContactFailure)?.message ?? "The message could not be accepted. Work: outcome unknown."])
+                reply(409, ["status": "rejected", "requestId": request, "sessionId": requestedSession,
+                    "detail": (error as? AgentContactFailure)?.message ?? "The message could not be accepted. Work: outcome unknown."], carrying: initial)
             }
         }
     }

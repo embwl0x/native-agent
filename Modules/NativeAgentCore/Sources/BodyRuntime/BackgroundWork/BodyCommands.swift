@@ -7,7 +7,7 @@ import NativeAgentShared
 import PersistenceCore
 import SenseCore
 import Synchronization
-// Blueprint: | `BodyCommands.swift` | One run through launch, live output, Stop and return to the starting conversation. Keep the ending until posted and the times for Make |
+// Blueprint: | `BodyCommands.swift` | One run through launch, live output, Stop and return to the starting conversation. Keep recent endings with the times for Make |
 
 actor BodyCommands {
     static let shared = BodyCommands()
@@ -101,12 +101,21 @@ actor BodyCommands {
     }
 
     func follow(_ id: String, stop: Bool, tool: String, turn: Turn) async -> JSONValue {
+        let session = ChatToolSessionInjection.currentSession(turn: turn)
+        if commands[id]?.work.live != true, let session, var ending = ran.last(where: { $0.id == id && $0.root == turn.dataRoot && $0.session == session })?.ending,
+           ending.tool == tool {
+            if stop { ending.detail = "No live command to stop. " + (ending.detail ?? "") }
+            return ending.told(status: "ok", ["effects": .string("none"), WhoseWords.key: .array([.string(WhoseWords.command)])])
+        }
         guard let command = commands[id], command.kept != nil, command.root == turn.dataRoot,
-              let session = ChatToolSessionInjection.currentSession(turn: turn), session == command.session,
-              command.tool == tool, command.result == nil, command.work.live else {
+              let session, session == command.session, command.tool == tool else {
             return ChatToolOutcome.failure(error: ToolFailureError(
-                "I have no live command with that run_id here. Check its return in the starting conversation.",
+                "I found no live or recent run here for that shell. Check the run_id and use the same shell and conversation that launched it.",
                 effects: .none, code: "command_not_live", status: .refused), tool: tool, effects: ToolFailureError.Effects.none)
+        }
+        if !command.work.live || command.result != nil {
+            return ProcessRun(detail: "The command is settling. Its ending will arrive here. No need to poll or repeat.",
+                cwd: command.cwd, runId: id, tool: tool, ran: true).told(status: "running", ["effects": .string("none")])
         }
         if stop {
             guard !Task.isCancelled, !ChatCancelFlag.hasStopIntent(turn.cancelFlagPath) else {
@@ -131,12 +140,8 @@ actor BodyCommands {
     static let subject = "command:"
 
     private func land(_ id: String, _ result: JSONValue) async {
-        ended(id)
+        guard let command = commands[id] else { return }
         commands[id]?.result = result
-        guard let command = commands[id], var happening = command.kept else {
-            commands[id]?.ended.resume()
-            return
-        }
         let fields = result.objectValue ?? [:]
         let ending: String
         if fields["reason"] == .string("process_termination_incomplete") { ending = "has no confirmed ending" }
@@ -144,10 +149,20 @@ actor BodyCommands {
         else if case .int(let signal)? = fields["signal"] { ending = "ended by signal \(signal)" }
         else if case .int(let code)? = fields["exit_code"] { ending = "ended with exit \(code)" }
         else { ending = fields["status"]?.stringValue ?? "has no confirmed ending" }
-        let shows = await Self.returnedOutput(id, command, fields: fields)
+        let detail = "My command \(ending): " + command.name
+        if let index = ran.lastIndex(where: { $0.id == id }) { ran[index].ended = Date() }
+        let shows = command.kept == nil ? nil : await Self.returnedOutput(id, command, fields: fields)
+        if let index = ran.lastIndex(where: { $0.id == id }) {
+            ran[index].ending = ProcessRun(exitCode: fields["exit_code"]?.exactIntegerValue, signal: fields["signal"]?.exactIntegerValue,
+                detail: detail + (shows.map { "\n" + $0 } ?? ""), cwd: command.cwd, runId: id, tool: command.tool, ran: fields["ran"] == .bool(true))
+        }
+        guard var happening = command.kept, let shows else {
+            command.ended.resume()
+            return
+        }
         let stopped = commands[id]?.stopped == true || ChatCancelFlag.hasStopIntent(command.flag)
         let ownWork = happening.ownWork
-        happening = Happening(.returned, subject: happening.subject, door: happening.door, words: "My command \(ending): " + command.name,
+        happening = Happening(.returned, subject: happening.subject, door: happening.door, words: detail,
             once: happening.once, route: happening.route, peers: happening.peers, elevated: happening.elevated, whose: [WhoseWords.command],
             shows: shows, settled: stopped, cause: happening.cause, taskAccess: happening.taskAccess)
         happening.ownWork = ownWork

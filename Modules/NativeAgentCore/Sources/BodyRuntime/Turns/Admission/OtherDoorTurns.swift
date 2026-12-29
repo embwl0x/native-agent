@@ -52,7 +52,11 @@ public final class OtherDoorTurns {
             folds.removeAll()
             if self.generation == generation { self.generation = nil }
         }
-        let subscription = await TurnTraceBus.shared.subscribe(capacity: 256)
+        let kinds = Self.outputKinds.union(TurnTraceEvent.terminalKinds).union([
+            TurnLifecycleMilestone.turnAccepted.rawValue, "tool.dispatch", "provider.roundOutput", "stream.tick",
+            "account.waiting", "provider.waiting", "provider.reconnecting", "provider.credits"
+        ])
+        let subscription = await TurnTraceBus.shared.subscribe(capacity: 256, kinds: kinds)
         guard self.generation == generation, !Task.isCancelled else {
             await settle { await TurnTraceBus.shared.unsubscribe(subscription.id) }
             return

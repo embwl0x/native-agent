@@ -4,6 +4,7 @@ import PersistenceCore
 // Blueprint: | `OwnedProgramExecution.swift` | Execution result, progress and receipt evidence for an authored program |
 
 public struct OwnedProgramExecution: Sendable {
+    package var capture: OwnedProgramRunner.Capture?
     public var toolInvocation: ChatToolInvocation?
     public var turn: Turn?
     public var surface: String

@@ -4,14 +4,14 @@ What the agent can ask the body to do, and which owner to look at.
 
 | Reach | Owner |
 |---|---|
-| Speak with the user on any surface | `MacChatTurnRuntime` admits Mac chat and `MacSyncEngine` the phone's; [one agent across every surface](INTERNAL_WORKINGS.md#6-one-agent-across-every-surface), [session conversations](session-conversations.md), [mobile companion](mobile_companion.md) |
+| Speak with the user on any surface | `MacChatTurnRuntime` admits Mac chat and `MacSyncEngine` the phone's. See [one agent across every surface](INTERNAL_WORKINGS.md#one-agent-across-every-surface), [session conversations](session-conversations.md) and [mobile companion](mobile_companion.md) |
 | Speak and work with other agents | `AgentPeerStore` and the [agent conversations](agent-communication.md) |
 | Find and call any action | `AppToolExecutor` over `AppActions`; [the door](ONE_DOOR.md), [scripts](ONE_DOOR.md#scripts) through `AppScriptRunner` |
 | Run its own programs | `Parts`, `OwnedProgramRunner` and `AbilityStore`; [the manifest](skill_manifest_spec.md) |
 | Look at and act on the Mac | `MacControl` behind `MacControlGate`; the Mac hand, [body joints](SENSES.md#body-joints) |
 | Read and write files | `FileSystemActions`; scope and protected paths apply to the actual path |
 | Read an app, site or file kind | `SenseDoor` and its [senses](SENSES.md#the-native-world) |
-| Read the web | `ResearchClient` over HTTP, and [Chrome for thin pages](../Extensions/NativeAgentChrome/README.md#webread-through-chrome) |
+| Search and read the web | [Search routes and page coverage](ONE_DOOR.md#extending-the-agents-reach), `ResearchClient` over HTTP and [Chrome for thin pages](../Extensions/NativeAgentChrome/README.md#webread-through-chrome) |
 | Use the built-in browser | `BrowserClient`; [operation and settlement](INTERNAL_WORKINGS.md#built-in-browser-operation-ownership) |
 | Work in the user's Chrome | `ChromeControlRuntime`; [the Chrome surface](../Extensions/NativeAgentChrome/README.md) |
 | Generate an image | [Image generation](IMAGE_GENERATION.md) on the checked Work route |
@@ -53,9 +53,13 @@ says **Preview only**. The browsing preview checks a sample address without open
 
 - `files.spotlight` searches indexed items in the Mac's home and Applications folders. For files on a shared drive,
   use `files.list` at the mounted folder under normal file permissions. A search miss leaves other locations unchecked.
-- With trusted Full Mac file access, `artifact.find` can find current files by purpose, source and time.
-  For example, `{kind:"video",since:"yesterday"}` checks known records and permitted Spotlight names,
-  and `{thread:"latest"}` checks changes in the first listed Codex thread. See [the search contract](ONE_DOOR.md).
+- `artifact.find` normally finds references in Chat and Desk. A saved path opens the file as it is now.
+  With trusted Full Mac file access, `current:true` looks for existing files. For example,
+  `{kind:"video",since:"yesterday"}` checks records and permitted Spotlight names. A recorded source
+  can be the person who shared the file. Check authorship and version separately.
+  Use `thread` for changes in a Codex thread and `session` for Claude Code. With `"latest"` the first
+  listed session supplies the ID. Copy `next` to stay in it. Check `gaps` and `unavailable_paths` before
+  concluding a file is missing.
 - A relative folder for `shell.run` and `shell.bash` stands in `NativeAgentWorkspaceRoot`; name the source checkout to work there. `git.*`
   without a folder uses the verified source checkout when there is one, and returns its `cwd`.
 - `github.read` uses a unique project’s current remote, `owner/repo` or a GitHub.com link. The overview covers open issues and pull requests,
@@ -73,9 +77,9 @@ says **Preview only**. The browsing preview checks a sample address without open
   replaced, shrunk or rewritten file is `lineage: broken` and is read from its beginning.
   With `tail:true`, give a path and optional `max_lines` (default 80) and `version`. This reads the last complete text lines.
   Numbering and `total_lines` count complete lines from the beginning. A final unfinished line waits for a newline and a read with that position.
-- A `query` on `files.read` or `files.excerpt` [reads as web paragraphs do](ONE_DOOR.md#finding-and-the-hand): a line holding every word of the
-  query is a hit. Hits come in source order with their line, PDF page or Word paragraph. When no line holds them all, `nearest` gives up to three
-  lines closest by meaning, best first, beside empty `records`. A folder search gives them once every file is read, in the files that hold them.
+- A `query` on `files.read` or `files.excerpt` follows the [same matching rule as web paragraphs](ONE_DOOR.md#finding-and-the-hand).
+  Hits come in source order with their line, PDF page or Word paragraph. On a miss, suggestions appear in `nearest` beside empty `records`.
+  Once all files are read, each folder suggestion keeps its filename and the span, gaps and continuation of its source read.
   They add nothing to `matching_lines`. Unread places remain unknown.
 - `files.list` lists immediate children. `recursive:true` searches a tree including hidden entries, with a nonempty `name_contains`
   (literal basename substring), `pictures:true` (regular files with recognized picture extensions) or both. Any authorized folder
@@ -95,7 +99,7 @@ says **Preview only**. The browsing preview checks a sample address without open
   means start again without `after`.
 - `files.grep` searches a file or folder with a byte-wise POSIX extended regex. Relative paths start in the workspace.
   Matching is case-sensitive by default. Set `case_sensitive:false` to ignore ASCII case. A full page alone does not prove
-  more matches exist. Search checks for another match and reports any limits or gaps in coverage.
+  more matches exist. Grep and document listing share 30 seconds. Stop or timeout can leave matches with unknown scope.
   PDF and DOCX files in scope count as unsearched documents.
   They or an incomplete listing make both `complete` and `matches_are_total` false. For a pattern with words,
   `next_call` offers `files.read` with those words on the file or a single folder containing documents.
@@ -110,15 +114,14 @@ says **Preview only**. The browsing preview checks a sample address without open
   `sound.loudness_dbfs` follows the levels in steps of `each_seconds`. The sound clock starts at the beginning of the decoded audio.
   `interval` measures that stretch and `at` measures half a second either side, within the recording. Both give the measured `sound.start`
   and `sound.seconds` and skip transcription and classification. On an audio file these views draw the selected wave.
-- To compare pictures, give `files.read` ordered `paths` or a folder `path` with `sheet:true`. The folder alone selects supported image
-  names in natural order. An optional `match` glob selects the exact set to inspect, including any unsupported files. Each sheet takes one
-  picture slot for up to twelve originals. Copy `next` unchanged for the rest: ordered
-  `paths` names what remains, and a folder continues from its held inventory.
-- Each cell keeps its number in `files` even on failure. Readable pictures show filenames and report the full path, revision, bytes and upright
-  dimensions. Sequences identify the first frame or page and the total. The sheet's `name` is the image ID for `reply.attach {image}`.
-  This turn, `sheet://<name>/N` as `path` opens one verified original in `files.read` or attaches it in `reply.attach`.
-  For a group use `reply.attach` with just `path:"sheet://<name>/all"`. Its `pictures` list reports each readable number's attachment
-  or refusal. A new turn needs a new sheet to reach the originals by number.
+- Mixed `paths` read twelve at a time. Picture paths, a `pictures:true` listing’s `sheet` as `path`, or a folder with `sheet:true`
+  hold one ordered set this turn. Folders use natural order and supported names or every `match` hit. One image shows up to 24 cells
+  (12 on smaller models). The line counts shown and matched pictures. `created` groups by local file creation day. Scripts keep `files`
+  with numbered results and refusals. Sequences show the first frame or page. Copy `next` unchanged to continue, even past gaps.
+- `files.read` and `reply.attach` take `sheet://id` for the whole set or `/N` for one verified original on that page. Read `/next`
+  for the next sheet. Attach `/all` for that page’s readable originals or `image:id` for the sheet itself. Group replies report
+  each attachment or refusal. A Mac or phone mark inside one picture opens its verified original and detail while the sheet map is kept.
+  Marks across cells and older sheets stay on the composite.
 - Movies and timed GIFs report samples in seconds. `shows` separates each requested `asked` time from the decoded `at` time.
   Use `interval:[start,end]` for twelve samples between two times, or `at` for one view. The end shows the last frame. Multipage TIFFs and GIFs
   without positive delays use page and frame numbers from 1. A crop uses fractions from the top left of the selected view.
@@ -130,9 +133,10 @@ says **Preview only**. The browsing preview checks a sample address without open
   at the placed image’s resolution within a page pixel budget. Matching words at the same position count once. Conflicting readings
   stay separate. `coverage.gaps` names pages and regions where recognition failed or a picture still needs a look. Chat, search and
   page views reuse the reading for the same verified version and page during the turn. Redacted pages stay out of previews.
-  Empty pages keep their numbers. Missing text and incomplete OCR appear in coverage.
 - A write, move or trash says `effects:occurred` for the mutation and gives `readback` apart (`matched`, `mismatched`, `absent`, `unavailable`); an
   [append](SENSES.md#append-observation) has its own.
+- `mac.system_info` reads just the parts a call names, together in one answer; `speed_test` or no part reads the whole Mac. A part that
+  can't be read is named in `partial_failures` beside the ones that were.
 - `mac.system_info` with `front:true` identifies the workspace front app without reading a window. Use `mac.look` for window content.
 - With `busy:true`, `mac.system_info` samples CPU, memory footprint and disk I/O through libproc around one external TCP/UDP update
   from `nettop`. The answer groups helpers under the nearest running regular app or the agent by live ancestry. It shows the leaders
@@ -142,11 +146,16 @@ says **Preview only**. The browsing preview checks a sample address without open
   last completed capture come from [the backup loop](AUTOMATED_SYSTEMS.md). Upload status belongs to Doctor.
 - `mac.system_info` with `listening:true` lists listening TCP ports by process, from `lsof` on this Mac; only a clean exit proves none.
 
-### Connected apps
+## Connected apps
 
-`native-mail`, `native-notes`, `native-messages`, `music`, `music-library`, `native-chrome-history` and `native-carry` declare their verbs in their
-headers; the Connectors page shows the connection. `MacIntegrationPermissionStore` grants an integration its store does not name, on a fresh
-install too; an unreadable or invalid store grants nothing.
+`native-mail`, `native-notes`, `native-messages`, `music`, `music-library`, `native-chrome-history` and `native-carry`
+declare their verbs in their headers. The Connectors page shows the connection.
+
+For a known integration with no saved entry, `MacIntegrationPermissionStore` applies the
+[fresh-install defaults](NORTHSTAR.md#clause-7--as-simple-as-possible-alive-means-easy-to-live-with)
+from `MacIntegrationID.defaultPermission` separately for supported reads and writes. An explicit
+operator block still wins. If the store cannot be read or validated, the permission check fails
+with `integration_permission_unavailable`.
 
 - `mail.recent` and `mail.search` return a live page from Apple Mail. Copy `next_offset` into `offset` on the same action to continue past the last message.
   Mail orders by received instant, row ID and account, treating undated mail as oldest. Refresh to see arrivals ahead of that place.

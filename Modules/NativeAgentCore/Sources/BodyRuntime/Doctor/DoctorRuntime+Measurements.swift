@@ -22,7 +22,7 @@ extension DoctorRuntime {
                 id: "live.memory", title: title, status: "fail",
                 detail: "The canonical memory store is not attached: \(safeDoctorDetail(MemoryStore.sharedOpenFailure ?? "attachment unavailable"))",
                 harm: "The agent's memories cannot be saved or recalled.",
-                repair: "Press Repair in Diagnostics → Checks to retry canonical memory attachment."
+                repair: "Press Repair in Diagnostics → Checks to retry canonical memory attachment.", canRepairAttachment: true
             )
         }
         let path = await storage.path.path
@@ -33,7 +33,7 @@ extension DoctorRuntime {
                     id: "live.memory", title: title, status: "fail",
                     detail: "The memory knowledge graph is waiting for canonical reconciliation: \(safeDoctorDetail(failure))",
                     harm: "The agent cannot recall connections between its saved memories.",
-                    repair: "Press Repair in Diagnostics → Checks to reconcile the canonical memory graph."
+                    repair: "Press Repair in Diagnostics → Checks to reconcile the canonical memory graph.", canRepairAttachment: true
                 )
             }
             let cached = liveMemoryQuickCheck.withLock { $0 }
@@ -81,7 +81,7 @@ extension DoctorRuntime {
             return CheckResult(source: "memory/memory.sqlite",
                 id: "live.memory", title: title, status: "fail",
                 detail: "The live memory store did not answer: \(safeDoctorDetail(String(describing: error)))",
-                harm: "The agent's memories cannot be saved or recalled.", repair: nil
+                harm: "The agent's memories cannot be saved or recalled.", repair: nil, canRepairAttachment: true
             )
         }
     }
@@ -583,7 +583,7 @@ extension DoctorRuntime {
         return CheckResult(source: "Organ beats", id: "live.pulses", title: "Body",
                            status: body.lines.isEmpty && body.unreadable.isEmpty ? "unmeasured"
                                : body.felt.isEmpty && body.unreadable.isEmpty ? "ok" : "warn",
-                           detail: "Organ beats read at \(NativeTimestampFormat.plainZulu(body.at)). "
+                           detail: "Organ beats read at \(NativeTimestampFormat.local(body.at)). "
                                + (body.lines.isEmpty ? "No organ has a readable beat yet, so nothing else is known about the body."
                                : body.lines.map { $0.words(now: now) }.joined(separator: "; ") + ".") + gaps)
     }

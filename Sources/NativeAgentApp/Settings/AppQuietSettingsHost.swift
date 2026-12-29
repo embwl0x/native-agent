@@ -263,7 +263,7 @@ class AppQuietSettingsHost: QuietLowerOnlySettingsHost {
                 } else if reading.session != nil {
                     throw QuietSettingError.unavailable("The phone did not confirm the previous value. Check the setting again.")
                 }
-                context.detail.phoneChange = (try typed(reply.previous ?? descriptor), try typed(self.phoneRow(reply, id: id)))
+                context.detail.readback = (try typed(reply.previous ?? descriptor), try typed(self.phoneRow(reply, id: id)))
             }
         } else {
             write = nil
@@ -279,14 +279,6 @@ class AppQuietSettingsHost: QuietLowerOnlySettingsHost {
         case .saved, .unchanged: return nil
         case .failed: return result.agentMessage
         }
-    }
-
-    func saveMacControlPolicy(
-        _ policy: MacControlPolicyWireSnapshot,
-        comparedTo baseline: MacControlPolicyWireSnapshot,
-        guardedByLockedPolicy: (@Sendable ([String: JSONValue]) throws -> Void)?
-    ) async throws -> TrustPolicy {
-        try await appModel.saveMacControlPolicy(policy, comparedTo: baseline, guardedByLockedPolicy: guardedByLockedPolicy)
     }
 
     func applySavedTrustPolicy(_ policy: TrustPolicy, status: String) {
@@ -311,22 +303,7 @@ class AppQuietSettingsHost: QuietLowerOnlySettingsHost {
         }
     }
 
-    func agentAccessMode(from policy: TrustPolicy) -> String {
-        TrustAccessModeCapabilityCatalog.agentAccessMode(from: policy)
-    }
-
-    func applyTrustPreset(
-        _ preset: MobileTrustAction.Preset,
-        guardedByLockedPolicy: (@Sendable ([String: JSONValue]) throws -> Void)?
-    ) async -> QuietTrustPresetOutcome {
-        switch await TrustPolicyPresetAction.apply(
-            preset, appModel: appModel, guardedByLockedPolicy: guardedByLockedPolicy
-        ) {
-        case .confirmationRequired: return .confirmationRequired
-        case .applied: return .applied
-        case .failed(let detail): return .failed(detail)
-        }
-    }
+    func refreshAfterTrustChange() async { await appModel.refreshAll() }
 
     func saveMultimodalPolicy(
         field: String, enabled: Bool,

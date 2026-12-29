@@ -1,22 +1,13 @@
 #!/usr/bin/env swift
 import Foundation
 
-enum TimerInventoryError: Error, CustomStringConvertible {
-    case usage(String)
-    case invalidRule(String)
-    case duplicateMatch(String)
-    case unclassified(String)
-    case countMismatch(String)
-
-    var description: String {
-        switch self {
-        case .usage(let value), .invalidRule(let value), .duplicateMatch(let value),
-             .unclassified(let value), .countMismatch(let value):
-            return value
-        }
-    }
+// Blueprint: | `check_timer_inventory.swift` | Classify production timer sites and report every ownership or count mismatch |
+struct TimerInventoryError: Error, CustomStringConvertible {
+    let description: String
+    init(_ message: String) { description = message }
 }
 
+var errors: [String] = []
 struct Rule {
     let path: String
     let needle: String
@@ -55,25 +46,28 @@ func productionFiles(repo: URL) throws -> [URL] {
     let sections = blueprint.components(separatedBy: "```json architecture-policy\n")
     guard sections.count == 2, let json = sections[1].components(separatedBy: "\n```").first,
           sections[1].contains("\n```") else {
-        throw TimerInventoryError.invalidRule("blueprint must contain exactly one closed architecture-policy JSON block")
+        throw TimerInventoryError("blueprint must contain exactly one closed architecture-policy JSON block")
     }
     let roots = try JSONDecoder().decode(Scope.self, from: Data(json.utf8)).sourceRoots
-    guard !roots.isEmpty else { throw TimerInventoryError.invalidRule("production source roots are empty") }
+    guard !roots.isEmpty else { throw TimerInventoryError("production source roots are empty") }
     let fm = FileManager.default
-    return try roots.flatMap { relative -> [URL] in
+    return roots.flatMap { relative -> [URL] in
         let root = repo.appendingPathComponent(relative, isDirectory: true)
-        var enumerationError: Error?
+        var faults: [String] = []
         guard let enumerator = fm.enumerator(
             at: root,
             includingPropertiesForKeys: [.isRegularFileKey],
             options: [.skipsHiddenFiles],
-            errorHandler: { _, error in enumerationError = error; return false }
-        ) else { throw TimerInventoryError.invalidRule("cannot enumerate production root: \(relative)") }
+            errorHandler: { url, error in faults.append("\(url.path): \(error)"); return true }
+        ) else {
+            errors.append("cannot enumerate production root: \(relative)")
+            return []
+        }
         let files = enumerator.compactMap { item -> URL? in
             guard let url = item as? URL, url.pathExtension == "swift" else { return nil }
             return url
         }
-        if let enumerationError { throw enumerationError }
+        errors += faults
         return files
     }.sorted { $0.path < $1.path }
 }
@@ -84,11 +78,15 @@ func occurrences(repo: URL) throws -> [(path: String, line: Int, source: String)
         ? canonicalRepo.path
         : canonicalRepo.path + "/"
     return try productionFiles(repo: repo).flatMap { file -> [(String, Int, String)] in
-        let body = try String(contentsOf: file, encoding: .utf8)
+        let body: String
+        do { body = try String(contentsOf: file, encoding: .utf8) }
+        catch { errors.append("\(file.path): \(error)"); return [] }
         let canonicalFile = file.resolvingSymlinksInPath().standardizedFileURL.path
         guard canonicalFile.hasPrefix(repoPrefix) else {
-            throw TimerInventoryError.invalidRule("production source escapes repository: \(file.path)")
+            errors.append("production source escapes repository: \(file.path)")
+            return []
         }
+        guard primitiveNeedles.contains(where: body.contains) else { return [] }
         let relative = String(canonicalFile.dropFirst(repoPrefix.count))
         return body.split(separator: "\n", omittingEmptySubsequences: false)
             .enumerated()
@@ -103,14 +101,15 @@ func occurrences(repo: URL) throws -> [(path: String, line: Int, source: String)
 
 func loadRules(_ path: URL) throws -> [Rule] {
     let raw = try String(contentsOf: path, encoding: .utf8)
-    return try raw.split(separator: "\n", omittingEmptySubsequences: true).compactMap { row in
-        if row.hasPrefix("#") { return nil }
+    return raw.split(separator: "\n", omittingEmptySubsequences: false).enumerated().compactMap { offset, row in
+        if row.isEmpty || row.hasPrefix("#") { return nil }
         let fields = row.split(separator: "\t", omittingEmptySubsequences: false).map(String.init)
         guard fields.count == 5,
               let count = Int(fields[2]), count > 0,
               validClasses.contains(fields[3]),
               !fields[0].isEmpty, !fields[1].isEmpty, !fields[4].isEmpty else {
-            throw TimerInventoryError.invalidRule("invalid timer inventory row: \(row)")
+            errors.append("\(path.path):\(offset + 1): invalid timer inventory row: \(row)")
+            return nil
         }
         return Rule(
             path: fields[0], needle: fields[1], expectedCount: count,
@@ -119,8 +118,11 @@ func loadRules(_ path: URL) throws -> [Rule] {
     }
 }
 
-// Every failure, including a bad argument or a missing blueprint, ends as one error line and exit 1: an error left to escape
-// top-level code makes the `swift` interpreter crash and print its own stack dump.
+func reportFailures() {
+    for error in errors { fputs("[timers] \(error)\n", stderr) }
+    if !errors.isEmpty { exit(1) }
+}
+
 do {
     var repo = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
     var printCandidates = false
@@ -129,11 +131,11 @@ do {
         switch argument {
         case "--repo":
             guard let value = iterator.next() else {
-                throw TimerInventoryError.usage("--repo requires a path")
+                throw TimerInventoryError("--repo requires a path")
             }
             repo = URL(fileURLWithPath: value).standardizedFileURL
         case "--print-candidates": printCandidates = true
-        default: throw TimerInventoryError.usage("unknown argument: \(argument)")
+        default: throw TimerInventoryError("unknown argument: \(argument)")
         }
     }
 
@@ -142,6 +144,7 @@ do {
         for item in found {
             print("\(item.path):\(item.line)\t\(item.source)")
         }
+        reportFailures()
         exit(0)
     }
 
@@ -154,20 +157,22 @@ do {
         }
         guard matches.count == 1 else {
             let location = "\(item.path):\(item.line): \(item.source)"
-            if matches.isEmpty { throw TimerInventoryError.unclassified("unclassified production timer: \(location)") }
-            throw TimerInventoryError.duplicateMatch("timer matches multiple inventory rows: \(location)")
+            let fault = matches.isEmpty ? "unclassified production timer" : "timer matches multiple inventory rows"
+            errors.append("\(location): \(fault)")
+            continue
         }
         counts[matches[0]] += 1
     }
     for (index, rule) in rules.enumerated() where counts[index] != rule.expectedCount {
-        throw TimerInventoryError.countMismatch(
+        errors.append(
             "timer inventory count changed for \(rule.path) [\(rule.needle)]: "
                 + "expected \(rule.expectedCount), found \(counts[index])"
         )
     }
+    reportFailures()
     let classes = Set(rules.map(\.classification)).sorted().joined(separator: ", ")
     print("[timers] classified \(found.count) production timer/sleep sites across \(rules.count) ownership rules (\(classes))")
 } catch {
-    fputs("[timers] ERROR: \(error)\n", stderr)
-    exit(1)
+    errors.append("\(error)")
+    reportFailures()
 }

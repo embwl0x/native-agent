@@ -84,7 +84,7 @@ enum MacDockItems {
         MacAXExecutionLane.sync {
             guard let element = hit(point) else { return false }
             var pid: pid_t = 0
-            guard AXUIElementGetPid(element, &pid) == .success,
+            guard unsafe AXUIElementGetPid(element, &pid) == .success,
                   NSRunningApplication(processIdentifier: pid)?.bundleIdentifier == bundleIdentifier else { return false }
             var role: CFTypeRef?
             return unsafe AXUIElementCopyAttributeValue(element, kAXRoleAttribute as CFString, &role) == .success && role as? String == "AXDockItem"

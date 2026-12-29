@@ -87,6 +87,7 @@ public final class PairedPhoneStore: ObservableObject {
 
     enum Authorization: Sendable {
         case authorized(pairingAcceptance: String?)
+        case status(Phone?)
         case pending(String, newlyAsking: Phone?)
         case refused(String)
     }
@@ -95,10 +96,14 @@ public final class PairedPhoneStore: ObservableObject {
         do {
             return try await storage.perform { [saved] in
                 let identity = try DeviceApprovalSignature.verify(JSONEncoder().encode(action))
+                if action.action == NAPairingConfirmation.status {
+                    return .status(try saved.read().first { $0.id == identity.id })
+                }
                 let isPairing = action.action == "pairDevice"
                 let answer = try saved.edit { rows -> Authorization in
                     let asks = NAPairingConfirmation.pending
                     guard let index = rows.firstIndex(where: { $0.id == identity.id }) else {
+                        guard isPairing else { throw StoreError.notPaired }
                         guard rows.count < 100 else { throw StoreError.unavailable }
                         let phone = Phone(id: identity.id, publicKey: identity.key, status: .pending)
                         rows.append(phone)

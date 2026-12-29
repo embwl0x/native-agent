@@ -21,7 +21,6 @@ public struct CognitiveSubstrateDependencies: Sendable {
     public var embeddingsOff: @Sendable () async -> Bool
     public var trustedPeers: @Sendable (_ peers: [String]) -> Set<String>
     public var carePersonAliases: @Sendable () throws -> [String: String]
-    public var surfaceIsPrivate: @Sendable (_ surface: String) -> Bool
     public var sinceGap: @Sendable (_ from: Date, _ to: Date, _ surface: String) async -> CognitiveCueRead<[String]>
 
     public init(
@@ -38,7 +37,6 @@ public struct CognitiveSubstrateDependencies: Sendable {
         embeddingsOff: @escaping @Sendable () async -> Bool = { false },
         trustedPeers: @escaping @Sendable ([String]) -> Set<String> = { _ in [] },
         carePersonAliases: @escaping @Sendable () throws -> [String: String] = { [:] },
-        surfaceIsPrivate: @escaping @Sendable (String) -> Bool = { _ in false },
         sinceGap: @escaping @Sendable (Date, Date, String) async -> CognitiveCueRead<[String]>
             = { _, _, _ in CognitiveCueRead([]) },
         decisions: @escaping @Sendable () async -> CognitiveCueRead<[String: Experience]> = { CognitiveCueRead([:],
@@ -64,7 +62,6 @@ public struct CognitiveSubstrateDependencies: Sendable {
         self.embeddingsOff = embeddingsOff
         self.trustedPeers = trustedPeers
         self.carePersonAliases = carePersonAliases
-        self.surfaceIsPrivate = surfaceIsPrivate
         self.sinceGap = sinceGap
         self.growthProjection = growthProjection
     }

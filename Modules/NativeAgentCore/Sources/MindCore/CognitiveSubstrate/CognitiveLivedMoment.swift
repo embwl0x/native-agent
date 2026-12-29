@@ -53,8 +53,6 @@ public struct CognitiveCareWake: Codable, Sendable, Equatable {
         self.watch = watch
         self.at = at
     }
-
-    var key: String { watch + "|" + careID.uuidString }
 }
 
 public struct CognitiveMomentTurn: Codable, Sendable, Equatable {
@@ -80,6 +78,7 @@ public struct CognitiveMomentTurn: Codable, Sendable, Equatable {
     public var fileAccessCeiling: ICloudChatFileAccessPolicy.Ceiling?
     public var careWakes: [CognitiveCareWake]?
     public var settlesOnly: Bool?
+    package var heardWaits: [String]?
     public var recalled: ShownRecall?
 
     public var isCareWake: Bool {

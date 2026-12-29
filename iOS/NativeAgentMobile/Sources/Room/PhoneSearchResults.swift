@@ -7,7 +7,7 @@ struct PhoneSearchResults: View {
         let id: String
         let title: String
         let detail: String?
-        let thing: PhoneThing
+        let place: PhoneReach.Place
     }
 
     private struct Place: Equatable, Sendable {
@@ -112,13 +112,13 @@ struct PhoneSearchResults: View {
             section(sync.displayName(fallback: "Agent")) { ForEach(found.agent) { line($0) } }
         }
         if finished != search {
-            ProgressView("Searching this iPhone")
+            ProgressView("Searching this \(PhoneDevice.name)")
         } else if let failure {
             Text(failure).font(.callout)
         } else if page.incomplete {
-            Text("I couldn’t read every message on this iPhone. Some matches may be missing.").font(.callout)
+            Text("I couldn’t read every message on this \(PhoneDevice.name). Some matches may be missing.").font(.callout)
         } else if found.ready, found.isEmpty, page.hits.isEmpty {
-            Text("Nothing on this iPhone matches “\(words)”.").font(.callout).foregroundStyle(AlivePalette.secondary)
+            Text("Nothing on this \(PhoneDevice.name) matches “\(words)”.").font(.callout).foregroundStyle(AlivePalette.secondary)
         }
     }
 
@@ -140,7 +140,7 @@ struct PhoneSearchResults: View {
         } catch {
             guard !Task.isCancelled else { return }
             if search.before == nil { page = ShelfPage() }
-            failure = "I couldn’t finish searching this iPhone. " + error.localizedDescription
+            failure = "I couldn’t finish searching this \(PhoneDevice.name). " + error.localizedDescription
         }
         finished = search
     }
@@ -151,7 +151,7 @@ struct PhoneSearchResults: View {
         let matches = await Self.matches(wish, places: places.map { Place(id: $0.id, title: $0.title, detail: $0.detail) })
         guard !Task.isCancelled else { return }
         found = Found(things: matches.things, table: matches.table.map(row), talks: matches.talks,
-                      agent: places.filter { matches.places.contains($0.id) }.map { Row(id: "place:" + $0.id, title: $0.title, detail: $0.detail, thing: $0.thing) }
+                      agent: places.filter { matches.places.contains($0.id) }.map { Row(id: "place:" + $0.id, title: $0.title, detail: $0.detail, place: .thing($0.thing)) }
                           + matches.agent.map(row),
                       ready: true)
     }
@@ -173,13 +173,17 @@ struct PhoneSearchResults: View {
     }
 
     private func row(_ match: OnPage) -> Row {
-        var thing = PhoneThing(.page(.row(page: match.page, row: match.row.id)))
-        if let open = match.row.open, case .thing(let opened) = PhoneReach.place(open) { thing = opened }
-        return Row(id: match.page + "/" + match.row.id, title: match.row.title, detail: match.row.detail.trimmedNonEmpty ?? match.home, thing: thing)
+        let place = match.row.open.map { PhoneReach.place($0) } ?? .thing(PhoneThing(.page(.row(page: match.page, row: match.row.id))))
+        return Row(id: match.page + "/" + match.row.id, title: match.row.title, detail: match.row.detail.trimmedNonEmpty ?? match.home, place: place)
     }
 
-    private func line(_ row: Row) -> some View {
-        PhoneOpens(row.thing) { PhoneDrawerLine(title: row.title, detail: row.detail) }
+    @ViewBuilder private func line(_ row: Row) -> some View {
+        let label = PhoneDrawerLine(title: row.title, detail: row.detail)
+        switch row.place {
+        case .onMac(let reason): PhoneDrawerLine(title: row.title, detail: reason)
+        case .thing(let thing): PhoneOpens(thing) { label }
+        default: Button { _ = PhoneRoom.shared.follow(row.place) } label: { label }.buttonStyle(.plain)
+        }
     }
 
     private func section(_ title: String, @ViewBuilder rows: () -> some View) -> some View {

@@ -61,7 +61,7 @@ enum CommunicationNotification {
     static func decorate(_ content: UNNotificationContent, pairing: String?) async throws -> UNNotificationContent {
         guard let pairing, let name = Self.name(for: pairing) else {
             throw NSError(domain: "CommunicationNotification", code: 1,
-                userInfo: [NSLocalizedDescriptionKey: "No matching paired sender identity has synced to this phone."])
+                userInfo: [NSLocalizedDescriptionKey: "No matching paired sender identity has synced here."])
         }
         let avatar = UIImage(named: "AgentAvatar")?.pngData().map { INImage(imageData: $0) }
         let sender = INPerson(personHandle: INPersonHandle(value: "agent-\(pairing)", type: .unknown),

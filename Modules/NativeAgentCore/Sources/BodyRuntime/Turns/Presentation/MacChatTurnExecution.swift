@@ -19,7 +19,7 @@ import ImageIO
 import UniformTypeIdentifiers
 import AppKit
 import CoreGraphics
-// Blueprint: | `MacChatTurnExecution.swift` | `NativeAgentEngine`, `TurnsFacade.runtime`, `MacChatTurnPresentationPort`; Ordered stream settlement; a conversation cleared with its panes and their drawings, and let go through one door (`letGo`: its panes, drawings, messages and standing transcript), when the user archives it or when retention says it is past its time and nothing of it is in use (a live or waiting view, a running turn, the selected conversation) |
+// Blueprint: | `MacChatTurnExecution.swift` | Run, resume and regenerate Mac chat turns and present their ordered stream |
 
 extension NativeAgentEngine {
     @MainActor
@@ -109,7 +109,10 @@ extension NativeAgentEngine {
         transcripts.settleLive(requestSessionId)
         let phase = settlement.state?.presentation.phase
         if !stopped, case .success = produced, phase == .completed || phase == .waitingOnPerson {
-            readAloud.grow(bubbleId, in: requestSessionId, text: answer, finished: true, timing: timing)
+            let pause = await readAloud.resuming(turn, after: answer, id: bubbleId, in: requestSessionId)
+            if turns.taskGenerations[requestSessionId] == generation {
+                readAloud.grow(bubbleId, in: requestSessionId, text: answer, finished: true, timing: timing, returning: pause)
+            }
         }
         await Task { [self] in
         switch stopped ? nil : outcome {
@@ -256,7 +259,7 @@ extension NativeAgentEngine {
         let rows: [ChatMessage]
         do {
             try checkReservation()
-            rows = try await transcripts.loadMessages(sessionId: session)
+            rows = try await transcripts.messagesForTurn(sessionId: session)
             try checkReservation()
         } catch {
             await settleMacChatResume(port: port, identity: identity, result: nil)
@@ -318,83 +321,6 @@ extension NativeAgentEngine {
 
 @MainActor
 public extension NativeAgentEngine {
-    func clearMacChatTranscript(
-        sessionId: String,
-        didClear: () -> Void
-    ) async throws {
-        await openings.end(in: sessionId)
-        let clearError: (any Error)?
-        do {
-            try await transcripts.clear(sessionId: sessionId)
-            clearError = nil
-        } catch let error as ChatMessageClearError {
-            guard case .transcriptClearedMetadataNotSaved = error else { throw error }
-            clearError = error
-        }
-        await panes.cleared(session: sessionId)
-        didClear()
-        do { try await transcripts.refreshMessages(sessionId: sessionId) }
-        catch { throw clearError ?? error }
-        if let clearError { throw clearError }
-        _ = try await transcripts.readSessionIndex()
-    }
-
-    func archiveMacChatTranscript(
-        port: any MacChatTurnPresentationPort,
-        sessionId: String
-    ) async throws -> Bool {
-        let runningTask = turns.runtime.tasks[sessionId]
-        if runningTask != nil || turns.runtime.streamingSessions.contains(sessionId) || turns.runtime.busySessions.contains(sessionId) {
-            port.stopChatStream(sessionId: sessionId)
-        }
-        await runningTask?.value
-        guard try await letGo(of: sessionId) else { return false }
-        if runningTask == nil, turns.runtime.activeTurnIDsBySession[sessionId] == nil {
-            turns.runtime.taskGenerations[sessionId] = nil
-        }
-        turns.setStreamingBubbleID(nil, for: sessionId)
-        return true
-    }
-
-    private func letGo(of session: String, past: ChatSessionRetention.Past? = nil) async throws -> Bool {
-        await openings.end(in: session)
-        await panes.archives(session)
-        do {
-            guard try await transcripts.archive(id: session, past: past) != nil else {
-                await panes.stays(session)
-                return false
-            }
-        } catch {
-            await panes.stays(session)
-            throw error
-        }
-        _ = transcripts.removeMessages(for: session)
-        turns.runtime.pruneSessionState(session)
-        await panes.retire(session: session)
-        transcripts.sessions.removeAll { $0.id == session }
-        return true
-    }
-
-    internal func letGoOfPast() async {
-        do {
-            let contacts = AgentPeerStore(dataRoot: dataRoot)
-            for past in try await ChatSessionRetention.pastTheirTime(dataRoot: dataRoot, sparing: await inUse,
-                                                                    contacts: { try contacts.list().map(\.id) }) {
-                guard !(await inUse.contains(past.id)) else { continue }
-                do { _ = try await letGo(of: past.id, past: past) }
-                catch { nativeLog("[retention] conversation %@ stays: %@", past.id, error.localizedDescription) }
-            }
-        } catch { nativeLog("[retention] no conversation was let go: %@", error.localizedDescription) }
-    }
-
-    private var inUse: Set<String> {
-        get async {
-            let open = await panes.sessionsOpen
-            return open.union(turns.inFlightTurns().map(\.sessionId)).union(turns.runtime.busySessions).union(turns.runtime.streamingSessions)
-                .union([selectedConversationID])
-        }
-    }
-
     @discardableResult func regenerateMacChatResponse(
         port: any MacChatTurnPresentationPort,
         target: ChatMessage,
@@ -412,7 +338,7 @@ public extension NativeAgentEngine {
         }
         let isSyntheticNotice = target.id.hasPrefix(syntheticPrefix)
         let completeMessages: [ChatMessage]
-        do { completeMessages = try await transcripts.loadMessages(sessionId: sessionId, cached: true) }
+        do { completeMessages = try await transcripts.messagesForTurn(sessionId: sessionId, cached: true) }
         catch {
             presentFailure(error)
             return .refused(error.localizedDescription)
@@ -462,7 +388,7 @@ public extension NativeAgentEngine {
             sessionId: sessionId,
             turn: retryTurn,
             matchesCanonical: {
-                let messages = try? await self.transcripts.loadMessages(sessionId: sessionId, cached: true)
+                let messages = try? await self.transcripts.messagesForTurn(sessionId: sessionId, cached: true)
                 if retrySnapshot.userRowPersisted {
                     priorAttribution = messages?.last { $0.role == "user" && $0.id == retrySnapshot.priorUserMessageId }?.retryAttribution
                 }

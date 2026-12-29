@@ -26,7 +26,7 @@ internal struct ManagedLoopRunner: LoopRunner {
 
     func tickOutcome(
         ifRegistered stillRegistered: @Sendable () async -> Bool,
-        record: @escaping @Sendable (LoopTickOutcome, Date) async -> Void
+        record: @escaping @Sendable (LoopTickOutcome, Date, Duration) async -> Void
     ) async -> LoopTickOutcome {
         guard let startedAt = await gate.acquireOrJoin() else {
             return .skipped(reason: LoopTickOutcome.coalescedSkipReason, kind: .coalesced)
@@ -38,6 +38,7 @@ internal struct ManagedLoopRunner: LoopRunner {
         }
         let loop = underlying
         let agentExists = agentExists
+        let start = ContinuousClock.now
         let child = Task {
             let outcome: LoopTickOutcome
             if loop.needsAgent && !agentExists() {
@@ -56,8 +57,9 @@ internal struct ManagedLoopRunner: LoopRunner {
         } onCancel: {
             child.cancel()
         }
+        let elapsed = ContinuousClock.now - start
         await settle {
-            await record(outcome, startedAt)
+            await record(outcome, startedAt, elapsed)
             await gate.finish()
             await onFinished()
         }

@@ -147,7 +147,7 @@ public final class MacAppSourceEvents: @unchecked Sendable {
         }
         var created: AXObserver?
         let callback: AXObserverCallback = { _, _, notification, refcon in
-            guard let refcon else { return }
+            guard let refcon = unsafe refcon else { return }
             let source = unsafe Unmanaged<MacAppSourceEvents>.fromOpaque(refcon).takeUnretainedValue()
             MacAXExecutionLane.sync { source.received(notification as String) }
         }
@@ -339,7 +339,7 @@ public final class MacAppSourceEvents: @unchecked Sendable {
                 let arrayAttribute = ![kAXFocusedWindowAttribute, kAXMainWindowAttribute, kAXFocusedUIElementAttribute].contains(attribute)
                 var count: CFIndex = 0
                 if arrayAttribute {
-                    let status = AXUIElementGetAttributeValueCount(element, attribute as CFString, &count)
+                    let status = unsafe AXUIElementGetAttributeValueCount(element, attribute as CFString, &count)
                     switch status {
                     case .success:
                         if count == 0 { continue }

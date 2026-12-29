@@ -1,7 +1,7 @@
 import Accessibility
 import SwiftUI
 import Foundation
-// Blueprint: | `FaceFormView.swift` | Shared public and protected field drawing (each field's control drawn by `FaceControlLook`, a protected form always in the system's look; a protected form whose host draws its actions draws its secret field as the sheet's hero, full width and 36 pt tall with a visible focus ring, puts focus in it, leaves Return to the host's default button, and draws nothing while it has no field and nothing to report), validation and retained form settlement (main's drawing where the form is not in the house look: a protected or secret form, the phone, and every section `FaceFence.keepsMain` keeps; in the house look, `look`, the outcome said once as a row's is (`FaceActOutcome.said`), its words only when they say something else, a reason a field error already gives drawn only at the field, and refusals, field errors and an unresolved act in the trouble ink), a form refused by its own validation or the owner scrolled to its first wrong field in the order drawn with the caret in it and the field and reason spoken, and whether a form holds edits not yet submitted |
+// Blueprint: | `FaceFormView.swift` | Public and protected form fields, explicit confirmation, validation, conflicts and outcomes |
 
 public enum FaceSwitchTint {
     public static let on = Color.primary.opacity(0.5)
@@ -38,74 +38,6 @@ public enum FaceSwitchTint {
     }
 }
 
-extension FacePageSession {
-    private func formKey(_ block: PartFace.Block, field: String, section: String) -> String {
-        draftKey(.init(section: section, row: block.key)) + "/field:" + String(field.utf8.count) + ":" + field
-    }
-
-    public func formValues(_ block: PartFace.Block, section: String) -> [String: PartFace.Value] {
-        guard block.protected != true, block.fields?.contains(where: { $0.kind == "secret" }) != true else { return [:] }
-        var values: [String: PartFace.Value] = [:]
-        for field in block.fields ?? [] {
-            var value = formValue(field, block: block, section: section)
-            if ["number", "date", "choice"].contains(field.kind), case .string(let text) = value,
-               text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { continue }
-            if field.kind == "number", case .string(let text) = value, let number = Double(text), number.isFinite { value = .double(number) }
-            if value != .null { values[field.id] = value }
-        }
-        return values
-    }
-
-    func formValue(_ field: PartFace.FormField, block: PartFace.Block, section: String) -> PartFace.Value {
-        drafts.value(formKey(block, field: field.id, section: section), seed: field.value ?? .null)
-    }
-
-    public func formBaseline(_ block: PartFace.Block, section: String) -> [String: PartFace.Value] {
-        var values: [String: PartFace.Value] = [:]
-        for field in block.fields ?? [] {
-            values[field.id] = drafts.baseline(formKey(block, field: field.id, section: section), seed: field.value ?? .null)
-        }
-        return values
-    }
-
-    public func setFormValue(_ value: PartFace.Value, field: String, block: PartFace.Block, section: String) {
-        guard block.protected != true, let spec = block.fields?.first(where: { $0.id == field }), spec.kind != "secret" else { return }
-        drafts.set(value, for: formKey(block, field: field, section: section), baseline: spec.value ?? .null)
-        if let state = self[row: block.key], state.formErrors[field] != nil { state.formErrors[field] = nil }
-        discardCheckResult(block.key)
-    }
-
-    public func clearForm(_ block: PartFace.Block, section: String) {
-        for field in block.fields ?? [] { drafts.clear(formKey(block, field: field.id, section: section)) }
-        self[row: block.key]?.formErrors = [:]
-        discardCheckResult(block.key)
-    }
-
-    func formEdited(_ block: PartFace.Block, section: String) -> Bool {
-        (block.fields ?? []).contains { field in
-            let key = formKey(block, field: field.id, section: section)
-            return drafts.revision(key) != nil && drafts.value(key, seed: field.value ?? .null) != (field.value ?? .null)
-        }
-    }
-
-    @discardableResult
-    func submitForm(_ block: PartFace.Block, section: String, action: PartFace.Action, door: any FaceDoor, validating: Bool = true) -> Bool {
-        let item = FaceItemID(section: section, row: block.key, block: true)
-        guard !held(.init(section: section, row: block.key)), !held(item), action.unavailable == nil,
-              block.protected != true, block.fields?.contains(where: { $0.kind == "secret" }) != true,
-              action.runs(from: FaceView.door), block.doors?.contains(FaceView.door) != false else { return false }
-        let values = formValues(block, section: section)
-        let errors = validating ? block.formIssues(values: values) : [:]
-        editRow(block.key).refuse(errors)
-        guard errors.isEmpty else { return false }
-        var edits: [String: String] = [:]
-        for field in block.fields ?? [] { edits[field.id] = formKey(block, field: field.id, section: section) }
-        submit(item, row: block.key, action: action.id, value: nil, call: action.call, door: door,
-               values: values, formRevision: block.revision, formEdits: edits)
-        return true
-    }
-}
-
 struct FaceFormBlock: View {
     let block: PartFace.Block
     let section: String
@@ -126,6 +58,7 @@ struct FaceFormBlock: View {
         block.fields?.contains(where: { !["line", "lines", "choice", "switch", "number", "date", "secret"].contains($0.kind) }) == true
     }
     private var admitted: Bool { FaceView.door == "mac" && secretForm?.admits(block) == true }
+    private var replaced: Bool { !protected && session.formReplaced(block, section: section) }
     private var plain: PartFace.Block { protected ? block.withoutSecrets : block }
     private var confirmationBlock: PartFace.Block? { protected ? nil : block }
     private var hosted: Bool { admitted && secretForm?.hostsActions == true }
@@ -156,14 +89,16 @@ struct FaceFormBlock: View {
         } else {
             VStack(alignment: .leading, spacing: 12) {
                 ForEach(block.fields ?? []) { field in entry(field).id(place(field.id)) }
+                if !protected, session.formChanged(block, section: section) {
+                    Text(replaced ? "This form was shown again while you were editing. Your draft is still here; discard it to use the new form."
+                        : "This form changed while you were editing. Your draft is still here.").foregroundStyle(style.inks.bad)
+                    Button("Discard draft") { session.clearForm(block, section: section) }
+                }
                 if !hosted { FaceFlow(spacing: 12) {
                     ForEach((block.submit ?? []).filter { $0.runs(from: FaceView.door) }) { action in
-                        Button(action.label) {
-                            if action.role == .destructive { confirming = (action, confirmationBlock) }
-                            else { submit(action, from: block) }
-                        }
+                        Button(action.label) { choose(action) }
                         .buttonStyle(FaceActionButtonStyle(fill: nil))
-                        .disabled(session.held(item) || action.unavailable != nil)
+                        .disabled(session.held(item) || action.unavailable != nil || replaced)
                         .help(action.unavailable ?? action.label)
                     }
                 }
@@ -188,10 +123,10 @@ struct FaceFormBlock: View {
                 AccessibilityNotification.Announcement(wrong.label + ". " + reason).post()
             }
             .onChange(of: pageStage.left) { _, left in if left { confirming = nil } }
-            .confirmationDialog(confirming?.action.label ?? "", isPresented: Binding(get: { confirming != nil && pageStage.shown }, set: { if !$0, !pageStage.folded { confirming = nil } }),
+            .confirmationDialog(confirming?.action.confirm ?? confirming?.action.label ?? "", isPresented: Binding(get: { confirming != nil && pageStage.shown }, set: { if !$0, !pageStage.folded { confirming = nil } }),
                                 titleVisibility: .visible) {
                 if let pending = confirming {
-                    Button(pending.action.label, role: .destructive) {
+                    Button(pending.action.label, role: pending.action.role == .destructive ? .destructive : nil) {
                         submit(pending.action, from: pending.block ?? block); confirming = nil
                     }
                 }
@@ -232,7 +167,11 @@ struct FaceFormBlock: View {
     private func commit() {
         let actions = (block.submit ?? []).filter { $0.runs(from: FaceView.door) && $0.unavailable == nil }
         guard let action = actions.first(where: { $0.role == .primary }) ?? (actions.count == 1 ? actions.first : nil) else { return }
-        if action.role == .destructive { confirming = (action, confirmationBlock) }
+        choose(action)
+    }
+
+    private func choose(_ action: PartFace.Action) {
+        if action.needsConfirmation { confirming = (action, confirmationBlock) }
         else { submit(action, from: block) }
     }
 
@@ -294,6 +233,9 @@ private struct FaceFormField: View {
         VStack(alignment: .leading, spacing: 4) {
             Text(field.label).font(.callout)
             control
+            if block.protected != true, session.formChanged(block, section: section), value != (field.value ?? .null) {
+                Text("Current: " + (field.value?.stringValue ?? field.value?.text ?? "—")).textSelection(.enabled)
+            }
             if let error = session[row: block.key]?.formErrors[field.id] {
                 Text(error).font(.caption).foregroundStyle(pageKit ? style.inks.trouble : style.inks.bad)
             }

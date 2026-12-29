@@ -6,13 +6,17 @@ When a recorded expectation can spare deliberation, what teaches it, and how sur
 
 `Expectation.stands` admits a claim when the Wilson lower bound of its hit rate is strictly above `cMiss / (cMiss + cHit)`; `among` adjusts the
 bound for comparisons made together. `Expectation.withholding` is the share `(tries - hits + 1) / (tries + 2)` of quiet cases that are judged
-anyway. [Rhythm](RHYTHM.md) uses the same check. Missing or unreadable evidence always leaves the ordinary judgment in place.
+anyway. [Rhythm](RHYTHM.md) uses the same check.
 
 **A quiet thought.** The bundled turn may end a thought on CPU when `MindStream`'s no-op reading for its class stands, at equal costs, and it has
-no owed happening and no fault the night brought. An hour's thought is of its care's class, so one care's empty hours never quiet another's
+no owed happening, night fault, new evidence or chosen return in its hour. Each care's hours have their own class
 ([the hour](SUBCONSCIOUS.md#the-hour)). A learned silence holds only where it was learned: an earlier thought counts only when its doors include
 every door contributing now ([`contributingDoors`](SUBCONSCIOUS.md#attention)), so the first thought through a new door always thinks. Unreadable
-rows count as tries, never as empty.
+rows count as tries without empty hits, so enough other evidence can still justify silence.
+A care's retained exchange never counts as empty. For world and self events,
+a repeat of the last silent, empty reading can end on CPU immediately
+when history is readable. Compare the events and context without drive strength.
+The seed checks on `message`. `reflect.quiet` separately suppresses `after`.
 
 **A quiet reflection.** `AdaptiveMemoryPromoter` learns, by what the judgment may decide, speaker and reply size, whether a reflection `yielded`
 something kept or was `empty`. A settlement-only judgment has a class of its own (`settles:`) and never teaches the whole-turn one; a judgment
@@ -52,8 +56,8 @@ reached the agent (`KnowHow+Proof.swift`), so the night counts how often the act
 - **When it does not help,** the reading after the dream says so once: say it in other words, and when that was done, make it
   [a hand](HABITS.md#a-hand) or put it on the Desk as the app's fault. Acts a hand answered count for the hand, never for a lesson.
 - **A call that comes off proves nothing against a lesson:** it may have come off because of it, or without it bearing. Only the counts above say how it does.
-- **One lesson for one thing.** A new lesson about the same act and failure takes the place of the ones the dream was shown, and one night keeps one.
-  Lessons the agent saved itself are never merged for it; it is given the one `memory.commit` with `supersedes` that would.
+- **Replacement.** Follow [reviewed text and conflicts](COGNITION_WIRING.md#lesson-replacement).
+  The agent's own lessons require its explicit `memory.commit` with `supersedes`.
 
 The app never rewrites a lesson: the agent does.
 

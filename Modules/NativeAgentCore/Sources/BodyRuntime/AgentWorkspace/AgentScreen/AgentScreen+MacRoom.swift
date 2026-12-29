@@ -24,7 +24,7 @@ extension AgentScreen {
         guard room.value.readable else { return ["Mac screen session unavailable; restore session access before reading it again.", observed] }
         guard room.value.onConsole else { return ["Another macOS session is active; this session's front app is not a current screen reading.", observed] }
         if room.value.locked {
-            let prompt = MacScreenLock.passwordPromptObservedAt.map { "Password prompt last observed " + NativeTimestampFormat.plainZulu($0) }
+            let prompt = MacScreenLock.passwordPromptObservedAt.map { "Password prompt last observed " + NativeTimestampFormat.local($0) }
                 ?? "Password prompt unknown"
             return ["\(person)'s screen: covered", observed, prompt]
         }

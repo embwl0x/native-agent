@@ -242,7 +242,7 @@ public struct CGEventSink: MacEventSink {
         if let text = event.unicodeText {
             let units = Array(text.utf16)
             units.withUnsafeBufferPointer { buffer in
-                guard let base = unsafe buffer.baseAddress else { return }
+                guard let base = buffer.baseAddress else { return }
                 unsafe cg.keyboardSetUnicodeString(stringLength: buffer.count, unicodeString: base)
             }
         }

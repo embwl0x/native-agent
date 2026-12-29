@@ -126,7 +126,6 @@ extension MemoryStore {
         let spotClient: any SpotlightIndexClient = SystemSpotlightIndexClient()
         let indexer = MemoryIndexer(client: spotClient)
         let kgIndexer = try KnowledgeGraphIndexer(memorySQLitePath: storage.path)
-        SensesHub.shared.installMemoryProvenanceSink(storage)
         let ready = Task {
             await storage.attachSpotlightHook { stored, deleted in
                 do {

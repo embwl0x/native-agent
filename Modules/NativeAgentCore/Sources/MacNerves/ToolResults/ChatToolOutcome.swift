@@ -157,7 +157,7 @@ public enum ChatToolOutcome {
         "succeeded", "loaded", "unloaded", "deleted",
         "saved", "written", "unchanged", "updated", "sent", "delivered", "configured", "already_configured",
         "connected", "disconnected", "replied", "answered", "read",
-        "reviewed", "withdrawn", "archived", "recorded", "no_change",
+        "reviewed", "withdrawn", "archived", "recorded", "renamed", "already_finished", "no_change",
         "prepared",
     ]
 
@@ -188,7 +188,8 @@ public enum ChatToolOutcome {
 
     private static func setWorkGoing(_ fields: [String: JSONValue], status: String?) -> Bool {
         guard let status, inProgressStatuses.contains(status) else { return false }
-        return fields["effects"] != .string("unknown") && fields["effects_unknown"] != .bool(true)
+        return (fields["effects"] != .string("unknown") || status == "running" && fields["execution"] == .string("executed"))
+            && fields["effects_unknown"] != .bool(true)
             && fields["not_run_status"] == nil && fields["execution"] != .string("not_run")
             && (fields["dryRun"] ?? fields["dry_run"]) != .bool(true)
     }

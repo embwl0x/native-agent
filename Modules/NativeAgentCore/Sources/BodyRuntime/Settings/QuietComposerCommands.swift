@@ -46,55 +46,33 @@ public enum QuietComposerCommands {
                 return ("", .refuse("Work pane", "window_scope_unavailable", "Read the window's pane controls before opening it."))
             }
             return ("", nil)
-        case "set_draft", "send":
-            let element = verb == "send" ? "send button" : "composer draft"
-            var sessionID = scope.map(\.selectedSessionID) ?? appModel.activeChatSessionId
-            if !sessionId.isEmpty {
+        case "set_draft", "send", "write_scratch":
+            let scratch = verb == "write_scratch"
+            let element = scratch ? "/scratch" : verb == "send" ? "send button" : "composer draft"
+            let sessionID: String
+            if sessionId.isEmpty {
+                sessionID = scratch ? turnSessionId : (scope.map(\.selectedSessionID) ?? appModel.activeChatSessionId)
+            } else {
                 switch ChatSessionCommands.resolve(sessionId, appModel: appModel, turn: turn, scope: scope) {
                 case .success(let found): sessionID = found.id
-                case .failure:
-                    return ("", .refuse(
-                        element, "unknown_session",
-                        "No open conversation has that id or title. chat.list lists them with their ids."
-                    ))
+                case .failure(let failure): return ("", .refuse(element, failure.reason, failure.detail))
                 }
             }
-            if !reachesUser, verb == "set_draft" || value.isEmpty {
+            if scratch, sessionID.isEmpty {
+                return ("", .refuse(element, "no_conversation", "This turn has no conversation of its own: pass session_id."))
+            }
+            if !reachesUser, verb != "send" || value.isEmpty {
                 guard let scope else {
-                    return (sessionID, .refuse(element, "window_scope_unavailable",
-                        "The user's visible conversations have not been read. Their draft was not changed."))
+                    return (sessionID, .refuse(element, "window_scope_unavailable", scratch
+                        ? "The user's visible conversations have not been read. Their scratch was not changed."
+                        : "The user's visible conversations have not been read. Their draft was not changed."))
                 }
                 if ChatSessionCommands.userIsIn(sessionID, scope: scope) {
-                return (sessionID, .refuse(
-                    element, "owners_draft",
-                    "The user is in that conversation, so its draft and attached files are theirs. "
-                    + (verb == "send" ? "Pass your own text in value." : "Ask them first, or send your own text with send and value.")
-                ))
-                }
-            }
-            return (sessionID, nil)
-        case "write_scratch":
-            var sessionID = turnSessionId
-            if !sessionId.isEmpty {
-                guard case .success(let found) = ChatSessionCommands.resolve(sessionId, appModel: appModel, turn: turn, scope: scope) else {
-                    return ("", .refuse("/scratch", "unknown_session",
-                                        "No open conversation has that id or title. chat.list lists them with their ids."))
-                }
-                sessionID = found.id
-            }
-            guard !sessionID.isEmpty else {
-                return ("", .refuse("/scratch", "no_conversation", "This turn has no conversation of its own: pass session_id."))
-            }
-            if !reachesUser {
-                guard let scope else {
-                    return (sessionID, .refuse("/scratch", "window_scope_unavailable",
-                        "The user's visible conversations have not been read. Their scratch was not changed."))
-                }
-                if ChatSessionCommands.userIsIn(sessionID, scope: scope) {
-                return (sessionID, .refuse(
-                    "/scratch", "owners_draft",
-                    "The user is in that conversation, so its scratch is theirs. Ask them first, or write in a conversation they are not in."
-                ))
+                    let detail = scratch
+                        ? "The user is in that conversation, so its scratch is theirs. Ask them first, or write in a conversation they are not in."
+                        : "The user is in that conversation, so its draft and attached files are theirs. "
+                            + (verb == "send" ? "Pass your own text in value." : "Ask them first, or send your own text with send and value.")
+                    return (sessionID, .refuse(element, "owners_draft", detail))
                 }
             }
             return (sessionID, nil)

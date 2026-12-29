@@ -41,7 +41,7 @@ public struct TelegramAPIFailure: Error, LocalizedError, CustomStringConvertible
         if let telegramDescription, !telegramDescription.isEmpty {
             detail += ": \(telegramDescription)"
         }
-        if let retryAfter = parameters?.retryAfter, retryAfter > 0 {
+        if let retryAfter = requestedDelay {
             detail += " [retry_after=\(retryAfter)s]"
         }
         if let chatID = parameters?.migrateToChatId {
@@ -49,7 +49,7 @@ public struct TelegramAPIFailure: Error, LocalizedError, CustomStringConvertible
         }
         if let chatID = parameters?.migrateToChatId {
             detail += ". Update the destination to \(chatID) in Telegram setup."
-        } else if let seconds = parameters?.retryAfter, seconds > 0 {
+        } else if let seconds = requestedDelay {
             detail += ". Wait \(seconds)s; inspect the Telegram delivery receipt before resending."
         } else if httpStatus == 401 || errorCode == 401 {
             detail += ". Replace the rejected bot token in Telegram setup."
@@ -73,6 +73,15 @@ extension TelegramAPIFailure {
         return [.notConnectedToInternet, .cannotFindHost, .cannotConnectToHost, .dnsLookupFailed,
                 .internationalRoamingOff, .dataNotAllowed].contains(url.code)
     }
+
+    var rateLimited: Bool { httpStatus == 429 || errorCode == 429 }
+
+    private var requestedDelay: Int? {
+        guard let seconds = parameters?.retryAfter, seconds > 0 else { return nil }
+        return seconds
+    }
+
+    var retryAfter: TimeInterval? { rateLimited ? requestedDelay.map { TimeInterval($0) } : nil }
 
     var refusesFile: Bool {
         httpStatus == errorCode && [400, 413].contains(errorCode) && !namesChat

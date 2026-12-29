@@ -170,14 +170,7 @@ public struct OwnedProgramStore: Sendable {
         let program = OwnedProgram(kind: decoded.kind, id: decoded.id, version: decoded.version,
             source: decoded.source, entry: decoded.entry, schema: schema, dependencies: decoded.dependencies,
             permissions: decoded.permissions, reach: decoded.reach, seconds: decoded.seconds, resident: decoded.isResident, analysis: decoded.analysis)
-        let expected = try AbilityStore.File(
-            id: file.id,
-            kind: file.kind,
-            metadata: ["candidate": .object(fields)],
-            body: file.body,
-            pathExtension: file.pathExtension
-        )
-        guard file.part == expected.part else {
+        guard file.part == (try AbilityStore.File.header(["candidate": .object(fields)])) else {
             throw SenseFailure(code: "integrity", message: "Part header differs from its exact candidate. Propose it again.")
         }
         let candidate = try Candidate(program: program, manifest: manifest, fixtures: fixtures,
@@ -327,29 +320,10 @@ public struct OwnedProgramStore: Sendable {
         if faceSampleInput != nil, !projectsFace {
             throw SenseFailure(code: "bad_input", message: "faceSampleInput requires a version that declares face.projection.")
         }
-        var captured: JSONValue?
-        var savedRehearsal: JSONValue?
-        guard let retained = try retained(id: candidate.id, matching: { $0 == candidate }) else {
-            throw SenseFailure(code: "integrity", message: "The ability version is no longer retained.")
-        }
-        if retained.file.metadata["proof"] != nil {
-            let saved = try proof(candidate, key: key)
-            if let fixtures = saved.objectValue?["capturedFixtures"] {
-                captured = fixtures
-                if let input, captured?.arrayValue?.first?.objectValue?["input"] != input {
-                    throw SenseFailure(code: "stale_validation", message: """
-                        This candidate already has a sealed capture with another input. Save a new candidate to capture different input.
-                        """)
-                }
-            }
-            if (captured != nil || !capture && input == nil),
-               (captured ?? candidate.fixtures).arrayValue?.isEmpty == false,
-               saved.objectValue?["domain"] == .string("owned-program-validation"),
-               saved.objectValue?["receipts"]?.arrayValue?.isEmpty == false {
-                if !projectsFace { return (saved, false) }
-                savedRehearsal = saved
-            }
-        }
+        let prior = try savedValidation(candidate, key: key, capture: capture, input: input)
+        let savedRehearsal = prior.rehearsal
+        if let savedRehearsal, !projectsFace { return (savedRehearsal, false) }
+        var captured = prior.captured
         let replaying = Self.tape(candidate.fixtures) != nil
         if !replaying, candidate.fixtures.arrayValue?.contains(where: { $0.objectValue?["tape"] != nil }) == true {
             throw SenseFailure(code: "bad_input", message: "Fixtures are all recorded tape or all hand-written; this candidate mixes them. Save it again.")
@@ -463,6 +437,33 @@ public struct OwnedProgramStore: Sendable {
         }
         let proof = try savedRehearsal ?? bind(candidate, receipts: receipts, key: key, captured: captured, turn: turn)
         return (proof, faceProgram != nil)
+    }
+
+    private func savedValidation(_ candidate: Candidate, key: SymmetricKey, capture: Bool, input: JSONValue?) throws
+        -> (captured: JSONValue?, rehearsal: JSONValue?) {
+        var captured: JSONValue?
+        var savedRehearsal: JSONValue?
+        guard let retained = try retained(id: candidate.id, matching: { $0 == candidate }) else {
+            throw SenseFailure(code: "integrity", message: "The ability version is no longer retained.")
+        }
+        if retained.file.metadata["proof"] != nil {
+            let saved = try proof(candidate, key: key)
+            if let fixtures = saved.objectValue?["capturedFixtures"] {
+                captured = fixtures
+                if let input, captured?.arrayValue?.first?.objectValue?["input"] != input {
+                    throw SenseFailure(code: "stale_validation", message: """
+                        This candidate already has a sealed capture with another input. Save a new candidate to capture different input.
+                        """)
+                }
+            }
+            if (captured != nil || !capture && input == nil),
+               (captured ?? candidate.fixtures).arrayValue?.isEmpty == false,
+               saved.objectValue?["domain"] == .string("owned-program-validation"),
+               saved.objectValue?["receipts"]?.arrayValue?.isEmpty == false {
+                savedRehearsal = saved
+            }
+        }
+        return (captured, savedRehearsal)
     }
 
     private static func checkFace(_ receipt: [String: JSONValue], input: JSONValue, label: String, ownerPages: [PartFaceSnapshot],

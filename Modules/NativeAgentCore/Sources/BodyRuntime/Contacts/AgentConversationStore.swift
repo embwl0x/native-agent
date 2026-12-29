@@ -103,10 +103,6 @@ public struct AgentConversationStore: Sendable {
             ?? (label == nil && Self.ownThread(scope: scopeSessionID, agent: agent) != nil ? nil : try Self.continuing(rows, agent: agent, label: label))
     }
 
-    public func containsConversation(_ id: String) throws -> Bool {
-        try resolveConversation(id) != nil
-    }
-
     package enum ConversationIdentity: Sendable {
         case session([String: JSONValue])
         case agent(AgentConversationRecord)
@@ -180,7 +176,7 @@ public struct AgentConversationStore: Sendable {
 
     public func take(_ name: String, conversation: String, contact: AgentPeerContact) throws {
         let agent = "peer:" + contact.id
-        guard ContactCaller(conversation: conversation, peer: contact.id) != nil else {
+        guard BridgeCore.validMCPSession(conversation), conversation != ContactCaller.shared(peer: contact.id) else {
             throw Failure(message: "Only a session that names its caller can take a name; nothing was named.")
         }
         try locked { rows, committed in
@@ -256,7 +252,14 @@ public struct AgentConversationStore: Sendable {
         return try locked { rows, committed in
             let ownHeld = label == nil ? Self.ownThread(scope: scopeSessionID, agent: agent) : nil
             var old: AgentConversationRecord?
-            if let resend {
+            if agent.hasPrefix("bot-run:") {
+                if let held = rows.first(where: {
+                    $0.agent == agent && ($0.phase == "sending" || $0.phase == "waiting" && $0.automaticRead || $0.deliveryState == "delivering")
+                }) {
+                    throw BotRunConversation.Occupied(row: held.scopeSessionID == scopeSessionID ? held : nil)
+                }
+                old = try select(rows, scope: scopeSessionID, agent: agent, label: label)
+            } else if let resend {
                 guard !fresh, reservation == nil, personInitiated, record == resend.record,
                       let exact = rows.first(where: { $0.id == resend.record && $0.agent == agent }) else { throw Failure.movedOn }
                 old = exact
@@ -640,7 +643,7 @@ extension AgentConversationStore {
             archived: tailBytes == nil ? (try ChatSessionRetention.archivedTranscripts(dataRoot: dataRoot)) : [:])
         for peer in peers {
             let lines: [ContactThread.Line]
-            do { lines = try ContactThread.mergedLines(dataRoot: dataRoot, owner: peer.id, tailBytes: tailBytes, identity: identity, transcripts: transcripts) }
+            do { lines = try ContactThread.mergedTranscript(dataRoot: dataRoot, owner: peer.id, tailBytes: tailBytes, identity: identity, transcripts: transcripts).lines }
             catch {
                 found[peer.id] = ("History unavailable: \(error.localizedDescription)", 0, nil)
                 continue

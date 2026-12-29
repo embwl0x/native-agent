@@ -85,7 +85,11 @@ public enum SessionTurnDelivery {
         var needsDelivery = true
         do {
             if let mounted { recipient = mounted }
-            else {
+            else if turn.rows.codexCompletion != nil, WorkConversation.handle(sessionID) != nil,
+                    route.map({ ConversationSurfaceProfile($0.surface).isIOSRemote }) == true {
+                needsDelivery = false
+                recipient = nil
+            } else {
                 if route == nil || route?.surface == "caller-result" {
                     let destination = try await conversationDestination(sessionID: sessionID, dataRoot: dataRoot)
                     needsDelivery = destination.required

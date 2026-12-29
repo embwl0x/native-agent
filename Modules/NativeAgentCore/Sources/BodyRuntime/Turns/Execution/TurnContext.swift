@@ -24,9 +24,16 @@ public struct TurnReach: Sendable, Equatable {
 }
 
 public struct TurnContext: Sendable {
+    var interruption: (identity: String, line: String)?
+    var readOnLine: String? {
+        guard let interruption, historyIdentities.contains(interruption.identity) else { return nil }
+        return interruption.line
+    }
     var accountReading: AnswerGround.Reading?
+    var brought: String?
     var answerObligation: Experience.Obligation?
     var privateWorkingMemory: String = ""
+    var opensWithoutReplayRow = false
     var innerStream: [String] = []
     public let surface: String
     public let personaID: String?

@@ -80,7 +80,7 @@ struct TodayConversations: Sendable {
                 continue
             }
             do {
-                let path = engine.dataRoot.appendingPathComponent("chat/messages/\(id).jsonl")
+                let path = DataRootPaths.liveTranscript(id, in: engine.dataRoot)
                 let currentStamp = ContactThread.regularFileRevision(at: path)
                 let checkNow = Date()
                 let checkTZ = TimeZone.autoupdatingCurrent

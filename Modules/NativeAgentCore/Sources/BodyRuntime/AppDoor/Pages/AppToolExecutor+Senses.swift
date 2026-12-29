@@ -100,39 +100,8 @@ extension AppToolExecutor {
                 }
                 args.removeValue(forKey: "url")
             }
-            if let view, view.record.language == .native, !item.contains("?read=more"),
-               let thing = view.page.things.first(where: { $0.address == item }),
-               case .pageSnapshot(.object(let captured))? = view.capturedMaterial,
-               case .array(let nodes)? = captured["nodes"],
-               case .object(let node)? = nodes.first(where: { value in
-                   guard case .object(let node) = value, let fragment = node["addressFragment"]?.scalarText else { return false }
-                   return thing.address == SenseNativePages.chromeAddress(host: host, url: url, fragment: fragment)
-               }), case .int(let frame)? = node["frameId"] {
-                var readingNode = node
-                if node["inlineProof"] == .bool(true), let path = node["elementPath"]?.scalarText,
-                   case .object(let prose)? = nodes.first(where: { value in
-                       guard case .object(let row) = value, row["frameId"] == .int(frame),
-                             case .object? = row["readPosition"], case .array(let parts)? = row["inlineText"] else { return false }
-                       return parts.contains { if case .object(let part) = $0 { return part["elementPath"] == .string(path) }; return false }
-                   }) { readingNode = prose }
-                guard case .object(let position)? = readingNode["readPosition"] else {
-                    return Self.failure("invalid_address", "This site place has no captured reading position; read its held tab again.",
-                        extra: siteFailureEvidence)
-                }
-                let frameURL: JSONValue? = if case .array(let frames)? = captured["frames"] {
-                    frames.first { if case .object(let row) = $0 { return row["frameId"] == .int(frame) }; return false }
-                        .flatMap { if case .object(let row) = $0 { return row["url"] }; return nil }
-                } else { nil }
-                var cursor: [String: JSONValue] = ["url": .string(url), "frameURL": frameURL ?? .string(url),
-                    "frameId": .int(frame), "position": .object(position), "textOffset": readingNode["textOffset"] ?? .int(0),
-                    "name": readingNode["sectionName"] ?? readingNode["name"] ?? .string(thing.name)]
-                if case .object(let select)? = readingNode["select"] { cursor["optionOffset"] = select["optionOffset"] }
-                if case .object(let reading)? = captured["reading"], case .object(let previous)? = reading["cursor"],
-                   previous["frameId"] == .int(frame), let observation = reading["viewportObservationId"]?.scalarText {
-                    cursor["viewportObservationId"] = .string(observation)
-                }
-                args["tab_id"] = captured["tabId"]
-                args["more"] = .string(try JSONValue.object(cursor).serialize(pretty: false))
+            if let refusal = try Self.resumeSiteItem(view, item: item, host: host, url: url, args: &args, siteFailureEvidence: siteFailureEvidence) {
+                return refusal
             }
         case .stream(let id) where id == "web":
             action = "web.read"
@@ -159,6 +128,45 @@ extension AppToolExecutor {
         return try await perform("app", call, turn, execution)
     }
 
+    private static func resumeSiteItem(_ view: SenseDoorViews.View?, item: String, host: String, url: String,
+                                       args: inout [String: JSONValue], siteFailureEvidence: [String: JSONValue]) throws -> JSONValue? {
+        if let view, view.record.language == .native, !item.contains("?read=more"),
+           let thing = view.page.things.first(where: { $0.address == item }),
+           case .pageSnapshot(.object(let captured))? = view.capturedMaterial,
+           case .array(let nodes)? = captured["nodes"],
+           case .object(let node)? = nodes.first(where: { value in
+               guard case .object(let node) = value, let fragment = node["addressFragment"]?.scalarText else { return false }
+               return thing.address == SenseNativePages.chromeAddress(host: host, url: url, fragment: fragment)
+           }), case .int(let frame)? = node["frameId"] {
+            var readingNode = node
+            if node["inlineProof"] == .bool(true), let path = node["elementPath"]?.scalarText,
+               case .object(let prose)? = nodes.first(where: { value in
+                   guard case .object(let row) = value, row["frameId"] == .int(frame),
+                         case .object? = row["readPosition"], case .array(let parts)? = row["inlineText"] else { return false }
+                   return parts.contains { if case .object(let part) = $0 { return part["elementPath"] == .string(path) }; return false }
+               }) { readingNode = prose }
+            guard case .object(let position)? = readingNode["readPosition"] else {
+                return Self.failure("invalid_address", "This site place has no captured reading position; read its held tab again.",
+                    extra: siteFailureEvidence)
+            }
+            let frameURL: JSONValue? = if case .array(let frames)? = captured["frames"] {
+                frames.first { if case .object(let row) = $0 { return row["frameId"] == .int(frame) }; return false }
+                    .flatMap { if case .object(let row) = $0 { return row["url"] }; return nil }
+            } else { nil }
+            var cursor: [String: JSONValue] = ["url": .string(url), "frameURL": frameURL ?? .string(url),
+                "frameId": .int(frame), "position": .object(position), "textOffset": readingNode["textOffset"] ?? .int(0),
+                "name": readingNode["sectionName"] ?? readingNode["name"] ?? .string(thing.name)]
+            if case .object(let select)? = readingNode["select"] { cursor["optionOffset"] = select["optionOffset"] }
+            if case .object(let reading)? = captured["reading"], case .object(let previous)? = reading["cursor"],
+               previous["frameId"] == .int(frame), let observation = reading["viewportObservationId"]?.scalarText {
+                cursor["viewportObservationId"] = .string(observation)
+            }
+            args["tab_id"] = captured["tabId"]
+            args["more"] = .string(try JSONValue.object(cursor).serialize(pretty: false))
+        }
+        return nil
+    }
+
     @MainActor
     func runSenseAct(input: [String: JSONValue], turn: Turn, execution: AppActionExecution) async throws -> JSONValue {
         let id = JSONValue.trimmedScalarTextOrEmpty(input["sense_id"]), verb = JSONValue.trimmedScalarTextOrEmpty(input["verb"])
@@ -173,7 +181,7 @@ extension AppToolExecutor {
             else { selected = nil }
         }
         catch { return ChatToolOutcome.failure(error: error, tool: "app") }
-        guard let view, let registry = SensesHub.shared.registry,
+        guard let view, SensesHub.shared.registry != nil,
            let record = selected, record.id == id,
            record.version == view.record.version, record.verbsEnabled,
            record.origin != .shared || record.verbs.contains(verb),

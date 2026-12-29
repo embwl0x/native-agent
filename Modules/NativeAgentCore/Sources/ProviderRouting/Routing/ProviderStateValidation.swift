@@ -13,7 +13,7 @@ public enum ProviderStateValidation {
             throw invalid("provider file is unreadable")
         }
         if (info.st_mode & S_IFMT) == S_IFLNK {
-            guard stat(path.path, &info) == 0 else {
+            guard unsafe stat(path.path, &info) == 0 else {
                 throw invalid("provider symlink target is unreadable")
             }
         }

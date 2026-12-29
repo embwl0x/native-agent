@@ -49,7 +49,7 @@ extension ReplyRecovery {
         var failures: [String] = [], rows: [ReplyReceipt] = [], unreadable = Set<String>()
         for saved in try asked.replyChanges() {
             do {
-                if let reply = try ReplyReceipt(saved, life: life, root: dataRoot) { rows.append(reply) }
+                if let reply = try ReplyReceipt(saved, life: life, root: dataRoot, reconciling: true) { rows.append(reply) }
             } catch {
                 unreadable.insert(saved.row.key)
                 failures.append("\(saved.door.rawValue) \(saved.row.key): \(error.localizedDescription)")
@@ -62,8 +62,10 @@ extension ReplyRecovery {
         let contacts = Result { try AgentPeerStore(dataRoot: dataRoot).list() }
         if case .failure(let error) = contacts { failures.append("Contact names: \(error.localizedDescription)") }
         let names = (try? contacts.get()) ?? []
+        var held: DeskHoldConflict?
         var handled: [ReplyReceipt] = []
-        let peers = Dictionary(grouping: rows, by: \.agent)
+        var peers = Dictionary(grouping: rows, by: \.destination)
+        if launch, peers["self"] == nil { peers["self"] = [] }
         var uncertain = Set<String>()
         if !unreadable.isEmpty {
             for item in try await DeskStore(dataRoot: dataRoot).liveState().items where !item.status.isTerminal {
@@ -74,7 +76,7 @@ extension ReplyRecovery {
         }
         for (peer, replies) in peers {
             let pending = replies.filter { $0.revision != nil }
-            guard launch || !pending.isEmpty else { continue }
+            guard launch || !pending.isEmpty, !replies.contains(where: \.inFlight) else { continue }
             try Task.checkCancellation()
             let id = peer.hasPrefix("peer:") ? String(peer.dropFirst(5)) : peer
             let name = names.first { $0.id == id }?.name ?? (peer.hasPrefix("bot-run:") ? "a helper" : peer)
@@ -90,7 +92,7 @@ extension ReplyRecovery {
                 if let motor = reply.motor, dataRoot.standardizedFileURL == PersistenceCore.defaultDataRoot().standardizedFileURL {
                     await port.observeMotorActionState(motor)
                 }
-                if reply.standing == .failed {
+                if reply.standing == .failed, !reply.attentionReturn {
                     do {
                         try await Attention.postChecked(Happening(.returned, subject: "wake:" + peer, door: "delegation:" + reply.source,
                             words: "\(name)'s wake failed", once: "wake-failed:" + reply.identity), dataRoot: dataRoot)
@@ -106,14 +108,16 @@ extension ReplyRecovery {
             if !uncertain.contains(owedKey) {
                 do { try await reconcileOwed(key: owedKey, name: name, owed: replies.filter(\.owed)) }
                 catch is CancellationError { throw CancellationError() }
+                catch let conflict as DeskHoldConflict { complete = false; held = conflict }
                 catch { complete = false; failures.append("Replies owed to \(peer): \(error.localizedDescription)") }
             } else { complete = false }
             if !uncertain.contains(failedKey) {
                 do {
-                    let failed = try await unanswered(replies.filter { $0.standing == .failed }, key: failedKey)
+                    let failed = try await unanswered(replies.filter { $0.standing == .failed && !$0.attentionReturn }, key: failedKey)
                     try await fileFailedReplies(failed.map { (path: nil, at: $0.updated) }, deliveryRefs: refs(failed),
                                                 route: peer, destination: "to " + name)
                 } catch is CancellationError { throw CancellationError() }
+                catch let conflict as DeskHoldConflict { complete = false; held = conflict }
                 catch { complete = false; failures.append("Failed replies to \(peer): \(error.localizedDescription)") }
             } else { complete = false }
             if complete { handled += settled }
@@ -123,6 +127,7 @@ extension ReplyRecovery {
             try FileManager.default.removeItem(at: priorFile)
         }
         if !failures.isEmpty { throw PersistenceCoreError.ioFailure(failures.joined(separator: "\n")) }
+        if let held { throw held }
     }
 
     private func refs(_ rows: [ReplyReceipt]) -> [DeskRef] {
@@ -151,11 +156,15 @@ extension ReplyRecovery {
         if owed.isEmpty {
             try await resolve(key, note: "No saved answers remain owed.")
         } else {
+            let references = refs(owed)
+            if let previous = try await closed(key), references.allSatisfy({ ref in previous.refs.contains { $0.kind == ref.kind } }) { return }
+            let causes = Set(owed.compactMap(\.cause)).sorted()
+            let detail = causes.isEmpty ? "No delivery was confirmed." : causes.joined(separator: " ")
             _ = try await BodyQueue.file(BodyFinding(key: key,
                 title: "Replies owed to " + name,
-                summary: "\(owed.count) saved replies to \(name) remain owed. "
-                    + "Wait on one with desk.wait {handle, on: <its id on this item>}, or let it go with reply.let_go {id, reason}.",
-                owner: .agent, refs: refs(owed), source: .loop), dataRoot: dataRoot, refreshRefs: true)
+                summary: "\(owed.count) saved replies to \(name) remain owed. " + detail
+                    + " Use desk.wait {handle, on: id} or reply.let_go {id, reason}.",
+                owner: .agent, refs: references, source: .loop), dataRoot: dataRoot, refreshRefs: true)
         }
     }
 

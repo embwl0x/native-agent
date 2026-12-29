@@ -25,18 +25,17 @@ struct ReadingMark: Codable, Sendable {
 
 @MainActor @Observable
 final class VoiceOutputController {
-    var isSpeaking: Bool { token != nil }
+    var isSpeaking: Bool { place != nil }
     var error: String?
     private(set) var enabled = UserDefaults.standard.bool(forKey: "voiceOutputEnabled") {
         didSet { UserDefaults.standard.set(enabled, forKey: "voiceOutputEnabled") }
     }
 
-    private var token: UUID?
     private(set) var place: ReadingPlace?
     private var playback: TalkPlayback { VoiceLine.shared.playback }
 
     var canOfferReading: Bool {
-        enabled && VoiceLine.shared.phase == .closed && iCloudSyncEngine.shared.voicePreference?.quiet != true
+        enabled && VoiceLine.shared.phase == .closed && VoiceLine.shared.paused == nil && iCloudSyncEngine.shared.voicePreference?.quiet != true
     }
 
     private var canRead: Bool {
@@ -72,29 +71,12 @@ final class VoiceOutputController {
         do { _ = try MobileReplyVoice.chosen() }
         catch { self.error = error.localizedDescription; return false }
         error = nil
-        if token == nil {
-            let id = UUID()
-            token = id
-            place = here
-            playback.hold()
-            Task { await prepare(id) }
-        }
-        playback.read(reading, run: message.runId ?? message.id.uuidString, from: mark?.position.count ?? 0,
-                      heard: mark?.cut.words, whole: message.isWhole)
+        place = here
+        playback.read(reading, run: message.runId ?? message.id.uuidString, from: mark?.position, whole: message.isWhole)
         return true
     }
 
-    private func prepare(_ id: UUID) async {
-        guard token == id else { return }
-        do {
-            try await VoiceLineAudio.shared.beginReading(id)
-            guard token == id else { return endReading(id) }
-            guard canRead, place == ReadingPlace.here else { return stop() }
-            playback.resume()
-        } catch {
-            if token == id { lostVoice(error) }
-        }
-    }
+    var stillHere: Bool { canRead && place == ReadingPlace.here }
 
     func lostVoice(_ failure: any Error) {
         stop()
@@ -108,18 +90,9 @@ final class VoiceOutputController {
         if !on { stop() }
     }
 
-    func stop() {
-        guard let token else { return }
-        playback.end()
+    func stop(cutIn: Bool = false) {
+        guard isSpeaking else { return }
+        playback.end(cutIn: cutIn)
         place = nil
-        self.token = nil
-        endReading(token)
-    }
-
-    private func endReading(_ token: UUID) {
-        Task {
-            do { try await VoiceLineAudio.shared.endReading(token) }
-            catch { NSLog("[VoiceOutputController] audio session deactivate failed: %@", error.localizedDescription) }
-        }
     }
 }

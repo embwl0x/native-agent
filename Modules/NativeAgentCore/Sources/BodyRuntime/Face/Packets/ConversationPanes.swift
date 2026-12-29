@@ -122,6 +122,7 @@ public actor ConversationPanes {
     func act(_ call: PartFace.Call, tap: PartFaces.Tap, engine: NativeAgentEngine) async throws -> FaceActOutcome {
         guard let session = PageFaceKey.paneParts(tap.page)?.session, var pane = held[tap.page] else { throw Self.gone }
         if call.action == Self.setter {
+            guard tap.showing == pane.showing.id else { throw Self.replaced }
             guard pane.piece?.follows != false else { throw Self.earlier }
             if let row = call.args["pane_row"]?.stringValue, row == tap.row, let value = call.args["value"] {
                 guard Self.hasControl(row, in: pane.packet) else {
@@ -129,6 +130,10 @@ public actor ConversationPanes {
                 }
                 pane.controls[row] = JSONValue(value)
             } else if let form = call.args["pane_form"]?.stringValue, form == tap.row {
+                guard let block = pane.packet.objectValue?["face"]?.objectValue?["sections"]?.arrayValue?
+                    .compactMap({ $0.objectValue?["block"]?.objectValue })
+                    .first(where: { $0["kind"] == .string("form") && $0["key"] == .string(form) }) else { throw Self.gone }
+                try tap.checkFormRevision(block["revision"]?.stringValue)
                 var values = call.args.mapValues { JSONValue($0) }
                 values["pane_form"] = nil
                 pane.controls[form] = .object(values)
@@ -324,7 +329,7 @@ public actor ConversationPanes {
         }
         do {
             let face = try PartFace.decode(pane.packet.objectValue?["face"] ?? .null)
-            let keys = try PartFace.Keys(packet: keyed(pane.packet, action: setter))
+            let keys = try PartFace.Keys(packet: keyed(pane.packet, action: setter, showing: pane.showing.id))
             let bound = try face.bound(to: keys, levers: levers(pane, face: face)).binding(reads: pane.faceReads).traced(after: pane.published)
             var drawn = PartFace(title: pane.title, line: bound.line, tone: bound.tone, sections: bound.sections, detail: bound.detail, opened: bound.opened, columns: bound.columns)
             drawn.named = bound.named?.filter { $0.field == "line" }

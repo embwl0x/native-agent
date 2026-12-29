@@ -1,7 +1,7 @@
 // Blueprint: | `page-agent+form.js` | The controls a page read showed, the form, section and requested state an act is held to, and whether a form only searches |
 
 globalThis.__nativeAgentForm = (page, fields) => {
-  const { requireEnabledNode, requireModalAdmission, isVisible, isEditable, isSelectable, isCheckable, checkedState, composedParent,
+  const { requireEnabledNode, requireModalAdmission, openModals, isVisible, isEditable, isSelectable, isCheckable, checkedState, composedParent,
     accessibleName, snapshotText, currentNodeIdentity, stableElementPath, generation, normalizedText, bounded, contentKey, pageError } = page;
   const { withholds, secretKind, readText, readField, holds, unfit } = fields;
   const ACTS = ["click", "fill", "type", "clear", "select", "set_checked"];
@@ -14,6 +14,7 @@ globalThis.__nativeAgentForm = (page, fields) => {
   let read = { captureId: null, controls: new Map() };
   let sections = { generation: null, known: new Map() };
   let held = null;
+  let edits = new WeakMap();
 
   const takesValue = element => isEditable(element) || isSelectable(element) || isCheckable(element, element.getAttribute("role"));
   const quoted = text => `"${bounded(normalizedText(text), 120)}"`;
@@ -33,10 +34,8 @@ globalThis.__nativeAgentForm = (page, fields) => {
 
   function ownerOf(element) {
     if (element.form instanceof HTMLFormElement) return element.form;
-    for (let current = element; current; current = composedParent(current)) {
-      if (current.matches("form, [role=form], [role=search]")) return current;
-    }
-    return null;
+    return page.settled(element, "formOwner", (current, above) =>
+      current.matches("form, [role=form], [role=search]") ? current : above ?? null);
   }
 
   function headingIn(element) {
@@ -63,8 +62,9 @@ globalThis.__nativeAgentForm = (page, fields) => {
   }
 
   function senderOf(element, owner) {
-    return element.matches(SENDERS) ? element : !owner.hasAttribute("id") ? owner.querySelector(SENDERS)
-      : [...owner.getRootNode().querySelectorAll(SENDERS)].find(control => ownerOf(control) === owner);
+    if (element.matches(SENDERS)) return element;
+    return page.once(owner, "sender", () => !owner.hasAttribute("id") ? owner.querySelector(SENDERS)
+      : [...owner.getRootNode().querySelectorAll(SENDERS)].find(control => ownerOf(control) === owner) ?? null);
   }
 
   function isSender(element) { return element.matches(SENDERS) && ownerOf(element) !== null; }
@@ -105,6 +105,60 @@ globalThis.__nativeAgentForm = (page, fields) => {
       section: owner || takesValue(element) || element.matches(HOLDABLE) ? sectionOf(element, owner) : null };
   }
 
+  function submittedFields(owner) {
+    const controls = owner instanceof HTMLFormElement
+      ? Reflect.get(HTMLFormElement.prototype, "elements", owner)
+      : owner.querySelectorAll("input, textarea, select");
+    return Array.from(controls).filter(field => !field.matches("fieldset, output, button, input:is([type=submit i], [type=reset i], [type=button i])"));
+  }
+
+  function fieldValue(field) {
+    if (field.type === "checkbox" || field.type === "radio") return field.checked;
+    const value = field.localName === "select"
+      ? JSON.stringify(Array.from(field.selectedOptions, option => [option.value, option.matches(":disabled")]))
+      : field.value;
+    return typeof value === "string" && fields.protectedField(field) ? contentKey(value) : value;
+  }
+
+  function edited(field) {
+    edits.set(field, { value: fieldValue(field) });
+    if (field.type === "radio" && field.checked && field.name && field.form) {
+      for (const other of submittedFields(field.form)) {
+        if (other !== field && other.type === "radio" && other.name === field.name) edits.set(other, { value: false });
+      }
+    }
+  }
+
+  function fieldIdentity(field) {
+    return JSON.stringify([field.type, field.name, field.matches(":disabled"), field.dirName,
+      field.dirName && field.matches(":dir(rtl)"), field.type === "checkbox" || field.type === "radio" ? field.value : null]);
+  }
+
+  function fieldProof(field) {
+    const ref = new WeakRef(field), key = fieldIdentity(field), edit = edits.get(field);
+    const opaque = !field.matches("input, textarea, select"), seen = generation();
+    const value = fieldValue(field), files = Array.from(field.files ?? []);
+    return (current, target, original) => {
+      const previous = ref.deref();
+      if (current !== previous && (opaque || current !== target || previous !== original)) return false;
+      if (fieldIdentity(current) !== key || (opaque && generation() !== seen)) return false;
+      const latest = edits.get(current);
+      if (latest !== edit) return latest?.value === fieldValue(current);
+      return value === fieldValue(current) && files.length === (current.files?.length ?? 0)
+        && files.every((file, index) => current.files[index] === file);
+    };
+  }
+
+  function submissionProof(owner) {
+    return owner && page.once(owner, "submission", () => {
+      const proofs = submittedFields(owner).map(fieldProof);
+      return (form, target, original) => {
+        const current = submittedFields(form);
+        return current.length === proofs.length && proofs.every((matches, index) => matches(current[index], target, original));
+      };
+    });
+  }
+
   function formName(owner) {
     const label = normalizedText(accessibleName(owner, ""));
     if (label) return bounded(label, 160);
@@ -112,17 +166,22 @@ globalThis.__nativeAgentForm = (page, fields) => {
     return (heading && bounded(normalizedText(readText(heading)), 160)) || sectionOf(owner, null);
   }
 
-  function observed(message, element, identity, shown, actions) {
+  function observed(message, element, identity, shown, actions, fact) {
     const secret = secretKind(element);
     if (secret) return { secret };
-    if (!actions.some(action => ACTS.includes(action)) && !element.matches(HOLDABLE)) return {};
-    const fact = factOf(element, shown), { owner, key, section } = fact;
-    if (message.passive !== true) {
+    const control = actions.some(action => ACTS.includes(action)) || element.matches(HOLDABLE);
+    const endpoint = actions.includes("drag") || actions.includes("drop");
+    if (!control && !(endpoint && ownerOf(element))) return {};
+    fact ??= factOf(element, shown);
+    const { owner, key, section } = fact;
+    if (control && message.passive !== true) {
       if (read.captureId !== message.captureId) read = { captureId: message.captureId, controls: new Map() };
-      read.controls.set(identity, { ...fact, element: new WeakRef(element), owner: owner && new WeakRef(owner) });
+      read.controls.set(identity, { ...fact, element: new WeakRef(element), owner: owner && new WeakRef(owner),
+        submission: submissionProof(owner) });
     }
     if (!owner && !takesValue(element)) return {};
-    return { form: { path: owner && stableElementPath(owner), key, name: owner ? formName(owner) : "", section } };
+    const name = owner ? page.once(owner, "formName", () => formName(owner)) : "";
+    return { form: { path: owner && stableElementPath(owner), key, name, section } };
   }
 
   function described(option) {
@@ -161,14 +220,61 @@ globalThis.__nativeAgentForm = (page, fields) => {
     return [...new Set(chosen)];
   }
 
+  function selectRead(element, offset) {
+    const options = Array.from(element.options, option => ({ ...described(option), selected: option.selected }));
+    const multiple = element.multiple, withheld = withholds(element);
+    const shown = withheld ? [] : options.slice(offset, offset + 100);
+    const info = { multiple, optionCount: withheld ? 0 : options.length,
+      optionsTruncated: !withheld && (offset > 0 || shown.length < options.length),
+      ...(withheld ? { optionsWithheld: true } : {}),
+      options: shown.map(({ value, label, selected, disabled, group }) => ({
+        value: value.length <= 1024 ? value : null, valueUnavailable: value.length > 1024,
+        label: bounded(label, 500), selected, disabled, group: group === null ? null : bounded(group, 500),
+      })) };
+    return { info, proof: () => {
+      const end = offset + info.options.length;
+      const recorded = options.map(({ option, ...choice }) => choice);
+      return (current, chosen) => {
+        if (current.multiple !== multiple || current.options.length !== recorded.length || recorded.some((choice, i) => {
+          const option = current.options[i];
+          return choice.selected !== option.selected || !sameChoice(current, { ...choice, option });
+        })) {
+          throw pageError("node_stale", "The select choices changed. Read a fresh snapshot before selecting.");
+        }
+        if (!withheld && chosen.some(({ option }) => option.index < offset || option.index >= end)) {
+          throw pageError("option_not_observed", "The requested choice was outside the bounded observed choices.");
+        }
+      };
+    } };
+  }
+
   function choicesFor(message, element) {
-    if (!isHeld(message.snapshotId)) return choose(element, message.values);
+    if (!isHeld(message.snapshotId)) {
+      const chosen = choose(element, message.values);
+      page.requireChoices(message, element, chosen);
+      return chosen;
+    }
     const entry = held.entries.get(message.nodeId);
     return entry.choices ??= choose(element, entry.asked.choices);
   }
 
   function isChosen(element, choices) {
     return element.selectedOptions.length === choices.length && choices.every(choice => choice.option.selected && sameChoice(element, choice));
+  }
+
+  function selectionState(entry) {
+    return { selected: entry.asked.act === "select" ? Array.from(entry.element.selectedOptions, described) : stateOf(entry),
+      satisfied: satisfied(entry) };
+  }
+
+  function changedSince(entry, previous, current) {
+    if (previous.satisfied !== current.satisfied) return true;
+    if (entry.asked.act !== "select") return previous.selected !== current.selected;
+    return !isChosen(entry.element, previous.selected);
+  }
+
+  function canEcho(choices) {
+    return choices.every(({ label, value }) => label.length + value.length + 1 <= 1024);
   }
 
   function stateOf({ element, asked }) {
@@ -200,6 +306,9 @@ globalThis.__nativeAgentForm = (page, fields) => {
   function requireSame(entry) {
     const { element, asked } = entry, name = quoted(nameOf(entry));
     if (!element.isConnected || element.ownerDocument !== document) throw pageError("node_stale", `${name} left the page.`);
+    if (entry.isSubmit && entry.matchesContext && !entry.matchesContext(element)) {
+      throw pageError("node_stale", `${name} is no longer in the same place or row.`);
+    }
     const now = factOf(element);
     if (now.known !== entry.known) throw pageError("node_identity_changed", `${quoted(asked.label)} is no longer the control that was read; the page now shows ${name}.`);
     if (now.owner !== entry.owner) throw pageError("form_changed", `${name} now belongs to another form.`);
@@ -215,11 +324,11 @@ globalThis.__nativeAgentForm = (page, fields) => {
     if (attempt(() => requireEnabledNode(element, asked.act))) throw pageError("node_disabled", `${name} is disabled.`);
   }
 
-  function requireReachable({ element }) {
+  function requireReachable({ element }, modals) {
     const secret = secretKind(element);
     if (secret) throw pageError("protected_field", `This is a ${secret === "code" ? "one-time code" : "password"} field: the user types it themself in Chrome.`);
     if (!isVisible(element)) throw pageError("node_not_visible", "It is not visible on the page.");
-    requireModalAdmission(element);
+    requireModalAdmission(element, modals);
   }
 
   function requireFitting(entry, waitsOnEarlier) {
@@ -245,26 +354,31 @@ globalThis.__nativeAgentForm = (page, fields) => {
     const entries = new Map(), answers = [];
     let refused = false, waitsOnEarlier = false;
     held = null;
+    const modals = openModals();
     for (const asked of [...message.fields, ...(message.submit ? [message.submit] : [])]) {
       const known = read.controls.get(asked.element), element = known?.element.deref(), isSubmit = asked === message.submit;
       if (!element) throw pageError("node_stale", `${quoted(asked.label)} is no longer on the page that was read.`);
       const entry = { ...known, id: asked.id, asked, element, isSubmit, owner: known.owner?.deref() ?? null };
       const changed = attempt(() => requireSame(entry));
       if (MOVED.includes(changed?.code)) throw pageError(changed.code, changed.reason);
-      const issue = attempt(() => { requireReachable(entry); if (!isSubmit) requireFitting(entry, waitsOnEarlier); }) ?? (isSubmit ? null : changed);
+      const issue = attempt(() => { requireReachable(entry, modals); if (!isSubmit) requireFitting(entry, waitsOnEarlier); }) ?? (isSubmit ? null : changed);
       const done = !isSubmit && !issue && satisfied(entry);
       if (issue) refused = true;
       if (asked.act === "select" && !done) waitsOnEarlier = true;
       entries.set(asked.id, entry);
       answers.push({ id: asked.id, name: nameOf(entry), ...(isSubmit ? { ready: !changed, ...(changed ?? {}) } : { satisfied: done, ...reads(entry) }),
-        ...(entry.choices && !isWithheld(entry) ? { chosen: entry.choices.map(({ label, value }) => `${label}=${value}`) } : {}), ...(issue ? { issue } : {}) });
+        ...(entry.choices && !isWithheld(entry) && canEcho(entry.choices) ? { chosen: entry.choices.map(({ label, value }) => `${label}=${value}`) } : {}), ...(issue ? { issue } : {}) });
     }
     const [first, ...rest] = entries.values(), stranger = rest.find(entry => entry.owner !== first.owner && (entry.owner || !entry.isSubmit));
     if (stranger) throw pageError("forms_mixed", `${quoted(nameOf(first))} and ${quoted(nameOf(stranger))} do not stand in one form. Fill and send one form at a time.`);
+    if (new TextEncoder().encode(JSON.stringify(answers)).length > message.replyBytes) {
+      for (const answer of answers) delete answer.chosen;
+    }
     if (refused) return { held: false, controls: answers };
     const owners = new Set(first.owner ? [first.owner] : []);
-    held = { id: message.holdId, entries, owners, states: new Map(), controls: new WeakSet(controlsIn(owners)) };
-    for (const entry of entries.values()) if (!entry.isSubmit) held.states.set(entry.id, stateOf(entry));
+    held = { id: message.holdId, entries, owners, states: new Map(), controls: new WeakSet(controlsIn(owners)),
+      submission: first.submission && (() => first.submission(first.owner)) };
+    for (const entry of entries.values()) if (!entry.isSubmit) held.states.set(entry.id, selectionState(entry));
     return { held: true, controls: answers };
   }
 
@@ -274,11 +388,11 @@ globalThis.__nativeAgentForm = (page, fields) => {
 
   function isHeld(id) { return held !== null && held.id === id; }
 
-  function requireHeld(id, action) {
+  function requireHeld(id, action, modals) {
     const entry = held.entries.get(id);
     if (!entry) throw pageError("node_stale", "That control is not one of the ones this form is held to.");
     requireSame(entry);
-    requireReachable(entry);
+    requireReachable(entry, modals);
     if (![entry.asked.act, "keypress"].includes(action)) throw pageError("node_not_actionable", `${quoted(nameOf(entry))} is held for another act.`);
     return entry.element;
   }
@@ -287,18 +401,18 @@ globalThis.__nativeAgentForm = (page, fields) => {
     const fields = [...held.entries.values()].filter(entry => !entry.isSubmit);
     for (const entry of fields) requireSame(entry);
     const differing = fields.filter(entry => !satisfied(entry));
-    if (!differing.length) return;
-    throw pageError("requested_state_differs", "Not sent: " + differing.map(entry => quoted(nameOf(entry)) + (isWithheld(entry)
+    if (differing.length) throw pageError("requested_state_differs", "Not sent: " + differing.map(entry => quoted(nameOf(entry)) + (isWithheld(entry)
       ? " does not hold what was asked" : ` reads ${quoted(stateOf(entry))}, which is not what was asked`)).join("; ") + ".");
+    if (held.submission && !held.submission()) throw pageError("form_changed", "The form would send different values. Read it again before sending.");
   }
 
   function after(id) {
     const changed = [];
     for (const entry of held.entries.values()) {
       if (entry.isSubmit) continue;
-      const state = stateOf(entry);
-      if (entry.id !== id && state !== held.states.get(entry.id)) {
-        changed.push({ id: entry.id, name: nameOf(entry), satisfied: satisfied(entry), ...reads(entry) });
+      const state = selectionState(entry);
+      if (entry.id !== id && changedSince(entry, held.states.get(entry.id), state)) {
+        changed.push({ id: entry.id, name: nameOf(entry), satisfied: state.satisfied, ...reads(entry) });
       }
       held.states.set(entry.id, state);
     }
@@ -318,7 +432,8 @@ globalThis.__nativeAgentForm = (page, fields) => {
 
   function letGo(id) { if (isHeld(id)) held = null; }
 
-  function release() { held = null; read = { captureId: null, controls: new Map() }; }
+  function release() { held = null; edits = new WeakMap(); read = { captureId: null, controls: new Map() }; }
 
-  return { observed, editingHost, boundTo, takesValue, isSender, onlySearches, choicesFor, isChosen, hold, isHeld, requireHeld, requireRequested, withForm, letGo, release };
+  return { observed, factOf, submissionProof, edited, editingHost, boundTo, takesValue, isSender, onlySearches, selectRead, canEcho,
+    choicesFor, isChosen, hold, isHeld, requireHeld, requireRequested, withForm, letGo, release };
 };

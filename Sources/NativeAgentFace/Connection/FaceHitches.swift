@@ -27,8 +27,8 @@ final class FaceHitches {
 
         init() {
             var usage = rusage_info_v6()
-            let read = unsafe withUnsafeMutablePointer(to: &usage) { usage in
-                unsafe usage.withMemoryRebound(to: rusage_info_t?.self, capacity: 1) { unsafe proc_pid_rusage(getpid(), RUSAGE_INFO_V6, $0) }
+            let read = withUnsafeMutablePointer(to: &usage) { usage in
+                usage.withMemoryRebound(to: rusage_info_t?.self, capacity: 1) { proc_pid_rusage(getpid(), RUSAGE_INFO_V6, $0) }
             }
             guard read == 0 else { return }
             queued = Int64(bitPattern: usage.ri_runnable_time &- usage.ri_user_time &- usage.ri_system_time)
@@ -38,7 +38,7 @@ final class FaceHitches {
 
     private static let timebase: (numer: UInt64, denom: UInt64) = {
         var base = mach_timebase_info_data_t()
-        guard unsafe mach_timebase_info(&base) == KERN_SUCCESS, base.denom > 0 else { return (1, 1) }
+        guard mach_timebase_info(&base) == KERN_SUCCESS, base.denom > 0 else { return (1, 1) }
         return (UInt64(base.numer), UInt64(base.denom))
     }()
 

@@ -25,17 +25,29 @@ extension ConnectorReadiness {
 
     @discardableResult
     public func refreshActions() async throws -> ConnectorActionRegistry {
-        let result: Result<ConnectorActionRegistry, Error> = await actionsRead.read({
-            do { return .success(try await ConnectorActionRegistry.read(dataRoot: root, platform: platform)) }
-            catch { return .failure(error) }
-        }, publish: { result in
-            switch result {
+        try await refreshActions(includingAccounts: false).actions.get()
+    }
+
+    public func refreshActions(includingAccounts: Bool) async -> (accounts: Result<[ConnectorRecord], Error>, actions: Result<ConnectorActionRegistry, Error>) {
+        let reading = await actionsRead.read({
+            let rows: Result<[ConnectorRecord], Error>
+            if includingAccounts { rows = await refresh() }
+            else {
+                do { rows = .success(try await Self.readConnectorRecords(root: root, platform: platform)) }
+                catch { rows = .failure(error) }
+            }
+            let registry: Result<ConnectorActionRegistry, Error>
+            do { registry = .success(try await ConnectorActionRegistry.read(dataRoot: root, connectors: rows.get())) }
+            catch { registry = .failure(error) }
+            return (rows, registry)
+        }, publish: { reading in
+            switch reading.1 {
             case .success(let registry): actions = registry; actionsReadError = nil
             case .failure(let error): actionsReadError = error.localizedDescription
             }
         })
         await capabilitiesDidChange?()
-        return try result.get()
+        return reading
     }
 
     public func addWorkspace(name: String, path: String, writable: Bool) async throws -> (added: WorkspaceRecord, refreshed: [WorkspaceRecord],

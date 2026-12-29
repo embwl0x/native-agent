@@ -51,22 +51,20 @@ extension ApprovalExecution {
     public func reconcileUnappliedChatToolApprovalExecutions(
         dataRoot: URL,
         records: [ApprovalRecord]
-    ) async -> (executed: Int, failures: Set<String>) {
+    ) async -> Set<String> {
         var failures: Set<String> = []
-        var executed = 0
         for rec in records where rec.replacedBy == nil && !rec.takenBack {
             guard let replay = Self.chatToolApprovalReplay(from: rec) else { continue }
             if rec.executedAction == nil {
                 nativeLog("[approvalReconcile] reconciling eligible resolved chat tool approval "
                     + "\(rec.id) action=\(rec.action) decision=\(rec.decision ?? "?")")
                 await applyResolvedChatToolApproval(from: rec, replay: replay, dataRoot: dataRoot)
-                executed += 1
             }
             if !(await ensureChatToolApprovalOutcomeReceipt(
                 approvalID: rec.id, dataRoot: dataRoot)) {
                 failures.insert(rec.id)
             }
         }
-        return (executed, failures)
+        return failures
     }
 }

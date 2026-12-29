@@ -49,6 +49,6 @@ public final class MacSleep {
 
 private func macPowerChanged(_ context: UnsafeMutableRawPointer?, _ service: io_service_t, _ message: UInt32,
                              _ argument: UnsafeMutableRawPointer?) {
-    let id = unsafe Int(bitPattern: argument)
+    let id = Int(bitPattern: argument)
     MainActor.assumeIsolated { MacSleep.shared.heard(message, id: id) }
 }

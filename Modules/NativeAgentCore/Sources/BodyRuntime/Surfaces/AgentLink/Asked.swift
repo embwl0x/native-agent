@@ -69,8 +69,15 @@ struct Asked: Sendable {
 
     func line(_ door: Door, _ key: String) -> URL { folder.appendingPathComponent(door.rawValue + "-" + key) }
 
-    func row(_ door: Door, _ key: String) throws -> Kept? {
-        guard let found = try find([door], "key = ?", [key]).first?.row else { return nil }
+    func rows(_ door: Door, keys: [String]) throws -> [String: Kept] {
+        guard !keys.isEmpty else { return [:] }
+        let rows = try find([door], "key IN (SELECT value FROM json_each(?))", [try Self.text(keys)])
+        return Dictionary(uniqueKeysWithValues: rows.map { ($0.row.key, $0.row) })
+    }
+
+    func row(_ door: Door, _ key: String, in page: [String: Kept]? = nil) throws -> Kept? {
+        let row = if let page { page[key] } else { try find([door], "key = ?", [key]).first?.row }
+        guard let found = row else { return nil }
         guard found.state != Self.unreadable else { throw Unreadable(door: door, key: key, place: found.facts) }
         return found
     }
@@ -103,6 +110,45 @@ struct Asked: Sendable {
             try Self.put(db, other.door, other.row)
             try Self.letAnswersGo(db)
             return true
+        }
+    }
+
+    private static func hasPickup(_ db: Database) throws -> Bool {
+        try db.columns(in: "asked").contains { $0.name == "pickup" }
+    }
+
+    func holdAnswer(key: String, address: String) throws {
+        try kept.write { db in
+            if try !Self.hasPickup(db) {
+                try db.execute(sql: """
+                    ALTER TABLE asked ADD COLUMN pickup TEXT;
+                    CREATE INDEX asked_pickup ON asked(at) WHERE pickup IS NOT NULL;
+                    """)
+            }
+            try db.execute(sql: "UPDATE asked SET pickup = coalesce(pickup, ?) WHERE door = ? AND key = ? AND state != ?",
+                           arguments: [address, Door.task.rawValue, key, Self.unreadable])
+            guard db.changesCount == 1 else { throw AgentContactFailure.missing }
+        }
+    }
+
+    func heldAnswers(owner: String) throws -> [(key: String, address: String)] {
+        try kept.read { db -> [(key: String, address: String)] in
+            guard try Self.hasPickup(db) else { return [] }
+            return try Row.fetchAll(db, sql: """
+                SELECT key, pickup FROM asked WHERE pickup IS NOT NULL AND door = ? AND state = 'completed'
+                    AND CASE WHEN json_valid(pickup) THEN json_extract(pickup, '$.owner') = ? AND json_extract(pickup, '$.claim') IS NULL END
+                ORDER BY at, key
+                """, arguments: [Door.task.rawValue, owner]).map { (key: $0["key"], address: $0["pickup"]) }
+        } ?? []
+    }
+
+    @discardableResult
+    func changePickup(key: String, from address: String? = nil, to next: String? = nil) throws -> Bool {
+        if address == nil, try kept.read({ try Self.hasPickup($0) }) != true { return false }
+        return try kept.write { db in
+            try db.execute(sql: "UPDATE asked SET pickup = ? WHERE door = ? AND key = ? AND pickup IS NOT NULL AND (? IS NULL OR pickup = ?)",
+                           arguments: [next, Door.task.rawValue, key, address, address])
+            return db.changesCount == 1
         }
     }
 

@@ -92,13 +92,14 @@ extension MindMemoryJudgment {
                     continue
                 }
                 guard let words = group["words"] as? String, !words.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-                      let source = group["source"] as? String, members.contains(where: { $0.source == source }),
+                      let source = group["source"] as? String, members.contains(where: { MemoryManagerPromise.clause(source, in: $0.source) == $0.source }),
                       let namedWhen = group["when"] as? String else { throw invalid("Kept groups need words, when and exact candidate evidence.") }
                 let evidence = members.map(\.evidence).reduce(into: [String]()) { result, source in
                     if !result.contains(source) { result.append(source) }
                 }.joined(separator: "\n")
                 var promise = MemoryManagerPromise(words: words.trimmingCharacters(in: .whitespacesAndNewlines),
                     when: namedWhen, source: evidence, prove: proofs == members.count, aim: aims.first)
+                promise.instant = members.first(where: { $0.when == namedWhen })?.instant
                 if promise.prove == true, members.allSatisfy({ $0.subjects?.isEmpty == false }) {
                     promise.subjects = members.flatMap { $0.subjects ?? [] }
                 }

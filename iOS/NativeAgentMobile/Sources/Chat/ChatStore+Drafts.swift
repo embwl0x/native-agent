@@ -3,6 +3,24 @@ import NativeAgentShared
 // Blueprint: | `ChatStore+Drafts.swift` | What is typed and attached but not sent: saved as it changes, by pairing and conversation, and left with the Mac it was written for |
 
 extension ChatStore {
+    func draftRows(excluding published: Set<String>) -> [(id: String, title: String)] {
+        _ = draftMembership
+        let pairing = currentPairing ?? ""
+        var seen = published.union([Self.nilQueueSessionKey])
+        var rows: [(id: String, title: String)] = []
+        func add(_ session: String?, _ words: String, _ files: [MultimodalAttachment]) {
+            guard let id = Self.cleanSessionID(session), seen.insert(id).inserted else { return }
+            let first = String(words.prefix(160).prefix { !$0.isNewline }).trimmedNonEmpty
+            rows.append((id, first ?? files.first?.name ?? "New conversation"))
+        }
+        for draft in drafts.reversed() where draft.pairing == pairing { add(draft.session, draft.text, draft.attachments) }
+        for send in outgoing where send.pairingFingerprint == pairing { add(send.sessionID, send.text, send.attachments) }
+        for speech in unsentSpeech where (speech.pairing ?? speech.draft?.pairing ?? pairing) == pairing {
+            add(speech.session, speech.text, speech.draft?.attachments ?? [])
+        }
+        return rows
+    }
+
     func draft(in session: String) -> ChatDraft? {
         let pairing = currentPairing ?? ""
         return drafts.first { $0.session == session && $0.pairing == pairing }

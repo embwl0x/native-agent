@@ -59,7 +59,6 @@ public actor NativeContextFlowRuntime: ContextTurnPreparing {
     var semanticQueryTasks: [UUID: Task<Void, Never>] = [:]
     var semanticQueryEpoch: UInt64 = 0
     private var startupFailure: String?
-    private let memoryProvenanceIndex: MemoryAtomRecordIndex
     let livedStories = LivedMomentContext.Stories()
 
     public init(dataRoot: URL = PersistenceCore.defaultDataRoot()) {
@@ -68,7 +67,6 @@ public actor NativeContextFlowRuntime: ContextTurnPreparing {
             == PersistenceCore.defaultDataRoot().standardizedFileURL
             ? DispatchContextMemoryPressureObserver()
             : nil
-        self.memoryProvenanceIndex = MemoryAtomRecordIndex()
     }
 
     private var usesLiveAppBody: Bool {
@@ -119,11 +117,7 @@ public actor NativeContextFlowRuntime: ContextTurnPreparing {
                 store: store,
                 arena: arena,
                 mirrorProvider: provider,
-                compiledProjectionProviders: [MemoryContext(
-                    memory: memory,
-                    provenanceIndex: memoryProvenanceIndex,
-                    dataRoot: dataRoot
-                ),
+                compiledProjectionProviders: [MemoryContext(memory: memory, dataRoot: dataRoot),
                 LivedMomentContext(stories: livedStories, memory: memory, dataRoot: dataRoot),
                 ResidentWorkContext(dataRoot: dataRoot),
                 KnowledgeGraphContext(dataRoot: dataRoot),
@@ -336,7 +330,7 @@ public actor NativeContextFlowRuntime: ContextTurnPreparing {
     }
 
     private func served(for request: ContextTurnRequest, turn: Turn) async -> ServedAsks.Near {
-        guard request.memoryRecallEnabled, !request.pointsBack, let asked = request.queryEmbedding, let vector = asked.ask,
+        guard request.memoryRecallEnabled, !request.saysLittle, let asked = request.queryEmbedding, let vector = asked.ask,
               let audience = Met.audience(of: turn, surface: request.surface.rawValue) else { return ServedAsks.Near() }
         do {
             return try await ExperienceStore.at(dataRoot).served(.init(audience: audience, epoch: asked.modelFingerprint))
@@ -357,10 +351,9 @@ public actor NativeContextFlowRuntime: ContextTurnPreparing {
         let resolution = NativeContextMemoryProvenance.attach(to: prepared)
         if resolution.unresolvedMemoryAtomCount > 0 {
             nativeLog(
-                "[context-flow] memory provenance MISS: resolved %d of %d packet memory atoms, index size %d",
+                "[context-flow] memory provenance MISS: resolved %d of %d packet memory atoms",
                 resolution.resolvedMemoryAtomCount,
-                resolution.requestedMemoryAtomCount,
-                memoryProvenanceIndex.count
+                resolution.requestedMemoryAtomCount
             )
             TurnTraceBus.fireFromContext(
                 kind: "context.memory_provenance_miss",
@@ -370,7 +363,6 @@ public actor NativeContextFlowRuntime: ContextTurnPreparing {
                     "requestedMemoryAtomCount": .int(Int64(resolution.requestedMemoryAtomCount)),
                     "resolvedMemoryAtomCount": .int(Int64(resolution.resolvedMemoryAtomCount)),
                     "unresolvedMemoryAtomCount": .int(Int64(resolution.unresolvedMemoryAtomCount)),
-                    "provenanceIndexCount": .int(Int64(memoryProvenanceIndex.count)),
                 ]), turn: turn
             )
         }
@@ -464,9 +456,5 @@ extension NativeContextFlowRuntime {
         let mark = ContextSelectionConfiguration().sameAskMark(forModel: await memoryRuntime?.embeddingRuntimeSnapshot()?.modelId)
         try await ExperienceStore.at(dataRoot).serve(standing.leaned.map(\.id.rawValue),
             passed: standing.unused.map { ($0.id.rawValue, $0.reading, $0.strength) }, for: turnID, sameAsk: mark)
-    }
-
-    public nonisolated func memoryRecordAtomID(forRecordID recordID: String) -> ContextAtomID? {
-        memoryProvenanceIndex.atomID(forRecordID: recordID)
     }
 }

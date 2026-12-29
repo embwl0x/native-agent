@@ -39,6 +39,9 @@ public struct DeskHoldConflict: LocalizedError, Sendable {
 }
 
 extension DeskStore {
+    private var holdsPath: URL { deskDir.appendingPathComponent("holds.json") }
+    package var holdPaths: [URL] { [holdsPath, PartRunStore.directory(root: dataRoot)] }
+
     private func retainedRun(_ hold: DeskHold) throws -> Bool {
         try hold.by.hasPrefix("run ") && PartRunStore.exists(String(hold.by.dropFirst(4)), root: dataRoot)
     }
@@ -49,13 +52,15 @@ extension DeskStore {
 
     @concurrent public func runHold(_ refs: [String]) async throws -> DeskHoldConflict? {
         try await editHolds { holds, state in
-            for ref in refs {
-                if let item = Self.holdItem(ref, state), let held = holds[item.handle] {
-                    return DeskHoldConflict(holder: held, subject: "desk." + item.alias)
-                }
-            }
-            return nil
+            Self.conflict(in: holds, for: refs.compactMap { Self.holdItem($0, state) })
         }
+    }
+
+    private static func conflict(in holds: [String: DeskHold], for items: [DeskItem]) -> DeskHoldConflict? {
+        for item in items {
+            if let hold = holds[item.handle] { return DeskHoldConflict(holder: hold, subject: "desk." + item.alias) }
+        }
+        return nil
     }
 
     @concurrent public func hold(_ refs: [String], run: String, session: String?) async throws -> [String] {
@@ -98,6 +103,11 @@ extension DeskStore {
         return state.items.first { !$0.status.isTerminal && ($0.handle == key || $0.alias == key) }
     }
 
+    func checkHoldsUnlocked(_ items: [DeskItem], in state: DeskState) throws {
+        let conflict = try editHoldsUnlocked(in: state) { Self.conflict(in: $0, for: items) }
+        if let conflict { throw conflict }
+    }
+
     @concurrent private func editHolds<T: Sendable>(_ edit: @Sendable (inout [String: DeskHold], DeskState) throws -> T) async throws -> T {
         try await DurableFiles.withFileLock(opsPath) {
             let feed = try await readFeedUnlocked()
@@ -106,8 +116,8 @@ extension DeskStore {
         }
     }
 
-    func editHoldsUnlocked<T: Sendable>(in state: DeskState, _ edit: (inout [String: DeskHold]) throws -> T) throws -> T {
-        let path = deskDir.appendingPathComponent("holds.json")
+    private func editHoldsUnlocked<T: Sendable>(in state: DeskState, _ edit: (inout [String: DeskHold]) throws -> T) throws -> T {
+        let path = holdsPath
         let saved = Kept<[String: DeskHold]>.at(path, empty: [:], form: .json().namingDamage {
             PersistenceCoreError.ioFailure("Desk holds at \(path.path) are unavailable: \($0.localizedDescription). Existing bytes were preserved.")
         })

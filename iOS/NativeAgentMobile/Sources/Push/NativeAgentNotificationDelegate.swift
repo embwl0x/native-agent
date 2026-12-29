@@ -17,12 +17,12 @@ final class NativeAgentNotificationDelegate: NSObject, UNUserNotificationCenterD
             let current = AgentNameCache.fingerprint(iCloudBridge.shared.pairingSecretForPhoneRequests)
             let visible: Bool
             switch destination.place {
-            case .ask(let id): visible = PhoneRequests.shared.visibleAskID == id
+            case .ask(let id): visible = PhoneRequests.shared.visibleAskID == id && room.covering == nil && !room.isDrawerOpen
             case .chat(let id): visible = ChatStore.inFront == id
             default: visible = false
             }
             let here = destination.pairing == nil || destination.pairing == current
-            done(here && visible && room.covering == nil && !room.isDrawerOpen ? [] : NativeAgentNotificationDelegatePresentation.foregroundPresentationOptions)
+            done(here && visible ? [] : NativeAgentNotificationDelegatePresentation.foregroundPresentationOptions)
         }
     }
 
@@ -51,15 +51,9 @@ final class NativeAgentNotificationDelegate: NSObject, UNUserNotificationCenterD
             DispatchQueue.main.async { done() }
             return
         }
-        let destination = action.destination
-        let event = NativeAgentRemoteNotificationPayload.eventID(in: response.notification.request.content.userInfo)
-        let opened = event.map { KnownWord(event: $0, at: Date()) }
         Task { @MainActor in
-            PhoneDestinations.shared.open(destination)
+            PhoneDestinations.shared.open(action.destination)
             done()
-            guard let opened, destination.conversation == nil, action.source != "inbox_digest",
-                  action.source != "notification_preparation_failed" else { return }
-            await iCloudBridge.shared.tellKnown([opened], pairing: destination.pairing)
         }
     }
 }

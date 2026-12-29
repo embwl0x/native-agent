@@ -29,20 +29,36 @@ struct ChatReasoningReplay: Sendable {
         provider = profile.providerId
         model = input.model
         let system = try OpenAITransport.chatMessages(messages: [], system: input.system)
-        let plain = try input.messages.map { try chatCompletionsMessages(from: $0) }
-        var thread = try ReasoningThread(opening: ["system": system, "tools": body["tools"] ?? []])
+        var signed = try input.messages.map { try chatCompletionsMessages(from: $0) }
+        let call = input.call
+        let session = call.cacheScope ?? call.session ?? ""
+        var agreed: [[Data]]? = profile.extendsWholeRequest && !session.isEmpty ? [] : nil
+        func matches(_ thought: LLMReasoning) -> Bool { thought.provider == profile.providerId && thought.model == input.model }
+        let needsThread = mode != .content || input.messages.indices.contains { index in
+            guard signed[index].first?["tool_calls"] != nil else { return false }
+            return input.messages[index].content.contains {
+                guard case .reasoning(let thought) = $0 else { return false }
+                return thought.prefix != nil && matches(thought)
+            }
+        }
+        var thread = needsThread ? try ReasoningThread(opening: ["system": system, "tools": body["tools"] ?? []]) : nil
         var thoughts: [(row: Int, thought: LLMReasoning, value: JSONValue, agrees: Bool)] = []
         for (index, message) in input.messages.enumerated() {
-            if plain[index].first?["tool_calls"] != nil {
+            if signed[index].first?["tool_calls"] != nil {
                 for case .reasoning(let thought) in message.content {
-                    thoughts.append((index, thought, try JSONValue.parse(thought.item), thought.provider == profile.providerId
-                        && thought.model == input.model && (thought.prefix == nil || thought.prefix == thread.digest)))
+                    thoughts.append((index, thought, try JSONValue.parse(thought.item), matches(thought)
+                        && (thought.prefix == nil || thought.prefix == thread?.digest)))
                 }
             }
-            for row in plain[index] { try thread.add(row, role: message.role.rawValue) }
+            guard thread != nil else { continue }
+            agreed?.append([])
+            for row in signed[index] {
+                let bytes = try JSONSerialization.data(withJSONObject: row, options: [.sortedKeys])
+                try thread?.add(bytes, role: message.role.rawValue)
+                agreed?[index].append(bytes)
+            }
         }
-        prefix = mode == .content ? nil : thread.digest
-        var signed = plain
+        prefix = mode == .content ? nil : thread?.digest
         var run = ReasoningRun()
         for held in thoughts.reversed() {
             guard run.admits(held.thought, agrees: held.agrees) else { break }
@@ -57,9 +73,7 @@ struct ChatReasoningReplay: Sendable {
             if mode == .callExtra, signed[index].first?["tool_calls"] != nil { Self.sign(&signed[index][0], with: [:]) }
             if mode == .content, profile.owesReasoningOnEveryAssistantRow { Self.fillMissingReasoning(in: &signed[index]) }
         }
-        let call = input.call
-        let session = call.cacheScope ?? call.session ?? ""
-        guard profile.extendsWholeRequest, !session.isEmpty else {
+        guard let agreed else {
             body["messages"] = system + signed.flatMap { $0 }
             return
         }
@@ -68,8 +82,10 @@ struct ChatReasoningReplay: Sendable {
             "verified": call.cacheScope ?? call.turn?.verifiedSessionID ?? "", "scope": session, "root": call.turn?.dataRoot.path ?? "",
             "model": input.model, "tools": body["tools"] ?? [], "system": system]
         let key = Data(SHA256.hash(data: try JSONSerialization.data(withJSONObject: identity, options: [.sortedKeys]))).base64EncodedString()
-        let rendered = try signed.map { try $0.map { try JSONSerialization.data(withJSONObject: $0, options: [.sortedKeys]) } }
-        let agreed = try plain.map { try $0.map { try JSONSerialization.data(withJSONObject: $0, options: [.sortedKeys]) } }
+        var rendered = agreed
+        for index in signed.indices where signed[index].first?["tool_calls"] != nil {
+            rendered[index][0] = try JSONSerialization.data(withJSONObject: signed[index][0], options: [.sortedKeys])
+        }
         let root = call.turn?.dataRoot ?? PersistenceCore.defaultDataRoot()
         let window = FirstPartyModelCatalog.descriptor(for: input.model, providerID: profile.providerId, dataRoot: root)?.contextLength ?? 0
         let prior = input.thoughtsRefused ? nil : try await SentConversation.ledger.read(key, root: root)

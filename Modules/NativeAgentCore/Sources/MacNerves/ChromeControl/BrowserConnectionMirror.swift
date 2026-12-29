@@ -4,26 +4,28 @@ import NativeAgentCore
 import PersistenceCore
 import Synchronization
 
-// Blueprint: | `BrowserConnectionMirror.swift` | `BrowserConnectionMirror`; Which browser web work belongs to: Chrome on a Mac that has it, connected or not, else the Mac's own; the live link, and the one refusal that carries its Reconnect card. nil is unobserved. |
+// Blueprint: | `BrowserConnectionMirror.swift` | `BrowserConnectionMirror`; Which browser web work belongs to: Chrome on a Mac that has it, connected or not, else the Mac's own; the live link, and the one refusal that carries its Reconnect card. nil is unobserved or connecting. |
 
 public enum BrowserConnectionMirror {
-    private static let value = Mutex<ChromeControlConnectionState?>(nil)
+    private static let value = Mutex<(state: ChromeControlConnectionState?, attaching: Bool)>((nil, false))
 
     public struct DidChange: NotificationCenter.AsyncMessage {
         public typealias Subject = NSObject
     }
-    static func set(_ state: ChromeControlConnectionState) {
+    static func set(_ state: ChromeControlConnectionState, attaching: Bool) {
         let changed = value.withLock { previous in
-            guard previous != state else { return false }
-            previous = state
+            guard previous.state != state || previous.attaching != attaching else { return false }
+            previous = (state, attaching)
             return true
         }
         if changed { NotificationCenter.default.post(DidChange()) }
     }
 
-    public static var connected: Bool? { value.withLock { $0.map { $0 == .connected } } }
+    public static var connected: Bool? { value.withLock { $0.attaching ? nil : $0.state.map { $0 == .connected } } }
 
-    package static var wasConnected: Bool { value.withLock { $0 == .disconnected } }
+    package static var needsConnection: Bool { value.withLock { !$0.attaching && $0.state != .connected } }
+
+    package static var wasConnected: Bool { value.withLock { $0.state == .disconnected } }
 
     package static var chrome: URL? { NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.google.Chrome") }
 
@@ -38,6 +40,7 @@ public enum BrowserConnectionMirror {
     }
 
     package static var guidance: String {
+        if value.withLock({ $0.attaching }) { return "Chrome is connecting." }
         if usesChrome { return notConnected + " Web work waits for it. A chrome action puts its Reconnect card in the chat." }
         let browser = MacApplications.defaultBrowser.map { " Default: " + $0 + "." } ?? ""
         return "This Mac has no Chrome. Use mac.look and mac.act in the open browser or web.read for a URL." + browser

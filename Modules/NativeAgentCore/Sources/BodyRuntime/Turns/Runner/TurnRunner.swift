@@ -30,8 +30,8 @@ public actor TurnRunner {
     ) async rethrows -> T {
         let wake = turn.with(\.client, llm).with(\.admission, nil).with(\.providerChoice, nil)
         let admit: @Sendable (Turn) async throws -> Turn = { [self] turn in
-            let admission = try await self.engine.router.checkedRouteAdmission(for: "chat")
-            return try await self.withModelContext(admission, turn: turn) { $0 }
+            let admission = try await self.engine.router.checkedRouteAdmission(for: "chat", serviceTierOverride: turn.requestedServiceTier)
+            return await self.bindModelContext(admission, turn: turn)
         }
         return try await body(wake, admit)
     }
@@ -145,7 +145,7 @@ public actor TurnRunner {
             }
             var work = work
             work.prefixTelemetry = ConversationPrefixTelemetrySink()
-            let checkpointWrite = Result<Void, any Error> {
+            let admissionCheck = Result<Void, any Error> {
                 guard let admission else { return }
                 try TurnCheckpointWriter.retainAdmission(admission, sessionID: sessionID, turn: turn, dataRoot: engine.remPinsDataRoot)
             }
@@ -154,7 +154,7 @@ public actor TurnRunner {
                 message: message, sessionId: sessionID, route: route, fileAccess: fileAccess,
                 attachments: attachments, persona: persona, surface: surface,
                 suppressUserAppend: suppressUserAppend, progress: progress,
-                turn: turn, work: work, checkpointWrite: checkpointWrite)
+                turn: turn, work: work, admissionCheck: admissionCheck)
             let requested = model.trimmingCharacters(in: .whitespacesAndNewlines)
             execution.response.requestedModel = requested.isEmpty ? nil : requested
             return execution

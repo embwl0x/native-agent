@@ -98,15 +98,6 @@ extension AppModel {
     }
 
 
-    func saveMacControlPolicy(
-        _ policy: MacControlPolicyWireSnapshot,
-        comparedTo baseline: MacControlPolicyWireSnapshot,
-        guardedByLockedPolicy: (@Sendable ([String: JSONValue]) throws -> Void)? = nil
-    ) async throws -> TrustPolicy {
-        try await TrustPolicyActions(dataRoot: engine.dataRoot)
-            .saveMacControlPolicy(policy, comparedTo: baseline, guardedByLockedPolicy: guardedByLockedPolicy)
-    }
-
     func macControlNotify(title: String, message: String) async throws -> Bool {
         let turn = TurnRequest(message: "", sessionID: nil, surface: "native_actions",
             envelope: TurnEnvelope.personOnMac("mac_ui:mac_control.notify", surface: "native_actions")).turn(dataRoot: engine.dataRoot)

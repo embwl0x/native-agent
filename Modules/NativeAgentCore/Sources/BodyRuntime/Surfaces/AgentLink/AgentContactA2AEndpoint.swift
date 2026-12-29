@@ -9,12 +9,13 @@ public struct AgentContactA2AEndpoint: Sendable {
     public enum Response: @unchecked Sendable {
         case json([String: Any], onSent: (@Sendable () async -> Void)? = nil, onFailed: (@Sendable () -> Void)? = nil)
         case stream(id: Any, events: AsyncStream<AgentContactEvent>, version: String,
-                    metadata: JSONValue, onSent: @Sendable (AgentContactEvent) async -> Void, settle: @Sendable (Bool) -> Void)
+                    metadata: JSONValue, onSent: @Sendable (AgentContactEvent) async -> Void, unfinished: @Sendable () -> Void,
+                    settle: @Sendable (Bool) -> Void)
 
         func failed() {
             switch self {
             case .json(_, _, let onFailed): onFailed?()
-            case .stream(_, _, _, _, _, let settle): settle(false)
+            case .stream(_, _, _, _, _, let unfinished, let settle): unfinished(); settle(false)
             }
         }
     }
@@ -89,36 +90,55 @@ public struct AgentContactA2AEndpoint: Sendable {
         }
     }
 
-    private func heldResponse(principal: AgentBridgePrincipal) async throws -> AgentContactHeldResponse {
-        do { return try AgentContactHeldResponse(principal: principal, dataRoot: tasks.dataRoot, via: "a2a") }
-        catch {
-            throw AgentContactFailure(code: -32603, message: "Held-message drain failed: "
-                + NativeAgentSecretRedactor.redactText(error.localizedDescription) + ". No held message was taken.")
+    private func heldResponse(principal: AgentBridgePrincipal, task: String) -> (AgentContactHeldResponse?, String?) {
+        do {
+            let held = try AgentContactHeldResponse(principal: principal, dataRoot: tasks.dataRoot, via: "a2a",
+                reading: NativeAgentA2AWire.locator(task)?.request)
+            return (held, nil)
+        } catch {
+            return (nil, NativeAgentSecretRedactor.redactText(error.localizedDescription))
         }
     }
 
     private func replyResponse(id: Any, task: AgentContactTask, principal: AgentBridgePrincipal,
                                version: String, sending: Bool = false) async throws -> Response {
-        var projected = try NativeAgentA2AWire.project(task, version: version)
-        let held = try await heldResponse(principal: principal)
-        if case .object(let fields) = held.metadata, !fields.isEmpty { projected["metadata"] = held.metadata.foundationObject }
+        let (held, issue) = heldResponse(principal: principal, task: task.id)
+        var heldError = issue
+        var promised = false
+        if let held, !task.state.terminal, let read = NativeAgentA2AWire.read(task.id, version: version) {
+            do { promised = try held.keep(read, taskID: task.id) }
+            catch { heldError = NativeAgentSecretRedactor.redactText(error.localizedDescription) }
+        }
+        var projected: [String: Any]
+        do { projected = try NativeAgentA2AWire.project(task, version: version, held: promised, heldError: heldError) }
+        catch {
+            held?.settle(false)
+            throw error
+        }
+        if let held, case .object(let fields) = held.metadata, !fields.isEmpty { projected["metadata"] = held.metadata.foundationObject }
         let fetched = replyAcknowledgement(task)
         return .json(NativeAgentA2AWire.result(id, sending && version == "1.0" ? ["task": projected] : projected),
-            onSent: { held.settle(true); await fetched?() }, onFailed: { held.settle(false) })
+            onSent: { await fetched?(); held?.settle(true) }, onFailed: {
+                held?.settle(false)
+                if sending { NativeAgentA2AWire.read(task.id, version: version)?.left(task.id, held: held) }
+            })
     }
 
     private func streamResponse(id: Any, task: String, principal: AgentBridgePrincipal, version: String) async throws -> Response {
         let events = try await tasks.subscribe(task, owner: principal.id)
-        let held = try await heldResponse(principal: principal)
-        return .stream(id: id, events: events, version: version, metadata: held.metadata,
-            onSent: eventAcknowledgement, settle: held.settle)
+        let (held, issue) = heldResponse(principal: principal, task: task)
+        let metadata = held?.metadata ?? .object(["held": .bool(false), "held_error": .string(issue ?? "")])
+        return .stream(id: id, events: events, version: version, metadata: metadata,
+            onSent: eventAcknowledgement, unfinished: {
+                NativeAgentA2AWire.read(task, version: version)?.left(task, held: held)
+            }, settle: { held?.settle($0) })
     }
 
     private func replyAcknowledgement(_ task: AgentContactTask) -> (@Sendable () async -> Void)? {
-        guard !task.text.isEmpty || !task.parts.isEmpty || task.delegatedCompletions?.isEmpty == false else { return nil }
+        guard task.state == .completed, !task.text.isEmpty || !task.parts.isEmpty || task.delegatedCompletions?.isEmpty == false else { return nil }
         let prose = task.parts.isEmpty ? task.text : Self.prose(task.parts)
         let files = task.parts.contains(where: \.isAttachment) || task.delegatedCompletions?.isEmpty == false
-        return { await tasks.recordReplyFetch(task, prose: prose, files: files) }
+        return { tasks.recordReplyFetch(task, prose: prose, files: files) }
     }
 
     private func eventAcknowledgement(_ event: AgentContactEvent) async {
@@ -128,10 +148,9 @@ public struct AgentContactA2AEndpoint: Sendable {
         case .artifact(let task, let artifactID, let parts, let append, let last):
             guard !parts.isEmpty else { return }
             let prose = artifactID == task.id + "-reply" ? Self.prose(parts) : ""
-            let start = !last && append ? task.text.utf8.count - prose.utf8.count : 0
             let files = last && !append && task.text.isEmpty && parts.contains(where: \.isAttachment)
                 && task.replyArtifacts(task.parts).last?.id == artifactID
-            await tasks.recordReplyFetch(task, prose: prose, byteOffset: start, files: files)
+            tasks.recordReplyFetch(task, prose: prose, files: files)
         case .status:
             break
         }

@@ -48,11 +48,12 @@ struct WorkGiven: DoorAnswer {
     }
 
     static func read(store: AgentJobStore, dataRoot: URL, turn: Turn?, agent: String? = nil, audience: AgentScreen.WorkAudience? = nil,
-                     limit: Int, offset: Int = 0, reach: Reach = .mind, whole: Bool = false) throws -> WorkGiven {
+                     limit: Int, offset: Int = 0, reach: Reach = .mind, settled: Bool = false, whole: Bool = false) throws -> WorkGiven {
         let (rows, availability) = receipts(root: dataRoot, agent: agent, audience: audience)
         var sources = availability
         let open = rows.count(where: \.owed), unknown = rows.count { $0.standing == .unconfirmed }
-        let page = Array(rows.dropFirst(offset).prefix(limit))
+        let listed = settled ? rows : rows.filter { $0.owed || $0.standing == .unconfirmed }
+        let page = Array(listed.dropFirst(offset).prefix(limit))
         var names: [String: String] = [:]
         do {
             for contact in try AgentPeerStore(dataRoot: dataRoot).list() { names["peer:" + contact.id] = contact.name }
@@ -85,21 +86,22 @@ struct WorkGiven: DoorAnswer {
             try store.jobs().filter { (agent == nil || $0.agent == agent) && audience?.allows($0.commission.session) != false }
                 .sorted { ($0.startedAt, $0.id) > ($1.startedAt, $1.id) }
         }
-        let given = (try? kept.get()) ?? [], mine = Array(given.dropFirst(offset).prefix(limit))
+        let given = (try? kept.get()) ?? [], standing = settled ? given : given.filter { !$0.state.isTerminal || $0.judgment == nil }
+        let mine = Array(standing.dropFirst(offset).prefix(limit))
         var spent = 0
         let pairs = try reach.told(0..<max(page.count, mine.count), spent: &spent) { at in
             Pair(job: mine.indices.contains(at) ? shown(mine[at]) : nil, delivery: page.indices.contains(at) ? delivery(page[at]) : nil)
         }
         for job in mine.prefix(pairs.count) { job.observed(by: turn) }
         let deliveries = pairs.compactMap(\.delivery), jobs = pairs.compactMap(\.job)
-        var answer = WorkGiven(deliveries: deliveries, deliveriesTotal: rows.count, deliveriesHasMore: rows.count - offset > deliveries.count,
+        var answer = WorkGiven(deliveries: deliveries, deliveriesTotal: rows.count, deliveriesHasMore: listed.count - offset > deliveries.count,
             openCount: open, deliveryUnknownCount: unknown, sourceAvailability: sources)
         switch kept {
         case .success:
             answer.jobsOpen = given.count { !$0.state.isTerminal }
             answer.jobsTotal = given.count
             answer.jobs = jobs
-            answer.jobsHasMore = given.count - offset > jobs.count
+            answer.jobsHasMore = standing.count - offset > jobs.count
         case .failure(let error): answer.jobsUnavailable = "Your jobs could not be read: \(error.localizedDescription)"
         }
         answer.hasMore = answer.deliveriesHasMore || answer.jobsHasMore == true

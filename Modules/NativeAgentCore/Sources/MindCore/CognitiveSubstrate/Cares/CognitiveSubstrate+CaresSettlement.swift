@@ -4,7 +4,7 @@ import NativeAgentCore
 
 // Blueprint: | `CognitiveSubstrate+CaresSettlement.swift` | Shared stance and complete-link merge transformations; a merge keeps every question still open |
 
-public struct CognitiveCareMerge: Sendable, Equatable {
+public struct CognitiveCareMerge: Codable, Sendable, Equatable {
     public var keep: UUID?
     public var intoIt: [UUID]
     public var why: String
@@ -14,23 +14,12 @@ public struct CognitiveCareMerge: Sendable, Equatable {
     }
 }
 
-public struct CognitiveCareStanceChange: Sendable, Equatable {
-    public var care: UUID
-    public var pressure: [Int]
-    public var stance: CognitiveCare.Stance
-
-    public init(care: UUID, pressure: [Int], stance: CognitiveCare.Stance) {
-        self.care = care; self.pressure = pressure; self.stance = stance
-    }
-}
-
 extension CognitiveSubstrate {
     func careMergeClusters(among inventory: [CognitiveCare], vectors: [UUID: [Float]], titles: [UUID: [Float]]) -> [[CognitiveCare]] {
         let ordered = inventory.sorted {
             if (titles[$0.id] != nil) != (titles[$1.id] != nil) { return titles[$0.id] != nil }
             return $0.createdAt != $1.createdAt ? $0.createdAt < $1.createdAt : $0.id.uuidString < $1.id.uuidString
         }
-        let rootsWithoutQuestions = Set(ordered.filter { !holdsQuestions($0) }.map(\.id))
         let near = ordered.map { care -> (standing: [UUID: Double], relatives: [UUID: Double]) in
             let others = ordered.filter { $0.id != care.id }
             func matches(_ vector: [Float]?) -> [UUID: Double] {
@@ -40,8 +29,6 @@ extension CognitiveSubstrate {
                 })
                 let nearby = Self.careMeaningStanding(scores, among: others).filter {
                     Set($0.care.with) == Set(care.with)
-                        && (care.open == nil || !rootsWithoutQuestions.contains($0.care.id))
-                        && ($0.care.open == nil || !rootsWithoutQuestions.contains(care.id))
                 }
                 return Dictionary(uniqueKeysWithValues: nearby.map { ($0.care.id, $0.deviation) })
             }
@@ -89,14 +76,6 @@ extension CognitiveSubstrate {
         return clusters
     }
 
-    static func careStancePressure(_ care: CognitiveCare) -> [CognitiveCare.Moment] {
-        let lastChange = care.story.lastIndex(where: \.isStanceTransition)
-        return care.story.enumerated().compactMap { index, entry in
-            guard entry.stancePressure != nil, lastChange.map({ index > $0 }) ?? true else { return nil }
-            return entry
-        }
-    }
-
     static func settleCareStance(_ stance: CognitiveCare.Stance, source: String,
                                  at now: Date, care: inout CognitiveCare) {
         guard care.stance != stance else { return }
@@ -110,39 +89,6 @@ extension CognitiveSubstrate {
         var arrival = CognitiveCare.Moment(at: now, moved: 0, by: .agent, felt: "became", note: stance.text, source: source, stanceChange: stance)
         arrival.relinquishedStance = false
         care.record(arrival)
-    }
-
-    static func applyCareStances(_ night: CognitiveCareNight, original: [UUID: CognitiveCare], at now: Date,
-                                cares: inout [UUID: CognitiveCare], changed: inout [UUID], outcomes: inout [JSONValue]) -> Int {
-        let shown = Dictionary(night.keys.values.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-        var count = 0
-        var decided = Set<UUID>()
-        for answer in night.stanceChanges {
-            func outcome(_ result: String) {
-                outcomes.append(.object(["care": .string(answer.care.uuidString),
-                    "pressure": .array(answer.pressure.map { .int(Int64($0)) }),
-                    "stance": .object(["text": .string(answer.stance.text), "because": .string(answer.stance.because),
-                                       "unless": .string(answer.stance.wouldChangeMind)]), "outcome": .string(result)]))
-            }
-            guard !decided.contains(answer.care), let captured = shown[answer.care],
-                  original[answer.care]?.unconsidered == captured.unconsidered, var care = cares[answer.care],
-                  care.fadedAt == nil, let old = care.stance, old != answer.stance else {
-                outcome("skipped: repeated, changed, missing, faded or unchanged stance"); continue
-            }
-            let evidence = Self.careStancePressure(captured)
-            let indices = Set(answer.pressure)
-            guard !indices.isEmpty, indices.allSatisfy({ $0 > 0 && $0 <= evidence.count }),
-                  indices.allSatisfy({ evidence[$0 - 1].at <= now }) else {
-                outcome("skipped: invalid or future pressure evidence"); continue
-            }
-            outcome("changed stance")
-            Self.settleCareStance(answer.stance, source: night.source, at: now, care: &care)
-            cares[care.id] = care
-            changed.append(care.id)
-            decided.insert(care.id)
-            count += 1
-        }
-        return count
     }
 
     static func applyCareMerges(_ night: CognitiveCareNight, original: [UUID: CognitiveCare], at now: Date,

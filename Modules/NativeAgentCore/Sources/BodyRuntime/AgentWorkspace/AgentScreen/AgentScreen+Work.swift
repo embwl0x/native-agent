@@ -12,29 +12,36 @@ extension AgentScreen {
         let session: String?
         let peer: String?
         let limited: Bool
+        let named: Bool
         let prefix: String
 
-        var opened: Self { Self(session: session, peer: peer, limited: false, prefix: prefix) }
+        var opened: Self { Self(session: session, peer: peer, limited: false, named: true, prefix: prefix) }
 
-        private init(session: String?, peer: String?, limited: Bool, prefix: String) {
+        private init(session: String?, peer: String?, limited: Bool, named: Bool, prefix: String) {
             self.session = session
             self.peer = peer
             self.limited = limited
+            self.named = named
             self.prefix = prefix
         }
 
         init(_ workspace: WorkspaceOperation, scope: String?, root: URL) {
             let turn = workspace.turn
             let caller = turn.flatMap { PeerDataTaint.attestedPeerID(turn: $0) }
-            let restricted = caller != nil || turn?.untrustedSteering == true
-                || turn?.originPrincipal.hasPrefix("agent:") == true
-                || SessionConversation.kind(scope, dataRoot: root)?.isPeerConversation == true
-                || scope.map(AgentJob.isID) == true || turn?.workingHelper != nil
+            let restricted = Self.limits(turn, scope: scope, root: root)
             limited = restricted
+            named = !restricted || !workspace.previewing && turn.map { $0.doorPreview == nil && Presences.shown(to: $0) } == true
             let verified = turn?.verifiedSessionID
             session = restricted && verified != scope ? nil : scope
             peer = caller
             prefix = restricted ? "work:" + SHA256Hex.of(utf8: (caller ?? "") + "\u{0}" + (scope ?? "")) + ":" : "work:"
+        }
+
+        static func limits(_ turn: Turn?, scope: String?, root: URL) -> Bool {
+            turn.flatMap { PeerDataTaint.attestedPeerID(turn: $0) } != nil || turn?.untrustedSteering == true
+                || turn?.originPrincipal.hasPrefix("agent:") == true
+                || SessionConversation.kind(scope, dataRoot: root)?.isPeerConversation == true
+                || scope.map(AgentJob.isID) == true || turn?.workingHelper != nil
         }
 
         func allows(_ scope: String?) -> Bool { !limited || (session != nil && scope == session) }
@@ -57,6 +64,11 @@ extension AgentScreen {
         enum Priority: Int, Sendable {
             case returned, decision, slipping, mine, person, other, busy, observed
         }
+        struct Moving: Sendable {
+            let place: String
+            let text: String
+            let doing: String?
+        }
         let key: String
         let mark: Mark
         let priority: Priority
@@ -68,7 +80,8 @@ extension AgentScreen {
         var peerSource: String?
         var send: String?
         var program = false
-        var moving: String?
+        var moving: Moving?
+        var own = false
         var changed: Bool { previous?.fp != mark.fp }
         var needsLook: Bool { priority == .person || priority.rawValue <= Priority.slipping.rawValue }
         func line(_ now: Date, short: Bool) -> String {
@@ -111,7 +124,6 @@ extension AgentScreen {
 
     struct WorkReading: Sendable {
         var rows: [WorkMatter] = []
-        var seenReturns = 0
         var gaps: [String] = []
         let audience: WorkAudience
         let now: Date
@@ -127,7 +139,7 @@ extension AgentScreen {
             self.opening = opening
             if let problem = seen?.problem { gaps.append(audience.limited ? "last look unavailable" : problem) }
             for key in ["work", "held", "desk"] {
-                if world.unread.contains(key) || world.pending.contains(key) || world.failures[key] != nil {
+                if world.unread.contains(key) || world.pending.contains(key) && !opening || world.failures[key] != nil {
                     gaps.append(key + (world.pending.contains(key) ? " refreshing" : " unavailable"))
                 }
             }
@@ -160,9 +172,9 @@ extension AgentScreen {
             }
         }
 
-        func underway(_ who: String, _ title: String, since: Date?) -> String {
+        func underway(_ who: String, _ title: String, at place: String, since: Date?, doing: String? = nil) -> WorkMatter.Moving {
             let time = since.map { " (" + AgentScreen.age(max(0, now.timeIntervalSince($0))) + ")" } ?? ""
-            return AgentScreen.clip(who, 24) + ": " + AgentScreen.clip(title, 56) + time
+            return .init(place: place, text: AgentScreen.clip(who, 24) + ": " + AgentScreen.clip(title, 56) + time, doing: doing)
         }
 
         private func gapsContain(_ world: AgentWorld, _ key: String) -> Bool {
@@ -172,26 +184,25 @@ extension AgentScreen {
         @discardableResult
         mutating func add(_ id: String, _ mark: Mark, _ priority: WorkMatter.Priority, _ lead: String, _ read: String,
                           detail: String = "", identity: String = "", settled: Bool = false, peerSource: String? = nil, send: String? = nil, program: Bool = false,
-                          moving: String? = nil) -> Bool {
+                          moving: WorkMatter.Moving? = nil, own: Bool = false) -> Bool {
             let key = audience.prefix + id
             let old = seen?.marks[key]
-            if settled && (old == nil || old?.fp == mark.fp) { return false }
+            if settled, old == nil || old?.fp == mark.fp || opening && now.timeIntervalSince1970 - mark.at > 86_400 { return false }
             if let old, old.at > mark.at, old.fp != mark.fp {
                 if !gaps.contains("older evidence than last look") { gaps.append("older evidence than last look") }
                 return false
             }
             let row = WorkMatter(key: key, mark: mark, priority: priority, lead: lead, read: read, detail: detail, identity: identity, previous: old,
-                                 peerSource: peerSource, send: send, program: program, moving: moving)
+                                 peerSource: peerSource, send: send, program: program, moving: moving, own: own)
             if !opening || row.changed || row.needsLook || moving != nil || audience.peer != nil { rows.append(row) }
             return true
         }
 
         private mutating func jobs(_ world: AgentWorld) {
-            for job in world.work where audience.allows(job.scope) {
+            for job in world.work where audience.allows(job.scope) && !job.judged {
                 let id = "job:" + job.id
                 let mark = job.mark
                 if opening, job.needsJudgment, seen?.marks[audience.prefix + id] == mark {
-                    seenReturns += 1
                     continue
                 }
                 let worker = job.own ? job.helper.map { "my line as " + $0 } ?? "my line" : job.name
@@ -214,20 +225,22 @@ extension AgentScreen {
                     priority = .observed
                     next = job.judgment ?? "ended"
                 }
-                let title = audience.limited ? "brief withheld" : AgentScreen.clip(job.title, 76)
+                let title = audience.named ? AgentScreen.clip(job.title, 76) : "brief withheld"
                 let who = job.working && job.state != .needsYou ? "" : AgentScreen.clip(worker, 32) + " · "
                 let lead = [next, who + job.status, title, AgentJob.shortName(job.id)].joined(separator: " · ")
                 var detail = job.evidence.map { " · " + $0 } ?? ""
-                if !audience.limited && !opening { detail += " · I asked " + NativeTimestampFormat.plainZulu(job.at) }
+                if !audience.limited && !opening { detail += " · I asked " + NativeTimestampFormat.local(job.at) }
                 if let handle = job.desk, !opening, !audience.limited {
                     if !gapsContain(world, "desk"), let desk = world.desk, let item = desk.commissionItem(handle) {
                         detail += " · desk." + item.alias + " " + AgentScreen.clip(AgentScreen.deskState(item), 48)
                     } else { detail += " · Desk link unconfirmed" }
                 }
                 if job.needsJudgment && !opening && !audience.limited { detail += job.acceptance.map { " · agent.accept " + $0 } ?? "" }
+                let there = world.presences?.presences.first { $0.agent == job.agent && $0.session == job.commission.sessionKey }?.title
                 add(id, mark, priority, lead, "agent.read {job:\"\(job.id)\"}", detail: detail,
                     settled: !job.working && !job.needsJudgment,
-                    moving: job.state == .working && job.wait == nil && !audience.limited ? underway(worker, job.title, since: job.at) : nil)
+                    moving: job.state == .working && job.wait == nil && job.inSight && !audience.limited
+                        ? underway(worker, there ?? job.title, at: job.commission.sessionKey.map { job.agent + "/" + $0 } ?? id, since: job.at, doing: there.map { _ in "on \"" + AgentScreen.clip(job.title, 60) + "\"" }) : nil)
             }
         }
 
@@ -240,7 +253,7 @@ extension AgentScreen {
             let present = Set(records.map(\.id))
             let marks: [String: Mark] = work.scoped ? [:] : seen?.marks ?? [:]
             let missing = marks.compactMap { key, value -> String? in
-                guard key.hasPrefix(prefix), value.fp == "awaited" else { return nil }
+                guard key.hasPrefix(prefix), HeldSend.openMarks.contains(value.fp) else { return nil }
                 let id = String(key.dropFirst(prefix.count))
                 return present.contains(id) ? nil : id
             }.sorted()
@@ -256,7 +269,7 @@ extension AgentScreen {
             for record in records {
                 guard let sent = record.sent, audience.allows(sent), let contact = sent.contact else { continue }
                 let state = record.withdrawn != nil ? "withdrawn" : record.answered != nil ? "answered"
-                    : record.passed != nil ? "passed over" : "awaited"
+                    : record.passed != nil ? "passed over" : HeldSend.openMark
                 let at = record.withdrawn?.at ?? record.answered?.at ?? record.passed?.at ?? sent.at
                 let late = record.silenceUnreviewed(at: now)
                 let next = record.nextMove(at: now)
@@ -271,7 +284,7 @@ extension AgentScreen {
                     detail = delivered ? " · delivered, no answer yet" : " · delivery unconfirmed here"
                 }
                 if !opening && !audience.limited {
-                    detail += (sent.byPerson == true ? " · user asked " : " · I asked ") + NativeTimestampFormat.plainZulu(sent.at)
+                    detail += (sent.byPerson == true ? " · user asked " : " · I asked ") + NativeTimestampFormat.local(sent.at)
                 }
                 let lead = [next, name, state, "exchange " + String(record.id.prefix(8))].joined(separator: " · ")
                 let priority: WorkMatter.Priority
@@ -279,7 +292,7 @@ extension AgentScreen {
                 else if record.awaited { priority = .other }
                 else if record.answered != nil && record.delivered == nil { priority = .mine }
                 else { priority = .observed }
-                add("held:" + record.id, Mark(fp: state, line: state, at: at.timeIntervalSince1970),
+                add("held:" + record.id, Mark(fp: record.overdue(at: now) ? HeldSend.overdueMark : state, line: state, at: at.timeIntervalSince1970),
                     priority, lead, HeldSends.readCall(record.id, agent: contact),
                     detail: detail, settled: record.withdrawn != nil || record.delivered != nil || record.owed && !record.awaited, send: record.awaited ? record.id : nil)
             }
@@ -302,7 +315,7 @@ extension AgentScreen {
                 let blocks = info?.effectiveBlockers ?? []
                 let status = audience.limited ? item.status.rawValue : AgentScreen.deskState(item)
                 let condition = audience.limited ? holder : rest ?? move.condition
-                let title = audience.limited ? "linked step" : item.plainTitle
+                let title = audience.named ? item.plainTitle : "linked step"
                 var facts = [status, condition, title, holder, item.step?.words ?? ""]
                 if !audience.limited {
                     facts += [item.blockedReason ?? "", item.deferUntil ?? "", blocks.joined(separator: ","), item.step?.until ?? "", item.aim?.met ?? ""]
@@ -328,7 +341,11 @@ extension AgentScreen {
                     if let reason = item.blockedReason { detail += " · " + AgentScreen.clip(reason, 64) }
                     if info?.isDeferred == true, let until = item.deferUntil { detail += " · deferred until " + AgentScreen.clip(until, 36) }
                 }
-                add("desk:" + item.handle, mark, reading.priority, lead, "app {item:\"\(name)\"}", detail: detail, settled: item.status.isTerminal)
+                let filed = item.origin == .agent
+                    && NativeTimestampFormat.parseISO8601FractionalFirst(item.openedAt).map { at.timeIntervalSince($0) < 1 } == true
+                let own = !audience.limited && (filed || seen?.marks[Seen.own(item.handle)]?.fp == item.updatedAt)
+                add("desk:" + item.handle, mark, reading.priority, lead, "app {item:\"\(name)\"}", detail: detail,
+                    settled: item.status.isTerminal, own: own && reading.priority != .slipping)
             }
         }
     }

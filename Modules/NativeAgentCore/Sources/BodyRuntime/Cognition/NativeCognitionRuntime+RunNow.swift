@@ -53,8 +53,26 @@ public struct MindClockResult: Sendable {
         }
     }
 
+    private static func answerFields(_ fields: [String: JSONValue]) -> [String: JSONValue] {
+        func named(_ value: JSONValue) -> JSONValue {
+            switch value {
+            case .object(let object): .object(answerFields(object))
+            case .array(let items): .array(items.map(named))
+            default: value
+            }
+        }
+        var result: [String: JSONValue] = [:]
+        for (key, value) in fields {
+            let name = AnswerName(key).stringValue
+            if name == key || result[name] == nil { result[name] = named(value) }
+        }
+        return result
+    }
+
     public var json: [String: JSONValue] {
-        var result = fields.merging(["outcome": .string(outcome), "why": .string(why)]) { _, new in new }
+        var result = Self.answerFields(fields)
+        result["outcome"] = .string(outcome)
+        result["why"] = .string(why)
         if outcome == "pending" { result["status"] = .string("pending") }
         if fields["preview"] == .bool(true) { result["status"] = .string("preview") }
         return result
@@ -109,8 +127,9 @@ extension NativeCognitionRuntime {
                     considerRhythm(runNow: true, reply: reply)
                 }
             case .maintenance:
+                let tickStart = ContinuousClock.now
                 let outcome = await runMaintenance(reason: "mind.maintenance", runNow: true)
-                await reportLoopOutcome(loopId: "cognition_maintenance", outcome: outcome)
+                await reportLoopOutcome(loopId: "cognition_maintenance", outcome: outcome, since: tickStart)
                 result = Self.clockResult(outcome)
             case .residualRepair:
                 let session = input["__session_id"]?.stringValue
@@ -120,10 +139,10 @@ extension NativeCognitionRuntime {
                 } else {
                     var repaired = false
                     do {
-                        let receipt = try await organismKernel.runResidualRepairIfDue(satisfyWait: true, parent: parent) {
+                        let repair = try await organismKernel.runResidualRepairIfDue(satisfyWait: true, parent: parent) {
                             !(await self.liveTurnInFlight(besides: session))
                         }
-                        if let receipt {
+                        if case .applied(let receipt) = repair {
                             repaired = true
                             let saved = await persistOrganismContinuity(reason: "residual_pressure_repair")
                             result = MindClockResult(saved ? "repaired" : "failed", saved

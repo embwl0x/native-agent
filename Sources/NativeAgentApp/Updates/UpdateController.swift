@@ -245,8 +245,12 @@ final class UpdateController: NSObject {
         if releaseURL != nil { alert.addButton(withTitle: "Open Releases") }
 
         Task {
-            if try await FaceNativePanel.confirm(alert, activate: true) == .alertSecondButtonReturn, let releaseURL {
-                NSWorkspace.shared.open(releaseURL)
+            do {
+                if try await FaceNativePanel.confirm(alert, activate: true) == .alertSecondButtonReturn, let releaseURL {
+                    NSWorkspace.shared.open(releaseURL)
+                }
+            } catch {
+                status.noticeFailure = error.localizedDescription
             }
         }
     }

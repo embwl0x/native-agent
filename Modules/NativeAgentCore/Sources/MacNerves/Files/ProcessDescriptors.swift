@@ -13,9 +13,9 @@ package enum ProcessDescriptors {
         _ = each(PROX_FDTYPE_SOCKET) { pid, fd in
             var info = socket_fdinfo()
             let length = Int32(MemoryLayout<socket_fdinfo>.stride)
-            guard proc_pidfdinfo(pid, fd, PROC_PIDFDSOCKETINFO, &info, length) == length,
-                  info.psi.soi_kind == Int32(SOCKINFO_TCP), info.psi.soi_proto.pri_tcp.tcpsi_state == TSI_S_LISTEN else { return }
-            ports.insert(Int(UInt16(bigEndian: UInt16(truncatingIfNeeded: info.psi.soi_proto.pri_tcp.tcpsi_ini.insi_lport))))
+            guard unsafe proc_pidfdinfo(pid, fd, PROC_PIDFDSOCKETINFO, &info, length) == length,
+                  info.psi.soi_kind == Int32(SOCKINFO_TCP), unsafe info.psi.soi_proto.pri_tcp.tcpsi_state == TSI_S_LISTEN else { return }
+            unsafe ports.insert(Int(UInt16(bigEndian: UInt16(truncatingIfNeeded: info.psi.soi_proto.pri_tcp.tcpsi_ini.insi_lport))))
         }
         return ports
     }
@@ -24,7 +24,7 @@ package enum ProcessDescriptors {
         var files: [FileID: [String]] = [:]
         for path in Set(paths) {
             var info = stat()
-            guard stat(path, &info) == 0 else { continue }
+            guard unsafe stat(path, &info) == 0 else { continue }
             files[FileID(device: UInt32(bitPattern: info.st_dev), node: info.st_ino), default: []].append(path)
         }
         guard !files.isEmpty else { return ([:], true) }
@@ -32,7 +32,7 @@ package enum ProcessDescriptors {
         let complete = each(PROX_FDTYPE_VNODE, among: pids) { pid, fd in
             var info = vnode_fdinfo()
             let length = Int32(MemoryLayout<vnode_fdinfo>.stride)
-            guard proc_pidfdinfo(pid, fd, PROC_PIDFDVNODEINFO, &info, length) == length,
+            guard unsafe proc_pidfdinfo(pid, fd, PROC_PIDFDVNODEINFO, &info, length) == length,
                   info.pfi.fi_openflags & UInt32(FWRITE) != 0 else { return }
             for path in files[FileID(device: info.pvi.vi_stat.vst_dev, node: info.pvi.vi_stat.vst_ino)] ?? [] { held[path] = pid }
         }
@@ -41,7 +41,7 @@ package enum ProcessDescriptors {
 
     static func running() -> (pids: [pid_t], complete: Bool) {
         var pids = [pid_t](repeating: 0, count: Int(max(0, proc_listallpids(nil, 0))) + 64)
-        let count = Int(proc_listallpids(&pids, Int32(pids.count * MemoryLayout<pid_t>.stride)))
+        let count = unsafe Int(proc_listallpids(&pids, Int32(pids.count * MemoryLayout<pid_t>.stride)))
         return (Array(pids.prefix(max(0, count))), count > 0 && count < pids.count)
     }
 
@@ -50,7 +50,7 @@ package enum ProcessDescriptors {
         var complete = !pids.isEmpty
         for pid in pids where pid != getpid() {
             errno = 0
-            let size = unsafe proc_pidinfo(pid, PROC_PIDLISTFDS, 0, nil, 0)
+            let size = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, nil, 0)
             guard size > 0 else {
                 if ![0, ESRCH, EPERM].contains(errno) { complete = false }
                 continue

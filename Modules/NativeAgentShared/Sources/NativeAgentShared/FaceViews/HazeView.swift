@@ -139,7 +139,7 @@ public final class HazeView: HazeNativeView {
         super.viewDidMoveToWindow()
         observers.forEach(NotificationCenter.default.removeObserver)
         observers = []
-        guard let window else { return }
+        guard let window = unsafe window else { return }
         let center = NotificationCenter.default
         let names: [(Notification.Name, AnyObject?)] = [
             (NSWindow.didChangeOcclusionStateNotification, window),
@@ -222,7 +222,7 @@ public final class HazeView: HazeNativeView {
 
     private var visible: Bool {
 #if canImport(AppKit)
-        guard let window else { return false }
+        guard let window = unsafe window else { return false }
         return NSApp.isActive && window.occlusionState.contains(.visible)
 #else
         return foreground && window != nil

@@ -39,11 +39,11 @@ extension TranscriptRenderer {
         var at = range.location
         while at < range.upperBound {
             var part = NSRange()
-            let code = body.attribute(.writingDirection, at: at, longestEffectiveRange: &part, in: range)
+            let code = unsafe body.attribute(.writingDirection, at: at, longestEffectiveRange: &part, in: range)
             if code == nil, let first = TranscriptDirection.first(in: text, range: part) { return first }
             at = part.upperBound
         }
-        let startsInCode = body.attribute(.writingDirection, at: range.location, effectiveRange: nil) != nil
+        let startsInCode = unsafe body.attribute(.writingDirection, at: range.location, effectiveRange: nil) != nil
         return TranscriptDirection.rightToLeft && !startsInCode ? .rightToLeft : .leftToRight
     }
 
@@ -116,7 +116,7 @@ extension TranscriptRenderer {
     }
 
     static func refit(_ text: NSMutableAttributedString, range: NSRange, to base: NSParagraphStyle) {
-        text.enumerateAttribute(.paragraphStyle, in: range) { value, part, _ in
+        unsafe text.enumerateAttribute(.paragraphStyle, in: range) { value, part, _ in
             guard let previous = value as? NSParagraphStyle else { return }
             let style = directed(base, previous.baseWritingDirection)
             seat(style, in: base, hanging: previous.headIndent - previous.firstLineHeadIndent)

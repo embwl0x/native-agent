@@ -48,9 +48,9 @@ struct DiagnosticsView: View {
         let pushRows: [PartFace.Row]
         if let reading = pushReceipts {
             if let failure = reading.failure { pushRows = [.init(id: "failure", title: failure, tone: .failed)] }
-            else if reading.entries.isEmpty { pushRows = [.init(id: "empty", title: "No pushes recorded on this iPhone.")] }
+            else if reading.entries.isEmpty { pushRows = [.init(id: "empty", title: "No pushes recorded on this \(PhoneDevice.name).")] }
             else { pushRows = reading.entries.prefix(8).map { .init(id: $0.id, title: $0.source, at: $0.receivedAt.ISO8601Format()) } }
-        } else { pushRows = [.init(id: "waiting", title: "Reading this iPhone's push receipts…")] }
+        } else { pushRows = [.init(id: "waiting", title: "Reading this \(PhoneDevice.name)'s push receipts…")] }
         var sections: [PartFace.Section] = [.init(id: "pushes", title: "Recent pushes", rows: pushRows)]
         if !trips.isEmpty {
             sections.insert(.init(id: "trips", title: "Recent messages, press to answer", rows: trips.map { trip in

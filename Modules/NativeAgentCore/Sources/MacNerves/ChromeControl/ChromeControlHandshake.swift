@@ -10,7 +10,7 @@ enum ChromeControlHandshake {
     static func mintToken() -> String {
         var generator = SystemRandomNumberGenerator()
         return (0..<4)
-            .map { _ in String(format: "%016lx", UInt64.random(in: .min ... .max, using: &generator)) }
+            .map { _ in unsafe String(format: "%016lx", UInt64.random(in: .min ... .max, using: &generator)) }
             .joined()
     }
 
@@ -57,13 +57,12 @@ enum ChromeControlHandshake {
         return nil
     }
 
-    @discardableResult
-    static func sendHelloAck(descriptor: Int32, generation: UInt64) -> Bool {
-        do {
-            let payload = try ChromeHostIdentity.RelayHandshake.acknowledgment(generation: generation)
-            try NativeMessagingFramer().writeMessage(payload, toSocket: descriptor, timeout: TimeInterval(helloSeconds))
-            return true
-        } catch { return false }
+    static func sendHelloAck(descriptor: Int32, generation: UInt64) throws {
+        let payload = try ChromeHostIdentity.RelayHandshake.acknowledgment(generation: generation)
+        do { try NativeMessagingFramer().writeMessage(payload, toSocket: descriptor, timeout: TimeInterval(helloSeconds)) }
+        catch let error as POSIXError {
+            throw ChromeControlRuntimeError.handshakeRejected("writing the acknowledgment failed (errno \(error.code.rawValue)): \(error.localizedDescription)")
+        }
     }
 
     private static func readHello(descriptor: Int32, token: String) throws -> Bool {

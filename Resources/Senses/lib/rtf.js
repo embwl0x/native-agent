@@ -1,3 +1,4 @@
+// Blueprint: | `rtf.js` | RTF controls, text and tables |
 var SenseRTF = (() => {
     const K = NativeKit;
     const cp1252 = "€\u0081‚ƒ„…†‡ˆ‰Š‹Œ\u008dŽ\u008f\u0090‘’“”•–—˜™š›œ\u009džŸ";

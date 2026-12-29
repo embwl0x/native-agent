@@ -11,37 +11,7 @@ import PersistenceCore
 
 extension NativeAgentEngine {
     @MainActor func registerPages() async {
-        let run: PartFaces.Run = { [tools, weak self, weak pages, weak phoneMemoryPages] call, given in
-            guard let self else { throw CancellationError() }
-            let passed = try await self.panes.passed(call, given), tap = passed ?? given
-            if let act = ChatTurnSteering.OwnerAct(rawValue: call.action), tap.door == "mac", tap.decided,
-               let session = call.args["session"]?.stringValue, let turn = call.args["turn"]?.stringValue,
-               let run = call.args["run"]?.stringValue,
-               tap.page == PageFaceKey.turnSteps(session) {
-                return try await self.liveStepAct(act, identity: .init(sessionId: session, turnId: turn), run: run)
-            }
-            if call.action == PartFace.Ask.action { return try await self.asked(call, tap: tap) }
-            if call.action == Self.stopWork, tap.page == "desk" { return try await self.stopWork(call, tap) }
-            if call.action == Self.correctAction, tap.page.hasPrefix(Self.memoryReadingPage + "/") {
-                return try await self.correctMemory(call, tap: tap)
-            }
-            if ConversationPanes.acts.contains(call.action), tap.door == "mac", tap.page.hasPrefix(PageFaceKey.panes) {
-                return try await self.panes.act(call, tap: tap, engine: self)
-            }
-            if let outcome = try await self.cognitionPageOutcome(call, page: tap.page) {
-                if passed != nil { await pages?.changed(page: tap.page) }
-                return outcome
-            }
-            let result: Result<FaceActOutcome, Error>
-            do { result = .success(try await tools.personTap(call, tap)) }
-            catch { result = .failure(error) }
-            if tap.page == "memories" || tap.page.hasPrefix(Self.memoryReadingPage), ["memories.search", "memories.refresh"].contains(call.action) {
-                await pages?.changed(page: "memories")
-                await phoneMemoryPages?.changed(page: "memories")
-            }
-            if passed != nil { await pages?.changed(page: tap.page) }
-            return try result.get()
-        }
+        let run = pageActions()
         await pages.runs(run)
         await phoneMemoryPages.runs(run)
         Task { [panes, runtime = turns.runtime] in
@@ -63,7 +33,7 @@ extension NativeAgentEngine {
             try await RuntimeReadouts.readRunLedger(dataRoot: dataRoot).contains { $0.id == item }
         }, body: { [weak self] item in
             guard let self else { throw CancellationError() }
-            return try await self.readDocument(subject: .run(item))
+            return (try await self.readDocument(subject: .run(item)), nil)
         })
         await pages.register(page: "today")
         Task { [weak self] in
@@ -93,10 +63,10 @@ extension NativeAgentEngine {
                                  if item.hasPrefix(Self.workItem) { return true }
                                  return try await offeredPiece(item) ? true : deskItemHandle(item) != nil
                              },
-                             readingItem: { [self] item, _ in
+                             readingItem: { [self] item, request in
                                  if item.hasPrefix(Self.workItem) { return (try await workPieceFace(item), [:]) }
                                  if let made = try await madeFace(item) { return made }
-                                 return try await deskItemFace(item)
+                                 return try await deskItemFace(item, detail: request.phoneDetail == true)
                              })
         Task { [make, pages, today] in
             await EngineFaceProjection.watch(read: { (make.allMetadata, make.loaded, make.fault, make.incomplete) }) { _ in
@@ -158,7 +128,8 @@ extension NativeAgentEngine {
             return try await collectionItemFace(reading, part: "native-dreams")
         })
         await pages.register(page: "dreams", contains: { $0.hasPrefix("entry:") }, body: { [self] item in
-            try await collectionDocument(page: "dreams", item: item)
+            let text = try await collectionDocument(page: "dreams", item: item)
+            return (text, try StableHash.sortedJSONSHA256(text))
         })
         await watch(page: "knowledge", part: "native-graph", paths: [TrustCenter.policyURL(dataRoot: dataRoot)], read: {
             try await self.memory.checkPageObservation(.graph)
@@ -172,10 +143,45 @@ extension NativeAgentEngine {
             return try await collectionItemFace(reading, part: "native-graph")
         })
         await pages.register(page: "knowledge", contains: { $0.hasPrefix("summary:") }, body: { [self] item in
-            try await collectionDocument(page: "knowledge", item: item)
+            let text = try await collectionDocument(page: "knowledge", item: item)
+            return (text, try StableHash.sortedJSONSHA256(text))
         })
         await registerCognitionPages()
         Task { await pages.ownPages() }
+    }
+
+    @MainActor private func pageActions() -> PartFaces.Run {
+        { [tools, weak self, weak pages, weak phoneMemoryPages] call, given in
+            guard let self else { throw CancellationError() }
+            let passed = try await self.panes.passed(call, given), tap = passed ?? given
+            if let act = ChatTurnSteering.OwnerAct(rawValue: call.action), tap.door == "mac", tap.decided,
+               let session = call.args["session"]?.stringValue, let turn = call.args["turn"]?.stringValue,
+               let run = call.args["run"]?.stringValue,
+               tap.page == PageFaceKey.turnSteps(session) {
+                return try await self.liveStepAct(act, identity: .init(sessionId: session, turnId: turn), run: run)
+            }
+            if call.action == PartFace.Ask.action { return try await self.asked(call, tap: tap) }
+            if call.action == Self.stopWork, tap.page == "desk" { return try await self.stopWork(call, tap) }
+            if call.action == Self.correctAction, tap.page.hasPrefix(Self.memoryReadingPage + "/") {
+                return try await self.correctMemory(call, tap: tap)
+            }
+            if ConversationPanes.acts.contains(call.action), tap.door == "mac", tap.page.hasPrefix(PageFaceKey.panes) {
+                return try await self.panes.act(call, tap: tap, engine: self)
+            }
+            if let outcome = try await self.cognitionPageOutcome(call, page: tap.page) {
+                if passed != nil { await pages?.changed(page: tap.page) }
+                return outcome
+            }
+            let result: Result<FaceActOutcome, Error>
+            do { result = .success(try await tools.personTap(call, tap)) }
+            catch { result = .failure(error) }
+            if tap.page == "memories" || tap.page.hasPrefix(Self.memoryReadingPage), ["memories.search", "memories.refresh"].contains(call.action) {
+                await pages?.changed(page: "memories")
+                await phoneMemoryPages?.changed(page: "memories")
+            }
+            if passed != nil { await pages?.changed(page: tap.page) }
+            return try result.get()
+        }
     }
 
     @MainActor private func liveStepAct(_ act: ChatTurnSteering.OwnerAct, identity: MacChatTurnIdentity, run: String) async throws -> FaceActOutcome {

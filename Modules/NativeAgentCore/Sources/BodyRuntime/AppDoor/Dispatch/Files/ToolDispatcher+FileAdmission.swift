@@ -25,7 +25,7 @@ extension ToolDispatcher {
             .standardizedFileURL
             .resolvingSymlinksInPath()
         var isDir: ObjCBool = false
-        guard FileManager.default.fileExists(atPath: docs.path, isDirectory: &isDir),
+        guard unsafe FileManager.default.fileExists(atPath: docs.path, isDirectory: &isDir),
               isDir.boolValue else { return nil }
         return docs
     }
@@ -112,7 +112,7 @@ extension ToolDispatcher {
     }
 
     func fullMacToolAccess(turn: Turn?, surface: String = "chat") async throws -> FullMacToolAccess {
-        let snapshot = try await TrustCenter(dataRoot: dataRoot).loadAuthorizationSnapshotChecked()
+        let snapshot = try TrustCenter(dataRoot: dataRoot).loadAuthorizationSnapshotChecked()
         let policy = snapshot.policy
         let admitted = await SecurityCenter(dataRoot: dataRoot).fullMacYoloAuthority(
             origin: .currentTurn(turn: turn, surface: surface, source: "swift_tool_dispatcher"), snapshot: snapshot, turn: turn).admitted

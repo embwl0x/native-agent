@@ -10,10 +10,70 @@ import Network
 import ProviderRouting
 import CFNetwork
 import MacNerves
-// Blueprint: | `ToolPrimitiveBroker+Fetch.swift` | Fetch transport and receipts |
+// Blueprint: | `ToolPrimitiveBroker+Fetch.swift` | Fetch admission, credential capture, transport and receipts |
 
 extension ToolPrimitiveBroker {
-    func sendFetch(_ args: [String: JSONValue], to destination: URL, execution: OwnedProgramExecution) async throws -> JSONValue {
+    func performFetch(_ args: [String: JSONValue], execution: OwnedProgramExecution) async throws -> JSONValue {
+        let target = try Self.destination(args), host = Self.hostName(target).lowercased()
+        let keys = ["url", "headers", "body", "multipart"]
+        let sent = try await Keyring.values(Keyring.names(in: .object(args.filter { keys.contains($0.key) })), to: .host(host))
+        let keep = args["keep"].map { $0.stringFields } ?? [:]
+        guard args["keep"] == nil || !keep.isEmpty && keep.count == args["keep"]?.objectValue?.count && !sent.isEmpty
+                && keep.keys.allSatisfy({ Keyring.validName($0) && sent[$0] == nil }) else {
+            throw Self.inputFailure("invalid_keep", field: "keep", accepted: """
+                {<new secret name>: <dotted path into the JSON reply>} on a request that carries a granted {{secret:…}}; the value is \
+                kept for where that secret goes
+                """)
+        }
+        var answer = try await sendFetch(try await inserting(args, keys, to: .host(host)), to: target, execution: execution)
+        if Parts.fields(answer)["status"] == .int(401), try await Keyring.renewed(sent, to: .host(host)) {
+            answer = try await sendFetch(try await inserting(args, keys, to: .host(host)), to: target, execution: execution)
+        }
+        guard !keep.isEmpty, case .object(var reply) = answer else { return answer }
+        let cookies = reply.removeValue(forKey: Self.setCookieField)?.stringValue ?? ""
+        let frames = try Self.credentialFrames(reply["body"]?.stringValue ?? "")
+        var kept: [String] = [], missing: [String] = []
+        for (name, path) in keep.sorted(by: { $0.key < $1.key }) {
+            let cookie = path.hasPrefix("set-cookie.") ? NSRegularExpression.escapedPattern(for: String(path.dropFirst("set-cookie.".count))) : nil
+            let found = cookie.flatMap { name -> String? in
+                guard let set = try? NSRegularExpression(pattern: "(?:^|, )" + name + "=([^;,]*)") else { return nil }
+                return set.matches(in: cookies, range: NSRange(cookies.startIndex..., in: cookies))
+                    .compactMap { Range($0.range(at: 1), in: cookies).map { String(cookies[$0]) } }.last(where: { !$0.isEmpty })
+            } ?? frames.lazy.compactMap { frame -> String? in
+                var at: JSONValue? = frame
+                for key in path.split(separator: ".") {
+                    if let field = at?.objectValue?[String(key)] { at = field }
+                    else if let index = Int(key), let items = at?.arrayValue, items.indices.contains(index) { at = items[index] }
+                    else { at = nil }
+                }
+                return at?.stringValue
+            }.first
+            guard let value = found, !value.isEmpty else { missing.append(name); continue }
+            try await Keyring.keepEarned(name, value: value, by: sent.keys.sorted())
+            redactor.add([name: value])
+            kept.append(name)
+        }
+        let scrub = redactor
+        reply = Parts.fields(JSONValue.object(reply).mapStrings { scrub($0) })
+        reply["kept"] = .array(kept.map(JSONValue.string))
+        if !missing.isEmpty {
+            reply["not_kept"] = .array(missing.map(JSONValue.string))
+            reply["body"] = nil
+            reply["body_base64"] = nil
+            reply["body_withheld"] = .string("keep found no text at its path, so the reply's values are withheld; body_shape shows where they are.")
+            func shape(_ value: JSONValue) -> JSONValue {
+                switch value {
+                case .object(let fields): .object(fields.mapValues(shape))
+                case .array(let items): .array(items.map(shape))
+                default: .string("…")
+                }
+            }
+            reply["body_shape"] = .array(frames.map(shape))
+        }
+        return .object(reply)
+    }
+
+    private func sendFetch(_ args: [String: JSONValue], to destination: URL, execution: OwnedProgramExecution) async throws -> JSONValue {
         try Task.checkCancellation()
         guard !closed else { throw CancellationError() }
         let token = UUID(), reply = ContinuationOnce<Result<JSONValue, Error>>()
@@ -83,7 +143,7 @@ extension ToolPrimitiveBroker {
         do {
             let file = fetchReceiptFile(id)
             try DurableFiles.writeDataAtomicDurable(try JSONValue.object(receipt).serializedData(pretty: false), to: file)
-            if let rejectionCheckpoint { _ = unlink(rejectionCheckpoint.path) }
+            if let rejectionCheckpoint { _ = unsafe unlink(rejectionCheckpoint.path) }
             let evidence = Experience.Ref(source: "file", id: file.path)
             let words = """
                 Fetch \(id) for ability \(abilityID): \(status). Its receipt is at \(file.path); inspect service state before repeating a modifying \

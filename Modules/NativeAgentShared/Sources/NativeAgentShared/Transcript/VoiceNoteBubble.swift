@@ -180,6 +180,6 @@ public struct VoiceNoteBubble: View {
 
     private static func duration(_ seconds: TimeInterval) -> String {
         let value = max(0, Int(seconds))
-        return String(format: "%d:%02d", value / 60, value % 60)
+        return unsafe String(format: "%d:%02d", value / 60, value % 60)
     }
 }

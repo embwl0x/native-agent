@@ -10,22 +10,22 @@ import SenseCore
 public enum WorkOverviewRead {
     static let needsYouLimit = 12
 
-    static func project(board: DeskBoardRead, waiting: WaitingList.Reading, experiences: [Experience],
+    static func project(board: DeskBoardRead, experiences: [Experience],
                         unavailable: [String], now: Date) -> WorkOverview {
         typealias Candidate = (reference: WorkOverviewReference, updatedAt: String, render: () -> WorkOverviewRow)
-        let needs = waiting.face.matters
-        let onUser = waiting.face.records
+        let needs = board.waiting.face.matters
+        let onUser = board.onUser
 
         var current: [Candidate] = [], recent: [Candidate] = []
-        let (evidence, carriedDeskIDs) = DeskMovementPresentation.movement(board.agentJobs.items, on: board.deskState)
+        let evidence = board.movement.evidence
         for job in board.agentJobs.items where !onUser.contains(job.id) {
             let result: Candidate = (.init(kind: .execution, id: job.id), NativeTimestampFormat.fractionalZulu(job.updatedAt), {
                 Self.row(for: job)
             })
             if job.state.isTerminal { recent.append(result) } else { current.append(result) }
         }
-        for item in board.deskState?.board.items ?? [] {
-            guard !carriedDeskIDs.contains(item.handle), !onUser.contains(item.handle) else { continue }
+        for item in board.boardItems {
+            guard !board.movement.live.contains(item.handle), !onUser.contains(item.handle) else { continue }
             let result: Candidate = (.init(kind: .desk, id: item.handle), item.closedAt ?? item.updatedAt, {
                 Self.row(for: item, evidence: evidence[item.handle], now: now)
             })

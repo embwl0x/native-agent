@@ -83,14 +83,14 @@ extension iCloudSyncEngine {
     }
 
     private func takeAgentThread(_ thread: MobileAgentThread, id: String, begun: Date) {
-        let shown = Set(thread.lines.map(\.id))
-        agentSent[id]?.removeAll { shown.contains($0.id) || thread.agent.unread == nil && $0.at < begun.timeIntervalSince1970 }
         if let revision = thread.agent.revision {
             guard revision >= agentNewest[id]?.revision ?? revision else { return }
             agentNewest[id] = thread.agent.summary
         } else {
             guard (thread.lines.last?.at ?? 0) >= (agentThreads[id]?.lines.last?.at ?? 0) else { return }
         }
+        let shown = Set(thread.lines.map(\.id))
+        agentSent[id]?.removeAll { shown.contains($0.id) || thread.agent.unread == nil && $0.at < begun.timeIntervalSince1970 }
         agentThreads[id] = thread
         if let index = helpersSnapshot?.agents.firstIndex(where: { $0.id == id }) {
             helpersSnapshot?.agents[index] = thread.agent.summary

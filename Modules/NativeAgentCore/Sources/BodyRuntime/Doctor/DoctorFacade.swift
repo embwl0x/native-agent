@@ -204,15 +204,18 @@ public final class DoctorFacade {
     }
 
     private func perform(_ measure: @MainActor @Sendable () async throws -> DoctorReport) async throws -> Measurement {
+        let result: Measurement
         do {
             try Task.checkCancellation()
-            let result = Measurement(report: try await measure(), at: Date())
-            finishRun(result.report, at: result.at)
-            return result
+            result = Measurement(report: try await measure(), at: Date())
         } catch {
             finishRun(nil, failure: UserFacingError.message(error, action: "run the health checks"))
             throw error
         }
+        let stopped = result.report.interrupted == true || (result.report.repaired && Task.isCancelled)
+        finishRun(result.report, failure: stopped ? "Repair applied before Stop." : nil, at: result.at)
+        if stopped { throw CancellationError() }
+        return result
     }
 
     func admitRun() -> Bool {
@@ -349,11 +352,7 @@ public final class DoctorFacade {
             guard pathIDs.contains(check.id) else { return false }
             if check.id == "live.providers", check.status.lowercased() == "warn",
                activeProvider?.auth_status.eligible == true, let activeProviderID,
-               let source = check.source, source.hasPrefix("Providers accounts: ") {
-                let accounts = source.dropFirst("Providers accounts: ".count)
-                    .components(separatedBy: ", ").filter { !$0.isEmpty }
-                if !accounts.isEmpty, !accounts.contains(activeProviderID) { return false }
-            }
+               let accounts = check.affectedAccounts, !accounts.isEmpty, !accounts.contains(activeProviderID) { return false }
             return true
         }
         let elsewhere = await Faults.now(dataRoot, except: [.doctor])
@@ -369,7 +368,7 @@ public final class DoctorFacade {
             reportIssue: reportIssue,
             reportCompletedAt: completedAt.map { NativeTimestampFormat.plainZulu($0) },
             runInProgress: runningSince.map { """
-                A Doctor run started at \(NativeTimestampFormat.plainZulu($0)) is in progress; this report is from before it and is not \
+                A Doctor run started at \(NativeTimestampFormat.local($0)) is in progress; this report is from before it and is not \
                 current until it finishes.
                 """ },
             repaired: report.repaired,
@@ -445,6 +444,7 @@ public final class DoctorFacade {
                 "lastRunAt": loop.lastRun.map { .string(ManifestSigner.isoTimestamp($0)) } ?? .null,
                 "nextRunAt": loop.nextRun.map { .string(ManifestSigner.isoTimestamp($0)) } ?? .null,
                 "runCount": .int(Int64(loop.runCount)),
+                "lastDurationMs": loop.lastDuration.map { .double($0 / .milliseconds(1)) } ?? .null,
                 "lastError": loop.lastError.map { .string($0) } ?? .null,
                 "running": .bool(loop.running),
                 "executing": .bool(loop.executing),
@@ -472,8 +472,10 @@ public final class DoctorFacade {
 public struct DoctorReport: Codable, Equatable, Sendable {
     public var status: String
     public var repaired: Bool
+    public var interrupted: Bool?
     public var checks: [CheckResult]
-    public init(status: String, repaired: Bool, checks: [CheckResult]) {
+    public init(status: String, repaired: Bool, checks: [CheckResult], interrupted: Bool? = nil) {
+        self.interrupted = interrupted
         self.status = status
         self.repaired = repaired
         self.checks = checks
@@ -494,6 +496,7 @@ extension WatchdogStatus {
 
 extension DoctorFacade {
     public nonisolated static func repairCompletionMessage(report: DoctorReport) -> String {
+        if report.interrupted == true { return "Repair applied. Checks stopped before completion." }
         let remaining = report.checks.filter { DoctorSafeRepairPolicy.isAdverse($0.status) }.count
         if report.repaired {
             return remaining == 0

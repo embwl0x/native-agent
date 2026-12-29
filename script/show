@@ -1,0 +1,246 @@
+#!/usr/bin/env python3
+# Blueprint: | `show` | Answers a name in one read: where it is declared, with its body, who uses it and inside what, and the docs that speak of it; several words search the source map and the docs' headings instead |
+import functools, os, re, subprocess, sys
+
+args = [a for a in sys.argv[1:] if a not in ("--all", "--uses", "--body")]
+every, only_uses, only_body = "--all" in sys.argv, "--uses" in sys.argv, "--body" in sys.argv
+if not args or args[0] in ("-h", "--help"):
+    sys.exit("script/show NAME | Owner.member | words that say what it does   [--uses] [--body] [--all]")
+root = subprocess.run(["git", "rev-parse", "--show-toplevel"], capture_output=True, text=True).stdout.strip()
+os.chdir(root)
+SKIP = ("docs/history/", "docs/build_plans/", "docs/release-notes/", "docs/research/", "persona/", "CHANGELOG.md",
+        "Modules/NativeAgentCore/Sources/CZstd/", "Resources/Senses/analyzer/acorn.js", "Package.resolved")
+KINDS = (".swift", ".js", ".sh", ".py", ".rb", ".yml", ".json", ".plist", ".metal", ".tsv", ".md")
+listed = subprocess.run(["git", "ls-files", "-co", "--exclude-standard"], capture_output=True, text=True).stdout.splitlines()
+paths = [p for p in listed if (p.endswith(KINDS) or p == "script/show") and not p.startswith(SKIP) and os.path.isfile(p)]
+ROW = re.compile(r"^(?://|#) Blueprint: \| (.*) \|$", re.M)
+KEYWORD = r"class|struct|enum|actor|protocol|extension|typealias|func|var|let|case|associatedtype|function\*?|const|get|set|async"
+DECLARED = re.compile(r"^(\s*)(?:@[\w.]+(?:\([^)]*\))?\s+)*(?:[\w()]+\s+)*?(?:(class|struct|enum|actor|protocol|extension|func|var|let|function\*?|const)\s+[`]?([\w.]+)|(init|subscript|deinit)\b)")
+
+
+@functools.lru_cache(maxsize=None)
+def read(path):
+    with open(path, encoding="utf-8", errors="ignore") as f:
+        return f.read()
+
+
+def end_of(lines, i):
+    pad = len(lines[i]) - len(lines[i].lstrip())
+    head = i
+    while head < len(lines) - 1 and head < i + 40 and not re.search(r"[{]\s*(//.*)?$|[{].*\bin\s*$|[{]\s*\S.*$", lines[head]):
+        nxt = lines[head + 1]
+        if nxt.strip() and len(nxt) - len(nxt.lstrip()) <= pad and not nxt.strip().startswith((")", "->", "where", "{")):
+            return head
+        head += 1
+    if lines[head].count("{") <= lines[head].count("}"):
+        return head
+    for j in range(head + 1, len(lines)):
+        s = lines[j]
+        if s.strip() and len(s) - len(s.lstrip()) <= pad and s.lstrip().startswith("}"):
+            return j
+    return head
+
+
+def holder(lines, i):
+    names, pad = [], len(lines[i]) - len(lines[i].lstrip())
+    for j in range(i - 1, -1, -1):
+        s = lines[j]
+        if not s.strip():
+            continue
+        p = len(s) - len(s.lstrip())
+        if p < pad:
+            if s.lstrip().startswith((")", "->", "async", "throws", "where")) and p:
+                pad = p + 1
+                continue
+            pad = p
+            m = DECLARED.match(s)
+            if m and m.group(2) not in ("var", "let", "const") or m and s.rstrip().endswith("{"):
+                names.append(m.group(3) or m.group(4))
+        if pad == 0:
+            break
+    return ".".join(reversed(names))
+
+
+def outline(lines, a, b):
+    inner = min((len(s) - len(s.lstrip()) for s in lines[a + 1:b] if s.strip()), default=0)
+    for j in range(a + 1, b):
+        s = lines[j]
+        if len(s) - len(s.lstrip()) == inner and (DECLARED.match(s) or s.lstrip().startswith("case ")):
+            print(f"{j + 1:6} {s.rstrip()[:200]}")
+
+
+def action_search(asked):
+    spoken = {asked}
+    for path in paths:
+        if path.endswith("ToolNameAliases.swift"):
+            spoken |= set(re.findall(rf"\"(\w+)\":\s*\"{re.escape(asked)}\"", read(path)))
+    said = "|".join(re.escape(s) for s in spoken)
+    starts = re.compile(rf"\bActionDescriptor\(.*\bname: \"(?:{said})\"|\bAppAction\(\"(?:{said})\"|\.fold\(\"(?:{said})\"")
+    runs = set()
+    for path in paths:
+        if not path.endswith(".swift"):
+            continue
+        text = read(path)
+        if not starts.search(text):
+            continue
+        lines = text.split("\n")
+        for i, s in enumerate(lines):
+            if not starts.search(s):
+                continue
+            pad, stop = len(s) - len(s.lstrip()), i
+            if s.count("(") > s.count(")"):
+                stop = next(j for j in range(i + 1, len(lines)) if lines[j].strip() and len(lines[j]) - len(lines[j].lstrip()) <= pad)
+                stop -= not lines[stop].lstrip().startswith(")")
+            print(f"\n{path}:{i + 1}  the action {asked}")
+            for j in range(i, min(stop, i + 60) + 1):
+                print(f"{j + 1:6} {lines[j].rstrip()[:240]}")
+            runs |= set(re.findall(r"\.(\w+)\(turn: context\.turn|context\.client\.(\w+)\(", "\n".join(lines[i:stop + 1])))
+            for name in re.findall(r"\brun: (\w+\.\w+),", "\n".join(lines[i:stop + 1])):
+                print(f"  runs {name}  (script/show {name})")
+    handlers = sorted({a or b for a, b in runs})
+    for handler in handlers:
+        for path in paths:
+            if path.endswith(".swift"):
+                for i, s in enumerate(read(path).split("\n")):
+                    if re.search(rf"\bfunc {handler}\b", s):
+                        print(f"  runs {handler}  {path}:{i + 1}")
+    return bool(handlers)
+
+
+def name_search(asked):
+    owner, _, name = asked.rpartition(".")
+    owner = owner.split(".")[-1]
+    word = re.compile(rf"(?<![\w]){re.escape(name)}(?![\w])")
+    declares = re.compile(rf"^\s*(?:@[\w.]+(?:\([^)]*\))?\s+)*(?:[\w()]+\s+)*?(?:{KEYWORD})\s+(?:[\w`]+(?:\([^)]*\))?,\s*)*`?(?:\w+\.)*{re.escape(name)}`?(?![\w])|^\s*(?:async\s+)?(?:static\s+)?{re.escape(name)}\s*\([^)]*\)\s*{{\s*$|^\s*{re.escape(name)}\s*:\s*(?:async\s+)?(?:function|\()|window\.{re.escape(name)}\s*=")
+    found, uses, docs, spoken = [], [], [], []
+    literal = re.compile(rf"[\"'`]{re.escape(asked)}[\"'`]") if owner else None
+    whole = re.compile(rf"(?<![\w.]){re.escape(asked)}(?!\w)") if owner and owner[0].islower() else None
+    names = {}
+    for path in paths:
+        text = read(path)
+        if name not in text:
+            continue
+        lines = text.split("\n")
+        if path.endswith(".md"):
+            heading = ""
+            seen = set()
+            for i, s in enumerate(lines):
+                if s.startswith("#"):
+                    heading = s.lstrip("# ")
+                if (whole or word).search(s) and heading not in seen:
+                    seen.add(heading)
+                    docs.append((path, i + 1, heading))
+            continue
+        for i, s in enumerate(lines):
+            if not word.search(s) or ROW.match(s):
+                continue
+            if literal and literal.search(s):
+                spoken.append((path, i, lines))
+            if declares.match(s) and not (re.match(r"\s*(?:let|var|const|case)\b", s) and re.search(rf"\b(?:let|var|const|case)\s+[^=]*=.*(?<!\w){re.escape(name)}(?!\w)", s) and not re.match(rf"\s*(?:let|var|const|case)\s+(?:\w+,\s*)*`?{re.escape(name)}\b", s)):
+                inside = holder(lines, i)
+                found.append((path, i, inside, lines))
+            else:
+                uses.append((path, i, lines))
+    if owner:
+        exact = [f for f in found if owner in re.split(r"[.]", f[2]) or os.path.basename(f[0]).split(".")[0].split("+")[0] == owner]
+        if spoken and not exact:
+            found, uses = [], spoken
+        elif spoken:
+            found, uses = exact, spoken
+        else:
+            found = exact or found
+    order = {"class": 0, "struct": 0, "enum": 0, "actor": 0, "protocol": 0, "typealias": 1, "func": 2}
+    found.sort(key=lambda f: (next((v for k, v in order.items() if re.search(rf"\b{k}\s", f[3][f[1]])), 3 if len(f[3][f[1]]) - len(f[3][f[1]].lstrip()) <= 4 else 4), "extension" in f[3][f[1]], f[0]))
+    locals_ = [f for f in found if len(f[3][f[1]]) - len(f[3][f[1]].lstrip()) >= 8 and re.search(r"\b(let|var|const)\b", f[3][f[1]])]
+    if not every:
+        found = [f for f in found if f not in locals_]
+    if not found and not spoken:
+        nearby = re.compile(rf"\b(?:class|struct|enum|actor|protocol|func|var|let|function)\s+(\w*{re.escape(name)}\w*)", re.I)
+        names = dict.fromkeys(m.group(1) for path in paths if not path.endswith(".md") for m in nearby.finditer(read(path)))
+    if spoken and not only_uses:
+        action_search(asked)
+    if not only_uses:
+        room = 10 ** 9 if every else 340
+        for path, i, inside, lines in found:
+            stop = end_of(lines, i)
+            size = stop - i + 1
+            top = i
+            while top and re.match(r"\s*@\w", lines[top - 1]):
+                top -= 1
+            row = ROW.search("\n".join(lines))
+            print(f"\n{path}:{i + 1}" + (f"  in {inside}" if inside else "") + (f"  ({size} lines)" if size > 1 else ""))
+            if row and room > 0:
+                print("  " + row.group(1).split(" | ", 1)[-1][:400])
+            kind = DECLARED.match(lines[i])
+            limit = 320 if kind and kind.group(2) in ("func", "function") else 140
+            if size > limit and not every or size > room:
+                print(f"{i + 1:6} {lines[i].rstrip()[:200]}")
+                if room > 0:
+                    outline(lines, i, stop)
+                    room -= 40
+            else:
+                for j in range(top, stop + 1):
+                    print(f"{j + 1:6} {lines[j].rstrip()[:240]}")
+                room -= size
+        if not found and not spoken:
+            close = [n for n in sorted(names, key=len) if n != name][:12]
+            print(f"\nNothing declares {asked}." + (" Close: " + ", ".join(close) if close else ""))
+    if only_body:
+        return bool(found or uses or docs or names)
+    if uses:
+        shown = len(uses) if every or only_uses else 45 if len(uses) < 400 else 0
+        print(f"\n{'Named' if spoken else 'Used'} on {len(uses)} lines in {len({u[0] for u in uses})} files")
+        last = ""
+        for path, i, lines in uses[:shown]:
+            if path != last:
+                print(f"  {path}")
+                last = path
+            inside = holder(lines, i)
+            print(f"  {i + 1:6} {(inside.split('.')[-1] + ': ') if inside else ''}{lines[i].strip()[:170]}")
+        if shown < len(uses):
+            rest = {}
+            for path, *_ in uses[shown:]:
+                rest[os.path.dirname(path)] = rest.get(os.path.dirname(path), 0) + 1
+            print("  and " + ", ".join(f"{n} in {d}" for d, n in sorted(rest.items(), key=lambda r: -r[1])[:12]) + "  (--uses prints them)")
+    if docs:
+        print("\nIn the docs")
+        for path, line, heading in docs[: len(docs) if every else 16]:
+            print(f"  {path}:{line}  {heading}")
+    return bool(found or uses or docs or names)
+
+
+def said_in(text):
+    return " " + re.sub(r"[^a-z0-9]+", " ", re.sub(r"(?<=[a-z0-9])(?=[A-Z])", " ", text).lower())
+
+
+def word_search(words):
+    words = [" " + w.lower() for w in words]
+    hits = []
+    for path in paths:
+        text = read(path)
+        if path.endswith(".md"):
+            for i, s in enumerate(text.split("\n")):
+                if s.startswith("#") and all(w in said_in(s) for w in words):
+                    hits.append((1, path, f"{path}:{i + 1}  {s.lstrip('# ')}"))
+            continue
+        row = ROW.search(text)
+        if not row:
+            continue
+        said = row.group(1).split(" | ", 1)[-1]
+        whole = said_in(path.replace("/Sources/", "/") + " " + said)
+        if all(w in whole for w in words):
+            named = sum(w in said_in(os.path.basename(path)) for w in words)
+            hits.append((-named, path, f"{path}\n      {said[:300]}"))
+    hits.sort(key=lambda h: (h[0], h[1]))
+    for h in hits[: len(hits) if every else 40]:
+        print(h[2])
+    if len(hits) > 40 and not every:
+        print(f"{len(hits) - 40} more (--all)")
+    return bool(hits)
+
+
+if len(args) == 1 and re.fullmatch(r"[`]?[\w.$]+[`]?(\(\))?", args[0]):
+    if not name_search(args[0].strip("`").removesuffix("()")) and not word_search(args):
+        sys.exit(f"Nothing here is called {args[0]} or says it.")
+elif not word_search([w for a in args for w in a.split()]):
+    sys.exit("No file's row holds all of those words. Try fewer, or a name.")

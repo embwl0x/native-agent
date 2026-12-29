@@ -190,7 +190,7 @@ enum TOMLEntrySplice {
             case "\r": output += "\\r"
             case "\t": output += "\\t"
             default:
-                if scalar.value < 0x20 { output += String(format: "\\u%04X", scalar.value) }
+                if scalar.value < 0x20 { unsafe output += String(format: "\\u%04X", scalar.value) }
                 else { output.unicodeScalars.append(scalar) }
             }
         }

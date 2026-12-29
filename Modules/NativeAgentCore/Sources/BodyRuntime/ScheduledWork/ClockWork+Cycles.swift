@@ -4,36 +4,24 @@ import NativeAgentShared
 import NativeAgentCore
 import PersistenceCore
 import DeskCore
-// Blueprint: | `ClockWork+Cycles.swift` | The dream and REM cards' wording and today's diary entries |
+// Blueprint: | `ClockWork+Cycles.swift` | The dream and REM cards' wording and confirmed diary entries |
 
 extension ClockWork {
-    static func dreamEntriesForToday(dataRoot: URL, dateKey: String, written: Int) async throws -> [DreamDiarySnippet] {
-        try await DreamDiary(dataRoot: dataRoot).entries(on: dateKey).prefix(5).flatMap { entry in
-            let dreams = DreamNight(entry.text).dreams.suffix(max(1, written)).reversed()
-            guard !dreams.isEmpty else { return [DreamDiarySnippet(title: "", summary: "")] }
-            return dreams.map { DreamDiarySnippet(title: $0.title ?? "", summary: $0.summary) }
-        }
-    }
-
-    static func dreamInboxMessage(
-        entriesWritten: Int,
-        errors: [String],
-        entries: [DreamDiarySnippet]
-    ) -> String {
+    static func dreamInboxMessage(errors: [String], entries: [DreamNight.Dream], published: Bool) -> String {
         var lines: [String] = []
-        if entriesWritten <= 0, !errors.isEmpty {
+        if !published, !errors.isEmpty {
             lines = ["I still owe it. Dream now, on Dreams, tries again."] + errors
         }
         for entry in entries.prefix(3) {
-            if !entry.title.isEmpty {
-                lines.append(entry.title)
+            if let title = entry.title, !title.isEmpty {
+                lines.append(title)
             }
             if !entry.summary.isEmpty {
                 lines.append(entry.summary)
             }
         }
         if lines.isEmpty { lines.append("It's in my diary.") }
-        if entriesWritten > 0, !errors.isEmpty {
+        if published, !errors.isEmpty {
             lines.append("Something went wrong along the way: \(errors.joined(separator: "; "))")
         }
         return lines.joined(separator: "\n\n")

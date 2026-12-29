@@ -11,11 +11,17 @@ clients. `BodyFaceProcess` starts `NativeAgentFaceApp`, which draws the Mac
 window. The window outlives its body and stands until the next body's window
 takes over ([Face Link](../Modules/NativeAgentCore/FACE_LINK.md#when-the-body-goes)).
 
-`script/sync_build_declarations.rb` copies app package dependencies and
-resources from `project.yml` into the root SwiftPM manifest, and the external
-package requirements back from it. Embedded targets
-stay in Xcode. Keep dependencies in the Core `Package.swift` that are
-required for extension visibility even without a direct import.
+Read dependencies from [Core’s manifest](../Modules/NativeAgentCore/Package.swift).
+`NativeAgentCore` depends on NativeAgentShared. PersistenceCore builds on Core, SenseCore on both,
+and DeskCore on those three. MacNerves and ProviderRouting use DeskCore. MindCore uses
+MacNerves. BodyRuntime composes these targets. MindCore and ProviderRouting are independent
+of one another. Mac Face and iPhone share NativeAgentShared, including the renderer.
+The [phone manifest](../iOS/NativeAgentMobile/project.yml) also names the shared inputs
+compiled directly into extensions.
+
+`script/sync_build_declarations.rb` copies app dependencies and resources from `project.yml`
+into the root SwiftPM manifest and external package requirements back. Embedded targets
+stay in Xcode. Extension visibility can require a dependency even without a direct import.
 
 All four Mac entitlement templates enable
 `com.apple.security.personal-information.calendars` for hardened-runtime
@@ -39,16 +45,30 @@ assembly.
 
 | Behavior | Follow the owners |
 |---|---|
-| A message arrives | `MacChatTurnRuntime` on Mac, `ICloudIncomingTurnForwarder` for the phone, `TelegramPollLoop`, `SlackSocketModeLoop` and `ClaudeBridgeMessageRuntime` connect their surfaces to the resident chat path. `TurnAdmission` holds admission and arrivals. `TurnRunner` carries the admitted `Turn` through request assembly, tool rounds and settlement. See [Anatomy of a Turn](ANATOMY_OF_A_TURN.md) for state keyed by `NativeAgentCore.TurnPart` and [Stop](STOP.md) for settlement. |
-| The agent acts | `ToolDispatcher` exposes `app` to the model. `AppToolExecutor` routes Home, page and item reads and uses `AppActions` for discovery and action binding. `AppActionEnvironment` carries admission to execution through the Trust and domain owners. See [One Door](ONE_DOOR.md) for discovery, authority, cards and receipts. |
-| A part runs | `AbilityStore` owns part files and run state. `Parts` owns authored publication and execution, `AppScriptRunner` binds ad hoc scripts to the door, and BodyRuntime's `TurnProgram` runs the selected turn program. They reach `OwnedProgramRunner` for JavaScript execution. See [the part contract](skill_manifest_spec.md#the-one-form). |
-| Something happens | Sources post a `Happening` through `Attention`. The intake commits it in `ExperienceStore` before handing it to `NativeCognitionRuntime`. The selected turn program supplies `weigh` for attention. `OrganismKernel` folds the body's share of lived moments. See [Experience](EXPERIENCE.md), [Attention](SUBCONSCIOUS.md#attention) and [Organism](ORGANISM.md). |
-| Time or a watched source is due | `OneClock` holds declared deliveries for each data root, including Calendar's next window entry. `NativeAgentEngine.registerClockOwners` connects scheduled work, `ConnectorReadiness` coalesces EventKit changes for the Calendar and Reminders watches, `GrantedSenses` reads each granted source when it changes, and `PartWakeCoordinator` routes matching signals to parts. See [Intentions](INTENTIONS.md#what-stays-a-rhythm). |
-| The user reads or answers | `FaceFeedSource` carries typed slots and `FaceActRouter` returns commands to body owners. `BodyFaceConnection` serves the Mac Face. `MacSyncEngine` publishes phone snapshots that `iCloudSyncEngine` reads. `ForPerson` holds experience-backed matters and `AttentionRouter` owns delivery. See [Face Link](../Modules/NativeAgentCore/FACE_LINK.md), [Mobile companion](mobile_companion.md#transport-architecture) and [Experience](EXPERIENCE.md#delivery-and-face). |
+| A message arrives | Mac `MacChatTurnRuntime`, phone `ICloudIncomingTurnForwarder`, Telegram `TelegramPollLoop`, Slack `SlackSocketModeLoop`, bridge `ClaudeBridgeMessageRuntime` and thoughts `MindStream` converge on `TurnAdmission` and `TurnRunner`. Follow [one turn](ANATOMY_OF_A_TURN.md) for the order. |
+| A helper runs | `BotRunnerScheduler` → `BotRunner` → `NativeAgentEngine.standingBotSession`. See [helper sessions](session-conversations.md#helpers). |
+| The agent acts | `ToolDispatcher` → `AppToolExecutor` → `AppActions`. `AppActionEnvironment` carries [authority](ONE_DOOR.md#authority-and-receipts) to execution. |
+| A part runs | `AbilityStore` holds the source. `Parts`, `AppScriptRunner` and `TurnProgram` reach `OwnedProgramRunner`. See [part declarations](skill_manifest_spec.md#the-one-form). |
+| Something happens | `Attention` → `ExperienceStore` → `NativeCognitionRuntime`. See [weighing](SUBCONSCIOUS.md#attention) and [Organism](ORGANISM.md). |
+| A source is due | `NativeAgentEngine.registerClockOwners` → `OneClock`. Follow `ConnectorReadiness` for EventKit changes, `GrantedSenses` for granted sources and `PartWakeCoordinator` for part signals. |
+| The user reads or answers | `BodyFaceConnection` carries `FaceFeedSource` readings and `FaceActRouter` acts. `MacSyncEngine` publishes snapshots for `iCloudSyncEngine`. `ForPerson` and `AttentionRouter` own [delivery](EXPERIENCE.md#delivery-and-face). |
 
-`BotRunnerScheduler` admits helper jobs to `BotRunner`. The engine supplies the
-helper's chat driver through `NativeAgentEngine.standingBotSession`. Each helper
-uses its own transcript. See [Session conversations](session-conversations.md).
+### Which Turn to construct
+
+Keep the supplied `Turn`. When creating one, follow the initializer through the modules.
+
+- `Turn(root:)` creates base state. For a new identity `Turn.derived` keeps fresh base
+  parts and merges the other parts from the original.
+- `Turn(admitting:)` in MindCore adds trace steering.
+- `Turn(dataRoot:)` in BodyRuntime adds two lazy readers tied to that root.
+  `NativeAgentEngine.forRoot` can construct an engine. Keep that lookup inside the readers.
+
+`NativeAgentEnginePorts.installAppPorts` calls `AppToolExecutor.bindDeclarations` once.
+DeskCore’s `AppActionBinding.binding` first checks static actions, then a supplied catalog.
+Without that catalog it uses the turn's `AppActionBinding.Parts` reader or one passed
+explicitly. The engine's `partBinding` calls `AppActions.action`. For contacts, `AgentHostLaunches.messagesByCommand`
+requires a matching root and reaches `AgentConversationRouting.messagesHostByCommand`.
+Missing readers can fail a call even when the code compiles.
 
 ### Sense Helper Boundary
 
@@ -59,6 +79,7 @@ uses its own transcript. See [Session conversations](session-conversations.md).
 | `Modules/NativeAgentCore/Sources/SenseCore/Senses/SenseSandboxProfile.swift` | Deny-default helper reach and exact-IP network fences; a reader takes no file from the private stores, the workspace and what stands in Make excepted |
 | `JavaScriptProgramRuntime+Bindings.swift` | Host namespace resolution and native call dispatch |
 | `JavaScriptProgramRuntime+Bytes.swift` | JavaScript text, typed bytes and compression operations |
+| `JavaScriptProgramRuntime+Sense.swift` | JavaScript sense callbacks and source material conversion |
 | `JavaScriptProgramRuntime.swift` | JavaScriptCore context lifetime, source leases, bounded execution and the view of what a script returned, its calls closed first and only its own fields taken into the ending written here: the whole text behind a piece cut in the middle of a sentence, the value behind a field read in the wrong place |
 | `Sources/NativeAgentSenseHost/PlugIO.swift` | Bounded binary plug frames |
 | `Sources/NativeAgentSenseHost/main.swift` | Framed entry loop for the shared JavaScript executor |
@@ -72,25 +93,75 @@ and access through the [Senses contract](SENSES.md#the-plug-protocol-helper--app
 
 ## Source Map Convention
 
-Directory labels are repository-relative. Unqualified table filenames are
-relative to that directory. The Swift naming convention is one owner or facet
-per file, named `Owner.swift` or `Owner+Facet.swift`. The generator validates
-each row against its actual source filename. Search by type declaration.
-`TurnAdmission` lives in `TurnAdmission.swift`, `JavaScriptProgramRuntime` in
-`JavaScriptProgramRuntime.swift`, `ApprovalExecution` in
-`ApprovalExecution.swift`, `WebSearchRoutes` in `WebSearchRoutes.swift` and
-`SettingsPresentation` in `SettingsFaceCalls.swift`.
-Place one `// Blueprint: <table row>` after the imports (or at the top of a
-file without imports). Name the owner and its responsibility. The generator
-reads each bundled JavaScript part's row from its header and description.
+Run [`script/show`](../script/show) at the repository root. A name finds declarations, uses
+with their enclosing functions and related docs. Narrow a common name with `Owner.member`.
+Use `--body` for definitions, `--uses` for callers and `--all` to expand abbreviated results.
+Multiple words search paths, source rows and document headings.
 
-The rows live in the source files. The tables below stay empty in this
-repository and are filled once in the public export (`--fill`). To ask what
-owns something, print the matching rows:
-`swift script/generate_architecture_blueprint.swift MyQueue waiting`.
-A new folder needs its own table here, so its rows have a place.
-See [Executable Architecture Policy](#executable-architecture-policy) for
-what its check covers. Read the named declaration for the behavior.
+Name a Swift file `Owner.swift` or `Owner+Facet.swift`. After imports, or first if there are
+none, write one `` // Blueprint: | `Owner.swift` | Responsibility | `` row. Describe the job.
+Bundled JavaScript parts supply the row through their header and description.
+For a new directory under a mapped root, copy an empty table and set its selector to the
+repository-relative directory with a trailing slash.
+Filenames within it are relative to that directory. Rows stay in source until the public
+export fills tables with `--fill`. See [policy](#executable-architecture-policy) for coverage.
+
+## Worked routes
+
+### Change an action
+
+Run `script/show web.search`. `ToolNameAliases` maps `web_search` to the public name.
+`BrowserActions.swift` declares arguments and execution. `AppActions+FilesGroup.swift`
+places it on the web page. Change route selection in `ToolDispatcher.dispatchWebSearch`,
+and result shaping in `WebSearchRoutes`. Follow [One Door](ONE_DOOR.md) for admission.
+
+### Change a page
+
+Run `script/show NativeAgentEngine.dreamsPacket`. `NativeAgentEngine+Pages.swift` watches
+the Dreams sources. `dreamsPresentation` in `NativeAgentEngine+CollectionPackets.swift`
+makes the rows, cursor and item detail for `native-dreams`. `PartFaces.publish` marks the
+`PartFaceSnapshot` and advances its revision on change. Follow `PartFaceSnapshot+Text.swift`
+for the agent and Telegram, `FaceValueRegistry` and `FaceLink+Pipe.swift` for the Mac.
+Both apps draw with Shared’s `FaceView` and `FaceDrawing`. Follow a tap from `FaceDoor`
+through `FaceActRouter` on Mac to `PartFaces+Acts.swift`.
+
+### Change a turn step
+
+Run `script/show TurnEngine.runAppEffects` to see who constructs the
+[`result` event](ANATOMY_OF_A_TURN.md#the-result-event). For what to do after the
+last result, read `step` in [turn.js](../Resources/abilities/turn.js). It can stream
+`event.say` or request a model round. `TurnProgram` queues effects. `TurnEngine.drive`
+in `TurnEngine+StemEffects.swift` consumes them and calls `modelRound` for `model.call`.
+Check [replay](TURN_RESILIENCE.md#process-continuation) before changing an event.
+
+### Change what the phone shows
+
+If a Dreams row appears on Mac but is missing on iPhone, run `script/show ZoneHand.layPages`.
+Follow `NativeAgentEngine.pageFaces` through `PhonePageBody.make` to the signed zone page.
+`PhonePages` checks its seal and decodes the snapshot. `MobileFaceRows` passes the reachable
+face to `FaceView`. Change phone-only presentation in `MobileFaceRows` and shared
+content at the [page](#change-a-page).
+A phone act returns through `NativeAgentEngine.faceOutcome` to `PartFaces.actOutcome`.
+For chat rows follow [PhoneSync](#phonesync) instead.
+
+## Build entry points and pre-commit hook
+
+<!-- BEGIN GENERATED BLUEPRINT: *.swift *.yml script/* script/hooks/* iOS/NativeAgentMobile/*.yml -->
+| File | Owns |
+|---|---|
+| `Package.swift` | Mac SwiftPM products and external dependency requirements |
+| `iOS/NativeAgentMobile/project.yml` | iPhone XcodeGen project, targets, entitlements and version |
+| `project.widget.yml` | Mac build with the embedded widget extension |
+| `project.yml` | XcodeGen Mac app targets, embedded helpers and bundled resources |
+| `script/build_and_run.sh` | Build and sign a development app in dist and optionally launch it |
+| `script/chatgpt_dot_ipc.js` | Bundled helper for ChatGPT Dot conversations over local IPC |
+| `script/hooks/pre-commit` | Staged secret scan, identity pins, Swift shape, timers and architecture policy |
+| `script/install_app.sh` | Build, verify and install the Mac app and check replacement launch |
+| `script/ios_release.sh` | iOS release preflight, archive and local IPA export |
+| `script/release.sh` | Build and notarize the release DMG and optionally publish the update feed |
+| `script/release_github.sh` | GitHub release preflight and public update configuration |
+| `script/sync_build_declarations.rb` | Synchronize shared package and Xcode build declarations |
+<!-- END GENERATED BLUEPRINT -->
 
 ## App Source Map
 
@@ -98,110 +169,15 @@ what its check covers. Read the named declaration for the behavior.
 
 Directory: `Sources/NativeAgentApp/`
 
-At launch the coordinator and Face share the body's `AppModel.loadChatState`. The body
-reads session identities, pins and the anchor, then `BodyChatCommands` commits
-the selection. From then on the window owns where the user is. The remembered conversation gets no speculative transcript
-read. Publishing the selection schedules the ordinary session list read
-with retention and sidebar titles, turn lifecycle repair and stale-state
-pruning against the still-current index at utility priority. This work
-runs independently of whether [Face](../Modules/NativeAgentCore/FACE_LINK.md)
-shows the returned identity.
+`AppModel.loadChatState` reads identities, pins and the anchor. `BodyChatCommands`
+commits selection. The session list refresh proceeds independently of the window.
 
-`BodyFaceTranscripts` says what was said in a conversation, and the window that shows
-it holds it and presses it. The window asks (`readConversation`) with the stretches it holds,
-how much more it wants at either end of one, a message or a row's number it wants to stand at, and
-the last answer it applied. On opening, reconnecting or changing reach it sends the digests of its rows. The body opens the rows of those stretches (`TranscriptsFacade.stretches`), never cutting
-a run of steps, and answers with each stretch's order and how many rows are missing before it, only the rows whose digest
-differs and the revision the answer stands at. For the same reach the watch answers from its latest reading
-with replacements, removed and inserted ranges and changes to the gaps and lines above. A mismatched
-answer gets the full order again. A place asked for
-that is not among the rows answered comes back as `missing`, whatever the reason. A contact's
-thread (`contact:<id>`) is answered the same way.
-
-From above, the window asks for the sittings of a shown conversation (`readSittings`) and holds none of their rows
-for it: each `TalkSitting` is the message it opens at, that message's place in the whole, when it began, its first words
-and a few of the pictures made in it. They are read from what is held of each row (`TranscriptsFacade.sittings`),
-and only the rows with those pictures are opened.
-
-`HeldRowMaker` is the one maker of a `HeldRow`. The row's face says everything drawn
-beside it: Waiting, Stopped partway, Desk titles, the undo still held, the words left
-open, whose words it answers, its cards, its trouble, a contact message's standing and
-the part that can't be read. Its things are its files, views, cards, approvals and a
-routed message's words. A step's input, result, before and after stay in the body. Rows
-are made off the main actor and remembered, with their digest, while the message, what
-it stands among and its files are unchanged. The digest is the same from any body: a
-file's grant is named by the file's own identity (`AttachmentFiles`), so only a changed
-file changes it.
-
-For each conversation shown the body posts one notice, `ConversationFace`: a revision
-that moves when an answer would differ, the row being written whole with its newest
-words, what was last said and what waits on the user. The newest value replaces one not
-yet sent. A revision counts within the life of one body, so a new body's never passes
-for an old one's. A conversation nobody shows is not watched or made, and its rows and
-reach are let go.
-
-A page takes the end of the conversation's file (`StandingTranscripts.end`), as far back as it shows, and
-an extension keeps the rows it has and reads the ones before them. A partial reading can only serve a
-display extent it covers. Turn preparation, export and explicit full
-refresh still read complete history independently of what is shown.
-`isComplete` records whether the projection includes the beginning.
-
-`TranscriptsFacade` keeps the reach of a shown conversation's newest stretch
-(64 rows at first), so a later read of its file reaches as far; the stretches away
-from it are read as they are asked for. The rows open now stand by their own marks in
-one 32 MiB store for every conversation (`DecodedRows`): the ones used longest ago
-leave first, and are read from their file when asked for again.
-`TranscriptsFacade` accepts a missing message file only for a session indexed
-with zero messages.
-
-`TranscriptDocumentController` asks for 64 rows more within a viewport of either
-end of what it holds, or when the page leaves space on screen, once what it holds is
-drawn (a whole page's step carries `pageRows`). Select All asks for the whole and
-waits until AppKit has the entire document. A message reveal and a place in the talk
-ask for 64 rows either side. Copy, Copy as Markdown, Remember and
-Revise wait only for the opening rows when the viewport cut a message.
-A reveal lands on the paragraph containing the search words, or the first
-paragraph of the message, and shows the text view's find indicator. Only the
-body's word that the message is gone, or a page printed whole that holds its row and doesn't
-show it, settles the reveal as missing. A reveal for another conversation never lands here.
-
-Each window's `TranscriptDocumentHandle` remembers the top visible block,
-its message and line offset in memory when the reader leaves a conversation
-away from its end. Leaving at the end clears the saved place. The body
-answers with the 64 rows either side of a saved message. One that is not among them
-or being written comes back as `missing`, so the window can clear that exact
-pending and saved place.
-The window aligns the saved block to the top when it arrives, without a find
-indicator or opening a fold. A reader move or explicit reveal cancels a
-pending restoration. When older paragraphs arrive above the viewport, the
-reader keeps the visible line at its offset through layout and yields to
-the user's next scroll.
-When a conversation can't be read, the cause stands over the rows held, with Try again,
-until a question is next answered.
-The user's own message shows at Enter: the window mints its id, draws it in the
-body's own Mac look (`TranscriptLook.mac`, in Shared) after the document's last
-block and follows the end; it gives way in the same edit that brings the
-document's block of that message, or when the body refuses the send.
-A width change never reaches the body: the press renders at the room column and
-the window fits each user bubble to its own width, in the viewport at once and
-elsewhere in the short layout passes or when a live resize ends, keeping the line
-under the user's eye (or the end, when following); while the user drags the scroller nothing
-moves the clip or resizes the document under it.
-The user's own message says what became of it from what is saved, on a line
-under its bubble, apart from the tag above that says where it came from:
-**Waiting** only while that conversation has a turn working and the row is
-saved awaiting its turn (`awaitingConsumption`), so with no turn working it never
-shows, even for a row a Stop left unconsumed. Only a message sent while a turn
-holds the conversation is saved awaiting; one that starts its own turn is saved
-without the flag, so its turn takes it without rewriting the transcript; **Stopped partway** when its turn's
-reply row (same `runId`) was saved cancelled. A live user bubble that stands in
-for the saved row carries the saved row's `awaitingConsumption` and `runId`.
-`BodyFaceTranscripts` reads both from the conversation and the row's face carries
-them; nothing else is claimed.
-`BodyFaceTranscripts` sets `waitingForPerson` to `true` for a visible pending
-approval or inline card needing attention. With neither visible, a partial
-read yields `nil` and a complete read yields `false`. See
-[Face Link](../Modules/NativeAgentCore/FACE_LINK.md) for the lifecycle.
+For a conversation, follow `TranscriptsFacade.stretches` → `HeldRowMaker` →
+`BodyFaceTranscripts+Answer.swift` → `HeldConversation`. For a sitting, start at
+`TranscriptsFacade.sittings`. See [Face Link](../Modules/NativeAgentCore/FACE_LINK.md#conversations)
+for revisions, gaps, paging and restoration, [history](conversation-context-history.md#a-conversation-stands)
+for cache sizes and [request fitting](conversation-context-history.md#the-conversation-is-held)
+for what the model receives.
 
 <!-- BEGIN GENERATED BLUEPRINT: Sources/NativeAgentApp/FaceConnection/ -->
 | File | Owns |
@@ -228,9 +204,9 @@ read yields `nil` and a complete read yields `false`. See
 | `BodyFollowHistory.swift` | Attach the connected Face to presentation memory and submit journal receipts |
 | `BodyInboxCardActions.swift` | Copied Inbox effects return through its pipe; draft receipts confirm the applied renderer edit |
 | `BodyOAuthPlatform.swift` | Body OAuth protocol adapter; only authentication-session presentation crosses the pipe |
+| `BodyPlatformActHandler+Day.swift` | The user's first return after a night offers Today once, in the HUD on the card and in the window as a page, never over a draft or a turn of theirs |
+| `BodyPlatformActHandler.swift` | Renderer lifetime and platform Face dispatch including settings, updates, notifications and cards |
 | `BodyQuietChatCommands.swift` | Connection-held quiet composer snapshots, CAS edits and canonical session commands; the invoking turn checked for every view, the Work pane's own state only for what opens in it |
-| `BodySettingsActHandler+Day.swift` | The user's first return after a night offers Today once, in the HUD on the card and in the window as a page, never over a draft or a turn of theirs |
-| `BodySettingsActHandler.swift` | Body platform acts, chat settings and grant refreshes, mounted presentation demands and pipe-owned reverse calls |
 | `BodySettingsPreferences.swift` | Body dispatcher preference projection and declaration reads; a publish names the keys that changed to the Settings page |
 | `CommandPaletteInventory.swift` | Everything the palette can jump to, in the order equal matches keep: pages, place names, tabs, own pages, settings, Desk items, dreams, helper replies, memories, actions, conversations |
 | `FaceBody.swift` | `FaceBody`: what a window is joined to once the body stands: its feed, its acts, and what the body does as the window connects and goes |
@@ -248,14 +224,10 @@ read yields `nil` and a complete read yields `false`. See
 
 Directory: `Sources/NativeAgentFace/Chat/`
 
-`NativeAgentFaceApp` mounts the window from `FaceSession`.
-`HeldConversation` is a conversation as the window holds it: the stretches of
-its rows that are here and how many are missing between them, the lines above, the notice, the user's place. The last twelve conversations stay in memory and
-the newest 24 on disk (`window_picture/`), written when a row settles or the
-conversation is left, never for the row being written. `HeldPicture.press` is the
-window's one press over them; the main window, detached panels, the HUD, Shotgun,
-contact threads and page capture are readers of it (`HeldPrint`).
-`TranscriptDocumentController` asks for each next step after the version it shows and lays it. See [Face Link](../Modules/NativeAgentCore/FACE_LINK.md).
+`NativeAgentFaceApp` mounts `FaceSession`. `HeldPicture.press` serves the main window,
+detached panels, HUD, Shotgun, contact threads and page capture. `HeldPrint` reads
+the press. `TranscriptDocumentController` lays out its steps in the window.
+See [the window’s saved picture](runtime-storage-limits.md#results-pictures-and-files).
 
 <!-- BEGIN GENERATED BLUEPRINT: Sources/NativeAgentFace/Chat/ -->
 | File | Owns |
@@ -341,7 +313,7 @@ Directory: `Sources/NativeAgentFace/AppModel/`
 | `HeldEdit.swift` | `HeldEdit`: what the user just set, shown in the frame they set it, saved after the edit before it and only while it is the newest, held until the window reads the value the body saved or a later one, or kept with the reason when it is refused |
 | `HeldFiles.swift` | `HeldFiles`: the window's own files under the data root (`WindowPicture`), each written whole or not at all, and whether it landed said to the line that asked (`HeldLine`); one that cannot be read is as if it were not there |
 | `HeldLine.swift` | `HeldLine`: the one writer of a set of the window's own files, draft writes in order, snapshots superseded by the newest waiting for that file, and whatever waits for a file that goes going with it; failure stays visible until saved, and whoever leaves waits for the same line (`landed`: whether there was something to write and all of it stands) |
-| `HeldPicture+Conversations.swift` | The conversations this window holds (`HeldConversation`): the one asked for from memory or its file, the nearest read ahead, those lately open kept in memory until the Mac asks for it back, the rest on disk, a listed one's file kept and an emptied one's removed |
+| `HeldPicture+Conversations.swift` | The conversations this window holds (`HeldConversation`): the chosen one and the nearest sharing one concurrent read per missing conversation, those lately open kept in memory until the Mac asks for it back, the rest on disk, a listed one's file kept and an emptied one's removed |
 | `HeldPicture+Pages.swift` | Each page as it last stood, at rest (`PartFace.pictured`; Memories without the rows its search field stands for, `searchless`), kept as the user leaves it, read back off main, the newest as the window opens (`readPagesAhead`) and any other once as it is opened, held in memory (`HeldPages`), which is all a drawing looks in, and drawn while the body has not said what it holds now, which nothing read later replaces; a page kept for the user's own answers (`FaceFence`) is never kept here |
 | `HeldPicture+Words.swift` | `HeldWords`: what the user wrote in one place and has not sent, with its files, what they held and the messages not known to have gone, and the pages following an accepted message to its ending; kept as it changes, brought back as the window opens: the open place's with the first frame, the others' read off the main thread, those with a message on its way first, a place already written in by then keeping what the user has there and its older words set aside; a message on its way sent again under its own id, as it was sent, so it goes once, and a command or a contact's said to be unknown, unless it had waited here untold; a place that was waiting to be made says so (`awaiting`), and only its words move to the open conversation; a file that is gone keeps its name where it was |
 | `HeldPicture.swift` | `HeldPicture`: the one owner of what this window last held, kept in its own files as it changes and drawn as the window opens, before the body is there, and written only by the window that has the seat: one behind an earlier window draws it and takes the words and the user's place up once that one has landed them and gone (`takeUp`): the window around the conversation, each conversation (`HeldConversation`), the pages the window's press made of them, each page and place's unsent words, the words on a line of their own; a conversation gone from the list takes its picture and leaves its words, and a picture that is damaged is not drawn |
@@ -372,7 +344,7 @@ Directory: `Sources/NativeAgentFace/Chat/Composer/`
 | `ChatClipboardAndAttachmentSupport.swift` | Picker, paste, drop and handed-over transfers held in the draft while the body validates them |
 | `ChatComposerChrome.swift` | `ChatComposerTray`: the attachments a place's draft holds, on one row however many, drawn inside the composer's own box by `ComposerHand`; empty rooms that lead to a connection or a first message |
 | `ChatComposerDraft.swift` | `ChatComposerDraft`: A place's text, why it cannot go as it stands, what was last said about it, a question offered to an empty field (`offer`), and its one dictation shared by every composer there. The first words replace the selection once character composition ends. Discard or an empty final gives back an untouched selection and its clip ranges. |
-| `ChatComposerInput.swift` | `ChatComposerInput`: the composer of the main chat, the HUD's chat and a detached chat: the field with the files that go with it and what the user holds over it (`ComposerHand`, its height the box's growth), attachments, voice, chat settings, Stop and Send on one plate and its foot under it |
+| `ChatComposerInput.swift` | `ChatComposerInput`: the composer of the main chat, the HUD's chat and a detached chat: the field with the files that go with it and what the user holds over it (`ComposerHand`, its height the box's growth), attachments, voice, chat settings, the way back to the newest words, Stop and Send on one plate and its foot under it |
 | `ChatComposerSettings.swift` | The chat settings row: one rule at every width, a short model name first, then the others leave whole, least needed first, worked out from each piece's own width (`fit`), a width belonging to the words the piece shows and measured once, as it is drawn or, left out, out of sight (`unseen`), so the row is laid out once, never tried whole at every length, and leaves out nothing that would fit, their menus opening from the model's; native menus, context receipt and view-held control requests with checked feedback; its Mac-control and conversation observations run only while its window is seen (ordered in and not occluded), its menu anchors and its registration as the composer `QuietSelfAdmin` serves only while its window is ordered in, and an admitted control request keeps its lifetime |
 | `ChatContextFillBar.swift` | `ContextFillPresentation` window and percent words over the Shared usage, the ring's own words (`ComposerContextRing.words`) said in one place; missing measurements remain unavailable |
 | `ChatPlatformAdapters.swift` | Chat platform adapters: attachment drops with mounted-page visibility |
@@ -381,6 +353,7 @@ Directory: `Sources/NativeAgentFace/Chat/Composer/`
 | `ComposerField.swift` | `ComposerField`: the one text field every chat composer writes in, one draft per place, with its keys and the slash list growing up from it; `SlashSuggestions`: what the leading word matches, computed once, its marked row kept while it still matches |
 | `ComposerHand.swift` | `ComposerHand`: a composer's field with what the user holds in the conversation it sends to on one quiet line over it, inside the same box: words while the field is typed in, a thing taken by name or from another app at once, a picture as itself; pressing the line goes to its place, or opens the made piece it names, a thing from outside has no place to go to, × lets go, and it comes and goes with the box's own height. Over that line stand the files that go with the message (`files`, the place that holds them, nil where the recipient takes none), and what is dropped or pasted here (`composerTakes`) joins them |
 | `ComposerKeys.swift` | `ComposerKeys`, `ComposerEditor`: the text editor behind the focused composer: Tab, slash, Shift-Return and attachment paste, undo that stays with the conversation it was typed in, the range each edit touched reported to the draft while it holds spoken words, the selection speech replaces and Discard gives back, its suggestions closed when Escape comes to it (`FaceEscapeUser`), Page Up and Page Down turned to the transcript of its window and Up in an empty field to the newest words the user sent there (`reads`), the keys typed over the transcript of its window, the first one and dead ones too, once the caret has come to it (`come`), a waiting draft never left selected whole when the caret comes to it (`keepWords`), a question the field was offered selected whole once its window has the keys (`takeOffer`), word to the draft when a character being composed is done, and the words still being heard drawn quiet |
+| `ComposerLatest.swift` | `ComposerLatest`: the way back to the newest words, an arrow in the composer's own row, so nothing lies over the text; there while the reader is off the end and the turn's line does not ride, and it bounces when a new message lands |
 | `ComposerModelPicker.swift` | `ComposerModelPicker`: the model's menu: one searchable list of every model with its provider beside it, a pick shown at once and marked while it is saved, and every other chat setting under it, so a setting the row had no room for is still one step away; `ComposerModelChoice`: one model of one provider |
 | `ComposerSend.swift` | `ComposerSend`: Send, always Send, and Stop beside it in a place of its own while a turn runs, the same pair in every composer; `ComposerFoot`: the one line of constant height under a composer that says why its words can't go, what an act on it came to, and where else a turn runs |
 | `ComposerShellState.swift` | Mounted menus, the model picker and context receipt, the conversation this window composes for, Trust confirmation and ordered composer control requests |
@@ -402,6 +375,7 @@ Directory: `Sources/NativeAgentFace/Connection/`
 | File | Owns |
 |---|---|
 | `ApplicationLifetime.swift` | Scene mounting and navigation: a page asked for is gone to (in the HUD, on the chat, page or kept pane), quietly or brought forward, with a receipt read from what mounted. The morning offer alone stays on the HUD card |
+| `FaceActReply+Checks.swift` | What confirms each window request, distinguishing a saved change from its publication |
 | `FaceAwake.swift` | `FaceAwake`: holds one activity while any window or HUD panel of the window process can be seen, so macOS never naps a HUD that is on screen behind another app |
 | `FaceCallRouter.swift` | Renderer reverse-call dispatch and the applied-frame page capture callback |
 | `FaceHitches.swift` | The window's record of each main run-loop pass longer than two frames while it is seen: how long, how much of it the thread worked rather than waited (`cpu`), what it waited on when that was most of it (`waited`: the processor, pages from disk, or another process or lock), whether it was handling or drawing (`stage`) and the event it was given (`event`), its page, key state, launch phase, whether a sheet's own motion ran inside it (`sheet`), the work it was doing, and what the user or the window was moving in it (`moving`: a pane or window moved, sized, gliding or appearing, a fold, a scroll), written to the link record off main |
@@ -423,20 +397,20 @@ Directory: `Sources/NativeAgentFace/Design/`
 | File | Owns |
 |---|---|
 | `AgentActivity.swift` | `AgentActivity`: the one reading of what the agent is doing, from the turn's face, the user's own draft, the Desk's waiting flag and the turn clock, that the mark, the turn line, the Presence card and the glow each express; it turns still at one scheduled instant, the same everywhere |
-| `AgentMarkAlive.swift` | `AgentMarkAlive`: the agent's one living mark, the same everywhere it appears; eases between states and gives at each key and with the voice of the draft it hears, moving only while its window shows; `AgentMarkWindowWatch` reports a view's `WindowPresence` (window ordered in, and seen: ordered in and not occluded) |
+| `AgentMarkAlive.swift` | `AgentMarkAlive`: the agent's one living mark, the same everywhere it appears; eases between states and gives at each key and with the voice of the draft it hears, moving only while its window and pane show |
 | `AgentMarkField.swift` | `AgentMarkField`: where the living mark's light stands at one instant, one light field (halo, core, orbiting motes) shaped by `AgentMarkUniforms`, a plain pulse below the field's floor, and every tunable |
-| `AgentMarkLight.swift` | `AgentMarkLight`: the living mark on Core Animation layers (halo, core, motes, the small mark's ring), each frame moving and fading them and drawing nothing, so the mark never holds the window for the screen, and one spring that a key kicks and the voice holds up; its frames run only while it moves |
+| `AgentMarkLight.swift` | `AgentMarkLight`: the living mark on Core Animation layers (halo, core, motes, the small mark's ring), each frame moving and fading them and drawing nothing, so the mark never holds the window for the screen, and one spring that a key kicks and the voice holds up; its frames run only while it moves, the card and its orb sharing one phase |
 | `AgentMarkUniforms.swift` | `AgentMarkUniforms`: the living mark's field values for each kind of the agent's activity, and how they ease toward one another |
 | `AlivePageKit.swift` | Shared page styles (the window's `.mac`, the HUD page's `.hud`, whose section headings step in to their content's edge, the agent's HUD pane window's `.hudPane`, its face's rows on the pane's own edge and its sections one sheet, as far apart across and down as the pane's own inset, and `.hudLevers`, its strip's levers in the bar's quiet worded control with no hover band, each handing faces the house figure and caption type (the window's its page title and line too), the shell's calm, trouble and needsYou inks on the window and the glass inks on the HUD and the HUD status well), native header and accessibility-aware card surface; `macFaceStyle()` also hands a face the shell's three word inks |
 | `MoodTint.swift` | Feed warmth drives local display damping; window visibility owns the animation timer |
 | `NativeAgentDesign.swift` | Shell layout values and shared surfaces: the house inset, glass surface and sheet ground, the `shellCard`, `shellPlate`, `shellControlSurface` and `quietCard` recipes, the page column, the waiting dot (its breathing halo a layer animation, never a main-thread frame), and the room's sheet and lamp |
-| `NativeAgentDesignTokens.swift` | Mac values: `NativeAgentShell`, the shell's names for the shared inks and washes (`NativeAgentMaterial`) with the grounds, fills, lift and scrim only the Mac has, the card palette with its sheet ground one rung below, `QuietCard` for SwiftUI and AppKit, the `ShellRadius` ladder, `ShellSheetSize`, page metrics and the `hair` spacing step; the rest of spacing lives in Shared |
+| `NativeAgentDesignTokens.swift` | Mac values: `NativeAgentShell`, the shell's names for the shared inks and washes (`NativeAgentMaterial`) with the grounds, fills, lift and scrim only the Mac has, the card palette with its sheet ground one rung below, `QuietCard` for SwiftUI and AppKit, a system fill as an ordinary window draws it where the HUD's vibrant appearance would paint it solid (`unblended`), the `ShellRadius` ladder, `ShellSheetSize`, page metrics and the `hair` spacing step; the rest of spacing lives in Shared |
 | `NativeSearchField.swift` | `NativeSearchField`: NSSearchField bridge at the label role, following the Mac's text size, that publishes text edits and its clearing, takes the keyboard when `focus` moves on, hands Return on where a caller takes it (`submits`) and is turned off while its view is disabled |
 | `SheetCloser.swift` | A sheet's frame and way out: `ShellSheetHeader` (title and a Done word with Esc, no drawn rule under it; in place, its title and Done handed to the stage's bar), `shellSheetFrame(_:)` at a `ShellSheetSize` (in place, the stage's room with no minimum; a system sheet opened inside a stage, no wider than its room), and `closable(_:)` for a headerless sheet: the one close glyph, Esc, and a click anywhere outside it |
 | `ShellControls.swift` | The Mac's control treatments: `ShellInk`, the three inks (text, quiet, faint) and the two status inks (trouble, calm) as one style that takes the HUD's own white levels and the glass's status inks wherever it is drawn on HUD glass and the shell's inks everywhere else, `.shellFocusRing(_:focused:)`, `.shellPlain` words, `.shellGlyph` glyphs and `.shellRow` full-width rows with an inset fill (quiet ink that lifts on hover, a fill on press, eased unless Reduce Motion is on; inside the HUD a wash of the HUD's ink for both), and `ShellCloseGlyph`, the one close glyph for bars too tight for a word |
 | `ShellStates.swift` | The Mac's two waiting faces: `NativeEmptyState` (a title, a line, at most one `ShellStateAction` and one way back, which may carry the own-control name the agent rings it by, at an inset its column chooses) and `ShellLoadingState` (a small spinner, still while its page is hidden, and what is being read), both in the word inks the HUD turns to its own |
 | `ShellType.swift` | `ShellType`: the Mac's type scale from caption to page title (and the agent's name in the page title's serif) with its AppKit twin, scaling together with the Mac's text size and an optional reader zoom, plus the older system-style roles at their exact recipes; `NativeAgentFont` names those older roles (the widget's type) |
-| `ThinkingGlow.swift` | `ThinkingGlow`: leaf-layer working shimmer and composer rim lit while the agent's activity thinks or acts (and, for the whole turn, writes), giving way when reply text begins, when it needs the user, stops or turns still |
+| `ThinkingGlow.swift` | `ThinkingGlow`: visible leaf-layer working shimmer and composer rim lit while the agent's activity thinks or acts (and, for the whole turn, writes), giving way when reply text begins, when it needs the user, stops or turns still |
 | `WindowHaze.swift` | Mac window haze palette, controls and shared `HazeView` presentation |
 <!-- END GENERATED BLUEPRINT -->
 
@@ -461,31 +435,31 @@ Directory: `Sources/NativeAgentFace/HUD/`
 | File | Owns |
 |---|---|
 | `ConversationPaneView.swift` | One of the agent's panes: the shared FaceView over its page slot and door, its leaves drawn as a page's are, its line a caption directly under the bar's or tab's title and above its sections, which scroll above its levers held as a fixed strip at its foot that no filter hides (under a bar that carries its title and Close, the strip draws neither, its levers in the bar's own quiet words, and every part of the face starts on the pane's one inset, the first a row-gap under the bar, its drawn structure changing (a section, its block's kind, its rows or the columns) crossfading in place in a HUD pane unless Reduce Motion is on, while it tells its host its natural height for the presentation it draws: the face's full height, at least one row, with the strip and insets, once the body and the strip of that revision have each measured at one width, with that width), each act through its door told to its host as the user's touch, the live pane only while it is out to this host, else its still, taking no input and asking for no reads, its session the pane's one (`PaneSessions`, so drafts, selection, folds and scroll go with the pane between its hosts; made only while its slot holds the pane, and a private one when drawn offscreen or once the pane is gone), its scroll position held there as a page's is, the presentation it draws handed to that session while it is the host that took the pane last (so Send, Keep and asks set the pane's pending edits first) and, when it is on screen, named to `PaneLook` as mounted, a link on it followed as a page follows one (an approval opening its detail sheet) and one that fails said in place, and what keeps it from drawing (its reader refused, or its face not ready) told to its host with the revision, its end told to its host with the page it was kept as, if it was, its last face held while its host lets it go; a HUD pane window and the Work pane's Pane tab host it |
-| `HUDController+Chat.swift` | HUD chat sizes, placement beside the card, folding, keyboard handoff and the link to the first waiting answer. Only a summons or an explicit show opens chat. |
-| `HUDController+Clear.swift` | HUDDesk reads the front app’s windows for placement. A pane opens in the nearest free spot clear of the pointer, other panes and those windows. |
+| `HUDController+Chat.swift` | HUD chat sizes (Small keeps its preferred size and fits its grip, spacer, composer and any measured exchange to the destination display), placement beside the card, folding, keyboard handoff and the link to the first waiting answer. Only a summons or an explicit show opens chat. |
+| `HUDController+Clear.swift` | HUDDesk reads the front app’s windows for placement. A pane opens in the nearest free spot clear of the pointer, other panes and those windows. Folded panes can share the transparent margin. |
 | `HUDController+Exposure.swift` | Screen, sleep and overlap evidence for transcript reading and for watch lines on the card and in the opened view. A line counts only while uncovered and the user is at the Mac. |
-| `HUDController+Folding.swift` | A pane put aside without closing it: folded to an orb at its own spot, its content kept and told it is out of sight, the keyboard it held handed on and, when the user unfolds it, taken back, and unfolded into the same view, scroll, words and focus where it stood; what Escape does, nearest first (the drag, resize or arranging, the sheet of the window it was pressed in, then `FaceEscapes`' one order, open places, and folding that window last, or putting a view that came out of the card back in it, a field that is typed in having first say); and what each pane calls itself, the page it reads (`ownPage`) and whether something in it waits on the user |
-| `HUDController+Moving.swift` | The one place that decides where a pane goes: a hand's drop or resize, a key or menu, and the agent all come through `move`, which asks once whether the pane is held (a locked layout holds it against everyone, the user's hand against the agent) and says why, fits size and origin to the display it lands on, writes the pane's standing and saves it once; what the drawing's height, a display that went or a smaller room makes of it is worked out from that standing (`drawn`) and never written back, so a display that returns brings its panes home; a small chat let go beside its card is the card's again, one sized where it is bound to the card or an orb takes the size there at once; a view out of the card is drawn beside it until the user's hand moves or sizes it, which takes it out for good; and the panes' depth, the user's: raised by a press, a first showing or a new place, kept in the layout and put back in that order (`seat`) |
+| `HUDController+Folding.swift` | A pane put aside without closing it: folded to an orb at its own spot (collisions settled together by home display, depth and key without moving a saved spot), its content kept and told it is out of sight, the keyboard it held handed on and, when the user unfolds it, taken back, and unfolded into the same view, scroll, words and focus where it stood; what Escape does, nearest first (the drag, resize or arranging, the sheet of the window it was pressed in, then `FaceEscapes`' one order, open places, and folding that window last, or putting a view that came out of the card back in it, a field that is typed in having first say); and what each pane calls itself, the page it reads (`ownPage`) and whether something in it waits on the user |
+| `HUDController+Moving.swift` | The one place that decides where a pane goes: a hand's drop or resize, a key or menu, and the agent all come through `move`, which asks once whether the pane is held (a locked layout holds it against everyone, the user's hand against the agent) and says why, fits size and origin to the display it lands on, writes the pane's standing and saves it once; what the drawing's height, a display that went or a smaller room makes of it is worked out from that standing (`drawn`, folded panes together in `settleOrbs`) and never written back, so a display that returns brings its panes home; a small chat let go beside its card is the card's again, one sized where it is bound to the card or an orb takes the size there at once; a view out of the card is drawn beside it until the user's hand moves or sizes it, which takes it out for good; and the panes' depth, the user's: raised by a press, a first showing or a new place, kept in the layout and put back in that order (`seat`) |
 | `HUDController+Own.swift` | The agent's pane windows (`framePane`): one closed or tossed with its place forgotten, unless it went back into its conversation; one that rests in the card given no window, only its line there (`HUDController+Watch.swift`); one already up given its new drawing where it stands, moved only by a place or size it was not given before (`asked`, which only spots a repeat; what this very call was granted is what it answers as `accepted`), through the one decision (`move`), and brought forward only by that; a new one ordered in unseen at its real width, waited for until its drawing is measured or cannot come, then placed once at its real height with one reading of the desk, which the answer reuses, and shown, yielding to a resting pointer, an ask that replaces it while it opens taking over what it asked (`HUDPanel.Opening`), one cancelled while it is measured leaving nothing behind, or for a quiet return where and how deep the user left it. Its height follows its drawing (`hug`, `hugged`) until a height the agent gives or the user's resize makes it exact: between one row and the lesser of 70% of the display and the room up to the nearest other pane in the way it grows, scrolling inside past that, a drawing's height credited only to the width it was measured at; whether the user has hold of one whose showing is leaving, asked again when they let go (`owes`); a pane's standing and depth forgotten when it is retired, its window up or not (`retired`); the room it answers with, and a kept pane's own window and glass |
 | `HUDController+Page.swift` | What the HUD's page and Work panes show: a place chosen, peeked from the places while the pointer is on them (chosen from anywhere else it is the page, and stays) or navigated to by the user or the agent, and their closing; a folded page is never peeked into |
 | `HUDController+Palette.swift` | One HUD search, centred on the typing pane's screen, holding the previous place until navigation and returning focus on dismissal |
-| `HUDController+Places.swift` | The places' hold: the card, its places and their peek are one held thing, judged from live state each time something that can change it happens (a pointer move, any press or release, a panel resigning key, the app resigning active, a Space change, a popover, sheet or window closing, a field ending editing, the card or the peek moving, resizing or closing, a display change, the unfold finishing): held while the pointer is on them or on a window, popover or sheet of theirs, and judged afresh at once; otherwise one 0.3 s grace deadline is armed, which on firing closes the places unless the pointer came back, a press is in flight, a field in the peek is being edited, a popover or sheet of theirs or a destination in place on one of them is up, or the pointer is still moving on its way from one toward the other (then it is armed again); places opened with the pointer off the card (an accessibility press) are kept (`placesKept`): no judgment or grace closes them, a place chosen from them becomes the page and folds them; a press outside closes them at once, as does Escape in its turn (`HUDController+Folding.swift`); the controller keeps one stage per pane (`sheets(_:)`), gone with its window: while one holds a destination in place, or the page is folded, a hover cannot replace the page under it, and only a pane that closes ends them; they unfold out of the card and fold back into it on the glide, the peek leaving from the same frame; while Agents or Helpers glide open or shut inside them, or the card's own lines come and go, the card's window is held at one height owned here (`holdPlaces`): never lower than the surface now plus every moving fold's remaining growth, released only when no fold is moving, so the surface grows and shrinks from the card's edge and the window settles once; inside means inside the surface as drawn (`placesGlass`: the reported frame cut to the card and the unfold), never the room a held window keeps, and any change to that surface settles the clicks again in that frame (`placesReshaped`) |
+| `HUDController+Places.swift` | The places' hold: the card, its places and their peek are one held thing, judged from live state each time something that can change it happens (a pointer move, any press or release, a panel resigning key, the app resigning active, a Space change, a popover, sheet or window closing, a field ending editing, the card or the peek moving, resizing or closing, a display change, the unfold finishing): held while the pointer is on them or on a window, popover or sheet of theirs, and judged afresh at once; a press, edit, popover, sheet or destination holds until release, otherwise one 0.3 s grace deadline closes the places unless held again or the pointer is still travelling between them; places opened with the pointer off the card (an accessibility press) are kept (`placesKept`): no judgment or grace closes them, a place chosen from them becomes the page and folds them; a press outside closes them at once, as does Escape in its turn (`HUDController+Folding.swift`); the controller keeps one stage per pane (`sheets(_:)`), gone with its window: while one holds a destination in place, or the page is folded, a hover cannot replace the page under it, and only a pane that closes ends them; they unfold out of the card and fold back into it on the glide, the peek leaving from the same frame; while Agents or Helpers glide open or shut inside them, or the card's own lines come and go, the card's window is held at one height owned here (`holdPlaces`): never lower than the surface now plus every moving fold's remaining growth, released only when no fold is moving, so the surface grows and shrinks from the card's edge and the window settles once; inside means inside the surface as drawn (`placesGlass`: the reported frame cut to the card and the unfold), never the room a held window keeps, and any change to that surface settles the clicks again in that frame (`placesReshaped`) |
 | `HUDController+Placing.swift` | Where a HUD pane with no standing goes: its default place or beside the card (Work then to the free spot nearest there, `drawn`), inside the display it is on; the sizes a pane opens at; which way a pane that sizes itself grows, and its window kept on that edge as its content resizes; and what fits a frame to a display |
 | `HUDController+Watch.swift` | Live watch lines on the card. A press brings out one measured view until dismissed or taken out. Only the showing drawn answers a dismissal. Done and calm lines count as read while in sight. |
 | `HUDController.swift` | `HUDController`: HUD mode entry (telling the body it is up, so the panes out on the desktop, those resting in the card and those kept until closed come back, each opened quietly where and how deep the user last left it) and exit (a carry ended, the body told, and the Work pane turned to its Pane tab when a pane out of the open conversation showed in its own window, so the pane continues there); the panes' panels, each made, set down (`stand`), brought forward (`present`), put away with all it holds (`putAway`: it only leaves the screen) and let go (`close`: its destinations closed first, its window and view gone once it has left, a leaving page or Work pane drawing what it showed until then), all through `HUDMotion`; the chat's panel made and placed as the HUD comes up and closed only with it; the windows that have had the keyboard, in order, each gone from that with its window (`keyed`); what the HUD holds while it is up: every pane's standing and their depth, read from `HUDLayout` at entry (an unreadable record, bytes that do not decode or a value of another type, left untouched: entry locked with the chat away, said on the places, nothing written until a clean reopen), the chat, the page and its peek, the Work pane, the places, and the views resting in the card with the one out of it, each owned by its own extension; the HUD's glass look (the standing `nativeagent.hudGlass` preference); and the app's notices its owners judge by: windows moving, resizing and being covered, the transcript's own layout, displays, Spaces, sleep and the app in front |
 | `HUDDrag.swift` | `HUDDrag`: one move of a pane by the user's hand, from its bar, its orb or a view carried out of its conversation, from the lift (a move past the slop, or a second's hold) to its one end: it keeps only the newest point and draws the ghost and the pane together once a frame on the display under the hand, with one haptic tick as an edge first takes hold; let go, it hands the exact point's magnet to the controller's one decision (`HUDController.move`), cancelled, the pane goes back to where it stood; a press that moved nothing claims nothing. `HUDGripView` marks the part of a pane that can be taken hold of, asked by its panel at the press; and the ghost's own window |
-| `HUDGlass.swift` | `HUDGlass`: the one material every HUD pane and every surface inside one is drawn in (a ground, resting sheen, a 1 pt rim), coated by the look in force (`Coat`: today's black at 0.67 with a white sheen and rim when no look is set, else the legible ground `GlassLook` draws, its rim, sheen, lifted outline, shadow and status well taking their colour from it, crossfading to a new look unless Reduce Motion is on), with depth by state (flat at rest; the surface under the pointer in the pane that owns the click risen a hair; deepest while lifted, its outline concentric with the glass; set down from raised to rest over the glide), each surface's rim lit at its point nearest the pointer (`HUDGlassFeel`, the pointer in the pane's own coordinates, read by that highlight alone: depth follows only which surfaces the pointer is in, `under`, the pane's ownership, the lift and the set-down), animating only while its window is shown and Reduce Motion is off, the look's solid ground under Reduce Transparency and in offscreen reads, one plain white 1 pt line under Increase Contrast, the resting rim under Reduce Motion; the words' dark edge (`hudInk`, today's faint halo, deepening and widening with a clearer look as `GlassLook.edge` says, the edge the legibility law counts on), their white ink at three levels, the third no fainter than the second so every word on the glass keeps the legibility law's 4.5:1 (`hudWords`, for a live pane, its drawn capture and a view the transcript hosts on the glass alike, a no-op when off so a hosted view keeps its identity and state as the HUD comes and goes, naming the secondary level as the drawings' quiet ink so a chart's or canvas's captions and a pane's title wear it exactly; `plateWords`, the shell's own inks again on an opaque plate the glass carries, such as a card or an attachment chip) and a dark well that keeps status words legible over any desktop (`hudStatusWell`, at least as deep as the words' edge, nothing outside the HUD); a surface carried by the glass around it (`hudCarried`, the presence card inside its places) draws none of its own |
+| `HUDGlass.swift` | `HUDGlass`: the one material every HUD pane and every surface inside one is drawn in (a ground, resting sheen, a 1 pt rim), coated by the look in force (`Coat`: today's black at 0.67 with a white sheen and rim when no look is set, else the legible ground `GlassLook` draws, its rim, sheen, lifted outline, shadow and status well taking their colour from it, crossfading to a new look unless Reduce Motion is on), with depth by state (flat at rest; the surface under the pointer in the pane that owns the click risen a hair; deepest while lifted, its outline concentric with the glass; set down from raised to rest over the glide), each surface's rim lit at its point nearest the pointer (`HUDGlassFeel`, the pointer in the pane's own coordinates, lighting the rim or breaking it while presses pass through, the break still under Reduce Motion: depth follows only which surfaces the pointer is in, `under`, the pane's ownership, the lift and the set-down), animating only while its surface shows and Reduce Motion is off, the look's solid ground under Reduce Transparency and in offscreen reads, one plain white 1 pt line under Increase Contrast, the resting rim under Reduce Motion; the words' dark edge (`hudInk`, today's faint halo, deepening and widening with a clearer look as `GlassLook.edge` says, the edge the legibility law counts on), their white ink at three levels, the third no fainter than the second so every word on the glass keeps the legibility law's 4.5:1 (`hudWords`, for a live pane, its drawn capture and a view the transcript hosts on the glass alike, a no-op when off so a hosted view keeps its identity and state as the HUD comes and goes, naming the secondary level as the drawings' quiet ink so a chart's or canvas's captions and a pane's title wear it exactly; `plateWords`, the shell's own inks again on an opaque plate the glass carries, such as a card or an attachment chip) and a dark well that keeps status words legible over any desktop (`hudStatusWell`, at least as deep as the words' edge, nothing outside the HUD); a surface carried by the glass around it (`hudCarried`, the presence card inside its places) draws none of its own |
 | `HUDLayout.swift` | `HUDLayout`: the saved HUD layout (each pane's `HUDStanding` by its key, the small chat's own once it has been moved, the panes' depth from back to front, the chat fold, the lock), read and written with only the panes that exist (`trued`), and `HUDPage`, what the page pane can show |
 | `HUDMotion.swift` | `HUDMotion`: the one motion every HUD pane shares, releasing a presentation read when arrival and unfolding finish or the panel leaves, its springs and scales in `NativeAgentMotion`: arriving and leaving in place (arriving, a fade and a scale that lands just past its size; leaving, the same on the glide; the chat instead growing from the side of its pane nearest the card and going back into it; a plain fade under Reduce Motion, ordered out only after), a new pane waiting unseen while it is measured (`wait`), folding to an orb and back (`fold`: the pane's drawing shrinks into its own corner as the orb comes up, its window then only as big as the orb; back, the window whole at once and the drawing springing out of the orb), the magnet, which fits the size as well as the origin and keeps the point under the hand, and settling to a frame (a size change eased on a still stage, staged once over its whole reach; a glide retargeted mid-flight keeps its animator and stage and carries its speed, but one that was only moving and is given another size begins again on a stage; a glide to another display handed over there with a short fade, `handOver`, never through a stage as wide as both), telling the controller when a pane has landed or arrived; the same animator unfolds the places out of the presence card and folds them back |
 | `HUDOrb.swift` | A folded pane in one circle of glass: the living mark for the card, a composer with a stroke for an unsent draft for chat, a still white dot on both for an unread answer, a pane's own line under its own demand or its title, the rim teal only while something waits on the user, moved by the same grip and unfolded by one click |
 | `HUDPaneBar.swift` | `HUDPaneBar`, the one bar over a HUD pane, 44 points tall: what the pane shows leads it (a place's tabs, `ShellSurfaceTabs`; a contact's or helper's name line; else the pane's title, a header in the glass's secondary ink) on the pane's one 20-point inset, with the grip, a double-click that folds, and the pane's acts as its menu and VoiceOver actions; `HUDBarControls`, the words at a bar's end (Fold and Close, the chat's Small and Fold), seen and pressed while the pointer has the pane (`HUDGlassFeel.owns`), the pane has the keyboard or VoiceOver is on, and otherwise faded where they stand and taking no width, so only what leads the bar gives way and the bar's height never changes; and the bar of a destination in place (`PageSheetStage.hud()`), worded Done, always there, its title wrapping whole |
 | `HUDPaneCommand.swift` | `HUDPaneAct`: everything the hand does to a pane, by name, for the pane's own menu and VoiceOver actions (`HUDPaneActs`, on its bar and its orb) and for the command palette, where a query naming one lists it for each pane that can take it, by the pane's own title; each act goes through the one decision a drag and a resize do (`HUDController.move`), a locked layout leaving only folding and the chat's own two sizes, each the way back from the other (`whole`, `small`) |
 | `HUDPanel+Resize.swift` | A pane's size under a hand or the keyboard: an edge pressed claims nothing until it moves, then stages only the strip that edge can reach on its display and draws the newest size once a frame; let go, the frame goes to the controller's one decision, Escape puts back the frame it began with; and arranging by key (`arranging`): the arrow keys move the pane, with Shift they size it, Return keeps it, Escape puts it back; the edge resize yields where a showing knob is under the pointer |
-| `HUDPanel.swift` | `HUDPanel`: one clear-glass panel per HUD pane, the agent's own panes each one by its key; the panes typed in (chat, page, Work, the agent's panes, the command palette) are app windows a click activates, Presence is non-activating; drawn at the presence (opacity and scale of glass and content) and on the still stage `HUDMotion` steps it through; its first look at a press: an edge resizes (`HUDPanel+Resize.swift`), the grip under it takes a drag (`HUDDrag`), and the hand's end (`endHand` keeps what it did, `cancelHand` puts it back, `dropHand` lets go as the window leaves); a press or key brings it forward in the user's order; keeps its pane's real bounds on screen (`paneBounds`, read once per real change of its frame or stage) and `HUDTouch`'s cached hit area for it (`touchRect`, cleared with them); tells its glass (`HUDGlassFeel`) the pointer in the pane's own coordinates once per display frame while the pointer is within reach or its glass is still lit, except while an edge is held, whether it is shown, and when it is set down; marks itself handled once the user's hand has moved or resized it or acted in its pane; it holds the drawing its pane last reported (`Drawing`: its natural glass height, the presentation revision and the width it was measured at), the revision it cannot draw and why, and whoever awaits a show's settled height (`drawn`: settled once that revision's drawing at the pane's own width has been hugged, or at once with the plain reason it cannot be: replaced by a newer show, already known undrawable, folded, its height fixed, closed or cancelled); its root draws the pane or, folded, its orb (`HUDLift`), the pane's content kept and told it is out of sight; keeps the field that had the keyboard and its selection while it is put aside (`keepFocus`, `returnFocus`); moves onto its still stage and off it without its pane changing size, being sized for as long as it stands there, by the user's edge or a glide (`isSizing`), and tells its views once as it steps off (`HUDSized`), however the sizing ended; and puts the knob (`HUDScroller`) on the scroll views of a subview added to it |
+| `HUDPanel.swift` | `HUDPanel`: one clear-glass panel per HUD pane, the agent's own panes each one by its key; the panes typed in (chat, page, Work, the agent's panes, the command palette) are app windows a click activates, Presence is non-activating; drawn at the presence (opacity and scale of glass and content) and on the still stage `HUDMotion` steps it through; its first look at a press: an edge resizes (`HUDPanel+Resize.swift`), the grip under it takes a drag (`HUDDrag`), and the hand's end (`endHand` keeps what it did, `cancelHand` puts it back, `dropHand` lets go as the window leaves); a press or key brings it forward in the user's order; keeps its pane's real bounds on screen (`paneBounds`, read once per real change of its frame or stage) and `HUDTouch`'s cached hit area for it (`touchRect`, cleared with them); tells its glass (`HUDGlassFeel`) whether it is shown and when it is set down; marks itself handled once the user's hand has moved or resized it or acted in its pane; it holds the drawing its pane last reported (`Drawing`: its natural glass height, the presentation revision and the width it was measured at), the revision it cannot draw and why, and whoever awaits a show's settled height (`drawn`: settled once that revision's drawing at the pane's own width has been hugged, or at once with the plain reason it cannot be: replaced by a newer show, already known undrawable, folded, its height fixed, closed or cancelled); its root draws the pane or, folded, its orb (`HUDLift`), the pane's content kept and told it is out of sight, its motion resting once the fold lands or the window is covered; keeps the field that had the keyboard and its selection while it is put aside (`keepFocus`, `returnFocus`); moves onto its still stage and off it without its pane changing size, being sized for as long as it stands there, by the user's edge or a glide (`isSizing`), and tells its views once as it steps off (`HUDSized`), however the sizing ended; and puts the knob (`HUDScroller`) on the scroll views of a subview added to it |
 | `HUDPanes.swift` | The HUD pane views: presence card with its places unfolding out of it as one surface (the card's own carried by it; two controls, its mark opening the chat and the rest of it the places, named Places to accessibility with whether they are open, its accessibility escape folding them and accessibility focus returned to it when kept places fold; the view modes a row beside Lock layout, itself a row on the shared row button, with a line under it while the saved layout cannot be read; the place marked the one the page pane shows, a peek's before the kept page; Agents and Helpers unfolding and folding inside it, `HUDPlacesFold`: their rows measured, the card's window held while the fold's height and words are driven from their live values on the animator and glide the places' unfold uses, a cross-fade under Reduce Motion) and, as Simple's card does, the newest question waiting on the user on its line, which opens that question's own detail, the lines of what rests in the card under it (`HUDWatchLines`, coming and going on that same fold, and under them the one line while no body is there, `HUDAwayLine`), the first waiting answer in the open conversation told to the HUD (`HUDReplies`); chat with a reading position per conversation, its bar only at full size, a quiet strip at its top when small that moves it, and small's own Open under the pointer (the one reader of a message reveal while shown, which opens it full, its composer seen as hidden while away), the app's notices over it, the restore failure with its retry when no conversation is open, its conversation menu (New chat first, the open one ticked), Small, which gives the card its chat back as a double-click on the bar does, and Fold (an approval waiting on the user takes the menu's place); the page, the Work pane (a thing looked at, shown only for the open conversation and closed when the conversation changes, Make or Sense) and the command palette (the shell's one `CommandPaletteView` on one pane glass); and each of the agent's pane windows: a live pane, a still that takes no input until the body says it is out to the desktop or it came out of the card, and closed when it goes back, whose Close is its own Close lever's tap and the control `pane close` names (a view out of the card says Put back there and goes back), or the page it was kept as, whose Close hides it; one whose shown presentation turns leaving is closed through that same Close as soon as the user has no hold of it (`HUDController.owes`), once for the revision that turned leaving, a refusal shown on the pane; it tells the controller, as the window it draws in, the presentation its slot publishes and its drawing: its bar's and its body's heights once both were measured for that revision at one width; a live pane's glass its own look over the HUD's when its presentation carries one, a kept page's the look it was kept with; all under one bar (`HUDPaneBar`), led by the place's tabs where it has them and by a contact's or helper's own line over their thread; the page, the chat and each of the agent's panes stage a destination they open in place on the stage the controller keeps for that pane (`PageSheetStage.hud()`) |
-| `HUDScroller.swift` | `HUDScroller`: a scroller on the HUD's glass is a knob, never a track: no slot drawn, a slim capsule of white ink edged in black at the deepest the words' edge reaches (`GlassLook.haloMost`, so it reads at every clearness; it does not follow a pane's own look), opaque white on an opaque edge under Increase Contrast or Reduce Transparency, along the knob AppKit places, centred in a lane of its own width; the transcript's scroll view gets `HUDTranscriptScroller`, its own `TranscriptScroller` (whole-conversation place, thumb and seek, its controller carried over) drawn as the same knob; each knob is put on once, has the scroll view hide it while its content fits and, under the user's Always setting, holds the scroll view to the legacy style even where its maker asked for overlay, so the knob stays while the content overflows, its lane taken beside the content (overlay, the system's choice otherwise, shows and fades it over the content); a subtree added to the pane's hosting root is walked once as it is added (`hold(in:)`), and after that `HUDScrollerWatch` notes each scroll view still owed its knob when a view in it changes frame or scrolls, and the root's next layout settles only those; a scroll view a descendant inserts already at its final frame keeps the system's scroller until something in it moves or scrolls; `grabbed(at:in:)` says the pointer is on a showing knob, asked of the knobs put on, never by walking the pane, so the pane's edge resize yields there |
+| `HUDScroller.swift` | `HUDScroller`: a scroller on the HUD's glass is a knob, never a track: no slot drawn, a slim capsule of white ink edged in black at the deepest the words' edge reaches (`GlassLook.haloMost`, so it reads at every clearness; it does not follow a pane's own look), opaque white on an opaque edge under Increase Contrast or Reduce Transparency, along the knob AppKit places, centred in a lane of its own width; the transcript's scroll view gets `HUDTranscriptScroller`, its own `TranscriptScroller` (whole-conversation place, thumb and seek, its controller carried over) drawn as the same knob; each knob is put on once, has the scroll view hide it while its content fits and, under the user's Always setting, holds the scroll view to the legacy style even where its maker asked for overlay, so the knob stays while the content overflows, its lane taken beside the content (overlay, the system's choice otherwise, shows and fades it over the content); a subtree added to the pane's hosting root is walked once as it is added (`hold(in:)`), and after that `HUDScrollerWatch` notes each scroll view still owed its knob when a view in it changes frame or scrolls, and one turn of the main queue settles just those, without forcing layout; a scroll view a descendant inserts already at its final frame keeps the system's scroller until something in it moves or scrolls; `grabbed(at:in:)` says the pointer is on a showing knob, asked of the knobs put on, never by walking the pane, so the pane's edge resize yields there |
 | `HUDStanding.swift` | `HUDStanding`: what the user would want back of one pane: its spot (`HUDSpot`: the frame they like, the edges it is snapped to, the display by its own identity and that display's usable room when it was chosen), its glass, whether its size was given, whether it is folded, and its orb's own spot until the pane is next moved whole. The frame on screen is worked out from it and the displays there are now (`placed`): exactly the frame while the display's room is unchanged, else its snapped edges and the same share of the free space on every other axis, a height that is not the liked one kept from the edge it rests on, all of it fitted; a display that is away borrows the pane to the first display and nothing is written back; a record from before displays had an identity goes by its display number, else to the display its frame lies on (`home`) |
-| `HUDTouch.swift` | `HUDTouch`: what is drawn takes the click and nothing else does: a pane takes clicks as it stands, so one that lands before the pointer's move is heard is the pane's and never the app's behind it, and passes them while the pointer is over its margin (Presence over its surface as drawn, `placesGlass`; an orb over its circle as drawn this frame; the 3-point reach past the glass is only a pane's that has edges to resize); settled in the frame an edge moves, under a still pointer too: a pane moving, growing, folding or changing depth, the places unfolding or folding away, a Space or a display change, and held off only while a drag has the pointer; a pane the agent sets down under the resting pointer, and one that grows or glides under where the pointer already was with no button down, passes clicks until the pointer leaves it; one pass settles which windows take clicks and which pane owns the click (`owner`: the frontmost pane under the pointer that is not passing clicks), against each pane's cached hit area (`HUDPanel.touchRect`) and the panes' window order cached until it changes, and a pane that owes its leaving is asked again after each; each move, each press or release of any button (a press with the window it landed in) and an unmodified Escape with its window reach the places' hold, a view or a row being carried follows each of them first (`ViewCarry`, `RowCarry`), a drag whose button is found up ends (`HUDDrag.buttonsUp`), the pane the left button went down in is kept as where a drag of what is in it began (`pressed`), and each press reaches the command palette, which a press outside its glass closes; once per display frame, one pending update at most, it publishes the owner to each pane's glass and the latest pointer to each pane within reach of it or still lit |
+| `HUDTouch.swift` | `HUDTouch`: what is drawn takes the click and nothing else does: a pane takes clicks as it stands, so one that lands before the pointer's move is heard is the pane's and never the app's behind it, and passes them while the pointer is over its margin (Presence over its surface as drawn, `placesGlass`; an orb over its circle as drawn this frame; the 3-point reach past the glass is only a pane's that has edges to resize); settled in the frame an edge moves, under a still pointer too: a pane moving, growing, folding or changing depth, the places unfolding or folding away, a Space or a display change, and held off only while a drag has the pointer; a pane the agent sets down under the resting pointer, and one that grows or glides under where the pointer already was with no button down, passes clicks until the pointer leaves it; one pass settles which windows take clicks and which pane owns the click (`owner`: the frontmost pane under the pointer that is not passing clicks), against each pane's cached hit area (`HUDPanel.touchRect`) and the panes' window order cached until it changes, and a pane that owes its leaving is asked again after each; each move, each press or release of any button (a press with the window it landed in) and an unmodified Escape with its window reach the places' hold, a view or a row being carried follows each of them first (`ViewCarry`, `RowCarry`), a drag whose button is found up ends (`HUDDrag.buttonsUp`), the pane the left button went down in is kept as where a drag of what is in it began (`pressed`), and each press reaches the command palette, which a press outside its glass closes; ownership and yielding reach the glass with the hit, only nearby moving light asks for a display frame |
 | `HUDWatch.swift` | `HUDWatch`, one view resting in the card (its page, and whether its slot has said it rests there), `HUDWatched`, what the card reads of it (its showing, title, line and where it stands), and `HUDVisit`, the one view out of the card at a time: opened by the user, the showing its window draws, the tone that showing came out for (none until its line is read), and whether the user has taken it to stay |
 | `HUDWatchLines.swift` | The card's own lines, under what the agent is doing: a reply not yet reached, opening at the answer, then a line per view that rests there, its title and what it says now in the card's ink (what turned first, then the order they were asked in), past three the rest folded into a count that opens in place; the lines come and go on the one glide the places' folds use (`HUDPlacesFold`), and while the pointer is on the card only what the user asked for there adds, removes or reorders a line, the rest standing when it leaves; each read under a demand of its own that is no look (`FaceDemand.line`), drawn or folded, and told to the HUD with which results fit whole, a clipped completion giving way to a fresh one; a click opens the view and puts it back, its menu takes it out or stops the watch |
 | `PaneSessions.swift` | `PaneSessions`: each live pane's one `FacePageSession` by its page (drafts, selection, folds and scroll), held by `AppModel` so the pane continues between its conversation, its HUD window and the Work pane's Pane tab; made only while the pane's slot holds it, so a host still drawing on its way out never makes it again; the host that mounted it last presents it (only that host hands the session the presentation it draws, so a leaving window still drawing never writes over the host that took the pane; a host presenting a face takes a pane no host presents), and its leaving clears the presentation; retired when the face feed removes the pane's slot, mounted or not: its presentation cleared first, so a waiting edit settlement wakes, then the session and its presenter dropped |
@@ -604,14 +578,16 @@ Directory: `Sources/NativeAgentFace/Pages/`
 <!-- BEGIN GENERATED BLUEPRINT: Sources/NativeAgentFace/Pages/ -->
 | File | Owns |
 |---|---|
-| `AdvancedPageComponents.swift` | checked display words for item status |
 | `AgentScreenView.swift` | Home, a page like any other over a read-only door, and room slots with live navigation; the rooms column in the rail's words and bar, one focus stop whose up and down arrows choose the room and scroll it into view |
-| `FacePageView.swift` | Page slots, answering doors and document demands, a leaf or view block handed to what draws it, a `made` leaf to the strip of what the agent made, its pieces and wall opening over the page (`MadePageRoom`); a page `FaceFence.keepsMain` does not keep (not Trust, the Inbox, a single item's sheet or the approvals list) drawn in the house look (`facePageKit`), its summary on its sections' heading edge and its scrolling rows dissolving under it, a fenced page as before; one body for a page's whole life (its heading above one `FaceSelectionView`, or the top of what scrolls in it where the page is given little space, `pageHeadScrolls`), waiting, reading, failed or drawn, what it last held (`HeldPicture`) drawn as that same face until its first reading, which then arrives as a difference in it, a link pressed before that answered as it arrives if a row still offers it, an item opened beside or over its list (`FaceBeside`), and a link that will not open said on the row touched; Memories' own search (`MemorySearch`) under its heading, what it found over the list and a memory opened in place (`MemoryReading`); the Desk's open item, the sections its face leads with up to its tools, drawn there with its own session, shown waiting the moment a row is clicked until that item is published or could not be, and gone the moment it is closed, the engine told one act after another; `FaceObservation` holds its body reader only while its page is shown or reached for (`facePageStage`), one reader told when the page comes into sight or folds away, and its view's own search slot only until that search is replaced or the view closes, and a page's waiting spinner is still while it is hidden; MacFaceLinks owns destinations, a Desk item's Reply being none of them: it is taken in hand where it was pressed (`AppModel+DeskReply`); what is pointed at on a page is held by the ask bar of the window it is in, else by the conversation |
+| `FaceObservation.swift` | One reader per demand, its page visibility, read failure and release |
+| `FacePageView.swift` | Page slots, item and document doors, held pages and Desk selection in the Mac window |
 | `FaceSourcePages.swift` | `FaceSourcePages`: the window's one owner of what runs in a view (`FaceSourceThing`: its live page, movie or Make mockup), held by its place in the pane and its source for as long as the pane's face draws that source: a host (`FaceSourceStand`) says whether it is in sight, the newest one in sight has the thing itself (chat, desktop, Work: handed over, never a second), and with none it is taken out of the window and paused, whole, until one is; at most `restedLimit` rest, the longest out of sight ended first and one the user typed in or is playing last; ended when the face draws that source no more or the pane goes, though a host still on its way out keeps the picture it has; and what each says for the agent's pane.read: the failure of any, and of each live page what it shows now (from one snapshot of its address, title and the text in its viewport) or that it is not seen |
 | `FaceSourceView+Movie.swift` | A view's movie (`FaceSourcePlay`, held by `FaceSourcePages`): one player for its admitted file (through its grant) or address (no cookies), muted unless the user turns its sound up, looping on loop, its controls quiet until the pointer is over it (none on controls:false), playing by itself only while muted, its window shows it and Reduce Motion is off, paused whenever it is not seen (its window covered, the block scrolled away, or no host has it) and playing on from there when it shows again if it was, and a play it started itself paused when Reduce Motion turns on; its poster over it until it first plays; a movie with no length, a load that fails or an item that fails while playing said in place; its looper stopped before its queue is emptied |
 | `FaceSourceView+Web.swift` | A view's live page (`FaceSourcePage`, held by `FaceSourcePages`): one web view per view block the user scrolls and clicks, JavaScript on, suspended by WebKit while it is out of the window, its own non-persistent store (no cookies of the user's or the app's, not the built-in browser's session), only http(s) followed (new windows, downloads, file: and every other scheme refused, no camera, microphone, file picker or dialogs), media only on the user's gesture and suspended (once, and released once) while it is not seen; a first load that answers with a picture or a movie shown as one, a first load the page refuses or that fails said in place, a superseded navigation's answer ignored, and one that stops running while out of sight opened again when it is back |
 | `FaceSourceView.swift` | `FaceSourceView`: a view block drawn in the face's content layer at its section's width, its frame from aspect or height before any pixel arrives, continuous corners (by default the pane's own less its inset, never under the inline radius) and no border (a hairline under Increase Contrast), what its source was admitted as (a picture fading in, a movie, a live page, a document through Quick Look, a Make piece) or a quiet named state saying what and why (a failure to load noted for the agent's pane.read), its caption beneath, one VoiceOver label; a movie, page or Make mockup of a live pane stands here but belongs to `FaceSourcePages`, told where it is (`FaceSourceSpot`) and whether it is in sight (its page or chat shown and the block scrolled into view) and seen (its window uncovered too), any other source owned by its own view, and an offscreen drawing shows an admitted picture and names the rest |
+| `FaceWebUI.swift` | Live pages and sealed Sense views both decline new windows, media capture, file selection and JavaScript dialogs |
 | `FileDrag.swift` | `FileDrag`: a drag that asks for its file when it starts and leaves the hand with a real one once it is there and the button is still down, so the Finder and the chat both take it; and `FileGrip`, what is pressed and dragged that way over a picture drawn by SwiftUI |
+| `MacFaceLinks.swift` | Links pressed in the window, with a local presenter for cards outside a conversation |
 | `MacOpening.swift` | The window's one way to hand a file or a link to macOS: an open macOS declines is an error the caller says; a file that is gone is said so, and one that would run is shown in Finder instead |
 | `MacWorkOverviewDetail.swift` | Shared work facts and document body; an approval or an Inbox matter is its own Inbox row with its answers |
 | `MovieStage.swift` | `MovieStage`: the one place a movie is watched or a sound is heard whole (Look, a made piece, a film of places by the player that plays it), a sound as its wave with a line where it stands: the system's own controls, dragged out as its file, and an area of the moment it stands at held by a press above the controls and a drag, which stops it there; the same cut reopened with that area stands at that moment with the area drawn, which goes as soon as it plays on |
@@ -746,6 +722,7 @@ Directory: `Sources/NativeAgentFace/Transcript/`
 | `TranscriptDocumentController+FromAbove.swift` | What seeing the talk from above needs of the page: the pinch on it, which row is under a place on it, its sittings asked of the body, and a sitting opened with its first words standing where they were pressed, no lower than a third of the way down |
 | `TranscriptDocumentController+Hand.swift` | What the user holds, in this document: words selected by the user's own press or key taken as the blocks and places they start and end at, as much of them as Copy gives, drawn selected again wherever those stand after a relaying, new rows or a return from out of the kept stretch, in every window that shows the conversation, and let go with the selection, on an empty press, on a press on words a hosted view draws (`TranscriptHostedWords`), or when an accepted script takes their message or the words themselves away, never because a row is only not loaded; what accessibility or the agent selects is only selected; a message, step or code block named for "Ask about this", an item of a list there its own words without their mark, drawn selected so they can be dragged out like any,, which puts the caret in this window's composer; and going to the place of what is held or was sent with a message, a Desk item to the Desk, words said in another conversation to that conversation, a made piece opened where Make is shown, and for a thing from outside only a word of where it was; and the newest words the user sent here (`lastSaid`), one still going or not sent and one from their phone, Telegram or Slack included, never what was sent for them |
 | `TranscriptDocumentController+Held.swift` | A reader of what the window holds: opened over the held rows, far enough back to stand on the user's place at once, told as they change, with their things and what went wrong with reading them, and let go; more rows where some are missing near the reader, and the rows round a message sought, asked for through them, and a message said to be gone only on the body's word; the place an earlier window left is taken up as this one takes over |
+| `TranscriptDocumentController+History.swift` | Pending history commands and their waiting line, settled by the document or an answer from the conversation |
 | `TranscriptDocumentController+Interactions.swift` | Reading line and offset across conversation switches, hit testing, hover, reveal and message actions |
 | `TranscriptDocumentController+OpenWords.swift` | Words that stand for something open, in the window: the one under the pointer with the line that says how it stands, a web link, in a message still going too, with where it goes when its words do not say it, the thing's own row opened and closed beneath them and read again when it changed, the place of what a turn changed, and a change taken back by the user |
 | `TranscriptDocumentController+Scroller.swift` | The scroller over the whole conversation: shows where the reader is in all of it, and takes them to the place its thumb is put on, once the rows round that place are here when they were not, and says the day that place is in |
@@ -753,6 +730,7 @@ Directory: `Sources/NativeAgentFace/Transcript/`
 | `TranscriptDocumentController+Sight.swift` | Visible replies and final blocks in a resting window. VoiceOver separates painting from entering a reply as the turn settles. |
 | `TranscriptDocumentController+Text.swift` | What the transcript's text view asks its document: where a pressed link goes (its own ones to a held place, a fold, the row some words stand for, a changed thing or its taking back, the rest to the Mac), and which words writing tools leave alone |
 | `TranscriptDocumentController+TurnLine.swift` | The turn line's place in the document: hosted below the last paragraph for the whole running turn, its height part of the document's end, its running row riding the visible bottom edge while the user reads above it or the document does not hold the end, clear of hover controls, ticking only while its window is on screen or yielding to the agent's pointer |
+| `TranscriptDocumentController+Width.swift` | The transcript's column width, text size and insets. A live resize lays only what shows; letting go restyles the rest once. |
 | `TranscriptDocumentController.swift` | Mac transcript geometry, layout as one owner spending one slice a display frame, or while its window is not drawn (`isDrawn`) laid at once with the rest a slice a turn of the main actor, so it is never behind, painting, when its opening page stands (painted, or known not to be drawn), when its conversation comes on the screen and leaves it, how long its first paint took, a reader that stands while its window is on screen, or for as long as the HUD's chat does, and each conversation's reading place |
 | `TranscriptDocumentView.swift` | `TranscriptDocumentView`: any run of a conversation as one document, telling the things it shows which conversation they belong to; hover bar, host handle, why the conversation could not be read over what is held of it, with Try again, the talk from above over it, what Escape lets go of once find is closed, and the notices, sheets and speech that end with the conversation they began in |
 | `TranscriptFind.swift` | `TranscriptFind`: what one chat window is looking for, one search at a time as one value (the words, the body's newest answer for them, the place it is at, the jump it still owes, what stopped it): new words replace all of it and end what the old ones had coming; the first jump goes to the newest place when the answer comes and is given up when the user moves by themselves; a conversation that changes underneath only changes the count, asked for again a few times a second at most; a place counts as visited once the transcript stands there, and closing, by Escape too (`FaceEscapes`), leaves the user at the last one visited or takes them back when there was none |
@@ -897,7 +875,6 @@ Directory: `Sources/NativeAgentApp/Settings/`
 | `AppTrustFaceActions.swift` | Mac hosts for Trust, Settings, contact and capability face actions |
 | `AppearanceController.swift` | Body-owned appearance preference name; appearance is applied by the window |
 | `SettingsDock.swift` | The permission guide is one task: it reads the grant, the System Settings window and, with Accessibility, that pane's list, and ends once, when the user closes it, the grant has been seen, or Settings no longer shows its pane |
-| `TrustActions.swift` | Shared Trust preset commands and action outcomes; Trust draws its core face |
 | `WorkPane.swift` | Preference names for body-owned Work pane settings; window owns visibility and selection |
 <!-- END GENERATED BLUEPRINT -->
 
@@ -971,7 +948,7 @@ Directory: `Modules/NativeAgentCore/Sources/NativeAgentCore/ModelContracts/`
 | `EvidenceFrame.swift` | Frame what others said between marks longer than any run of that mark inside it, so no words can end the frame, the names of a thing one to a line in the same frame, and find where a prompt's leading frames end |
 | `LLMCall.swift` | `LLMCall` carries call identity, request shape and session usage eligibility through `LLMClient` methods |
 | `LLMClient.swift` | Provider completion, streaming and measured routing contract |
-| `LLMCompatibilityPrompt.swift` | `llmCompatibilityPrompt` |
+| `LLMCompatibilityPrompt.swift` | Render checked sections of a completion policy from one reading and format compatibility messages |
 | `LLMMessage.swift` | Structured messages and content blocks |
 | `LLMMessageStreamEvent.swift` | Provider stream events and tool boundary reasons |
 | `LLMReasoning.swift` | A model's own thought: one opaque provider item, the route and model it came from, and the digest of what was sent before it |
@@ -1018,7 +995,7 @@ Directory: `Modules/NativeAgentCore/Sources/NativeAgentCore/BodySenses/`
 | `NetworkSense.swift` | One path monitor; network-return waits that say when the path is missing, body wakes and attention follow dated path edges, and a sleeping Mac reaches nothing until it wakes |
 | `OrganBody.swift` | `OrganBody`: the one body projection (each organ's line, deviation and last completed pass), the felt-memory rule, told faults a pass cleared, and the body read hook |
 | `OrganPulse.swift` | `OrganPulse` beats and recording hook; `OrganRecord` derives deviation from the record's newest beats |
-| `PersonOnlyWindows.swift` | `PersonOnlyWindows`: which processes are the agent's own windows, two of them while a new one takes over from the one that stood, capture exclusion and input coordination |
+| `PersonOnlyWindows.swift` | `PersonOnlyWindows`: which processes are the agent's own windows, two of them while a new one takes over from the one that stood, capture exclusion and input coordination; `sight`: which of them the agent's look at itself may show, only a connected window process's own and never one a credential is entered in, with a revision that moves whenever that changes |
 <!-- END GENERATED BLUEPRINT -->
 
 #### ContactContracts
@@ -1061,11 +1038,11 @@ Directory: `Modules/NativeAgentCore/Sources/NativeAgentCore/ProcessIO/`
 <!-- BEGIN GENERATED BLUEPRINT: Modules/NativeAgentCore/Sources/NativeAgentCore/ProcessIO/ -->
 | File | Owns |
 |---|---|
-| `BridgeCore.swift` | Shared HTTP framing, bearer comparison, loopback/authentication admission and response transport |
+| `BridgeCore.swift` | MCP input limits, HTTP framing, loopback and bearer admission and response transport |
 | `BridgeRoutingPrefix.swift` | `BridgeRoutingPrefix`: bounded stored-prefix parsing/stripping; caller retains provenance admission |
 | `HeldHandle.swift` | `HeldHandle`: a Core Foundation or AppKit handle held under a Mutex by the thread that owns it |
 | `ManagedProcess.swift` | Launch, observe and settle a managed process |
-| `NativeAgentBuildIdentity.swift` | checked process-cached current app stamps; incomplete identity unavailable; `writeLaunchStamp` refuses it |
+| `NativeAgentBuildIdentity.swift` | checked process-cached current app stamps; `writeLaunchStamp` returns the preceding version and refuses incomplete identity |
 | `NativeLoopbackListener.swift` | Bind, cancel, drain and diagnose the fixed loopback listener |
 | `NativeLoopbackListenerParameters.swift` | Fixed IPv4 loopback parameters and address-in-use classification |
 | `NetworkAddress.swift` | Shared loopback and private-network address classification |
@@ -1184,7 +1161,7 @@ Directory: `Modules/NativeAgentCore/Sources/PersistenceCore/DeviceSyncState/`
 | `ICloudSyncStatePaths.swift` | `ICloudSyncStatePaths`; Local bookkeeping and read-only bridge health. |
 | `PhonePlaceHistory.swift` | Read and retain bounded phone place history |
 | `PhoneSenseHistory+SetupCheck.swift` | When the phone last found its sense setup unchanged, kept beside the setup it speaks of |
-| `PhoneSenseHistory.swift` | Bounded phone evidence preserves each source and the first movement after known Mac input. |
+| `PhoneSenseHistory.swift` | Bounded phone evidence preserves each device and source and the first movement after known Mac input. |
 | `PlaceFix.swift` | `PlaceFix`: where the Mac, the phone or the saved home is, as every location read answers it |
 <!-- END GENERATED BLUEPRINT -->
 
@@ -1329,8 +1306,10 @@ Directory: `Modules/NativeAgentCore/Sources/SenseCore/AuthoredCapabilities/`
 | `OwnedProgramProcess.swift` | JavaScript host process lifecycle, request framing and response settlement |
 | `OwnedProgramReceiptEvidence.swift` | Evidence returned by authored program tool calls |
 | `OwnedProgramRunOptions.swift` | Options controlling authored program run behavior |
-| `OwnedProgramRunner+Journal.swift` | Ordered replay with unknown notebook effects, retained evidence, bounded receipt (an uncaught call that ran unconfirmed keeps its answer) and one-time journal retrieval |
+| `OwnedProgramRunner+History.swift` | The exact answers delivered to an ability, bounded at the helper boundary, and closed journal replay for an edit |
+| `OwnedProgramRunner+Journal.swift` | Call admission, retained evidence, bounded receipts and one-time journal retrieval |
 | `OwnedProgramRunner+JournalDispatch.swift` | Fresh call admission, execution and notebook effects |
+| `OwnedProgramRunner+JournalReplay.swift` | Match saved calls, recheck reads against later writes and deliver the answer at the stop |
 | `OwnedProgramRunner+Prelude.swift` | Host primitive namespaces, file primitives, named host door actions and the action `app.past` reads |
 | `OwnedProgramRunner+ReadContent.swift` | Owner-declared read projections and replay dependency digests |
 | `OwnedProgramRunner+Residents.swift` | Exact program bindings, warm helper pool and selected resident lifetimes |
@@ -1347,7 +1326,8 @@ Directory: `Modules/NativeAgentCore/Sources/SenseCore/AuthoredCapabilities/`
 | `PartFace+ChartValidation.swift` | Chart block validation: its mark, axis words and series (points given, or a bind into one list of its reads on a line, bar, area or point chart; a series' palette ink 1 to 12, refused on a sector or cell chart; a band of low and high, both or neither, low at most high, only on a line, point or unstacked area chart), a sector's one series of parts, its stack, its grid, legend and tick hints, its highlight (one of its series, on a chart of several with an x axis), link (one short line, on a chart with an x axis) and multiples (true only on a line or point chart of several series, never with ticks, legend true or a callout; false always accepted), and its reference lines and bands, x ranges (span) and callouts (at, with its words), each fault collected at its path with the shape it takes, a series or reference that is not an object skipped alone, an invalid series list skipping none of the checks beside it, and a bound series' name and bind (a field that takes another list than the first named with both), each tick axis, and a reference's label and tone each judged on its own |
 | `PartFace+CompositionValidation.swift` | Composition block validation (stat, gauge, status table, timeline; a new face's block of those kinds refused at admission without its payload, a saved packet's still decoded as before): each field's kind and bounds, a value or a bind for what it must show, a stat's trace a list of numbers or a bind into one list, a stat's tone (good, warn or bad) and better (up or down), a gauge's form (dial, ring or bar), its warn, critical and target within each end it gives (a min left out being 0) with critical past warn (judged only when low_is_bad is a Boolean or left out) and its zones' words (normal, and warn and critical only beside their lines), a timeline event's end (an ISO 8601 instant or clock time of the same kind as its time, not before it, every span in one timeline of one kind) and tone (good, warn or bad), its bind taking time and words with end and tone optional, each bind's field and path, a table's or timeline's rows given or taken from one list (never both, never two lists), every fault collected at its path, naming what is wrong (never a supplied value or path) and the fields allowed for a stray key and otherwise the composition’s shape with an example |
 | `PartFace+Faults.swift` | The faults one walk of a proposed face finds: each at its structured path in the face (keys and indexes, shared by the message and repair, a key never read as navigation and quoted JSON-escaped), saying only what kind of thing was given there (never its content) and what that part takes, each teaching said once; one per path, a decode fault dropped where a walk fault already covers its place, the first 12 by location kept with a count of all up to 64, past which no more paths are held and the count reads more than 64; refused as one `bad_face` whose `path` is the first fault's |
-| `PartFace+PacketValidation.swift` | Face packet validation (a view's among it) and argument checks as one walk of the whole proposed face that collects every fault (`PartFace.Faults`) rather than stopping at the first: a part refused for its shape (an unknown key, a missing required field, a value of the wrong kind, the kinds decoding would stop on among them) named at its path with the keys that part takes, a part that is not an object or list skipped alone and no invalid sibling skipping an independent check, then each section the walk found clean decoded apart for a fault only decoding finds (a refused subtree never decoded); `admitted` also gives the first fault's path; `admitting` also refuses a new face's composition block without its payload, so a show, its dry run and a page's admission refuse in one pass |
+| `PartFace+Keys.swift` | Packet-owned calls and links bound to the drawing outside its stem levers |
+| `PartFace+PacketValidation.swift` | Validates a proposed face, collecting independent faults at their paths and checking new collection revisions at admission |
 | `PartFace+SecretStatus.swift` | Projects protected field status from the keyring |
 | `PartFace+Value.swift` | Face value projection from authored content |
 | `PartFace+ViewValidation.swift` | View block validation: its one src (or the read it binds src from), fit, aspect or height, radius, caption, alt and a movie's controls, loop, muted and poster, each fault collected at its path with what is wrong and then the view's whole shape; and the views a face holds, and the live pages and movies among them, counted against their limits at the first view past each |
@@ -1403,6 +1383,7 @@ Directory: `Modules/NativeAgentCore/Sources/SenseCore/Experiences/`
 <!-- BEGIN GENERATED BLUEPRINT: Modules/NativeAgentCore/Sources/SenseCore/Experiences/ -->
 | File | Owns |
 |---|---|
+| `ActConsequences.swift` | The exact change made by a dispatch and its observation meet on the act, before or after its birth. A source with a saved reading can recognize a write across a restart. |
 | `Attention.swift` | Intake, posting and settlement of happenings, batches and thoughts |
 | `AttentionIntake.swift` | Port that receives written happenings and arrivals |
 | `Door.swift` | Conversation delivery destination and route identity |
@@ -1423,10 +1404,11 @@ Directory: `Modules/NativeAgentCore/Sources/SenseCore/Experiences/`
 | `ExperienceStore+Meetings.swift` | The asks the agent has met: only what the record does not hold is stored (each ask's vector, what was offered with it); everything else is joined from `heard`, `act` and the later work on a challenged object. The opening and the night read the same work, leaving out automatic acts, settlement and calls steered outside the audience. The same ask again is always met. An ask a memory served keeps its vector current however old it is. Letting a conversation go takes its meetings, and them out of the memories they were served by, and keeps them from being made again |
 | `ExperienceStore+MessageTurns.swift` | One read of the turns named by transcript references and their dispatches, restricted to the messages’ conversations |
 | `ExperienceStore+Obligations.swift` | Open obligations, which of some ids are on record at all, checked absence of claims, birth claim matches and unweighed happenings |
-| `ExperienceStore+Owed.swift` | Queued writes as values; one storage refuses stays owed in `owed_writes.jsonl` and lands first; an unreadable journal holds every newer write durably behind it |
+| `ExperienceStore+Owed.swift` | Ordered writes, appended durably for replay or held in memory with a visible gap until saved, and the exact debt a copy needs |
 | `ExperienceStore+PlanReadings.swift` | Fold only the private allowance observations retained with model calls |
 | `ExperienceStore+Served.swift` | Where each memory has served: the newest eight asks a reply stood on it and the newest eight it was passed over for, each kept as the ask's turn with a comparable reading and strength when known, whose vector and audience stay in its meeting; a use takes back what was passed over for the same ask, an ask without a vector teaches nothing, the asks an opening is compared with are held ready, and what the user's own asks made of some memories is counted |
 | `ExperienceStore+Tried.swift` | Attempts in time order, from the first named failure for lessons or over all time for Desk, once however many receipts it left: the turn it was made in, whether it failed and with what code (an unlabelled failure is its own), the lessons that stood beside the agent then and the hand that answered, read from the acts themselves. What the body did by itself and what another act did inside itself is no attempt of the agent's, nor is a call that waits for the person |
+| `ExperienceStore+Weighings.swift` | Recent weighing inputs from their original arrivals and verified notebook revisions |
 | `ExperienceStore+WorkPaths.swift` | Latest file and working directory evidence from successful acts in the retained record |
 | `ExperienceStore.swift` | Experience actor, committed writes through the shared fold, delivery, observation and database setup |
 | `Flow.swift` | Records and reopens unfinished work by scope, preserves landed positions and settles completion or abandonment |
@@ -1461,13 +1443,13 @@ Directory: `Modules/NativeAgentCore/Sources/SenseCore/Senses/`
 | `SenseEntry.swift` | `SenseEntry`: a sense as every action that reads, switches or drops one answers it; `SenseVersions`: its selected version and the ones kept |
 | `SenseEntryProgress.swift` | First-entry progress state and observation |
 | `SenseFailure.swift` | Coded sense failure and readable error projection |
+| `SenseHelperProcess+Callbacks.swift` | Service admitted sense callbacks and frame their replies |
 | `SenseHelperProcess+Material.swift` | Bounded file and package material conversion for the existing sense helper |
 | `SenseHelperProcess+Watch.swift` | Source observation lifecycle, change delivery and watch draining |
 | `SenseHelperProcess.swift` | Sense helper request framing, admission, reply service and settlement |
 | `SenseInteractiveView.swift` | Retained interactive view and bounded text |
 | `SenseLiveWatch.swift` | Live watch identity and report port |
 | `SenseMaterial.swift` | Admitted native page or bounded source material, and the file a source address names |
-| `SenseMemoryProvenanceSink.swift` | Port for carrying sense provenance into memory |
 | `SenseNativePageSource.swift` | Native sense pages source port |
 | `SenseNativePages.swift` | Bounded projection over native sense pages and rows |
 | `SenseNews.swift` | Sense source change and generation notice, with whose words it carries |
@@ -1479,7 +1461,7 @@ Directory: `Modules/NativeAgentCore/Sources/SenseCore/Senses/`
 | `SenseScreenThings.swift` | Exact window selections, related-action bindings and in-turn mac.act verbs |
 | `SenseSourceProvider.swift` | Sense source read, change watch and file-read reporting ports |
 | `SenseTurnReads.swift` | `SenseTurnReads`: bounded turn-local served-version evidence |
-| `SenseWire.swift` | Sense wire bounds and request limit validation |
+| `SenseWire.swift` | Sandbox callback names, payloads, replies and sense output validation |
 | `SensesHub.swift` | Owned installation readiness, watch inventory and exact-version provenance |
 <!-- END GENERATED BLUEPRINT -->
 
@@ -1567,7 +1549,7 @@ Directory: `Modules/NativeAgentCore/Sources/SenseCore/Transcripts/`
 | `DelegatedReplyEnvelope.swift` | Delegated reply marking, parsing and transcript projection |
 | `ExchangeLineage.swift` | One conversation's delivery receipts, answer traces and replacement runs. The receiving turn stays the one that heard the message even when another turn replaces the answer |
 | `FramedReply.swift` | The exact words inside a contact row, bounded by its writer or identified by the recorded origin and a complete earlier notice |
-| `SessionConversation.swift` | `SessionConversation`: A conversation's kind and helper, from the live and archived indexes |
+| `SessionConversation.swift` | `SessionConversation`: Conversation kind, helper and name lookup in the live and archived indexes |
 | `TranscriptNote.swift` | `TranscriptNote`: what is learned about a saved row after it was saved, as a line of its own: a merge patch on the row it names (null takes a field away), that row gone, or a whole row standing in an earlier place (`after`) or in the one it takes over from. `TranscriptLay`: how notes lie on a file's lines, the one rule for every reader: a note lies on the rows of its name written before it, the latest on a field wins, and a row placed after another stands right behind it |
 | `TranscriptRowStamp.swift` | Verified speaker and steering stamps; imports attest none |
 <!-- END GENERATED BLUEPRINT -->
@@ -1581,7 +1563,7 @@ Directory: `Modules/NativeAgentCore/Sources/SenseCore/TurnTrace/`
 |---|---|
 | `AbandonedTurnReconciler.swift` | Discovers earlier or stopped turns, verifies terminals, retires checkpoints, ends as cut off a turn that kept nothing to finish it from, and advances the cursor |
 | `AbandonedTurnReconciliation.swift` | Engine-owned checkpoint recovery and cancellation-aware trace flush |
-| `AppLife.swift` | `AppLife`: each run of the app, from its own start and goodbye lines in `logs/lives.log`, and how it ended: a goodbye, the report macOS wrote (`SystemReport`), or neither. How the last run ended is a beat of the body, felt once, and a goodbye clears it |
+| `AppLife.swift` | `AppLife`: each run of the app, from its own start and goodbye lines in `logs/lives.log`, and how it ended: a goodbye, the report macOS wrote (`SystemReport`), an incomplete read, or neither. How the last run ended is a beat of the body, felt once, and a goodbye clears it |
 | `EncodedPrefix.swift` | Fits the largest encodable prefix under a byte budget |
 | `SessionIdentityLedger.swift` | Retained session identity evidence and source diagnostics from each transcript's rows as the history index holds them, at the revision on disk |
 | `SessionIdentityTrace.swift` | Session identity events, mint sites and trace attribution |
@@ -1645,22 +1627,26 @@ Directory: `Modules/NativeAgentCore/Sources/DeskCore/Desk/`
 | `DeskRef.swift` | Stable Desk references and their persisted tagged-union identity |
 | `DeskRefActions.swift` | `DeskRefAction`, `DeskRefAffordance`: reference open destinations and copy text |
 | `DeskReview.swift` | The review boundary a saved Desk note carries, kept so the note loads and writes back whole |
+| `DeskRoom+Declaration.swift` | A step's local needs and order, fixed or occurrence-bound window edges and the last proved change in room |
+| `DeskRoom.swift` | Exact joint feasibility, one witness, supported alternatives, spare amounts and a conflicting set of open Desk steps |
 | `DeskRound.swift` | How the last round of a piece of work ended (it made something, it looked fresh at what stands and found it not there yet, it landed nothing, what it set going is still running, the user stopped it) or that the work was handed back since, when, the newest thing it left, what an own thing last left, the outputs the work promised that its rounds have made and which revision of each a later round has looked at; a stop stays until it is handed back |
 | `DeskSequencing.swift` | Direct blockers for current work and full dependency plans for readiness |
 | `DeskState.swift` | Append-only archive records and materialized Desk state formats; `matching`: the one reading of an item's name |
+| `DeskStep+CausalWait.swift` | A declared wait, its alternatives, the first time due and what each watched Desk item or occurrence looked like at filing |
 | `DeskStep+SourceTime.swift` | The Calendar occurrence or Reminder behind one resolved time, its last reading and the locked move or release of that step |
-| `DeskStep.swift` | A step's words, moment, aim and the version chosen for it, with a promise's quoted evidence, origin, watch reporting, occurrence and stored identity kept distinct, and whether it still says what was first asked |
+| `DeskStep.swift` | A step's words, moment, needs, aim and the version chosen for it, with a promise's quoted evidence, origin, watch reporting, occurrence and stored identity kept distinct, and whether it still says what was first asked |
 | `DeskStore+ArchiveQueries.swift` | Work seen from this life and with no wait that only words hold, hierarchy checks and archive reads; carried settlement can update an existing archive receipt. |
-| `DeskStore+DependencyTransitions.swift` | Dependencies, hierarchy settlement and locked revalidation |
+| `DeskStore+DependencyTransitions.swift` | Effective dependencies, hand-back and locked item or subtree closure |
+| `DeskStore+Queue.swift` | Match and file queue steps and open pursuits with their committed choices and moves |
 | `DeskStore+Reduction.swift` | `DeskStore.Reduction`: fold saved rows into the Desk; `aliasSeq`, `orderByAlias` |
-| `DeskStore+WorkTransitions.swift` | Locked work creation, bounded reservations, idempotent receipts and `updateTitle` |
+| `DeskStore+WorkTransitions.swift` | File board and system work, change status and record receipts |
 | `DeskStore.swift` | `DeskStore`, `currentRevision`, `continuation`, `setContinuation` |
 | `DeskThing.swift` | One thing an act was about: its path or place, the exact revision that stood there or that nothing does, whether the act changed it and whether the words of the work name it; the one reading of a file, a folder and a piece in Make as such a thing, another agent's session and a web page as they stood when they were read, whether one still stands as it did, whether it is scratch in the Mac's temporary folders, and when a look at one shows what stands: the exact revision, or for what is gone its name or the listing of its folder |
 | `DeskWaitRow.swift` | `DeskWaitRow`: the row a piece of work waits for, by who, what kind and about what, the one text of what each kind takes, which field does not fit, whether a committed experience is it, which one message of the agent's a wait is bound to, the letter or text a person's address or number is matched by, and which decisions the user made themself |
 | `MyQueue+Changes.swift` | Commit queue capture, release, updates and closure |
-| `MyQueue+Handled.swift` | Keep on a piece of work the reach of what woke it, the wait its accepted moment answered, the revision its turn handled and how its round ended; an aimed round that landed nothing leaves the user its question, and an own thing whose second round in a row landed nothing is let go |
+| `MyQueue+Handled.swift` | Keep on a piece of work the reach of what woke it, the wait its accepted moment answered, the revision its turn handled and how its round ended; a silent round waits on its evidence without asking the user or ending the work |
 | `MyQueue+Waiting.swift` | Interpret queue conditions, read card and release evidence, and note the release a moment carried |
-| `MyQueue.swift` | Read the queue and retain causal and Desk result identity |
+| `MyQueue.swift` | Read the queue, file causal waits and retain Desk result identity |
 | `MyQueueCarried.swift` | MY QUEUE's per-moment run reservations and owed Desk settlements. |
 | `NotifyPolicy.swift` | Decode and encode checked notification policy |
 | `OwnerAttentionPolicy.swift` | One owner-attention policy from approvals, Desk waits and inbox choices |
@@ -1737,8 +1723,9 @@ Directory: `Modules/NativeAgentCore/Sources/DeskCore/OneClock/`
 |---|---|
 | `ClockRestoreFence.swift` | Restore subtracts accepted instants and canceled declarations from combined debt and keeps source bindings out of occurrence comparisons |
 | `OneClock+Acceptance.swift` | Accepted instants grouped by spacing and zone, the local times they settle on a traveling queue, and cancellation of the declaration |
+| `OneClock+Delivery.swift` | Offer owed occurrences by attachment, order deliveries and hand remaining debt to a new handler |
 | `OneClock+ZoneMove.swift` | Remember the zone the Mac's clock was last read in, and where and when it moved from, for half a day |
-| `OneClock.swift` | Held deadlines, occurrences consumed and owed to their own declaration in one save and offered (a marked declaration's one at a time) until their owner accepts; a scheduled read keeps on its own row that its last read failed, since when and why |
+| `OneClock.swift` | Saved declarations, held deadlines and arming the next occurrence with delivery debt recorded before dispatch |
 | `ScheduleEntry.swift` | One scheduled read as every schedule action answers it, and the list, creation and cancellation around it |
 | `ScheduledReads.swift` | Durable watch and scan declarations, source delivery, cancellation and saved baselines |
 | `SchedulerJobNormalizer+Recurrence.swift` | Shared recurrence, civil-minute and intention timing grammar |
@@ -1799,7 +1786,7 @@ Directory: `Modules/NativeAgentCore/Sources/DeskCore/TrustCenter/`
 | `TrustCenter+PolicyModels.swift` | `TrustCenterDefaultWorkspaceRoots`, `TrustCenterError` |
 | `TrustCenter.swift` | `getTrust`, `applyPolicyPatchChecked`, `policy(after:on:)` (the policy a patch would leave, by the same merge the write uses); Locked exact-generation writes preserve damaged authority. |
 | `TrustPolicy.swift` | Checked Trust policy decoding and edit revision guard |
-| `TrustPolicyActions.swift` | `TrustPolicyActions`, `saveMacIntegrationPreset`, `saveMacControlPolicy` |
+| `TrustPolicyActions.swift` | `TrustPolicyActions`, `macIntegrationPatch` |
 | `TrustPolicyToolWriter.swift` | `TrustPolicyToolWriter` enum; `applyTrustPolicyPatch` |
 <!-- END GENERATED BLUEPRINT -->
 
@@ -1932,9 +1919,9 @@ Directory: `Modules/NativeAgentCore/Sources/MacNerves/ChromeControl/`
 <!-- BEGIN GENERATED BLUEPRINT: Modules/NativeAgentCore/Sources/MacNerves/ChromeControl/ -->
 | File | Owns |
 |---|---|
-| `BrowserConnectionMirror.swift` | `BrowserConnectionMirror`; Which browser web work belongs to: Chrome on a Mac that has it, connected or not, else the Mac's own; the live link, and the one refusal that carries its Reconnect card. nil is unobserved. |
+| `BrowserConnectionMirror.swift` | `BrowserConnectionMirror`; Which browser web work belongs to: Chrome on a Mac that has it, connected or not, else the Mac's own; the live link, and the one refusal that carries its Reconnect card. nil is unobserved or connecting. |
 | `ChromeActiveTab.swift` | Chrome active-tab evidence |
-| `ChromeControlChannel.swift` | `ChromeControlChannel`, `ChromeConversationTab`; ordered socket effects; tab/document authority; local preview responses wait at most two seconds. |
+| `ChromeControlChannel.swift` | `ChromeControlChannel`; ordered socket effects; tab/document authority; local preview responses wait at most two seconds. |
 | `ChromeControlConnectionState.swift` | Chrome relay connection state |
 | `ChromeControlEffect.swift` | Chrome relay effect vocabulary and driver and effect admission rules |
 | `ChromeControlHandshake.swift` | `ChromeControlHandshake`; Authenticated relay identity and bounded hello. |
@@ -1943,11 +1930,13 @@ Directory: `Modules/NativeAgentCore/Sources/MacNerves/ChromeControl/`
 | `ChromeControlRuntime+Reload.swift` | Accept Chrome reload only on a tab-ready reconnect with matching shipped identity, browser PID and birth stamp |
 | `ChromeControlRuntime.swift` | Chrome relay listener, handshake ownership, effect authority and teardown |
 | `ChromeControlRuntimeError.swift` | Chrome relay startup, handshake and effect failures |
+| `ChromeConversationTab.swift` | Chrome tab inventory and partial updates for the same tab |
 | `ChromeConversationTabs.swift` | `ChromeConversationTabs`; the one owner of each conversation's current Chrome tab, saved in chrome/conversation-tabs.json |
 | `ChromeExtensionFiles.swift` | `ChromeExtensionFiles`; Registered/shipped identity and executable digest, and whether a file they were read from has moved since. |
 | `ChromeExtensionFolder.swift` | `ChromeExtensionFolder`; Checked staged setup and registered-host refresh. |
 | `ChromeNativeHostRegistration.swift` | `ChromeNativeHostRegistration`; Locked registration ownership. |
 | `ChromePageView.swift` | `ChromePageView`; whether a Chrome read is the page itself or a look inside it |
+| `ChromePageWatches.swift` | Live page subscriptions across accepted workers, fenced by browser, group, tab and user sequence, with each readback matched once per subscription |
 | `ModuleLogging.swift` | `nativeLog`: module-local `ModuleLog` category for ChromeControl diagnostics |
 | `Turn+Chrome.swift` | `Turn` part Chrome control owns: the authority origin of its invocation |
 <!-- END GENERATED BLUEPRINT -->
@@ -1998,6 +1987,7 @@ Directory: `Modules/NativeAgentCore/Sources/MacNerves/Files/`
 | `FileSystemActions+MachineFacts.swift` | `FileSystemActions.systemInfo`: OS memory, power and process readings; per-field gaps |
 | `FileSystemActions+Media.swift` | One admitted recording, its size, frames, words and sound, or a close look and levels on the requested stretch |
 | `FileSystemActions+Mutation.swift` | Guarded write, transfer and Trash operations |
+| `FileSystemActions+PictureSheet.swift` | The ordered set behind a sheet, its creation days, verified members and the exact drawn areas that lead back from a mark |
 | `FileSystemActions+Reading.swift` | Descriptor-bound UTF-8 windows and exact bytes, with what a file made to be looked at shows; the PDF and Word permissions stand before every way in; only ENOENT proves absence; metadata-only watches |
 | `FileSystemActions+Sheet.swift` | One named picture sheet per page. Each numbered place keeps the revision of its verified original or the reason it could not be seen |
 | `FileSystemActions.swift` | Resolve connector paths, scope allowed roots, fence sensitive stores and shape shared results |
@@ -2067,12 +2057,13 @@ timeout as blocked by one.
 | `MacControl+FusedViewRendering.swift` | Fuse image masks, retained text and encoded screen output |
 | `MacControl+HandCarry.swift` | `MacHandCarry`: a drag pressed on a window's title area or edge moves or resizes that window by accessibility, after the same check as any press, since the window server takes no addressed drag there, and fails when the window did not move; a drag of anything else is let go once the app shows its drag in flight (a new window at the dragging level), read at frame pace for up to 36 frames, over the window it was meant for, uncovered there and on top, or is taken back to where it started and let go there; a drag that shows none is let go as it is |
 | `MacControl+HandEmission.swift` | Deliver hand events under driver, window and secure-field checks; say what went out when hands yield to the person; a click on the menu bar or a Dock item with no window in view goes without a watched window |
-| `MacControl+HandGestures.swift` | Plan, admit, emit and adjudicate a requested hand gesture; a gesture in flight belongs to its press: the press is judged before it goes, moves while held and a plain release are not judged again, and a drop's release is judged over its own window (`MacControl+HandCarry.swift`); a hit test that stops at the view holding the target, as in a panel another process draws, lands on the target; an image point on the app's own pop-up over the window is what the image showed; a click in the app's pop-up waits for the pop-up to close before the after-look; a triple-click is three clicks at one point, judged by the text it selects once the selection has the gesture's own shape (a word, a whole paragraph); a key, a click, a hold or a drag is answered by the first difference in its thing (`MacWindowThing+Differences.swift`), where a key and a click on the window's own title-bar buttons also ask it of the window's title and shape; a scroll's wheel is judged at its point against the image like a click; a plain click on the menu bar or a Dock item is not judged against the window in front, and reads back what it brought (an app in front, a window back on screen, a menu or panel); a drag on a window's title area or edge moves or resizes it by accessibility (`MacControl+HandCarry.swift`); a hand bound to a window refuses the screen route, otherwise a hover, a move, a shortcut with no app named and a point on the system's chrome leave the seat for it; letters typed while the app's menu is open go to the menu as type-ahead, with no text field asked for |
+| `MacControl+HandGestures.swift` | Plan balanced hand gestures, admit the target, deliver input and read its effect |
 | `MacControl+MenusAndClipboard.swift` | `MacControl`, `handleMenu`, `handleMenuPress` (stages `menuPressCommand`, `menuPressValidated` over one `MenuPressState`), `handleClipboardRead` |
 | `MacControl+NativeAction.swift` | `MacControl.performAct`, `NativeActLedger`: Native actions share text/hand owners, exact resolved targets, per-event focus checks and effect verification; one act's ledger is read by its verb stages (pointer, dismiss, scroll) |
 | `MacControl+Notification.swift` | Notification posting through the app's injected banner exit with truthful unverified acceptance |
 | `MacControl+OperationReceipts.swift` | Stored Mac operation settlement, replay, timeout and cancellation receipts |
 | `MacControl+Perception.swift` | Checked shallow menus retain availability/coverage for native pages and windowless apps |
+| `MacControl+PointerPath.swift` | Bind a pointer path, check the live press and secure crossing, allow ordinary release and verify the actual drop |
 | `MacControl+SemanticLook.swift` | Admit a semantic look, rooted at a window named by its title when asked, and carry its anchored window through perception and rendering; a four-verb look names the app's other titled windows; a window that is minimized, hidden or on another Space is said to be, never read as no window; its read ends by its operation's deadline; the Dock is answered with its items by name, another windowless background app (Control Center) with the whole-desktop picture |
 | `MacControl+Settlement.swift` | Settlement retains output and unknown effects; refusal audit failures never invent acknowledgement |
 | `MacControl+Shell.swift` | Mac shell operation execution and bounded output receipt |
@@ -2174,7 +2165,7 @@ Directory: `Modules/NativeAgentCore/Sources/MacNerves/MacPerception/`
 | `MacAppWindowText.swift` | `MacAppWindowText`: On-device window OCR; retain only redacted text/positions |
 | `MacAttentionEvents.swift` | Passive input/scene events retain provenance; coalescing never delays synchronous takeover |
 | `MacAttentionSnapshot.swift` | Bounded Mac attention session readout |
-| `MacBackgroundSight.swift` | `MacBackgroundSight.resolve`: Exact identities precede partial names; preserve ambiguity and source failures; `names`: what an exact app name is; `choice`: ambiguous candidates by name and bundle id |
+| `MacBackgroundSight.swift` | `MacBackgroundSight.resolve`: Exact identities precede partial names; preserve ambiguity and source failures; `names`: what an exact app name is; `choice`: ambiguous candidates by name and bundle id; `isSelf`: whether a name is NativeAgent's exactly |
 | `MacBodyNerve.swift` | Shared Mac workspace edges, foreground focus and intervention attribution |
 | `MacControlChange.swift` | `MacControlChange`: what one press did, told from the readings an act already holds: whether it opened a place, the controls that appeared and closed, and each thing beyond opening that it did to the window, its file, its documents or the clipboard; a press whose after could not be read tells nothing and opened nothing |
 | `MacControlMemory.swift` | `MacControlMemory`: the one store of what each app's controls did when pressed, one row a control over all versions, which an act writes as it settles and the first effect seen in a new version confirms or replaces, holding what the control last did apart from everything it ever did; a file that cannot be read is kept whole under its own name, said once, and learning starts again |
@@ -2183,8 +2174,8 @@ Directory: `Modules/NativeAgentCore/Sources/MacNerves/MacPerception/`
 | `MacDocumentRead+Passages.swift` | Versioned, redacted PDF pages, Word paragraphs and text lines shared by search, page reads and chat, with unread places and the next page |
 | `MacDocumentRead.swift` | `MacDocumentRead`: Bounded extraction and accumulation, which keeps every PDF page in order, even without words; a frame knows whether its rows moved since the one before, and one that did not adds nothing twice |
 | `MacDocumentReadTakeover.swift` | `MacDocumentReadTakeover.mark`: Physical takeover blocks later read-scroll emissions |
-| `MacImageCapture+Provenance.swift` | Follow a pictured window without resizing. A click follows a pressable control by native identity, window, document, role, label, size and hit at the same offset outside rows. Check the point at each input and retain the window reading only for a proven button down, moved or stationary. A control renamed by an earlier step can keep its place by app identifier. A coordinate with no recognized control stays a coordinate |
-| `MacImageCapture.swift` | Immutable captured image provenance and point targets, and the Dock's items a whole-screen picture showed; a picture of a window may hold the app's own pop-ups in front of it, and its targets belong to the window behind them. A pressable control's native reference stays in memory only |
+| `MacImageCapture+Provenance.swift` | Follow a pictured window without resizing. A click follows a pressable control by native identity, window, document, role, label, size and hit at the same offset outside rows. Check the point at each input and retain the window reading only for a proven button down. After an earlier step a renamed control can be known by native identity or in place by app identifier. A coordinate with no recognized control stays a coordinate |
+| `MacImageCapture.swift` | Immutable captured image provenance and point targets, and the Dock's items a whole-screen picture showed; a picture of a window may hold the app's own pop-ups in front of it, and its targets belong to the window behind them. A control's native reference stays in memory only |
 | `MacImageFrames.swift` | Hold image geometry by image and session identity; a batch's held images resolve first; a point belongs to the app whose window the picture drew there, the desktop to Finder |
 | `MacKnownControl.swift` | `MacKnownControl`: one control of an app, in the window it was seen in and with the app version it was last seen in, and what pressing it did: whether it opened a place, what appeared, what closed, what else it changed, by which route and when; only named controls with a lasting handle are kept, never rows, page content, document tabs, typed text or anything redacted |
 | `MacLookCompileCaps.swift` | AX walk and perception compile bounds |
@@ -2196,7 +2187,6 @@ Directory: `Modules/NativeAgentCore/Sources/MacNerves/MacPerception/`
 | `MacLookScope.swift` | Mac look scope and parser |
 | `MacObservationMode.swift` | Interactive and passive Mac observation modes |
 | `MacOwnWords.swift` | What tells look-alikes apart: for each member, the nearest text that only its own group holds, from the accessibility paths alone; handles bind it and choices say it |
-| `MacPerceptionCompiler+Frames.swift` | Compile redacted snapshot text by AX path |
 | `MacPerceptionCompiler.swift` | `MacPerceptionCompiler`: One AX snapshot supplies graded, redacted perception and stable target handles; its compile runs in stages over one `PerceptCompilation` |
 | `MacPersonInput.swift` | `MacPersonInput`: when the user last touched this Mac, from the Mac's own clock and count of hardware input less what the agent posted on the screen, and presence from it; the input tap only hears a press that stops the hands; `observeReturn`, `observeTouch`, `pressed(since:)`, `NativeAgentMacEventIdentity`, `ScriptedInputSources` |
 | `MacPointMark.swift` | `MacPointMark`: where the agent points, resolved by reads alone from a look's handle or image point, an item of the Dock as itself; what is no longer certain refuses |
@@ -2205,7 +2195,8 @@ Directory: `Modules/NativeAgentCore/Sources/MacNerves/MacPerception/`
 | `MacScreenCaptureDisplaySelection.swift` | Select a display against logical capture bounds |
 | `MacScreenCaptureSource.swift` | Mac screen capture scope, image and failure contracts |
 | `MacScreenImageRenderer.swift` | Screen image renderer port and image-pixel marker placement |
-| `MacScreenPageCompiler+PageCompilation.swift` | One compile's indexes and output across its stages: captions, editors, control folding, composite rows, sections and the reading-order render; a selection is shown only from a disclosed value |
+| `MacScreenPageCompiler+PageCompilation.swift` | Snapshot indexes, captions, editor coverage and control recognition in reading order |
+| `MacScreenPageCompiler+Rendering.swift` | Emit ordered rows and derive page text and blocks from the same surviving headings and content |
 | `MacScreenPageCompiler.swift` | Structural AX reading order, scoped alias folding, whole sentences, secret redaction and exact related actions |
 | `MacScreenReadiness.swift` | Session readiness; event-judged automatic screen wake and caller-requested explicit settling |
 | `MacScreenRender.swift` | `MacScreenText`, `MacScreenRender`: Shared semantic/pixel formatting retains compiler redaction |
@@ -2230,6 +2221,7 @@ Directory: `Modules/NativeAgentCore/Sources/MacNerves/MacPerception/`
 | `PDFPictures.swift` | Painted PDF image bounds and source resolution in the displayed crop, following graphics state and nested forms |
 | `PersonPresence.swift` | One Mac/phone presence; phone departure arms physical return, missing phone evidence stays unknown |
 | `SystemMacScreenCaptureSource+Desktop.swift` | `captureDesktop`: the primary screen as the person sees it, taken once its windows hold still (at most 1.5 seconds), without NativeAgent's own windows; the controls of the windows in front that can be read meanwhile are recorded with it, so a point on it is checked as one on a window's picture is |
+| `SystemMacScreenCaptureSource+Own.swift` | `captureOwn`: NativeAgent's own windows as the user sees them, one picture of each place on each display where they stand with what is over and behind them, taken again if what may be shown changed meanwhile, and the names of those that are covered, put away, or left out because a key or sign-in may be open in them |
 | `SystemMacScreenCaptureSource.swift` | Bounded ScreenCaptureKit capture and callback settlement; a window is pictured by its native number and never without one, each of its app's own pop-ups over it (lists, menus) is pictured the same way and laid on it, and none is cut at a screen's edge; a screen's records every window it shows but the system's own chrome; an area can be taken of one app's own windows alone (`capture(rect:of:)`); a window that could not be pictured says where it stands |
 | `SystemMacVisualObstructionProbe.swift` | Window stacking, obstruction and hit evidence; a point on the menu bar or on a Dock item is on the system's own chrome, which the Dock, the window server and the window manager (Mission Control) draw |
 <!-- END GENERATED BLUEPRINT -->
@@ -2265,6 +2257,7 @@ Directory: `Modules/NativeAgentCore/Sources/MacNerves/MacControl/Drivers/`
 | `MacSeat+Show.swift` | `MacSeat.uncover`: a covered page's window, or a drop's window at its point, slides until about 2 points of it show, and is raised behind the front window only when no slide does it; only an act takes that step, a look asks `inView`, whether any of a window shows, and moves nothing |
 | `MacSeat.swift` | `MacSeat`: one window of an app, known by its number, held for the act, the batch or the watch; taking it gets that window or throws with nothing left changed. It moves to another window only when the hand clicks that window, or when the agent's own step opened or closed one with no input from the user since. A window that no longer stands (`MacLiveWindows`) is answered to nobody and holds no keys. A pointer event goes to the app's window at the point, or to the panel service's twin of it; a key goes only while the app's key window is this one or a sheet on it. What it changes is recorded before it is written, and leaving puts it back |
 | `MacWaitSignals.swift` | `MacWaitSignals`: Cancellable AX/app signal waits with owned observer lifetimes |
+| `MacWindowHolder.swift` | `MacWindowHolder`: the windows one turn has its hand in, by window number, until that turn's settlement; another turn's act there is told who has it and sends nothing, and a turn answering the user takes it from the agent's other turns |
 | `NSRunningApplication+Pid.swift` | The process that runs an app, found by its identity when macOS reports none for an app it relaunched |
 | `SystemMacAXActSource+Closing.swift` | `SystemMacAXActSource`: the button that closes the sheet, dialog or popover around a control, known by what the system marks it as and never by its words: the cancel or close button, a file panel's by its identifier, else the button the agent named unless it aimed at the surface itself, else a default that stands alone |
 | `SystemMacAXActSource+WindowActivation.swift` | `SystemMacAXActSource`: Window raise and activation observation off the AX lane |
@@ -2285,7 +2278,7 @@ Directory: `Modules/NativeAgentCore/Sources/MacNerves/MacControl/Effects/`
 | `MacActClosedLoop+EffectVerification.swift` | Compare intended effects and adjudicate checked action evidence; typed text that differs only in letter case arrived, recased by the app, and what was typed and what it reads are quoted, with where they part and their lengths, only for a field known to hold no secret; a change only observed (the focus, or the caret or value in it) is acted with verification not required, never verified |
 | `MacActClosedLoop+SecureInput.swift` | Secure field and active secure-input refusals |
 | `MacActClosedLoop.swift` | Closed-loop Mac read identity, focus gates, and wait evidence |
-| `MacActReceiptRendering.swift` | `MacActReceiptRendering` enum; `actedReadout`, `actedElementJSON` |
+| `MacActReceiptRendering.swift` | Acted controls, readouts and effect changes, with dense receipts limited to the focus container and its first ten children |
 | `MacActScrollDirection.swift` | Closed-loop Mac scroll direction vocabulary |
 | `MacActSerial.swift` | `MacActSerial`: FIFO acts/watch hands; release held input on transfer and pass raced slots |
 | `MacActVerb.swift` | Closed-loop Mac action verb vocabulary |
@@ -2301,7 +2294,7 @@ Directory: `Modules/NativeAgentCore/Sources/MacNerves/MacControl/Effects/`
 | `MacHandRepertoire.swift` | `MacHandRepertoire`: Bounded gestures, the pointer's minimum-jerk reach and drags, balanced holds and residual releases; a chord presses its modifier keys around its key, as a person does |
 | `MacMenuBar.swift` | Scoped AX gaps; a reading's `incomplete` marks capped or failed reads apart from its depth scope; exact-branch press discovery retains siblings; normalized paths and choices share identity |
 | `MacNotificationDelivery.swift` | `NotificationPostReceipt`, `NotificationPosting`: Acceptance evidence never proves observed delivery |
-| `MacOwnWindows.swift` | `MacOwnWindows`: what the agent's own acts brought into being, each with the conversation it was made in: a window, held by window number through tab merges and title changes, is the agent's only when it appears in a process the act's input was delivered to, and when that process was launched during the act it came up with the app the agent opened, new or restored, unless it is the one new window of a `mac.go` whose requested document arrived; an app is the agent's when it was launched during an act that reached it; both are held until they are gone. `whose` says whose a window is, `standing` what of a conversation's is still there, with unsaved work marked; a window list that cannot be read never means gone |
+| `MacOwnWindows.swift` | `MacOwnWindows`: what the agent's own acts brought into being, each with the conversation it was made in: a window, held by window number through tab merges and title changes, is the agent's only when it appears in a process the act's input was delivered to, and windows shown at launch may be restored, except a sole confirmed document arrival. A window that first appears after input to the newly opened app belongs to the act; an app is the agent's when it was launched during an act that reached it; both are held until they are gone. `whose` says whose a window is, `standing` what of a conversation's is still there, with unsaved work marked; a window list that cannot be read never means gone |
 | `MacRoom.swift` | `MacRoom`: the user's room as a turn's hand found it and leaves it, a turn part: the app and window in front and the pointer are noted when the hand is first used and before and after every act; a change is the agent's only when it came during an act, or from an app the agent opened, and the user pressed nothing, any other change becomes the room to keep and is not spoken of; at the end of a call that used the hand one line says what is different because of the agent (its apps still running, its windows still standing, unsaved work, what is in front, a moved pointer) or that nothing is, and the same line is not said twice in a turn |
 | `MacSavedFile.swift` | One save, aimed before the press and judged the same on the menu, a button or the pointer: where it goes (a save panel's folder and name, or the document the window names), admitted by the policy file reads keep, and that file's identity before against after; a new sheet is waiting, and anything else is unproven with what is missing |
 | `MacScroller.swift` | `MacScroller`: the one owner of a scroll's proof: the nearest area with a scroll bar on the asked axis, its position before, and whether it then moved the asked way, was already at that edge, stayed, or went the other way; every scroll route and the document read judge by it, and it puts a position back |
@@ -2311,7 +2304,7 @@ Directory: `Modules/NativeAgentCore/Sources/MacNerves/MacControl/Effects/`
 | `MacWindowThing+Differences.swift` | `MacWindowThing.differs`, `verdict`, `MacThingWatch`: the one judge of whether an act moved its thing: the names of what differs, how each is said in the user's terms (`said`: a window that came or went by its title and whose it was, the sheet that is up and on which window, unsaved changes, what a field reads now, what is selected, and of a field not known to hold no secret only that it changed, never its text, its length or how much of it is selected; apart from it what moved only inside the window), which differences prove the act and which are only observed (the clipboard, the focus, caret or value in it, a title or shape nobody asked of the window), and a window opened behind, which proves nothing; an app that came forward proves the act only when the user's presses can be heard and there was none since the reading before, and is only seen when they cannot; the watch reads the shape of the window whose title button was hit and reads the thing at each notification until the first difference, or for a gesture that selects text until the selection reaches as far as that gesture does, and its last reading comes once the app has gone quiet or patience ends |
 | `MacWindowThing.swift` | `MacWindowThing`: what an act is about, read the same way before it, while it settles and after it, each fact there, not there or not read (`MacFact`): which app is in front and whether the act or the user can have brought it there, the app's version, whether it runs, how many windows and documents it has, each window by its number and title up to twenty-four, which of its windows is in front, the sheet that is up in it and on which window, that window's file, unsaved changes (the close button's mark or an "Edited" button within the title bar's height, and none only when that mark went from a window that names a file; otherwise not known), sheets, popovers, title, place and size, the focused element with how much is selected in it, how far that reaches, its caret, a digest of its value, whether it is known to hold no secret (`labelNamesNoSecret`) and only then its length and, when it is one short line of a text field, the value itself, and whether the selection is bold, and whether the clipboard changed |
 | `OpenTarget.swift` | Open a URL through its explicitly named handler, a web address through Chrome on a Mac that has it, else the default handler, and retain its workspace receipt |
-| `ProcessExecution.swift` | `ProcessExecution`, `ProcessRunResult`, `ProcessRunCancellation`, `ProcessRunIOFailure`: Process lifecycle |
+| `ProcessExecution.swift` | Process group launch and cancellation, TERM grace, input delivery and pipe settlement |
 <!-- END GENERATED BLUEPRINT -->
 
 #### MacFourVerbs
@@ -2321,13 +2314,13 @@ Directory: `Modules/NativeAgentCore/Sources/MacNerves/MacFourVerbs/`
 <!-- BEGIN GENERATED BLUEPRINT: Modules/NativeAgentCore/Sources/MacNerves/MacFourVerbs/ -->
 | File | Owns |
 |---|---|
-| `MacFourVerbs+Act.swift` | `MacFourVerbs`, `act`, `actHoldingSerial`, `addAttention`: Deadline-bound named acts, repetition and effect receipts held under `holdingActSerial`; a batch holds every look and image its steps name before step one, a bare handle step the latest look, a resumed one the latest look of the window the flow recorded; a refusal after a changed world says when input already went out; the act held under the act serial is its own stage; a named act may read and act in one of the app's windows by its title |
-| `MacFourVerbs+Batches.swift` | `MacFourVerbs`: Live ordered selections, complete step digests and stop settlement; a step may wait, briefly and within the act's time, until text is on the movement's one window and a wait step only waits; a wait not met, a window changed or a step left unconfirmed, kept ones included, stops the flow before the next step, and a step seen after its input is done and its own record settled, a failed settlement carried in the step's and the batch's result; the act's picture is of the moment the act ends, whatever ended it: the last step's own look, or one fresh look where something came after it; the look before a step aimed at an image takes one too, and an earlier picture never stands in for a later moment; a finished batch reports execution and effect apart, a stopped one counts what went out across its steps; a step says what the same act alone would (`came`), a stopped batch the verdict of the step it stopped at, and whether input went out stays apart from it, for what may be sent again; both name in words only the steps that did not land and say in `step_outcomes` what came of each step, in its own place |
+| `MacFourVerbs+Act.swift` | Named act admission, pending batch evidence, window binding and choice of one attempt or a burst |
+| `MacFourVerbs+Batches.swift` | Ordered steps, kept outcomes and waits with one delivery receipt at completion or stop |
 | `MacFourVerbs+Choices.swift` | `MacFourVerbs`: the things one name fits, each told apart by the nearest text only its own row, section or caption holds, and named by its handle, which stays that thing when a list moves |
 | `MacFourVerbs+ControlMemory.swift` | `MacFourVerbs`: a press is remembered once as it settles, from the last reading the act accepted, whether or not the act was stopped after it, and a control the pointer worked on last in this version is pressed by the pointer again; a walk uses the controls already read for it; a memory that cannot be read or written is said and never fails the act |
 | `MacFourVerbs+CrossAppDrag.swift` | Settle a drag against two checked window anchors: another app's window, or another named window of the same app; a drop on a window lands on its open ground, never on an item in it, and where the user's windows leave it open when they do; the look after a drop into another app reads that app |
 | `MacFourVerbs+Dock.swift` | `MacFourVerbs`: the Dock's items: one named, or pointed at in a picture that showed it, is pressed as itself, or a right click opens its menu; any other gesture there is refused before input |
-| `MacFourVerbs+DocumentArrival.swift` | `MacFourVerbs`: whether a go's file or web address arrived in the app that received it: a file when the app's focused or main window names the same file by document or filename, a web address when the connected browser's active tab, read since the request, or else the window's AXDocument or AXURL equals it after scheme and host case and a trailing literal slash of the encoded path; a redirect or another address stays unresolved, never matched, and so does a file whose identity cannot be read; it is awaited while the app is still launching, its window is new during this go or the connected browser's tab has not answered, and unreadable only for an established window that exposes no address |
+| `MacFourVerbs+DocumentArrival.swift` | A file lands in one native window, checked against the same file before, during and after the look. Web addresses match the fresh browser tab or window address. A new window or launching app can still answer. |
 | `MacFourVerbs+LookCoverage.swift` | `MacFourVerbs.LookCoverage`: one coverage verdict per look; `partial` and `coverage` read the same gaps, and its words name an unreadable action name, state or label only when a control has it; there cut content, unreadable action names, attribute gaps that withhold a control's verbs, editor values, pixel text and a capped or failed menu read are missing and the remaining attribute gaps are metadata, in the detail alone |
 | `MacFourVerbs+MenuCommands.swift` | `MacFourVerbs`: Menu/popup actions retain ambiguity, effect verification and read failures; `pressingMenu`: a menu command pressed on its own, held, watched and told as an act is; an app with no window is pressed the same way; `commandToPress`: a plain name the window was read not to have, that is exactly one command, by the same road, else `elsewhere` says where the menus have it |
 | `MacFourVerbs+Navigation.swift` | `MacFourVerbs`: Launch Services recipient landing, named handler and foreground window evidence, an app or `.app` path bound to the process it opened, which has landed without a window when it has finished launching and its window list was read and is empty, with none on another Space; `openApplication`: go's application opening alone, for an act, always behind, verified landing or none; event-judged arrival, reading just the address while a document is pending, which also hears the app finish launching or quit; a file or web address lands only when its document arrives in the app that received it, its looks bound to that process, said apart from activation and the app's arrival, and an established window that exposes no address ends the wait at the first read |
@@ -2337,6 +2330,7 @@ Directory: `Modules/NativeAgentCore/Sources/MacNerves/MacFourVerbs/`
 | `MacFourVerbs+PerceptionSupport.swift` | `MacFourVerbs`: shared rendering/targeting `partition` and `supplementalDuplicateIndex` |
 | `MacFourVerbs+PhysicalActions.swift` | `MacFourVerbs`: Shared name/image gestures retain focus and capture identity; an image point takes a scroll; a triple_click is three clicks at one point; an image point on the menu bar or a Mission Control thumbnail is admitted beside the window in front, even one Mission Control covers; a point the image's own window still shows (a floating panel over the document) lands there, a window named or not; a point on an item of the Dock is that item, pressed as itself (`MacFourVerbs+Dock.swift`); keys go on while the same window holds the focus and its document, wherever it moves or grows; a click on the menu bar goes when the app in front shows no window |
 | `MacFourVerbs+Reaching.swift` | `MacFourVerbs`: `reach`: one reading of the app’s controls feeds both directions and an exact walk. Each opener must open again. The final act uses the control just seen and every end carries the receipts along the way |
+| `MacFourVerbs+Repeat.swift` | Repeat planning, attention lease, delivery and readback across attempts |
 | `MacFourVerbs+ScreenFusion.swift` | Call-local AX/pixel fusion binds window identity, targets and read gaps; empty looks grant no act window; `sight` runs in stages over one call's `SightState`, and publishes nothing of a window that left meanwhile: it sets that read aside and reads what stands, or says there is no window to see when the same one comes back; what a look records is recorded once its window has passed; its reading names the app's other titled windows and which of them the agent opened |
 | `MacFourVerbs+ScreenPresentation.swift` | `MacFourVerbs`: supplemental AX native-page merge, `zoom`, `parseVerb`, `isRightClick` |
 | `MacFourVerbs+ScreenWatch.swift` | Open a watch from the exact window admitted by sight |
@@ -2346,9 +2340,9 @@ Directory: `Modules/NativeAgentCore/Sources/MacNerves/MacFourVerbs/`
 | `MacFourVerbs+SemanticHit.swift` | `MacFourVerbs`: `actOnHit`, `hitRefusal`, `hitRoute`, `dispatchHit`, `hitFailed`, `hitLanded` (one resolved candidate: admission, pointer/wheel/supplemental/popup routes, the closed-loop dispatch with one same-window second look, and the receipt naming what was actually acted on); a named click on a thing with no press goes by hand, and a named open is a double-click by hand; an accessibility action sent but answered with an error is judged by the effect it was sent for, as any other, and a change elsewhere is said beside it; a type into a web page's field goes by real keystrokes; a press is remembered as it settles |
 | `MacFourVerbs+SemanticResolution.swift` | `MacFourVerbs`: `typeWithoutTarget`, `sightAndResolve`, `noMatchReply`, `ambiguousReply` (a named act's sight: targetless typing at focus, the fresh read held to its window, name resolution with motion samples and bare fields; no match, which offers the nearest of the window, the control memory and the menus in one order, and ambiguity answer without acting, through `MacFourVerbs+Choices.swift`) |
 | `MacFourVerbs+TargetResolution.swift` | `MacFourVerbs`: Exact names, ordinals and visible main-content scroll targets; a dismiss with no name, or aimed at a region, is aimed at the surface in front; nested matches of one name are one thing, the innermost; a press that still matches several controls asks among the controls alone; part of a name finds a thing for scroll, hover and move, and every other verb needs the whole name; `nearest` orders what is offered for a name by shared words, wherever it stands, and never chooses |
-| `MacFourVerbs+Wait.swift` | One cancellable window wait for mac.wait, step until and plain after. Subscribe before reading, reconcile a new process and report the read that answered within the caller's deadline. |
+| `MacFourVerbs+Wait.swift` | One cancellable window wait for mac.wait, step until and plain after. Subscribe before reading, reconcile a new process and report the last read started within the caller's deadline. |
 | `MacFourVerbs+WindowShown.swift` | `MacFourVerbs.windowShown`: what a look says of the window itself above what it shows: the page's title and address, the words selected in it, whether the page changed while it was read or that this is not known, and where the window stands when it is not in view |
-| `MacFourVerbs+WorkspaceControl.swift` | `MacFourVerbs`: One verb vocabulary and exact frame/handle admission with canonical effects; a plain text after is judged inside the act on the window it was admitted for (a handle's own look's window), on the first window the act brings, held by identity and waited for until the after's deadline, when the app had none, unread if that window is gone or no longer selected, and a met one shows the view that matched; a sight verdict settles its operation record before any expectation judges the reply |
+| `MacFourVerbs+WorkspaceControl.swift` | Handle admission and act expectations on the bound window, with the final sighting and its coverage |
 | `MacFourVerbs.swift` | MacFourVerbs host, observation binding and four-verb contracts |
 | `MacFourVerbsContracts.swift` | `MacFourVerbsSupplementalTarget`, `MacFourVerbsSupplement`, `MacFourVerbsSupplementalPerceptionSource`; four verbs dispatch through `MacControlClient`; permissionRemedy is the shared macOS grant remedy builder consumed by SystemPermissionPreflight and lower-level MacControl producers |
 | `MacFourVerbsReply+Shown.swift` | `shown`: a Mac act's receipt as the agent reads it: what it came to stands in `came`, so its first line and the fields that judge the same thing are not said again; the receipt itself keeps them for the scripts that read them |
@@ -2403,13 +2397,14 @@ and `Modules/NativeAgentCore/Sources/ProviderRouting/ToolWire/`
 | `ChatGPTTransport+CredentialRenewal.swift` | ChatGPT credential discovery, CLI-owned sessions and account-bound renewal |
 | `ChatGPTTransport+CredentialStorage.swift` | ChatGPTTransport pinned auth source, sign-in consent, checked auth storage, child mirroring and account evidence |
 | `ChatGPTTransport+ResponsesBody.swift` | ChatGPTTransport Responses wire body, structured input roles and native tool encoding |
-| `ChatGPTTransport+ResponsesDecoding.swift` | `ChatGPTTransport`: `consumeResponsesStream`, `incompleteReasonText`, `incompleteNote` |
+| `ChatGPTTransport+ResponsesDecoding.swift` | Responses stream assembly, terminal reasons and typed refusals for ChatGPT and OpenAI |
 | `ChatGPTTransport.swift` | ChatGPT OAuth request/stream/error execution, zstd request bodies, with conversation or stable workshop-surface cache routing; `cachesOnlyWholeEarlierInputs`, the routes whose cache reuses only an earlier request's whole input |
 | `ChatReasoningReplay.swift` | Chat Completions rows with each reply's own reasoning put back, required reasoning fields and the whole request a cache holds |
 | `CodexExecutable.swift` | `CodexExecutable`: shared executable selection |
+| `CodexProcessInvocation.swift` | Codex process, strict UTF-8 pipes, stdout settlement and exit receipt |
 | `CompressedRequest.swift` | Send a request body as zstd on a route whose provider reads it |
 | `ConversationPrefixTelemetrySink.swift` | Call-owned prefix measurement and tool weight publication |
-| `ConversationPrefixTelemetrySnapshot.swift` | Conversation prefix measurements and the message digests Doctor compares |
+| `ConversationPrefixTelemetrySnapshot.swift` | Conversation prefix measurements, with the message digests the sent request is fingerprinted from |
 | `ConversationWire.swift` | One turn's provider attempts and encoded pictures, shared by the rounds of a resident turn or standing helper |
 | `DeepSeekTransport.swift` | DeepSeek API-key Chat Completions, model-bound thinking, required assistant reasoning fields and HTTP diagnostics |
 | `GoogleTransport.swift` | `GoogleTransport`: Gemini API-key Chat Completions with tool-call signatures carried across tool loops |
@@ -2420,7 +2415,7 @@ and `Modules/NativeAgentCore/Sources/ProviderRouting/ToolWire/`
 | `LLMCall+SentCredential.swift` | Call-owned slot for credential evidence |
 | `LLMCallTelemetry+SessionUsage.swift` | `SessionUsageReceipt`: what the provider counted for a conversation's last request, one per provider and model in the session's file with the newest on top; `routeUsage` gives a route's held place and density from every conversation that feeds the request, each with the session it came from |
 | `LLMCallTelemetry.swift` | One trace per upstream attempt, with provider usage for spend and run accounting and opening against opening and subsequent attempts against their own turn (`firstDifference`), handed on as the route's session receipt when the call is a conversation's |
-| `LLMClient+CodexAdapter.swift` | `CodexProcess`: one process lifecycle; strict UTF-8 pipes |
+| `LLMClient+CodexAdapter.swift` | Codex model arguments, reply and CodexUsageEvents decoding |
 | `LLMError.swift` | Provider routing, credential and stream failures |
 | `LLMMessageStreamEvent+Collection.swift` | Whole-reply collection, asked until it is answered, and stream settlement |
 | `LLMMessagesStreamKind.swift` | Call-scoped message delivery kind |
@@ -2475,6 +2470,7 @@ Directory: `Modules/NativeAgentCore/Sources/ProviderRouting/AgentLinkTransport/`
 | `AgentA2AWire+Mapping.swift` | `AgentA2AWire`: `canonicalPart`, `wirePart`, `canonicalState` |
 | `AgentA2AWire+Operations.swift` | `AgentA2AWire`: `operationRequest`, `operationResult`, `normalizeTaskList` |
 | `AgentA2AWire.swift` | `AgentA2AWire`, `selectInterface`, `messageRequest`; One versioned part encoder. |
+| `AgentACPClient+Transcript.swift` | ACP transcript replay, prompt position, bounded reply and whole-text live redaction |
 | `AgentACPClient.swift` | ACP handshake, conversation turns, permissions and process shutdown |
 | `AgentACPConnections.swift` | Retained ACP connection leases, restoration and memory-pressure release |
 | `AgentACPExecutable.swift` | `AgentACPExecutable` struct; `capture`, `verify` |
@@ -2497,7 +2493,7 @@ Directory: `Modules/NativeAgentCore/Sources/ProviderRouting/MultimodalTTS/`
 | `MultimodalTTS.swift` | `MultimodalTTSError`, `SwiftOpenAITTSClient` |
 | `ReadingVoice.swift` | Which of the Mac's voices says a sentence: the user's own when it speaks the sentence's language, else the best one installed for that language; words too few to tell stay in the voice before them |
 | `SwiftOpenAITTSClient+ChatVoice.swift` | Cloud speech synthesis bound to Chat's provider |
-| `VoiceOutputController.swift` | One reading at a time in the voice the user's settings choose, whole or as its answer grows, a sentence at a time (`TalkPlayback`): silent while the microphone is open, taken up again after a press without words, ended at once by words, Stop or Quiet, and told to who asked when it was heard to its end |
+| `VoiceOutputController.swift` | One reading at a time in the voice the user's settings choose, whole or as its answer grows, a sentence at a time (`TalkPlayback`): silent while the microphone is open, taken up again after a press without words, given back by the answer to a spoken interruption, ended by Stop or Quiet, and told to who asked when it was heard to its end |
 | `VoiceOutputModeSelection.swift` | The read-aloud route Trust allows |
 | `VoicePreference.swift` | Stored quiet choice, and the Mac's own voice and the cloud voice as separate selections, parted once from the name they shared by the saved route and the voices installed |
 <!-- END GENERATED BLUEPRINT -->
@@ -2576,6 +2572,7 @@ Directory: `Modules/NativeAgentCore/Sources/ProviderRouting/Routing/`
 | `ProviderRecoveryPolicy.swift` | `ProviderRecoveryPolicy`: typed failure classification and descriptions |
 | `ProviderRegistry.swift` | Built-in provider connectability, transport profiles and root-bound adapter construction |
 | `ProviderRouter+Admission.swift` | Checked turn admission through the provider routing owner, and whether the mind has anything to think with now: an account, a model, and neither held |
+| `ProviderRouter+Catalogs.swift` | One checked list per route in a snapshot, including hidden releases and evidence of completeness |
 | `ProviderRouter+Configuration.swift` | Byte-checked provider configuration decode under the writer's lock with fresh credential/readiness facts |
 | `ProviderRouter+ConnectionProbe.swift` | Native connection-probe capability, execution and evidence |
 | `ProviderRouter+OAuthAdmission.swift` | Observed OAuth credential admission and expiry interpretation |
@@ -2621,11 +2618,11 @@ Directory: `Modules/NativeAgentCore/Sources/MindCore/ChatTurnContracts/`
 | `MessageAttribution+Speaker.swift` | Read an admitted speaker for observation, recall and memory without changing steering |
 | `PeerDataTaint.swift` | Peer provenance, steering, task elevation and the caller trust rule |
 | `PersonsWords.swift` | What the user said in this turn, joined messages included, and when they last said something in it |
-| `PreApprovalToolValidating.swift` | Preapproval argument checks and card reason disclosure |
+| `PreApprovalToolValidating.swift` | Check arguments before approval |
 | `PureToolArgumentValidating.swift` | Execution-parser preflight port without I/O |
 | `ReplyChoices.swift` | The things a turn shows with its reply, in the order shown across its nested calls: each once, two versions or two pieces with the same bytes staying two, with how much of the reply was written before it and its shape, measured then; the reply being written is told the whole list of what stands each time it changes, one change after another |
 | `ToolDispatchClient.swift` | Tool dispatch, admitted execution and offered tool catalogs |
-| `ToolDispatchRecord.swift` | Pre-execution call identity, result and whether an intact bot check was returned |
+| `ToolDispatchRecord.swift` | Pre-execution call identity, result, intact model reading and bot check |
 | `ToolNotRunStatus.swift` | Tool refusal and approval outcomes projected into result status and detail |
 | `Turn+Contracts.swift` | Turn admission, execution, sinks, message-decision evidence, rows and one live trust read per steering decision |
 | `Turn+ToolNotices.swift` | A turn's explicit notice sink; no ambient notice route |
@@ -2650,7 +2647,7 @@ Directory: `Modules/NativeAgentCore/Sources/MindCore/CognitiveSubstrate/`
 | `CognitiveRuntimeProviding.swift` | Runtime port for attention, prepared cognition and turn presentation; a step is observed beside the turn, in order |
 | `CognitiveSubstrate+Ingest.swift` | `CognitiveSubstrate`: `ingest`, `ingestResident`, `reconsolidateCompletion` |
 | `CognitiveSubstrate+InnerState.swift` | `CognitiveSubstrate.innerStateReading`: bounded mind/body introspection |
-| `CognitiveSubstrate+Maintenance.swift` | `CognitiveSubstrate`: microcycle settlement, maintenance deadlines and emotional consolidation |
+| `CognitiveSubstrate+Maintenance.swift` | `CognitiveSubstrate`: microcycle settlement, maintenance deadlines and disposition during emotional consolidation |
 | `CognitiveSubstrate+MindLedger.swift` | `CognitiveSubstrate`: bounded suppressions and disposition undo |
 | `CognitiveSubstrate+Research.swift` | `CognitiveSubstrate`: workspace intervention and frozen Observatory reads |
 | `CognitiveSubstrate+Session.swift` | Session identity normalization for cognitive records |
@@ -2666,8 +2663,8 @@ Directory: `Modules/NativeAgentCore/Sources/MindCore/CognitiveSubstrate/`
 | `Double+Clamping.swift` | `Double.clamped01`, `finiteClamped01` and `clampedSigned`: shared unit/signed clamps for substrate and organism magnitudes |
 | `JSONValueBounding.swift` | `JSONValueBounding`: shared metadata bounds and secret redaction |
 | `PersonRhythm.swift` | `PersonRhythm`: zone-bound daily evidence, standing claims and break identities |
-| `PersonalityDynamicsConfiguration.swift` | `PersonalityDynamicsConfiguration`: bounds and checked persona warmth/humor |
-| `Turn+Cognitive.swift` | `Turn` parts cognition owns: the incoming row's after-turn origin, claimed care wakes and what a thought attends |
+| `PersonalityDynamicsConfiguration.swift` | `PersonalityDynamicsConfiguration`: bounds and checked persona warmth |
+| `Turn+Cognitive.swift` | `Turn` parts cognition owns: the incoming row's after-turn origin, claimed care wakes, stable question numbers and what a thought attends |
 <!-- END GENERATED BLUEPRINT -->
 
 #### CognitiveSubstrate/Organism
@@ -2752,6 +2749,7 @@ Directory: `Modules/NativeAgentCore/Sources/MindCore/Context/`
 | `ContextPacket.swift` | Context packet, expandable pointers, safe representation leads, the matched passage of a long memory, the memory an item is close to and retained memory roots |
 | `ContextPersonaSourceNaming.swift` | Canonical persona document and scoped memory record locators |
 | `ContextPreparation+Feedback.swift` | saves each word of feedback, a judged turn's uses at that turn's time and only on words unchanged since, hands it to the state it teaches, and reads that state for the generation in use |
+| `ContextPreparation+Message.swift` | Weigh this speaker's waiting work as memory against the current mind table without publishing it to other turns |
 | `ContextPreparation+SourceReconciliation.swift` | source compilation, checked faults and gated generation publication; a change that comes while the published generation is reopened waits for it |
 | `ContextPreparation+TurnSelection.swift` | turn leases, authorization, precoverage and verified delivery |
 | `ContextPreparation.swift` | Context lifecycle, health invalidation, publication admission and shutdown drain |
@@ -2760,7 +2758,7 @@ Directory: `Modules/NativeAgentCore/Sources/MindCore/Context/`
 | `ContextPreparedTurn.swift` | Prepared context lease, packet, feedback, what the turn deliberately read, and expansion budget |
 | `ContextProjectionSources.swift` | `ContextCompiledProjectionProvider`: derived sources, what each owner's were made from, those owed another reading, exclusions and checked publication |
 | `ContextQueryEmbeddingTicket.swift` | Turn query embedding request, waiter and publication ticket |
-| `ContextQueryReadings.swift` | `ContextQueryReadings`: what was asked, as vectors: the message's passages and the user's own words, equal among themselves, and apart from them the readings with the names written in |
+| `ContextQueryReadings.swift` | `ContextQueryReadings`: what was asked, as vectors: one for each passage of the message |
 | `ContextSQLiteStore+Codecs.swift` | Context row codecs and retained embeddings; a damaged vector is said and left to be made again |
 | `ContextSQLiteStore+Maintenance.swift` | `ContextSQLiteStore`: feedback, health, pruning and vacuum |
 | `ContextSQLiteStore+Schema.swift` | checked current Context schema, fresh creation and the stamps of what each owner's sources were made from |
@@ -2771,8 +2769,8 @@ Directory: `Modules/NativeAgentCore/Sources/MindCore/Context/`
 | `ContextSelector+Associations.swift` | Verified indirect context pointers and their selection receipt |
 | `ContextSelector+Closeness.swift` | Which chosen memories stand close to each other, and the item a memory takes: its whole body, the passage that matched, or a short telling under the one it is close to |
 | `ContextSelector+Eligibility.swift` | Shared context admission predicates for selection and expansion; with no moment given, what stands whatever the hour |
-| `ContextSelector+Relevance.swift` | The question's words and vectors met against the mind table's rows, and the score each row takes from them; among a crowd nearness is read against the crowd and never against a fixed mark; a long memory stands by its best passage, less the chance its number of passages gives |
-| `ContextSelector.swift` | Deterministic direct context packet selection over the mind table, the same weighing for what comes to mind mid-turn, and receipt assembly; among a crowd a memory comes when its words, or an ask it has served, stand out past the best that chance gives or by three deviations, whichever is less, and otherwise its place stays empty; a weaker incidental match passed over on a related ask leaves its place empty |
+| `ContextSelector+Relevance.swift` | The question's words and vectors met against the mind table's rows, and the score each row takes from them; a memory stands by how near it is and by how much nearer than it usually is, each counting the same; among a few, nearness alone tells; among more, a memory must be past the model's mark or stand clear past chance, and what the user says reads one past the mark against those that are not while they are most of them; once chance alone gives three deviations, against them all and no mark; a long memory stands by its best passage, less the chance its number of passages gives |
+| `ContextSelector.swift` | Deterministic direct context packet selection over the mind table, the same weighing for what comes to mind mid-turn, and receipt assembly; a memory comes when it stands out past the best that chance gives, or by three deviations when it has served a near ask or shares two telling words with the message that opens the turn, and otherwise its place stays empty; a weaker incidental match passed over on a related ask leaves it empty |
 | `ContextSourceDescriptor.swift` | Context source descriptors and entity contracts |
 | `ContextSourceID.swift` | Canonical context source identifier |
 | `ContextStoredGeneration.swift` | Immutable stored generation, source and atom rows and their indexes |
@@ -2801,14 +2799,16 @@ Directory: `Modules/NativeAgentCore/Sources/MindCore/MemoryV2/`
 | `MemoryEnding.swift` | A memory that is over: `valid_to` has passed, `ended` in its metadata says who said so, in which words and where, and what came in that ended it; its own words never change, it competes for no place, asked recall still finds it, and a restore takes the ending back. A plan that something broke says so the same way under `broke` and stands |
 | `MemoryKindStamp.swift` | `MemoryKindStamp`, `writerKinds`, `personKinds`: shared kind vocabulary and conservative defaults |
 | `MemoryLifecycle.swift` | Canonical lifecycle and recall exclusion rules |
+| `MemoryLimit.swift` | The user's own reason for a concession, what it cost and the last local day it applies, kept and worded with the agreement |
 | `MemoryMoments.swift` | `MemoryMoments`: moment-row classification and recall origin |
 | `MemoryPatch+DoorUpdate.swift` | Decodes memory door update fields into a canonical patch |
 | `MemoryPatch.swift` | Canonical memory mutation fields and metadata merge |
 | `MemoryPolicyGate.swift` | `MemoryPolicyGate`: checked saved memory authority |
+| `MemoryRecord+Dream.swift` | Eligibility for dream evidence, including corrections |
 | `MemoryRecord.swift` | Durable memory record and lossless unknown-field codec |
 | `MemoryRecordDisclosure.swift` | `MemoryRecordDisclosurePolicy`: record privacy independent of tool admission |
 | `MemoryReplacement.swift` | What a memory is now: `StoredMemory.isHeld`, the one answer to whether the agent goes by it; the two metadata keys that name what replaced it, read in one place; and where that chain ends (held, past, or really gone) |
-| `MemorySenseProvenance.swift` | `MemorySenseProvenance`, `MemoryStorage.markVersionWrong`: warnings and sense-version metadata |
+| `MemorySenseProvenance.swift` | `MemorySenseProvenance`: warnings and sense-version metadata |
 | `MemoryStatusModels.swift` | MemoryV2 counts, embedding and after-turn recovery (the journal's owed turns) wire models |
 | `MemoryStatusProjection.swift` | `MemoryV2NativeStackSnapshot`: memory and embedding health, recent misses |
 | `MemoryStore+AdaptivePromoter.swift` | Recovers the canonical memory promoter for a data root |
@@ -2873,7 +2873,7 @@ Directory: `Modules/NativeAgentCore/Sources/MindCore/CognitiveSubstrate/Attentio
 | `CognitiveSubstrate+Attention.swift` | Checked care identity, atomic worth landing, drive claims and returns |
 | `CognitiveSubstrate+AttentionSignals.swift` | Bounded resident attention and removal of forgotten memory nodes and cooldowns |
 | `CognitiveSubstrate+Hearing.swift` | One comparison of a happening's whole content, passage by passage, with the cares, for the agent's own wondering, and with everything open, to pick the few worth asking about; what the answer touched of the agent's own is settled on its care |
-| `CognitiveSubstrate+RemindedOf.swift` | A felt care and the request's verified readings meet at one exchange, with a single repeat key and room for both signs |
+| `CognitiveSubstrate+RemindedOf.swift` | The prepared history supplies Sound and care reminders in one read. Both signs of a care share an exchange and repeat key |
 | `Counted.swift` | `Counted`: one open thing someone is counting on, read from its owner (a plan of the user's, a step that waits for news, a question or a stance of the agent's own): its words, what would end it, who has the move, by when and since when |
 <!-- END GENERATED BLUEPRINT -->
 
@@ -2889,7 +2889,7 @@ Directory: `Modules/NativeAgentCore/Sources/MindCore/CognitiveSubstrate/Capsule/
 | `CognitiveSubstrate+Capsule.swift` | `CognitiveSubstrate`: frozen cues, shared presence and presentation commits |
 | `CognitiveSubstrate+CapsuleCadence.swift` | `CognitiveSubstrate`: fingerprint cadence and the Since gap cue |
 | `CognitiveSubstrate+CapsuleFeltSignals.swift` | `CognitiveSubstrate`: felt contributors, exchange-care objects, and ambivalence |
-| `CognitiveSubstrate+CapsuleSoundEcho.swift` | `CognitiveSubstrate`: `soundEchoRegisterScore`, `soundEchoLandingFactor`, `soundEchoShouldSpeak` |
+| `CognitiveSubstrate+CapsuleSoundEcho.swift` | Sound hears the user's continuations and measures a rising phrase or shape against the agent's own earlier speech |
 | `CognitiveSubstrate+Continuity.swift` | `CognitiveSubstrate`: dream and gap candidates for the single felt slot |
 | `CognitiveSubstrate+FeltFingerprint.swift` | `CognitiveSubstrate` felt fingerprint: graded live feeling words and capsule line composition |
 <!-- END GENERATED BLUEPRINT -->
@@ -2903,7 +2903,7 @@ Directory: `Modules/NativeAgentCore/Sources/MindCore/CognitiveSubstrate/Cares/`
 |---|---|
 | `CognitiveCare+Folded.swift` | `CognitiveCare.Folded`: older movements kept as counts, days, net and total movement and the charge still left in them |
 | `CognitiveCare+Questions.swift` | `CognitiveCare.Question`: every open question under its own id, with when it was asked and last considered and the words the agent wrote for asking it outside; asking joins, only the same words are the same question |
-| `CognitiveCare.swift` | Care stance, relationships, depth and bounded story; open questions with when each was asked, durable merge links |
+| `CognitiveCare.swift` | Care stance, relationships, depth and bounded story, material seen in a thought, dated questions and durable merge links |
 | `CognitiveCareJudgment.swift` | Decodes checked care judgments and grounds them in presented cares |
 | `CognitiveCareLine.swift` | Presented care, its open questions in the order shown and exact judgment identity |
 | `CognitiveCareMigration.swift` | Persisted care seed and import marker fields |
@@ -2913,9 +2913,9 @@ Directory: `Modules/NativeAgentCore/Sources/MindCore/CognitiveSubstrate/Cares/`
 | `CognitiveSubstrate+CareMove.swift` | `CognitiveSubstrate`: the agent moves a care of its own: asks, answers, folds or rests a question, closes one and asks the next, changes stance, or lets the care go with its story kept; the same call again returns the care as it stands |
 | `CognitiveSubstrate+CareNightAnswers.swift` | `CareNightAnswer`: how a night's care lines name the open questions it was shown and what its answers do to them |
 | `CognitiveSubstrate+CareNightLedger.swift` | `CareNightSettlement`: which dream's judgments the cares already hold, saved with those cares in one write and kept until that dream's journal is done |
-| `CognitiveSubstrate+Cares.swift` | Presented cares, embedding sources, provenance-gated care judgments and durable merges; a settled change is published only once it is saved, and made again on a care that moved meanwhile; a movement of the agent's own is worked out aside and held once it is saved |
+| `CognitiveSubstrate+Cares.swift` | Presented cares, the nearest ones let go among them so the same matter is never held again as new, embedding sources, provenance-gated care judgments and durable merges; a settled change is published only once it is saved, and made again on a care that moved meanwhile; a movement of the agent's own is worked out aside and held once it is saved |
 | `CognitiveSubstrate+CaresEstablishment.swift` | Establishes initial cares, the one for the user with the questions the agent is born wanting answered, and imports retired standing-view and thought-seed rows |
-| `CognitiveSubstrate+CaresMind.swift` | Care pressure, vector reuse by source and epoch, the stories attention and recall read and eligible cares and their touches for the agent's hour |
+| `CognitiveSubstrate+CaresMind.swift` | Care pressure, vector reuse by source and epoch, stories for attention and recall, what a thought saw and what can take a free hour |
 | `CognitiveSubstrate+CaresNight.swift` | `CognitiveSubstrate`: checked nightly care/self settlement and pure previews |
 | `CognitiveSubstrate+CaresSettlement.swift` | Shared stance and complete-link merge transformations; a merge keeps every question still open |
 | `CognitiveSubstrate+CaresTouch.swift` | `CognitiveSubstrate`: the agent's own open questions, quiet ones too, touched passage by passage by what it hears and reads, and one settling of what touched them |
@@ -2954,7 +2954,7 @@ Directory: `Modules/NativeAgentCore/Sources/MindCore/CognitiveSubstrate/Reflecti
 | `CognitiveSelfKnowledge.swift` | Evidence-linked nightly self reading; cached, epoch-checked atomic mind/self.json |
 | `CognitiveSubstrate+DreamResidue.swift` | `CognitiveSubstrate`, `CognitiveDreamResidue`: durable night claims |
 | `CognitiveSubstrate+GrowthWeek.swift` | `growthWeek`: frozen evidence for `growth-week.js` |
-| `CognitiveSubstrate+Reflection.swift` | `CognitiveSubstrate`: `planReflectionChecked`, frozen causes and receipts |
+| `CognitiveSubstrate+Reflection.swift` | `CognitiveSubstrate`: `planReflectionChecked`, frozen causes, receipts and disposition claims |
 | `CognitiveSubstrate+Replay.swift` | `CognitiveSubstrate`: `integrateReplayChecked`, proposal-owned REM history |
 <!-- END GENERATED BLUEPRINT -->
 
@@ -2986,19 +2986,21 @@ Directory: `Modules/NativeAgentCore/Sources/MindCore/MemoryV2/Interpretation/`
 |---|---|
 | `AdaptiveMemoryPromoter+Interpretation.swift` | Interpret each checked moment, giving way while a user is waiting, with eligible pins, corrections and recall |
 | `AdaptiveMemoryPromoter+PartSettlement.swift` | Settle the accepted parts of a saved judgment and the use of what was recalled through their effect owners |
-| `AdaptiveMemoryPromoter+Promises.swift` | `AdaptiveMemoryPromoter`: which turns are moments and of what share, turn-owned completed acts, promise matching, evidence-backed closure and the way of being the agent undertakes held in its self |
+| `AdaptiveMemoryPromoter+Promises.swift` | `AdaptiveMemoryPromoter`: promise matching, evidence-backed closure and the way of being the agent undertakes held in its self |
 | `AdaptiveMemoryPromoter+Recovery.swift` | `AdaptiveMemoryPromoter`: event-owned owed-turn recovery with recorded provenance |
 | `AdaptiveMemoryPromoter+Staging.swift` | Stage checked memory decisions and settle superseded proposals |
 | `AdaptiveMemoryPromoter.swift` | Admit owed turns, checking conversation kind only when it can change their share |
 | `AdaptiveMemoryValues.swift` | Adaptive candidates, extraction evidence, observation and shared hygiene vocabulary |
-| `AfterTurnInterpretation.swift` | Saved after-turn judgments, which recalled memories the reply stood on, and the sections still owed |
+| `AfterTurnInterpretation.swift` | Saved after-turn judgments, recall use and the difference between an owed section and one dropped after correction |
 | `AfterTurnMemoryFailure.swift` | Checked after-turn interpretation and storage failure |
 | `MemoryCandidateQuality.swift` | `MemoryCandidateQuality`: an empty text and the app's own printed labels are no memory |
 | `MemoryManagerAct+Found.swift` | Whether a turn's acts found something out: something it wrote down, sent or made that names a page or a file the same turn read outside the agent's own records |
 | `MemoryManagerAct+Proof.swift` | What a turn's acts changed, made and looked at, by what each says it did (`ActDid`; what looked, kept the agent's own record, did not say or left only scratch the work's words don't name is never making), which of it the work's words promised, whether completed checks saw every promised thing after its last change, which is all that settles a proof still owed, and what a turn that calls aimed work met has seen of it: what it made itself and whether it opened that after, a chosen version that is gone, an output nobody looked at as it stands |
+| `MemoryManagerAct+Reading.swift` | Completed acts from dispatch receipts, with unreadable evidence reported by turn or held for proof |
 | `MemoryManagerAct.swift` | Act evidence presented for memory and promise judgment |
 | `MemoryManagerDecision.swift` | Memory judgment action, reviewed target, grounding and decision |
 | `MemoryManagerLane.swift` | Parses, grounds and validates after-turn memory judgments |
+| `MemoryManagerPromise+Manner.swift` | The conduct a reply undertakes, its original clause and the exchange behind a GROWTH paragraph |
 | `MemoryManagerPromise.swift` | Promise candidates and the standing conduct handed on beside them, binding and capture validation |
 | `MemoryManagerRequest.swift` | Grounding input and held memory for after-turn judgment |
 | `MemoryManagerSettlement.swift` | Promise completion and settlement evidence |
@@ -3095,7 +3097,7 @@ Directory: `Modules/NativeAgentCore/Sources/MindCore/MemoryV2/Storage/`
 | `MemoryStorage+Recall.swift` | `MemoryStorage`: the recall snapshot, ranking by a memory's best passage in one score-then-id order, and the canonical recheck of what is delivered |
 | `MemoryStorage+Searchable.swift` | `MemorySearchable`: everything the user can look through (kept memories, waiting and let-go proposals, learned choices) as identifiers, folded words, dates and pins, held until a commit touches what the Memories page reads; its revision is of what it holds, and a part that could not be read is named and read again next time |
 | `MemoryStorage+SelfInMind.swift` | The self held in mind: its rows, the one change as one transaction, and the earlier form's documents arriving once |
-| `MemoryStorage+Tombstones.swift` | `MemoryStorage`: forget by both fingerprints across saved copies, close rejections and owed vectors |
+| `MemoryStorage+Tombstones.swift` | `MemoryStorage`: forget exact copies and refuse repeats, close rejections and owed vectors |
 | `MemoryStorage.swift` | Memory database pool, canonical row mutation and projection state |
 | `MemoryStorageError.swift` | Errors from canonical memory storage and projection |
 | `ProposalRecord+Stored.swift` | Converts stored proposal rows into proposal records |
@@ -3114,7 +3116,7 @@ Directory: `Modules/NativeAgentCore/Sources/BodyRuntime/Contacts/`
 |---|---|
 | `AgentACPApproval.swift` | `AgentACPApproval` enum; `connect`, `request`, `job` |
 | `AgentContactEntry.swift` | The agent every contact action answers and takes: who it is, how it stands, what it can do and, in detail, how it is reached |
-| `AgentContactIdentity.swift` | Read checked peer identities and exact display names |
+| `AgentContactIdentity.swift` | Checked peer identities, exact display names and earlier transcript owners kept apart from live aliases |
 | `AgentConversationApproval.swift` | Approved contact replay through the initiating exchange and ordinary gates. |
 | `AgentConversationContinuation+BotResults.swift` | Validate a requested helper run and its delivered result against the same address for conversation, attention and workspace |
 | `AgentConversationContinuation.swift` | Queued send resumption, delayed contact replies and retained reply delivery. |
@@ -3130,6 +3132,7 @@ Directory: `Modules/NativeAgentCore/Sources/BodyRuntime/Contacts/`
 | `AgentConversationRouting.swift` | `AgentConversationRouting` enum; `route`, `wrap` |
 | `AgentConversationRunning.swift` | Process-local contact sends, reply watches and settlement handoff. |
 | `AgentConversationSentRow.swift` | The place and whole-text digest of the row one send wrote, which its reply is matched to. |
+| `AgentConversationSession+Address.swift` | Resolve a saved message, send, return or record before a read or wait, across conversations and archived holds, without changing what can be sent or stopped. |
 | `AgentConversationSession+ApprovalReplay.swift` | Exact approved exchange lookup and replay with retained turn steering. |
 | `AgentConversationSession+Followups.swift` | Queued sends keep the initiating live turn; restart checks each saved continuation. |
 | `AgentConversationSession+Presentation.swift` | Canonical receipt interpretation and one exact exchange read as its contact's story |
@@ -3165,11 +3168,13 @@ Directory: `Modules/NativeAgentCore/Sources/BodyRuntime/Contacts/`
 | `ContactStory.swift` | One contact's conversation told as a session's story is: each message beside what came of it, whoever began it, newest first, and one of them whole by its cursor; each names its conversation and everyone whose words or steering are in it, and is trusted only when all of them are; a named conversation is read alone |
 | `ContactThread+Projection.swift` | Project contact threads from their conversations as they stand, a line without a readable time kept in its written place, each view a run showed carried by that run's own last words, or by the message that started it while it has none, never by another run's; the newest lines read back only as far as the sends asked for, or as one unbroken page of them that no unread file could add to; and dispatch typed contact entries |
 | `ContactThreadReadouts.swift` | Root-scoped contact and independent helper watches: an act is read for only when it names a contact or is a helper's run, a saved conversation only when it is a contact's, its newest page only while someone looks at that contact's thread, and all of it once they read further back; checked in-memory publication feeds the Helpers face |
+| `ContactTranscriptRead.swift` | One contact refresh shares ordered transcript files by owner and successful fetched-run reads, including sessions with no fetches |
 | `HeldSend.swift` | Held send records, scoped work reads, unanswered questions, withdrawals and delivery of exact answers |
 | `HeldSends+Passing.swift` | When a held question that reached its contact is passed over: the one it was asked of has ended for good or is no longer a contact, which is looked at first, or a message sent after it was answered and no piece of work waits on it |
 | `HeldSends+Silence.swift` | Offer each unanswered send to the agent once: a recent one by itself, older ones together by contact. |
 | `HelperContact.swift` |  |
-| `MessageFacts.swift` | Project acceptance, reach and read evidence for an exact message. |
+| `LineChunk.swift` | Read LF-delimited rows from one chunk, carrying an unfinished row to the next chunk |
+| `MessageFacts.swift` | The acceptance, reach and read evidence held for an exact message; a boundary with none is left out. |
 | `NativeAgentEngine+ContactCommands.swift` | User-initiated sends, atomic held-message replacement and original-scope Stop |
 | `NativeAgentEngine+ContactEntries.swift` | Bind contact writes to the engine and data root |
 | `Turn+Agents.swift` | `Turn` parts agent conversations own: the user's own send and a user-approved host act |
@@ -3218,13 +3223,13 @@ Directory: `Modules/NativeAgentCore/Sources/BodyRuntime/AgentWorkspace/`
 | `AgentWorld.swift` | Hold retained world evidence, freshness and source failures |
 | `BodyQueue.swift` | `BodyQueue`, `BodyFinding`, `file`, `resolve`: stable finding identities |
 | `ChatWorkspaceBinding.swift` | Bind workspace reads to the originating turn |
-| `ChromePageMirror.swift` | Retain mirrored Chrome tabs, whether a tab is still open only to be read (`openToRead`, `claimToClose`: any use of it in between keeps it), and resolve exact page rows |
+| `ChromePageMirror.swift` | Retain mirrored Chrome tabs, whether a tab is still open only to be read (`openToRead`, `claimToClose`: any use of it in between keeps it), and resolve rows by number, name, role and nearby words |
 | `FamiliarLines.swift` | `FamiliarLines`, `mind/familiar.bin`: first encounters alone prime recall; met keys are appended, a later key wins, and the file is rewritten at twice its size, when old keys are let go or after an unfinished append |
 | `HumanConversationIndex.swift` | bounded human index; unavailable source/revision never invents provenance |
 | `HumanConversationRead.swift` | Project checked user conversation evidence |
 | `MacRoomBody.swift` | Turn-free body readings for Home and the Mac room, and the window observed by a Mac verb |
 | `MacScreenPreviewBus.swift` | Shared masked screen previews, capture geometry and bounded read text; source replacement clears stale content. |
-| `MyQueueReady.swift` | Match steps to a turn before checking full Desk readiness, project due times, delivery identity and full task ranges |
+| `MyQueueReady.swift` | Check full Desk readiness and project due times, delivery identity and full task ranges |
 | `StepSights.swift` | What one step showed the user, for its saved row: each screen preview published to the user while it ran, a file on disk, a picture it opened, and the pictures and files it made |
 | `SurfaceLayoutLive.swift` | Observe and publish live layout snapshots through LatestRead |
 | `SurfaceLayoutStore+Answers.swift` | What `layout.read` and `layout.write` answer |
@@ -3257,22 +3262,23 @@ Directory: `Modules/NativeAgentCore/Sources/BodyRuntime/Surfaces/AgentLink/`
 | `AgentBridgeSurface.swift` | Peer framing grants no authority. |
 | `AgentContactA2AEndpoint.swift` | Authenticated A2A request admission, task and reply response handling. |
 | `AgentContactHeldAnswer.swift` | `AgentContactHeldAnswer`: a contact's answer held as its one send row for the conversation store to deliver |
-| `AgentContactHeldResponse.swift` | Retained held-message claim projected onto the successful response. |
+| `AgentContactHeldResponse.swift` | Contact messages and late answers claimed for one response, settled only after its write. |
 | `AgentContactRoutes+MCP.swift` | Authenticated MCP transport and retained contact message responses; a session that calls is told to where the agents' sessions stand. |
 | `AgentContactRoutes+Replies.swift` | Retained reply projection, HTTP and SSE delivery and exact reply-fetch accounting. |
 | `AgentContactRoutes+Table.swift` | Checked contact Table reads and scoped writes with recorded evidence. |
 | `AgentContactRoutes.swift` | Authenticated contact routing, shared HTTP wait and retained task admission. |
 | `AgentContactRuntime.swift` | Contact worker execution, current authority and reply or repair settlement. |
 | `AgentContactSSE.swift` | A2A event-stream framing, delivery acknowledgement and subscription settlement. |
-| `AgentContactTaskCallbacks.swift` | Durable callbacks, each with its own last failure on its task's row, and the pickup at launch of what was accepted before a restart, one task at a time |
+| `AgentContactTaskCallbacks.swift` | Install and deliver each task callback in order, retaining its last state and failure. |
 | `AgentContactTaskReceipts.swift` | A contact's message and the task it became, two rows of `Asked` written at once, so one message has one task; a task's reply goes when its time is over and its outcome stays |
 | `AgentContactTaskValues.swift` | Contact task records, worker inputs and results, event parts, reply recovery and job artifacts. |
 | `AgentContactTaskWire.swift` | A2A wire projection of retained task and stream facts |
 | `AgentContactTasks+Bridge.swift` | Builder ingress shares retained task admission. |
 | `AgentContactTasks+BridgeLifecycle.swift` | Ordered bridge activation, approval and receipt observation, and worker refresh. |
-| `AgentContactTasks+Replies.swift` | Retained caller results, canonical task reply recovery and exact fetch accounting. |
+| `AgentContactTasks+Replies.swift` | Recover contact tasks in conversation order, retain caller results and account for exact reply reads. |
 | `AgentContactTasks.swift` | Contact task ownership, replay admission, workers (a restarted turn is a task's worker only when it is that task's own run; any other runs on in its own conversation), subscriptions and terminal settlement. |
 | `AgentContacts.swift` | Engine-owned contact tasks and execution across peer doors and continuations. |
+| `AgentReplyRead.swift` | The exact call that reads a contact answer from its beginning, and the notice while it is being written. |
 | `Asked+TakeOver.swift` | The table made once, whole or not at all, from the five places these records stood in, before anything reads it; a record that does not read stands as an unreadable row that names its old place and is never done again, and the old places stay as they were |
 | `Asked.swift` | `Asked`: requests in either direction, one row for each door and key: who asked what (`digest`), how it stands, whether it is still open, and the answer. A claim is one insert that does nothing when the row stands; an answer goes by the row's own age, when the table is written to, and the row stays |
 | `ClaudeBridgeMessageRuntime.swift` | Claude bridge reply waits and settlement through accepted turn exit. |
@@ -3311,6 +3317,7 @@ Directory: `Modules/NativeAgentCore/Sources/BodyRuntime/AppDoor/Pages/`
 | `AppToolExecutor+BatchApproval.swift` | Group eligible calls on one card |
 | `AppToolExecutor+Browser.swift` | Browser calls and transient preview |
 | `AppToolExecutor+BrowserReads.swift` | Fresh and sense-backed page reads |
+| `AppToolExecutor+BrowserSchemas.swift` | Browser and Chrome tool contracts in hand order |
 | `AppToolExecutor+BrowserSetup.swift` | Chrome status and platform runner |
 | `AppToolExecutor+CardVerbs.swift` | Match bound app arguments to handler input and delegate to `PermissionLaw.personDecided` |
 | `AppToolExecutor+ChromeControl.swift` | Checked Chrome control and motor receipts |
@@ -3324,7 +3331,7 @@ Directory: `Modules/NativeAgentCore/Sources/BodyRuntime/AppDoor/Pages/`
 | `AppToolExecutor+ComposerActions.swift` | Read and act on a held composer, show a made piece at a version or its newest, answered by what the window shows, and show, set and close the agent's panes (a dry show drawing one admitted face at each requested width, a show of a design the turn holds answering what it draws differently, `AppToolExecutor+HeldDesign`), one given no place going into the conversation, an address alone (`of` with no view) or place:"card" resting as its line in the card (`paneGiven`), a place or size remembered only as the window accepted it, for the showing that asked |
 | `AppToolExecutor+DoorBatch.swift` | Apply step-by-step admission, ordered effects, Stop and settlement |
 | `AppToolExecutor+DoorPages.swift` | Resolve the current sidebar page, page and item lookup, access and versions |
-| `AppToolExecutor+DoorReading.swift` | Direct home engine entry, page/item/find reads and call-fit census |
+| `AppToolExecutor+DoorReading.swift` | Home, page destinations, item reads, versions and find answers |
 | `AppToolExecutor+DoorScript.swift` | Run gated scripts, give a script that threw the values it had read, and withhold handles superseded by new steering sources |
 | `AppToolExecutor+DoorUndo.swift` | Resolve an undo by its step, admit the owner's inverse and settle its original row from readback |
 | `AppToolExecutor+Evidence.swift` | Bind selected held reads to one Make version and compare each with a new read through the calling turn's door |
@@ -3337,7 +3344,7 @@ Directory: `Modules/NativeAgentCore/Sources/BodyRuntime/AppDoor/Pages/`
 | `AppToolExecutor+Make.swift` | `AppToolExecutor`; Make's reads (with what the user said of a piece), finds, adds (with the files a version came from and what was said to have changed), removals and exports, each held to the version this turn stands on, a pane kept as a piece, and the changes to one part of a piece |
 | `AppToolExecutor+MemoryActions.swift` | Memory owner and checked rewrite actions |
 | `AppToolExecutor+MindAnswers.swift` | What `mind.*` answers: one run of a mind owner and what each look found, the agent's body, misses, and `ThreadEntry`, a care of the agent's own |
-| `AppToolExecutor+MyQueue.swift` | `runMyQueue`; Exact-id intentions, watch reporting, schedules, habits and closure receipts, with the version a step chose marked on its piece in Make |
+| `AppToolExecutor+MyQueue.swift` | `runMyQueue`; Exact-id intentions, watch reporting, schedules, habits and closure receipts, with the saved Make choice and any marking failure |
 | `AppToolExecutor+Notifications.swift` | Notification and chat post effects and receipts; a post's file stands after its words and goes with them to every door |
 | `AppToolExecutor+PagePresentation.swift` | Present held pages and their read evidence |
 | `AppToolExecutor+PaneLook.swift` | pane.look: the agent's own pane (or kept page, or a pane pane.show only tried) drawn by the window process apart from every window and handed to the turn as an image the way a look's pixels are, with its words, how much of its whole height was drawn (next draws the part below, of the same drawing at the same width, `PaneLooks`), the surface (its conversation, the HUD or the Work pane) and width it was drawn at and, for a live pane, the window's one presentation of it (the same a show and a room answer with), else whether the user has it on screen; a closed pane a show brings back is not drawn, and the answer says how to bring it back; no window, no drawing |
@@ -3354,8 +3361,10 @@ Directory: `Modules/NativeAgentCore/Sources/BodyRuntime/AppDoor/Pages/`
 | `AppToolExecutor+SenseMake.swift` | `AppToolExecutor`; Author captured material under owner-off authority |
 | `AppToolExecutor+Senses.swift` | Gated corner reads and in-turn acts |
 | `AppToolExecutor+ToolSchemas.swift` | `AppToolExecutor`, `appToolSchemas`, `modelSchemas`; the agent's hand, kept across launches in `chat/hand.json` and drawn again when One Door's kept-hand rule does not keep it |
+| `AppToolExecutor+ToolsPage.swift` | Tools list, retained ability, repairs and census of call and admission evidence |
 | `AppToolExecutor+TurnRecord.swift` | `turn.record`: the record the turn faces' projection keeps of a turn (by default the calling turn, else the one named), read whole with the time it was read, or refused when the app holds no record of that turn (or, in a turn an untrusted peer steers, when it is another conversation's) |
 | `AppToolExecutor+UpkeepTarget.swift` | The copy an act names, or the ones it could have named |
+| `AppToolExecutor+Watch.swift` | Admit each read and bind its signals and GitHub targets for a watched Desk step |
 | `AppToolExecutor.swift` | Composition, presentation binding and platform entry |
 | `AppToolPresentationBinding.swift` | A turn’s attached host and presentation |
 | `BrowserAnswers.swift` | `BrowserAnswers`: what Chrome and the built-in browser say, told once in the structs their actions declare; a refusal, a question and a failure pass as they came |
@@ -3367,6 +3376,7 @@ Directory: `Modules/NativeAgentCore/Sources/BodyRuntime/AppDoor/Pages/`
 | `ChromeActed.swift` | `ChromeActed`: what an action on a page of Chrome came to, with the page after it |
 | `ChromePage.swift` | `ChromePage`: one read or look of a Chrome tab: its text or its picture, and what of it is still unread |
 | `ChromePageText+Access.swift` | `ChromePageText.accessWall`; a sign-in, one-time code, challenge or consent page said as one |
+| `ChromePageText+Rows.swift` | Visible Chrome rows, link references, heading controls and table cells |
 | `ChromePageText+Source.swift` | Source text at Chrome's frame, element and UTF-16 offset, with each select option at its own index |
 | `ChromePageText.swift` | `ChromePageText`, `VisiblePageText`, `project`, `rows`, `next`, `contentVersion`; shared text, rows and versions |
 | `ChromeStatus.swift` | `ChromeStatus`: the agent's Chrome tabs and how its extension is connected; `ChromeReloaded`: one reload of that extension |
@@ -3380,7 +3390,7 @@ Directory: `Modules/NativeAgentCore/Sources/BodyRuntime/AppDoor/Pages/`
 | `HostAnswer+Settings.swift` | What the app's own buttons for history, quiet hours, exports and support answer |
 | `HostAnswer.swift` | `HostWords`, `HostChange`: what one of the app's own buttons answers; `outcome` hands a written answer to the door, which adds its status |
 | `NativeChromeNews+Delta.swift` | What changed between two whole reads of a watched page, each item followed by its own element |
-| `NativeChromeNews.swift` | Chrome watch lifecycle and sense news, heard by every line that changed |
+| `NativeChromeNews.swift` | Chrome watch lifecycle, dispatched arrivals and exact readbacks, and news from later changes |
 | `PaneEntry.swift` | `PaneEntry`: one pane of the agent's as every pane action takes and answers it; `PaneSpace`, `PaneSpot`, `PaneGlass`: the room its windows stand in, said by pane.show, pane.hide, pane.room (`PaneRooms`) and hud.set (`HUDSet`) |
 | `PaneLooks.swift` | The last drawing of each pane or page, by width for a group of previews, seen in this turn (`PaneLooks`, a turn part `TurnDispatchClosure.withTurn` makes and clears): the very face, surface and width it was drawn at, and how far down it has been seen, so pane.look with next draws the next part of that same drawing |
 | `PhotoEntry.swift` | `PhotoEntry`: a photo or video in Photos; `PhotosAnswer`: how many there are, and the page of them that was read |
@@ -3468,14 +3478,14 @@ Directory: `Modules/NativeAgentCore/Sources/BodyRuntime/BackgroundWork/`
 | `BackgroundWorkNotificationPort.swift` | Attention notification dependency for background work |
 | `BodyAwake.swift` | The body's own activity: for the app's life it is never napped and the Mac may still sleep; while a piece of work with an aim is going the Mac stays awake and the screen may sleep. Weighed again when the Desk is published, the unattended switch changes and any turn opens or closes, however it ended; each change is a beat that says what for, how long and on which power, and Diagnostics shows them |
 | `BodyCommands+Making.swift` | Which of a conversation's commands made a file: the one that was running as the file was last written, the one that names it when several were; and the files its own words name, as they stood when it ended, or those words themselves when it names none; known for as long as the app runs |
-| `BodyCommands.swift` | One run through launch, live output, Stop and return to the starting conversation. Keep the ending until posted and the times for Make |
+| `BodyCommands.swift` | One run through launch, live output, Stop and return to the starting conversation. Keep recent endings with the times for Make |
 | `BodyNotice.swift` | Publish and resolve one ordered body-notice episode |
 | `DataRootDiskHygiene.swift` | Measure disk use and classify storage residue |
 | `DataRootDiskHygieneCheck.swift` | Record daily disk accounting completion after handling its notice |
 | `DeskNotifyRunner.swift` | Arm Desk and live matter changes before startup reconciliation; release owed doors at quiet-window end and settle Desk notices and nags |
 | `DiskHygieneReport.swift` | Measured disk use, offenders and per-owner read failures |
 | `EngineBackgroundWorkHost.swift` | Platform effects supplied to resident background work |
-| `EngineBackgroundWorkPort+MaintenanceParts.swift` | Effect-free authored maintenance words, deadlines and trigger choices |
+| `EngineBackgroundWorkPort+MaintenanceParts.swift` | Effect-free authored maintenance words, and whether the next copy is due |
 | `LoopRestartOutcome.swift` | Reported outcome of a maintenance loop restart |
 | `MaintenanceBackgroundWork+Doctor.swift` | Register Doctor and publish or resolve its notice episodes |
 | `MaintenanceBackgroundWork+LoopRestart.swift` | Reload maintenance loops and resolve restart failures |
@@ -3499,46 +3509,49 @@ input budget and history fitting.
 <!-- BEGIN GENERATED BLUEPRINT: Modules/NativeAgentCore/Sources/BodyRuntime/Conversations/History/ -->
 | File | Owns |
 |---|---|
-| `ChatHistoryIndex+Asks.swift` | The last verified user exchange in each direct chat from its own transcript membership |
+| `ChatHistoryIndex+Asks.swift` | Verified user exchanges in direct chats and later mentions of a coding session, program or project |
 | `ChatHistoryIndex+Day.swift` | Read from the history index when the user spoke and at which door, and tally a day's speech and routes by conversation |
 | `ChatHistoryIndex+Integrity.swift` | What each saved conversation's lines came to for the Doctor: how many read, how many do not and which surface it began on, worked out once for a transcript's revision and shared by every check that asks |
 | `ChatHistoryIndex+Messages.swift` | Resolve scoped message and heard turn references against one transcript revision, keeping follow-up delivery marks and checking each speaker before an exchange can stand as the agent's own |
 | `ChatHistoryIndex+Night.swift` | One ordered reading of the settled exchanges in live conversations through the start of the night, with each source's revision and the steering of all its speakers |
-| `ChatHistoryIndex+Store.swift` | `chat/index/history.sqlite`, derived from the transcripts: which rows each file holds and where they end, exchange membership, visible words, file references and receipts, and what was said filed under its words. One transcript's new rows, those its new notes changed, receipts, places and revision land in one commit, together with the lines search holds in memory. When the projector, the word rules or the tables changed, or the file is damaged, it is built again from the transcripts and says so |
+| `ChatHistoryIndex+Store.swift` | Commit transcript membership, words, references, receipts and file revisions together in chat/index/history.sqlite and rebuild on damage or a changed projection, schema or word rule |
 | `ChatHistoryIndex+Words.swift` | The words of what was said, filed in the history index as they were counted: under each word, by blocks of 256 lines, every passage that holds it and how often. A question reads only the words it asks for, how often a word was ever said is read from the same rows, and a line no transcript holds any more takes its words with it |
 | `ChatHistoryIndex.swift` | `ChatHistoryIndex`: every saved conversation as it was read, once, through its one reader (`StandingTranscript`). A file only grows, so of the one it knows it projects again only the rows that are new and those a new note lies on; a file that took another's place is read whole. Launch reads what changed while the app was closed and tells how much it read |
+| `ChatHistorySearchRow+Projection.swift` | Project saved messages, authors, routes and redacted tool receipts for history |
 | `ChatHistorySearchRow.swift` | Persisted transcript row indexed for history search, how it is read back from the history index with its receipt, and the words of a message a search reads |
 | `ChatHistorySessionMetadata.swift` | Shared session metadata value |
 | `ConversationSearch.swift` | Saved results, visible words for Find, and Mac palette passages streamed from the history index |
 | `ConversationsAtRest.swift` | `ConversationsAtRest`: what the conversations hold in memory between uses, given back together when the Mac asks for memory: the saved rows, their ends, the laid histories and the open rows of every conversation no turn is running in, and the index of every saved message, which the history database opens again. With the cached result pages and parsed tables given back too, while the Mac is short nothing is laid ahead of a turn |
-| `DecodedRows.swift` | `DecodedRows`: the saved rows that are open now, one bounded store for every conversation, weighed by what they take in memory. The rows used longest ago leave first; a row that left is read from its file when it is asked for again |
+| `DecodedRows.swift` | `DecodedRows`: the saved rows that are open now, one bounded store for focused reads, each entry released with its saved row, weighed by what they take in memory. The rows used longest ago leave first; a row that left is read from its file when it is asked for again |
 | `DraftRevision+Reading.swift` | Compare the saved draft with its own user row for the opening or a joined reading. Only the attribution stays in settled history and only inserted words are quoted in judgment |
 | `ExchangeRuns.swift` | Bind each room's saved rows to their exchange, following delivered additions and replacements |
 | `ExchangeStarts.swift` | `ExchangeStarts`: the rows where a whole exchange begins, a run's rows held together, read one row at a time so a longer reading continues a shorter one |
 | `HeardTo+Recorded.swift` | Where a spoken answer was cut short (`HeardTo`) as a saved user message carries it, secrets taken out before it is kept, and the lines the agent is told above that message: what the user held, how far they had heard and the draft they edited |
 | `HistoryChatMessage.swift` | One saved message as its readers hold it: its words and the facts it is chosen by, shared by every reading of its row, and the whole row read from its file when it is opened |
 | `HistoryExchange.swift` | A transcript revision's exchange membership by line, its closing reply or unfinished work, and the exchanges on either side. A shared line can have a different answer in another revision |
-| `HistoryPassages.swift` | `HistoryPassages`: the one measure of what was said. Texts are cut into short passages and counted once under their words, so a question ranks every passage it may ask without walking a text. A word says less the more passages hold it, and the last exchange, asked with a message, says together no more than a short message does. A word asked for in part answers by the share of the found word it covers. New texts join as their own run and small runs fold together, and what stood before a change is cut from the run it is in, never counted again |
-| `HistoryPicture.swift` | `HistoryPicture`: what every saved conversation held at one moment. Its lines, their places in the transcripts asked for and their words are one commit, so a search, a lead and one message's lookup read on while new messages are saved, and none of them sees half of a change. Rows and receipts are opened only for the lines a reader names |
+| `HistoryPassages.swift` | `HistoryPassages`: the one measure of what was said. Texts are cut into short passages and counted once under their words, so a question ranks every passage it may ask without walking a text. A word says less the more passages hold it. A word asked for in part answers by the share of the found word it covers. New texts join as their own run and small runs fold together |
+| `HistoryPicture.swift` | `HistorySnapshot` holds transcript positions and words at one commit for search and lookup. `HistoryPicture` adds the same commit's line metadata for ranking |
 | `HistoryPlace.swift` | `HistoryPlace`: where one saved message stands, its conversation and its row. The one owner of a held window's identity and of the `history:` pointer that opens it; a place saved with the message id alone still answers by that id |
-| `LaidHistory.swift` | `LaidHistory`: the rows a conversation's turns replay, laid in order with what follows from each: its rendering, the widths before it, where exchanges begin and, for earlier leads, the words only this history shows (a settled line, a sent document), and for every message shown as saved the hash of its line, which `SaidLines` finds it by. A turn's rows are laid on the ones that stood before them, so only what differs is laid anew. It is made at the first key or by the first turn |
+| `LaidHistory+Speech.swift` | Speech at the user’s doors in time order and the direct exchanges the user carried forward |
+| `LaidHistory.swift` | `LaidHistory`: the rows a conversation's turns replay, laid in order with what follows from each: its rendering, the widths before it, where exchanges begin and what was said at the user's doors. A turn's rows are laid on the ones that stood before them, so only what differs is laid anew. It is made at the first key or by the first turn |
 | `MomentProvenance.swift` | `MomentProvenance`: who a moment came from, read from its saved speakers, their steering stamps and its origin. Everyone in it who is not the user is named, someone nobody recorded among them, and its words and title are for this room and for whoever opens it only while the user trusts each of them |
 | `ParallelMap.swift` | `Array.inParallel`: a pure read of every element across the cores, in order; a short array is read in place |
 | `PriorChatSession.swift` | Participant-bound previous conversation lookup for transcript recall. |
-| `SaidLines.swift` | `SaidLines`: every saved message as a search asks for it: who said it, when and in which run, and how long its passages are. It holds no words: those stay filed in the history index, and a question brings only the ones it asks for (`HistoryPicture`). A line is found by its number or its hash, and let go when no transcript holds it any more |
-| `SavedRow.swift` | `SavedRow`: what is held of one saved row. Its words, who and when, the facts readers choose rows by, whether files stand with it or were shown by it, the views shown in it (each read on its own, one that cannot be read kept as a view whose drawing is missing), what its call came to, the settled line it stands behind, the hash of its line when it was laid as it was read, and the bytes it was found in, those of the notes that lie on it among them; the rest is read from those bytes when someone opens it, and is the row as it is now |
-| `SessionHistoryMessages.swift` | Project the held slice into adjacent roles and shared delivered identities. Add each row's held width; the text is never walked again to size it |
-| `SessionHistoryPromptRenderer.swift` | Share each row's shape across lineage and replay, resolve contact names at reading, lay what the user held and the draft they revised before their words (`hand`, never part of the words a search, lead or recall reads), render earlier leads and recall the user's last exchange outside the mind stream. Whole-input-cache routes also send the live user row in replay form |
+| `SaidLines.swift` | `SaidLines`: every saved message as a search asks for it: who said it, when and in which run, and how long its passages are. It holds no words: those stay filed in the history index, and a question brings only the ones it asks for (`HistoryPicture`). A line is found by its number, and let go when no transcript holds it any more |
+| `SavedRow.swift` | `SavedRow`: what is held of one saved row. Its words, who and when, the facts readers choose rows by, whether files stand with it or were shown by it, the views shown in it (each read on its own, one that cannot be read kept as a view whose drawing is missing), what its call came to, the settled line it stands behind, and the bytes it was found in, those of the notes that lie on it among them; the rest is read from those bytes when someone opens it, and is the row as it is now |
+| `SessionHistoryMessages.swift` | Project the held slice by room and role and shared delivered identities. Add each row's held width; the text is never walked again to size it |
+| `SessionHistoryPromptRenderer.swift` | Share each row's shape across lineage and replay, resolve contact names at reading, lay what the user held and the draft they revised before their words (`hand`, never part of the words a search or recall reads) and recall the user's last exchange outside the mind stream. Whole-input-cache routes also send the live user row in replay form |
 | `SessionHistoryReader+SearchHits.swift` | On the first exact read, keep the other hits from one script's search page while the authorized transcript revision holds |
 | `SessionHistoryReader.swift` | Read saved conversations: whole ones as they stand (`StandingTranscript`), the lines a check needs, and one line decoded on its own, preserving provenance and damage evidence |
-| `SessionHistoryTail.swift` | Locate the held whole-turn boundary before projecting messages. Compute half-budget checkpoints and final release only when the request needs a cut |
+| `SessionHistoryTail.swift` | Locate the held whole-turn boundary before projecting messages. Name the exchanges a held projection keeps in front. Compute half-budget checkpoints and final release only when the request needs a cut |
 | `SessionMessageProvenance.swift` | Preserve session-message identity, location and provenance |
+| `SessionStrand+Meeting.swift` | The opening and later words this turn has met, shared by its rounds and its posts. An unanswered user row is known by message, never credited as a whole exchange |
 | `SessionStrand+Told.swift` | `Told`: what every moment of one conversation comes to in other rooms, held beside its rows: a moment is told again only when its own rows, the conversation's name or door, a contact's name or the trust in who steered it differ (`Look`), and the next revision of the conversation begins with what stood. `Company`: whom the user trusts and what they are called, asked once for each one met while one opening is read |
 | `SessionStrand+Weave.swift` | `Weave`: moments in one order that later turns only add to. An exchange of the room's own, and at the user's doors one from another of them, stands where it opened; every other moment stands where it settled. A room that is not the user's keeps other rooms' moments inside its reach and holds where they begin (`BesideWindow`) until they outgrow it |
 | `SessionStrand.swift` | `SessionStrand`: the agent's life as one room sees it, a list of settled moments. The user's own exchanges stand whole in every room where the agent is itself, every other moment is one line, and one someone the user has not trusted steered is a line without words; an opening keeps which moments it saw, so only what settles after it is news; `elsewhereAudience` alone decides who may see it |
-| `SettledMoment.swift` | `SettledMoment`: one exchange of a conversation once it is over: what reached the agent, what it did, what it said and who it came from (`MomentProvenance`). It is over when its answer is saved, or, with none, when its conversation has opened another after it was taken; an answer given again is the same exchange, a copied opening is none, and each keeps when it opened and when it settled. Its work folds into one line, and seen from another room the whole of it is one line, each made once for the rows it stands for. A moment whose rows and following opening are the ones it was made from (`Basis`) is that moment still |
+| `SettledMoment.swift` | An ask settles with its saved answer. Only work without a question can settle at the next opening. Replacements share their exchange, copies supply none. Each moment keeps its rows, dates and provenance and folds work into one line |
 | `Standing.swift` | `Standing`: one value per key, held between uses and brought up to now by whoever needs it. One bringing runs at a time and an arrival joins it: a waiter who is stopped leaves at once, the work runs on for the others and its failure is told to them all. Values are weighed as they are now, so what a value takes on later counts; the least recently used go first when the held weight is over its bound, and a value over it alone is not kept; asked for memory, everything not being brought or in hand goes at once (`rest`) |
-| `StandingTranscript.swift` | `StandingTranscript`: the one reader of a conversation's file: its saved rows as they are now, each with the notes written over it since laid on it (`TranscriptLay`), session-bound, with the damage among them (every reading keeps each row that reads, and counts and places the lines that do not). It stands for the whole file or for the end of it from one line on, and takes in more both ways: what was added since (`next`) and what came before (`end`). Only the lines a reading takes in are read, and only a row a new note lies on is another row. Rows are laid for the turn that replays them, as they are decoded or, when they already stood, all at once, and what its moments come to in other rooms (`SessionStrand.Told`) is held beside them |
+| `StandingTranscript.swift` | `StandingTranscript`: the one reader of a conversation's file: its saved rows as they are now, each with the notes written over it since laid on it (`TranscriptLay`), session-bound, with the damage among them (every reading keeps each row that reads, and counts and places the lines that do not). It stands for the whole file or for the end of it from one line on, and takes in more both ways: what was added since (`next`) and what came before (`end`). Lines are decoded in batches in file order, and only a row a new note lies on is another row. Rows are laid for the turn that replays them, as they are decoded or, when they already stood, all at once, and what its moments come to in other rooms (`SessionStrand.Told`) is held beside them |
 | `StandingTranscripts.swift` | `StandingTranscripts`: the conversations standing now, each by its session and file, and the ends of those not standing whole; the saved rows a writer reads under its lock, and the notes it writes over them: a late change is a note on the row it changes and nothing saved is written over; and the one call that lets a conversation go: its rows and its laid history |
 | `TranscriptFile.swift` | `TranscriptFile`: one saved conversation's file as it was opened, one descriptor for each file on disk however many readings hold its rows, kept open so a row is read from the bytes it was found in after the file is replaced. A file is only ever added to; one that something else wrote over refuses the row, and the next reading starts anew |
 | `TranscriptSearch.swift` | `TranscriptSearchDocument`, `TranscriptSearch` |
@@ -3616,11 +3629,13 @@ Directory: `Modules/NativeAgentCore/Sources/BodyRuntime/Turns/Execution/`
 | File | Owns |
 |---|---|
 | `AgentMade.swift` | `AgentMade`: what the agent's own creates made and no removal has taken away, so removing one is undoing its own act |
-| `AnswerGround+Now.swift` | The next turn hears changes and gaps in individual reads, when a page was read and which other session ended, never a verdict on an answer |
+| `AnswerGround+Now.swift` | The next turn hears changes and gaps in the files, Make pieces and pages its last answers read, never a verdict on an answer |
 | `AnswerGround+Readings.swift` | The owner's account question and its follow-up use the dated fields of the current sign-in, with the same find call as the door |
-| `AnswerGround+Since.swift` | `SinceAnswer`: the quiet line under each answer that stood on a session of another agent which has ended since or needs the user, until a later turn there was told of it, read from where that session stands now, with the agent's page a press opens |
-| `AnswerGround.swift` | `AnswerGround`: what an answer stood on, kept on its own row in the append that writes it: each file, piece in Make, session of another agent and web page its turn looked at or changed, at the revision it had, with the call that read it and whether the body did the looking or only told of it; and what the answers of a conversation still hold (`held`): the things of the last two that stood on something, and every session of another agent an earlier one stood on |
+| `AnswerGround+Since.swift` | `SinceAnswer`: one line per peer under an answer, with a change for the same ask or a different head, opening that peer |
+| `AnswerGround.swift` | `AnswerGround`: what an answer stood on, kept on its own row in the append that writes it: each file, piece in Make, session of another agent and web page its turn looked at or changed, at the revision it had, with the call that read it and whether the body did the looking; and what the answers of a conversation still hold (`held`): the things of the last two that stood on something, and every session of another agent an earlier one stood on |
 | `BodyFelt.swift` | `BodyFelt`: the one body line a turn carries for deviations the agent's turns have not been told and told faults a real pass cleared, and its said-memory |
+| `ChromeLooks.swift` | Whole Chrome readings still shown this turn, across actions and numbered steps. Only the page's words can give way to a difference. |
+| `DoorCorrection.swift` | A refused call that changed nothing and names one of its own arguments keeps the rest; the next round's answer to that argument completes it |
 | `Met+Keeping.swift` | After a turn, while nobody waits: the asks of the last weeks that stand without a vector get one, made from the ask's own words without the header a door put before another agent's, an ask whose words say next to nothing by themselves is kept without |
 | `Met+Night.swift` | What the night is shown of the day's asks: the user's, each an entry of its id, its day, the work it took and how it ended, so work that went well can teach as a surprise does. A lesson cites the entry; the words are read from the ask through its id, here and wherever they are wanted, and an ask let go reads as gone |
 | `Met.swift` | `Met`: an ask at its opening, stood beside the nearest ones already met. What those asks used and what the agent does most lately is what it offers, each action resting once it was passed over as often as it was used; what the last of them took, the repair on a challenged object and the ability that did the work come along as evidence; the ask itself is kept once the model has it |
@@ -3642,19 +3657,19 @@ Directory: `Modules/NativeAgentCore/Sources/BodyRuntime/Turns/Execution/`
 | `TurnAssembly.swift` | The resident agent reads a hypothetical opening through shared context preparation, with a call-local persona and bounded text |
 | `TurnCallWriting+Streaming.swift` | Project a streaming tool call into its displayed name and input |
 | `TurnContext.swift` | Prepared turn input, reach and agent-now cursor |
-| `TurnDispatchClosure.swift` | `TurnDispatchClosure.withTurn` settles the menus the turn left open, observations, directory listings, held designs, looks, shown views no row took (which end) and the turn's Codex reader after deferred work or abandonment, even on Stop |
+| `TurnDispatchClosure.swift` | `TurnDispatchClosure.withTurn` settles the menus the turn left open, the windows its hand is in, observations, directory listings, held designs, looks, shown views no row took (which end) and the turn's Codex reader after deferred work or abandonment, even on Stop |
 | `TurnEngine+AfterReply.swift` | Retain private work until the reply releases or abandons it |
 | `TurnEngine+AfterTurn.swift` | Record owed turns with what recall showed them and queue interpretation with sense reads and dispatch count |
 | `TurnEngine+CameToMind.swift` | `TurnEngine.cameToMind(after:turn:held:sessionId:surface:)`: delivered non-preview lines first met (`FamiliarLines`) form a moment; the recorder's dispatch predicate excludes previews before familiarity and recall; whole memory reads are excluded from the same offer and held on the prepared turn at delivery, and exact whole reads join the reply judgment once delivered; successful folded and wrapped owner results form the moment alike; after a call that did not go through (`KnowHow.misses`), the one lesson about that act nearest to it past the chance bar comes before the next try, once for each act and code, spent when it is delivered; after a call that went through nothing is told; what was met is kept once the request has left; standing agreements the moment meets come before ranked memory in at most two places each round, never what the turn holds or read, when live Trust permits recall at delivery, traced as `mind.came_to_mind`; one `chat.message` address per exchange |
 | `TurnEngine+ClosingWords.swift` | The one judge of `say`: whether the words sent beside a call, or returned by its script, stand on what came back, and the words a round closes with when every call in it has some that do |
-| `TurnEngine+ContextAttention.swift` | Admit recall, ask the memories for the message's words (a message that points back at the last exchange is asked with it, once the conversation is read) and read attention evidence for the context build |
+| `TurnEngine+ContextAttention.swift` | Admit recall, ask the memories for the message's own words and read attention evidence for the context build |
 | `TurnEngine+ContextPacket.swift` | Assemble context flow, persona and tool catalog, then render the packet around the app parts the ask brought to mind |
 | `TurnEngine+ContextPreparation.swift` | Start the reads that depend on nothing together (the conversation and the life around it, facts, core facts, intentions, catalogue, body, embedding, then what the ask brings to mind as soon as its reading stands), join them where they are chosen by, drop and read again what recall's permission changed under, share the clock and trace, and close the final summary |
 | `TurnEngine+ContextRecall.swift` | Read query embeddings, user memory core and recalled memories |
 | `TurnEngine+ContextSnapshot.swift` | Trace opening-request measurements and render bounded context snapshots |
 | `TurnEngine+Continuation.swift` | Admit, resume and settle a retained turn continuation |
 | `TurnEngine+CurrentTurnFacts.swift` | Parallel facts; the body leads each turn’s inner stream and receives delivery credit with the instructions shown |
-| `TurnEngine+DeterminedReads.swift` | Follow exact determined reads and record repeated receipts |
+| `TurnEngine+DeterminedReads.swift` | Follow exact determined reads |
 | `TurnEngine+DispatchBookkeeping.swift` | Join dispatch bookkeeping on success, failure and Stop, skipping the user-row search for a confirmed hidden input at the same revision |
 | `TurnEngine+DispatchRound.swift` | Collect whole results for attention and helpers; the model reads its receipt, or the whole one with a handle when even that passes the inline limit |
 | `TurnEngine+DispatchSettlement.swift` | Retain execution, write checkpoints and settle even on Stop |
@@ -3663,17 +3678,19 @@ Directory: `Modules/NativeAgentCore/Sources/BodyRuntime/Turns/Execution/`
 | `TurnEngine+Intentions.swift` | Check the audience once, then read Desk for waking steps and the queue visible to this turn |
 | `TurnEngine+MetAct.swift` | Before a call that changes something runs, it meets how its files stand (`TurnEngine+FileStanding.swift`), and what the agent wrote in it meets its standing agreements, and what it wrote beside the act's name (arguments, a script's text) its lessons about that act; the files' facts hold it and the changes after it once; the nearest memory past the bar holds nothing and stands beside the answer, which `mind.met_act` records. Reads, the agent's own keeping and a call sent again as it was go straight through, and a mind with no embedding ready is not waited for |
 | `TurnEngine+ModelReceipt.swift` | What the agent reads of an `app` receipt: what it came to first and once, in words, with every field that said the same gone (a look or a script that came off is its own answer and says none); a settled call's answer, what changed, the reads it can page again and what a script that threw had read; whatever failed, waits, was cut short or has unknown effects stays whole, and what says whose words these are always stays |
-| `TurnEngine+MomentsMeanwhile.swift` | What settled elsewhere since this turn's opening, told once, after the round it settled in; a room that cannot be read now is left for the next opening, which says so |
+| `TurnEngine+MomentsMeanwhile.swift` | What settled here and elsewhere reaches the next round once. A return meets the asking conversation again before giving its answer |
+| `TurnEngine+NotesLaw.swift` | The standing words on what a turn's notes are, where everything else is opened, and how the agent's own work is raised |
 | `TurnEngine+PrivateChoice.swift` | `PrivateChoice`: what the agent chose to keep in mind for this conversation and not to say; one that cannot be read is said to be unknown, and the next one held writes the file fresh |
-| `TurnEngine+SessionHistory.swift` | Bring the conversation and the life around it up to now, none of it for a turn that looks fresh, beside the other reads a turn opens with (`openHistory`), then lay this turn over them: the route's boundary, the question and what may be shown, before anything reads what the replay carries, and its trace evidence |
+| `TurnEngine+RepeatedReads.swift` | Compare complete model readings still in the request, leaving the dispatch and script answers intact |
+| `TurnEngine+SessionHistory.swift` | Bring the conversation and the life around it up to now, only new words in the asking chat for a fresh return, beside the other reads a turn opens with (`openHistory`), then lay this turn over them: the route's boundary, the question and what may be shown, before anything reads what the replay carries, and its trace evidence |
 | `TurnEngine+StandingReady.swift` | While someone is writing, what every opening reads is read once: the user's core facts, Desk, the abilities and Context Flow's own ordering of what it holds, and the words written so far take their place among the memories exactly as the turn will ask for them. Nothing here is shown to anyone; a reading that fails is left for the turn, which reports it |
 | `TurnEngine+StemEffects.swift` | `TurnEngine`: `drive` (the stem's loop: runs the agent's turn part's effects, hands it each event with each result's declared effect (and, when every call of a round has a `say` that stands, their words as `say`), logs at every host-call boundary; the agent's own `app` calls run once as their own dispatch round through the same door and gates, and a turn may act or end before any model call; the turn returns at `reply.end` and `after`, and nothing of the agent's runs after it); a `provider_failure` event carries the failure's code, work state and whether repair is owed, and an empty completion is counted as its event is recorded. A draft correction carries its size across restart |
-| `TurnEngine+StemModelRound.swift` | Open, stream and settle a model round with one checkpointed correction for an oversized draft |
+| `TurnEngine+StemModelRound.swift` | Open, stream and settle a model round. Hold routed prose until the round knows what stands. Checkpoint one correction for an oversized draft |
 | `TurnEngine+StemOpening.swift` | Open the turn and resume its checkpoint with saved receipts, arrival facts and any consumed draft correction before committing delivery |
 | `TurnEngine+StreamingToolLoop.swift` | `TurnEngine`: `executeContinuationTurnBody` (the stem's loop: opens the agent's turn part and its `TurnStem` (`TurnEngine+StemOpening.swift`), drives the stem (`TurnEngine+StemEffects.swift`, `TurnEngine+StemModelRound.swift`) and settles the part's run); `joinedProse`; `took` is the after-turn line, and each part called records its rounds |
 | `TurnEngine+ToolLoop.swift` | Prepare offered-call dispatch, queue stopped runs and settle replies and waits |
 | `TurnEngine+TurnReach.swift` | Render verified readings of one exchange together, with a single chat.message address and individual lines for delivery credit, packet news, memory receipts by atom ID and withheld-context notices |
-| `TurnEngine+WorkSettled.swift` | When a turn the agent came back to is over: words are owed only to someone waiting, and settling the piece it opened for ends it |
+| `TurnEngine+WorkSettled.swift` | Settled work can end the turn once anyone waiting has an answer. A routed return with only commentary still gets to draft its answer |
 | `TurnEngine.swift` | TurnEngine actor dependencies and retained task lifetimes |
 | `TurnEngineError+ProviderFailure.swift` | Expose typed provider-failure evidence from turn errors |
 | `TurnEngineError.swift` | Typed turn failures and their recovery evidence; `beforeWork` is the cause of a turn that stopped before anything was sent |
@@ -3682,18 +3699,19 @@ Directory: `Modules/NativeAgentCore/Sources/BodyRuntime/Turns/Execution/`
 | `TurnLifecycleTelemetry.swift` | Emit payload-free lifecycle milestones, each with its time since the turn arrived: first model text, first words the user can read and last word are three |
 | `TurnObservation.swift` | Turn observations and one evidence-only helper report correction |
 | `TurnPictures.swift` | `TurnPictures`: the pictures a turn carries stay as sent until they pass 4 MB of base64 or 90 of them; then the oldest the model already answered after leave together, down to 2 MB, so the prefix is rewritten once. One place lets them go: out of the messages, the opening they are rebuilt from and the registry of pixels still held, and it records it |
+| `TurnProgram+Effect.swift` | Admit step effects and bind each selection to its proposal and invocation |
 | `TurnProgram+MetAct.swift` | What the turn's log says of what met a round's calls before they ran: the memory, the facts about their files, and which calls those held, if any |
-| `TurnProgram+Recovery.swift` | Validate the saved turn log and pair starts with calls and results since the last resume |
+| `TurnProgram+Recovery.swift` | Validate the saved turn log and pair starts with calls and results across resumes |
 | `TurnProgram+Shown.swift` | The turn log's record of what recall showed the model: the packet lines the program was given, matched against the opening really sent, and every delivery since; a resumed turn reads its own |
 | `TurnProgram.swift` | Hold the installed turn program, step, replay and repair it within its bounds |
 | `TurnQuietHoursWindow.swift` | Read local quiet hours with checked input |
 | `TurnRoundEvents.swift` | Order provider movement and readable arrivals in one stream |
-| `TurnStem.swift` | `TurnStem`: one turn's living state, which the stem's stages read and write from the opening to the settlement: its inputs and part, and its mutable state grouped by owner (`Wire`, what goes to the model, with `seeded`/`reseed`; `Owed`, deliveries owed once the model reads them; `Voice`, the agent's words as they stream and are kept, with `retainProse`; `Tally`, the turn's measure); the user's turn is measured as it goes (model rounds, its own calls' tokens, minutes, the longest stretch of one round's calls repeated for `took`) |
+| `TurnStem.swift` | `TurnStem`: one turn's living state, which the stem's stages read and write from the opening to the settlement: its inputs and part, and its mutable state grouped by owner (`Wire`, what goes to the model, with `seeded`/`reseed`; `Owed`, deliveries owed once the model reads them; `Voice`, the agent's words as they stream and are kept, positioned in the log by `retainProse`; `Tally`, the turn's measure); the user's turn is measured as it goes (model rounds, its own calls' tokens, minutes, the longest stretch of one round's calls repeated for `took`) |
 | `TurnStreamEvent.swift` | Carry transient stream events and terminal turn results |
 | `TurnToolResultPointers.swift` | `TurnToolResultPointers`: tool results as handles to their exact retained bytes, each named by its message and block. `usedResults` prices finished results the model already answered after, oldest first, before saving the chosen handles; `fit` keeps a request inside the model's physical limit, letting go of thoughts, then results, then the oldest pictures. A result whose handle cannot be saved stays whole and is counted |
 | `TurnWeigh.swift` | Run the turn’s effect-free weighing and choice of a free hour |
 | `WindowLooks.swift` | Compare the text read from one window across the turn's direct calls and action lists, keeping the fresh frame, coverage and exact page within reach |
-| `WorkLooks.swift` | `WorkLooks`: the reads a piece of work's last coming made, repeated by the body before its thought opens or beside the user's opening, held as scoped script observations with what is new in each and what that coming had already done; the work is found by what the user names or holds, a piece in Make it chose, owes or made among them |
+| `WorkLooks.swift` | `WorkLooks`: the last reads of a piece of work, checked before its thought or alongside the user’s opening. A picture compares file versions and offers the original look. Other reads give scoped observations and changes |
 | `WorkRows.swift` | `WorkRows`: what is new, changed, taken out or gone between two answers to the same read, row by row and field by field; how long ago is left out, except in a value the agent chose to watch, and so are the fields the read's owner says are only about the looking (`AppAction.looked`) |
 <!-- END GENERATED BLUEPRINT -->
 
@@ -3723,13 +3741,14 @@ Directory: `Modules/NativeAgentCore/Sources/BodyRuntime/Cognition/`
 | `NativeCognitionRuntime+AssociationRejection.swift` | Reject exact memory associations after authority checks |
 | `NativeCognitionRuntime+Attention.swift` | Admit committed attention, serialize weighing, ignite thoughts and settle sleep; a thought opens only where `mayThink` answers, and what waited for that opens when it comes; a dream opens its thought without waking the mind |
 | `NativeCognitionRuntime+BodyContinuity.swift` | Restore and persist checked organism continuity |
-| `NativeCognitionRuntime+BodyEvidence.swift` | Read checked device, provider, memory, dream and approval evidence |
+| `NativeCognitionRuntime+BodyEvidence.swift` | Read checked device, provider, memory, dream publication and approval evidence |
 | `NativeCognitionRuntime+CarriedDelivery.swift` | Run habits, settle quiet readings, carry changes as news or judgment, and deliver fixed words |
 | `NativeCognitionRuntime+ConversationGap.swift` | Find conversation-gap candidates and check provenance |
 | `NativeCognitionRuntime+Deadlines.swift` | Register and fire coalesced cognition deadlines |
 | `NativeCognitionRuntime+DreamThemes.swift` | Read cached dream themes and extract bounded themes |
 | `NativeCognitionRuntime+Events.swift` | Admit cognitive events and record intake failures |
 | `NativeCognitionRuntime+Expectations.swift` | Refresh the organism's expectation horizon |
+| `NativeCognitionRuntime+FirstArrival.swift` | Compare actual arrivals for a shared Desk wait, including work that finished while the item was blocked or the Mac was asleep |
 | `NativeCognitionRuntime+Hearing.swift` | Hold what came in with words against everything open, once: nearness picks the few worth asking about, one question to the agent's own model says which it ends or breaks, and each owner follows; what could not be asked stays owed until the model or the embedder answers again |
 | `NativeCognitionRuntime+Lifecycle.swift` | Bootstrap the mind, close admission and settle final saves |
 | `NativeCognitionRuntime+LivedMoments.swift` | Journal owed moments, readmit them and settle their parts |
@@ -3744,7 +3763,7 @@ Directory: `Modules/NativeAgentCore/Sources/BodyRuntime/Cognition/`
 | `NativeCognitionRuntime+ProviderLifecycle.swift` | Observe provider call lifecycle events |
 | `NativeCognitionRuntime+ProviderVitals.swift` | Read persisted provider vitals and admit somatic transitions |
 | `NativeCognitionRuntime+Pursuit.swift` | Observe Desk work and compare the previous and current readiness of parked steps |
-| `NativeCognitionRuntime+QueueCausalRelease.swift` | Release exact causal waits with readiness checked against the current items |
+| `NativeCognitionRuntime+QueueCausalRelease.swift` | Release causal waits against current readiness, weighing only subjects the message reader never considered |
 | `NativeCognitionRuntime+QueueMoments.swift` | Admit and schedule exact occurrences, and carry full assignments without reposting |
 | `NativeCognitionRuntime+QueueTimes.swift` | Project one Desk revision onto the clock and match timed causes, moments and carried receipts to the declaration that owes them |
 | `NativeCognitionRuntime+Readouts.swift` | Read checked cognitive observatory and Doctor evidence |
@@ -3756,10 +3775,10 @@ Directory: `Modules/NativeAgentCore/Sources/BodyRuntime/Cognition/`
 | `NativeCognitionRuntime+RunNow.swift` | `MindClockVerb`, `MindClockResult`. |
 | `NativeCognitionRuntime+SourceWakes.swift` | Source observations, an account or model arriving among them, the live care stories handed to recall and cleared when the mind is disabled or closes, and checked care-movement consumption |
 | `NativeCognitionRuntime+StudioCanon.swift` | Admit Studio canon tending and apply its checked decisions |
-| `NativeCognitionRuntime+StudioWander.swift` | An hour of the agent's own: offered while the user is away, to the own thing in hand or, with empty hands, for one care, and over when they are back |
+| `NativeCognitionRuntime+StudioWander.swift` | An hour of the agent's own: offered while the user is away, to the own thing in hand or, with empty hands, only if the turn chooses a care, and over when they are back |
 | `NativeCognitionRuntime+TurnPresentation.swift` | Project cognition for a turn and bind its presentation |
 | `NativeCognitionRuntime+Undo.swift` | Admit undo and return its checked receipt |
-| `NativeCognitionRuntime+Watch.swift` | Compare the chosen fields of a carried read with its last observed window and hand back the change with the read's evidence. A window that cannot be read is told once, then rests until it reads again |
+| `NativeCognitionRuntime+Watch.swift` | Compare one answer across observations, from selected fields or a pure question over named reads. Only changed facts and newly unavailable readings reach the agent |
 | `NativeCognitionRuntime+Why.swift` | Read checked explanation evidence and disclose it at its permitted scope |
 | `NativeCognitionRuntime.swift` | Hold injected cognition state and its runtime admission; a step's events are folded one after another beside the turn, and a said or finished word waits for them |
 | `NativeCognitionRuntimeChange.swift` | Describe a cognitive runtime change |
@@ -3820,7 +3839,8 @@ Directory: `Modules/NativeAgentCore/Sources/BodyRuntime/Connectors/`
 | `NativeAgentEngine+ConnectorDispatch.swift` | `NativeAgentEngine.withPartDoor`; Checked connector reads and rooted gated execution |
 | `NativeOAuthFlow+Connectors.swift` | `NativeOAuthFlow`: `saveInlineConnector`, a connector card's token save (Slack, Telegram) |
 | `NativeOAuthFlow+Slack.swift` | `saveSlackToken` verifies via `SlackWebAPI`; SlackCredentials owns revision-checked publication |
-| `OwnPIMWrites.swift` | `OwnPIMWrites`: the exact version of each calendar event and reminder the agent itself just wrote, so that version is not news to it and anyone's later one is |
+| `QueueSourceTime+Calendar.swift` | Compare the time being offered or just booked with the other ways to keep the user's promises |
+| `QueueSourceTime+Room.swift` | Resolve the visible promises together against complete Calendar coverage, without asking for access or saving an assignment |
 | `QueueSourceTime.swift` | Resolve an exact Calendar occurrence or Reminder under the current grants, keeping a missing reading distinct from a lost source |
 | `SharedFolderEvents.swift` | `SharedFolderEvents`: macOS's own record of what changed under one folder, from the last event held, with this app's own writes left out, and when the folder itself went |
 <!-- END GENERATED BLUEPRINT -->
@@ -3839,14 +3859,14 @@ Directory: `Modules/NativeAgentCore/Sources/BodyRuntime/ContextFlow/`
 | `ContextStageNotes.swift` | What one opening read has to say beside its value: its times and why recall was unavailable, spoken only when the opening takes that read |
 | `ContextStageTrace.swift` | Accumulate repeated context stages before reporting milliseconds, keeping explicit timings and recall outcomes |
 | `ContextWindowPolicy.swift` | Context-window readout from the powering model's verified default and the input room it gives. |
-| `ConversationPrefixSeeding.swift` | Thought, body, capsule, private choice, then the world; private words stay out of sent evidence; on a whole-input-cache route that live text ends the instructions and the user words go out in their replay form |
+| `ConversationPrefixSeeding.swift` | Thought, body, capsule, private choice, then the world; private words stay out of sent evidence; on ChatGPT live text follows a hidden work input or ends the opening instructions |
 | `DerivedPersonaPinInvalidationSink.swift` | Invalidate derived pins when persona sources change |
 | `DispatchContextMemoryPressureObserver.swift` | `DispatchContextMemoryPressureObserver`: cancellable shared memory-pressure subscription; ContextFlow retains policy |
 | `DocumentExcerpt.swift` | Chat's bounded first reading, with the file reader's places preserved through topic selection |
 | `KnowledgeGraphContext.swift` | `KnowledgeGraphContext`: bounded selectable graph atoms; canonical verification |
 | `LazyContextBox.swift` | A turn shares one prompt preparation between its part's reaches and its first model request |
 | `LivedMomentContext.swift` | Admit and recheck live stories and steering, reuse the vectors of unchanged moments and bring the request’s ranked exchanges outside replay and ordinary recall to the felt cares |
-| `MemoryContext.swift` | `MemoryContext`: canonical records, untrusted-source entities, and the stamp of what the compiled memories were made from, so only what changed since is read |
+| `MemoryContext.swift` | `MemoryContext`: canonical records, the exchange each came from, untrusted-source entities, and the stamp of what the compiled memories were made from, so only what changed since is read |
 | `NativeContextFlowConfiguration.swift` | `NativeContextFlowConfiguration`: checked modes; absent defaults; invalid unavailable |
 | `NativeContextFlowRuntime+QueryEmbedding.swift` | `NativeContextFlowRuntime`: actor-owned joined embeddings and epoch-checked cache |
 | `NativeContextFlowRuntime.swift` | Association audience, checked admission, joined lifecycle, health events, drain, provenance, the asks each memory has served and the judged use of what was recalled |
@@ -3858,7 +3878,7 @@ Directory: `Modules/NativeAgentCore/Sources/BodyRuntime/ContextFlow/`
 | `ResidentWorkContext.swift` | Current work, how far its film is and its direct blockers for recall and waking context, without work authority |
 | `SentTurnContext.swift` | What a turn sent, kept as one note on its user row: the model, the exact words, and the time stamp and origin label its replay keeps, the short form a delivered document replays in once its exchange settles, and the recent-life lines delivery committed |
 | `SessionContextMeasurement.swift` | `SessionContextMeasurement`: the built request's text at the density the route last observed and its pictures at what they cost by size, checked against the physical input limit |
-| `SessionContextRequest.swift` | Size the request from checked history, reuse earlier leads for the same delivered rows within a replay, carry what the opening is told beside its history, and hold whole-turn boundaries for the live request |
+| `SessionContextRequest.swift` | Size the request from checked history, set the turn's notes apart from the message they stand before, carry what the opening is told beside its history, and hold whole-turn boundaries for the live request |
 | `SessionContextRequestBuilder.swift` | `SessionRequestFit`: the place this route's last request held in the lineage; fit the already-read replay from it. Price the measured result replacements or whole-turn cut against the accepted prefix before saving handles or advancing the hold |
 | `SessionRequestHold.swift` | `SessionRequestHold`: what a turn's requests hold from building to sending: the route's place, resolved once for the turn, its density, once for each request, and each time the held place moved on, recorded as `context.tail.cut` only when the request goes out |
 | `SettledDocuments.swift` | `SettledDocuments`: the documents one turn's model was given, each with the row it came on. Their short forms are written there once, when the exchange settles |
@@ -3870,186 +3890,71 @@ Directory: `Modules/NativeAgentCore/Sources/BodyRuntime/ContextFlow/`
 
 Directory: `Modules/NativeAgentCore/Sources/BodyRuntime/PhoneSync/`
 
-The [mobile companion](mobile_companion.md#transport-architecture) owns what a phone sees and when it is
-sent. What follows is how the owners here keep it true.
-
-The records alerts are shown from become eligible for deletion after 14 days
-(`CloudKitDeviceTransport.retentionWindow`). The conversation has no such window and is no snapshot:
-`ZoneHand` lays every row of it, and what leaves the Mac leaves the zone.
+Start with the [mobile transport contract](device-sync.md#transport-architecture).
+Follow `ZoneHand` for conversations and pages, `MacSyncEngine` for snapshot groups.
 
 ##### Snapshots
 
-Snapshot encoding,
-payload/wire hashing, revision wrapping and file
-inspection run off main; main holds lifecycle/publication state and takes finished
-values. Snapshot payload clocks describe the state's last change, never a repeated read.
-The writer canonicalizes sorted-key JSON and compares its payload digest with the
-digest last confirmed by publication before adding its revision envelope. Equal
-confirmed digests skip file reads. Older digests supply only local integrity evidence.
-The armed file observer owns wire-integrity reconciliation
-and invalidates damaged files' digests before repair. There is no per-filename clock
-filter. An ineligible publication preserves open skips and leaves changed pages
-eligible for retry. Unchanged confirmed state preserves the file and digest metadata
-without sending again. Pairing reclaim and integrity repair use the same writer.
-Cognition events compare the phone-visible organism
-status with `generatedAt` cleared and call plain `writeSnapshots()` only when
-that status changes. Experience changes skip snapshot publication when their
-mobile projection is equal. Typed mobile producers compare against the committed
-phone file through `MobileSnapshotBuilder.state`, at the file's encoded date precision.
-The integrity owner names the damaged files it reconstructs from canonical producers;
-normal reads cannot treat an unreadable prior copy as an empty state.
-An equal state retains every clock, including across app launches;
-a changed state advances at least one encoded unit (milliseconds for overview,
-seconds for organism's Date codec), preserving newer-wins ordering on the phone.
-The phone derives uptime from Health’s `launchedAt`. Outside a rebuild, equal health facts
-reuse the committed bytes.
-Trust keeps only a saved policy's date. Telegram retains `observedAt` for equal
-state while publishing actual `lastSuccessfulPollAt` evidence; a newer poll is a change.
-Health, overview, Telegram and organism publish bare objects. The phone orders overview by `capturedAt`,
-Telegram by `observedAt` and organism by `generatedAt`. The status intent dates
-organism's `generatedAt`; Mac last-seen still reads transport presence. Unavailable work
-carries a reason, not an activity with invented dates, and cannot remove current
-phone work. Age or an omitted row cannot end it; canonical terminal evidence does.
-The canonical work title is "Working on your message", carrying no message text.
-The phone's signed work-state action resolves work outside the bounded snapshot
-through the same exact experience lookup; missing or unreadable evidence leaves that
-work unresolved and reports its cause without blocking siblings.
-Page snapshots retain their epoch until their face, version,
-status, error, owed state or levers change; Diagnostics carries the stable start
-time and Privacy's face omits its inventory read clock. The Telegram face omits
-the idle poll clock and formats reply/diagnostic source dates absolutely, so a
-read alone cannot change its words.
+`MobileSnapshotBuilder.state` compares at encoded date precision. Equal state keeps its
+clock across launches. Follow `writeSnapshots` for capture, the confirmed payload digest
+for publication and `VolumeIO` for the local commit. The writer consumes changes at
+capture and gathers later changes for one follow-up. Overview orders by `capturedAt`,
+Telegram by `observedAt` and organism by `generatedAt`. Health uses `launchedAt`
+for uptime. Preserve each codec’s date precision when advancing a clock. An unreadable prior file needs
+explicit repair. For work, missing data cannot establish completion. See
+[phone work](mobile_companion.md#what-the-agent-is-working-on).
 
 ##### What others asked
 
-Requests in either direction stand in one table, `asked/asked.sqlite` (`Asked`),
-one row for each door and key: a contact's message and the task it became, the replies
-the agent owes a contact, Claude, the user and the phone mirror, the phone's messages
-and actions, and [requests of the phone](mobile_companion.md#what-the-agent-asks-of-the-phone).
-A row holds who asked, the digest of what was asked, how it stands, whether
-it is still open, and the answer. A claim is one insert that does nothing when the row
-stands, so the same key gets the saved answer and other words under it are refused; a
-message and its task are written in one step. What is still open is asked of an index.
-A finished row's answer goes 30 days after it was last written, as the table is written
-to; its key, digest and outcome stay. A record that does not read is named, stands as
-unreadable and is never done again.
-
-A contact or Claude reply with a delivery standing marks its door, key and revision in
-`reply_changes` in the same transaction. After commit and at launch, `ReplyRecovery` reads
-those keys and the outstanding replies, reconciles the affected destinations, and clears
-only the revisions handled. A failed reply's wake must commit before acknowledgment.
-Failed work stays due through loop backoff. Only route reconciliation advances the
-quiet-hours deadline. A stop retires the reply. A confirmation clears an unconfirmed
-delivery even when it was the last one owed. The first read takes in the former cursor's
-acknowledgments without repeating them. Reply receipts carry no job outcome or new Inbox card.
+`Asked` binds the door and key to the request digest in [durable storage](canonical_data_paths.md#other-durable-owners).
+A repeated claim gets the saved answer. Changed words under that key are refused.
+An unreadable row stays unavailable. Contact and Claude reply changes record their revision
+in `reply_changes` in the same transaction. Live delivery and recovery share one
+claim per reply. `ReplyRecovery` checks routes before receipts at launch and on
+change. Only an uncarried answer can reach the Desk, under its destination.
+Acknowledge handled revisions after failure wakes commit. Route checks advance
+the quiet-hours deadline. Stop retires the reply.
+A confirmation can resolve the last unconfirmed delivery. A receipt alone supplies
+neither a job outcome nor an Inbox card.
 
 ##### A message from the phone
 
-CloudKit inbound chat reserves the authenticated envelope there before starting a turn.
-`iCloudBridge` owns its typed chat schema and every mutation under the key's lock;
-completion preserves reply-session, resend and publication bindings. Recovery rereads the exact
-retained publication named by its transaction or an existing delivery receipt.
-For a terminal error without a saved reply, `iCloudBridge` must send or durably
-retain a signed, publishable error envelope for the request, session, and phone
-route before ingress finishes the request.
-A publication whose words are gone keeps its signed digest: the same message sent again
-is known by it, and nothing empty is ever sent.
-Terminal writes run through `settle`.
-Rejected CloudKit envelopes create no unread local journal or payload copy.
-The signed request remains reserved through the admission wait and can reenter
-within its request window. The admitted operation claims execution at dispatch.
-Once claimed, recovery uses the run owner's terminal evidence.
-The forwarder checks `ChatCancelFlag` after session preparation, before starting
-the task that can offer the message to an open turn. The execution claim checks
-the same Stop owner under the admission row's lock.
-Accepted CloudKit actions retain their tasks through actual settlement. An action
-retired before dispatch puts its row back to `received` only while it still says
-`running`.
-Accepted phone turns hold their ingress Stop registration until the forwarder
-settles. Signed Stop records named intent through `ChatCancelFlag`, including
-for a run that has yet to arrive. Completion markers survive until their
-bookkeeping succeeds. The local chat transaction retains the delivery evidence.
+`ZoneHand+Taking.swift` saves a verified pickup with its name. `iCloudBridge+Taken.swift`
+enables request expiry only for unnamed saved input. Follow `iCloudBridge+ChatAdmission.swift`
+for the reservation and execution claim. `ICloudIncomingTurnForwarder` checks Stop after session
+preparation and the claim checks it under lock. Keep registration through settlement.
+Keep completion markers through bookkeeping. A work return publishes the
+asking conversation under its own receipt, retaining the original answer run.
+An action retired before dispatch returns to `received` only from `running`.
 
 ##### Integrity
 
-The snapshot integrity owner observes exact snapshot files and `snapshot_skips`
-before launch reconciliation. Launch checks all retained managed files and retries
-skipped groups. Later passes combine changed filenames behind the writer and
-verify only those files. A skip-only event checks the ledger without hashing
-snapshots. Uncertain coverage requires a whole-set check. Later passes retry
-skipped groups when their saved page details change.
-Mac Integration permissions ride in the core CloudKit snapshot
-as a canonical read projection. Generated phone replies carry JPEG previews
-sharing the chat record budget. Full image artifacts remain on the Mac, and
-failed preview preparation during recovery leaves the reply checkpoint owed.
+The integrity observer starts before launch reconciliation. Follow `snapshot_skips` for
+incomplete groups. A pass checks changed files, or all managed files on uncertain coverage.
+A skip alone needs only a ledger check. Repair invalidates damaged digests before rewriting.
 
 ##### Contact and presence
 
-Mac receive has its own 20-second transport lifetime regardless of push proof,
-phone activity or presence publication. Launch, the zone's bell, wake and network regain make
-`ZoneHand` read at once, and it reads every second while a phone is looking; the
-[mobile transport contract](mobile_companion.md#transport-architecture) owns it.
-Signed foreground or open-voice-line phone contact supplies observed activity; the
-[mobile transport contract](mobile_companion.md#transport-architecture) owns
-its beat and foreground receive cadence. Pairing/status reads have one retained
-task beside the conversation's read, so their latency cannot hold it.
-The phone's contact loop also reads signed Mac presence. Connection facts expire
-to waiting at `phoneWindow` from the bridge's single contact timestamp, even
-while a remote read remains open; snapshot delivery age alone is no stale verdict.
-Teardown cannot let an old transport's receive task rearm its housekeeping. Subscription registration is retained
-and serialized, and metadata callbacks require their exact live query.
-Phone-request teardown settles its waiter with an unknown-delivery error and
-cancels the send; that send keeps its exclusion until its actual exit.
-Mac presence publishes on launch, app activation/deactivation, wake, network regain
-and completed conversation edges, with a 240-second beat those edges do not move.
-It carries no page: pages are built and sent only while a phone looks. `BackgroundLoops` owns that deadline and
-a 300-second due-only reconciliation cadence; the transport owns independent
-20-second reads. Start/stop registration
-changes are ordered, and late publication cannot update a new lifecycle.
-Skipped beats are health-neutral: only a successful current publication can clear
-an unresolved presence failure. Missing CloudKit transport, unsettled pairing,
-or a phone deliberately paired elsewhere makes publication ineligible, not
-failed. Each completion schedules the next protocol renewal; an eligible failed
-attempt records its failure without selecting a retry path or a different cadence.
+`ZoneHand.read` chooses the receive interval from phone activity. `ZoneHand+Pages.swift`
+also serves one-time requests and repairs. See [transport](device-sync.md#transport-architecture)
+for both rules. Presence and page publication are independent. A late completion cannot
+publish into a newer lifecycle. Only a successful current publication clears a presence failure.
 
 ##### Delivery
 
-Phone delivery owns a pairing-scoped durable map of unaccepted record identities.
-Verified correlated Mac progress/replies/action responses retire that ownership;
-messages with no answer use the same signed progress path for acceptance.
-No delivery re-signal or confirmation-poll timer runs. Missing transport or reply
-evidence stays pending until an actual owner event or cancellation. Failed
-no-text terminals retain a stable signed envelope in the chat ledger and complete
-their presentation only after transport acceptance. Admission failure preserves queued work and exposes its cause through the
-connection owner.
+`iCloudBridge+ReplyDelivery.swift` reuses a retained publication with its attachments.
+A named publication that is missing fails recovery. A fresh reply uses words and metadata.
+`ZoneHand+Carrying.swift` waits for the conversation. `ZoneHand+Laying.swift` publishes
+the row and queues files separately. `PhoneRow.bounded` can omit previews to fit the row.
+For a terminal error without saved words, ingress must send or durably retain a signed error.
+The phone keeps pending delivery per pairing until correlated evidence arrives or the work
+is cancelled. A message needing no reply uses signed progress for acceptance.
 
-The phone's page catch-up runs at most once per existing
-30-second foreground/voice presence beat, only while owed. The conversation's own reader starts no status
-or cache work. One retained catch-up task leaves chat and presence renewal free
-of status latency. Foreground/voice exit cancels it; its actual exit releases
-admission. Failed reads retain their actual cause in the sync warning until
-complete catch-up or reset, without changing either cadence.
+Follow `DeskNeedsUser` for the Mac waiting list. Reconcile the first checked Desk reading
+and changes to waits or wording. Replace before retiring. Widget updates require the widget
+and shared group. They follow Desk and display name changes. Turn movement alone does
+not advance the widget timestamp.
 
-CloudKit operations await their own completion/error, without an app timeout race
-or custom SDK resource limit. Transcript and work-activity
-publications enter the existing snapshot writer immediately; its completion owns
-the dirty follow-up. Each pass consumes pending face changes at capture and
-flushes changed bytes before publication. Later changes queue one follow-up pass.
-Faces encode as a complete dictionary or fail that group. The writer uses an
-in-memory face digest to skip equal writes.
-The waiting list hands each checked Desk reading to `DeskNeedsUser` on the resident Mac.
-It reconciles on the first reading and when the waits or their wording change. A failed read or
-publication keeps its cause and retries on the next Desk reading. Replacement precedes retirement.
-Only a Mac with the widget and shared group follows the Desk and display name for widget updates.
-The widget shows Desk work and the waiting count. Turn movement does not publish either one.
-The same visible status keeps its original update time.
-
-`TranscriptsFacade` checks file revision and index acknowledgment around the read.
-The builder reuses compressed group statuses for equal committed bytes and disk
-stamps. The face budget check shares the same exact-byte encoder memo
-as publication. Settled overview values and checked routing
-preferences reuse their last encoded bytes when their inputs are equal.
-`VolumeIO` reads the local snapshot cache. The writer awaits the physical commit and checks its lifecycle.
 <!-- BEGIN GENERATED BLUEPRINT: Modules/NativeAgentCore/Sources/BodyRuntime/PhoneSync/ -->
 | File | Owns |
 |---|---|
@@ -4066,7 +3971,7 @@ preferences reuse their last encoded bytes when their inputs are equal.
 | `MacPhoneRequestChannel.swift` | Each call waits only for its own send and answer. Leaving the call releases its waiter and leaves the request with the zone. |
 | `MacSyncActionRouter+Face.swift` | Phone Face reads and action responses. |
 | `MacSyncActionRouter+Helpers.swift` | `MacSyncActionRouter`: `helpersAction` |
-| `MacSyncActionRouter+Made.swift` | The real file behind one version of a Make piece the phone opened, handed over one part at a time, a film of places as the one video they make, a smaller copy of one too big to bring; a file that changed between parts is said, never mixed |
+| `MacSyncActionRouter+Made.swift` | One checked copy of the Make version the phone opens, served in ranges while the source and its rendition stand |
 | `MacSyncActionRouter+Notifications.swift` | Phone push registration and the exact state of named work. |
 | `MacSyncActionRouter+Table.swift` | Element-scoped phone Table mutations and checked owner readback. |
 | `MacSyncActionRouter.swift` | Signed paired-phone action dispatch, a phone that newly asks to pair raised to the user, session control and selection responses. |
@@ -4155,7 +4060,7 @@ Directory: `Modules/NativeAgentCore/Sources/BodyRuntime/Doctor/`
 | `OAuthTokenExpiryCheck.swift` | Owner-measured credential expiry; inspection never exchanges; repair refreshes expired credentials |
 | `OpLogHealthCheck.swift` | Check Desk feed readability and compaction |
 | `PersonaEngineCheck.swift` | Check the self compiles from mind and the personality profile loads |
-| `PromptPrefixHealthCheck.swift` | `PromptPrefixHealthCheck`: measured prefix/cache health from turn and provider evidence; Anthropic turns are judged against the sealed prefix, including when a hidden turn extends the last assistant message, every other provider's new turns against the previous turn's first input |
+| `PromptPrefixHealthCheck.swift` | `PromptPrefixHealthCheck`: what a conversation already sent is read back, not paid again. Every conversation's calls are compared with the call before it while the provider still keeps it, and the costliest conversations are named |
 | `RunLedgerIntegrityCheck.swift` | Check run ledger integrity and retain damage evidence |
 | `RuntimeJSONStoresCheck.swift` | Read saved JSON stores through checked owners where available |
 | `SessionIdentityCheck.swift` | `SessionIdentityCheck.run`: session mint-site counts and source/row disagreement diagnostics |
@@ -4178,13 +4083,13 @@ Directory: `Modules/NativeAgentCore/Sources/BodyRuntime/DreamREMCycle/`
 | `DreamCycleContracts.swift` | Dream reports (with the dreams written, each told in one line its happening carries), source ports, effect requests and receipts |
 | `DreamCycleRunner+Lessons.swift` | A dream's lesson becomes one memory however often the night is retried: found by its own mark before it is written, which lasts until the dream's journal is done, it replaces only text the dream reviewed, and one that came of an ask keeps that ask's id, never its words |
 | `DreamCycleRunner+Messages.swift` | Hold the night's ordered exchanges through every pass and take whole groups within the dream budget. Only a published revision leaves the reading |
-| `DreamCycleRunner+PendingWork.swift` | Reconcile diary publication and deliver retained effects; a dream's publication posts it to attention as an owed happening of its own, so the dream is thought whenever the app next runs, however the night ended |
+| `DreamCycleRunner+PendingWork.swift` | Publish diary sections and deliver retained effects, including owed dream happenings |
 | `DreamCycleRunner.swift` | Reserve dream work, gather evidence, publish diary rows and settle effects |
 | `DreamDiary+Reading.swift` | `DreamDiary.Reading`: a bounded reading of the held dreams with the dream switch |
 | `DreamDiary.swift` | The agent's dreams as its memory store holds them: the night's boundary, publication, and the entries its readers take |
 | `DreamEntry+Text.swift` | Project dream entry text into plain readout |
 | `DreamEntry.swift` | Encode durable diary entries and retain unknown fields |
-| `DreamMemoryReading.swift` | Which memories a dream may read, by one decision for every read of the night (one that is over is not read), and the changed ones in the order they could first be read: whole entries that fit, how far that reached and how many wait for the next dream |
+| `DreamMemoryReading.swift` | Gather eligible memories in change order and track how far the dream read |
 | `DreamNight.swift` | `DreamNight`, `DreamDiaryWeeks`. |
 | `DreamPart.swift` | Night-owned dream and REM policy calls; redacted evidence and checked returns before run accounting |
 | `DreamPayload.swift` | `DreamPayload`, `DreamClaim`, `DreamLesson`: a lesson's replacements bound to the text the dream reviewed, about the act its cited evidence names, claimed by one lesson only; a night's second lesson about one failure folds into the first, and a lesson about a failure already written about takes that lesson's place |
@@ -4243,14 +4148,14 @@ calendar-day changes trigger a refresh.
 | `CapabilitiesFaceHost.swift` | Mac effects supplied for capability rows |
 | `ConnectorFace+Agents.swift` | Connectors' agent rows: each agent once, whether we can reach each other, what was last said and what became of it if it was mine (or that this one's history could not be read, and why), opening its live thread (`page:home/agent/<id>`), its route and proof in `agent-connection:<id>`, and the user's send; Connect, Test and Disconnect ask in a new Mac chat; a read never discovers; each row is a door call, and the agent verbs no other verb runs run here |
 | `ConnectorFace+Phone.swift` | Connectors' iPhone, one row whose own line is the present step (iCloud, compare the code and Pair, confirm on the phone, connected) with the act that step needs; under it the paired phones with Remove, notifications, phone senses (`ConnectorFace+PhoneSenses.swift`) and the pairing key; an act is drawn with what it does, wherever it stands; each row is a door call, and the pairing verbs no other verb runs run here |
-| `ConnectorFace+PhoneSenses.swift` | Connectors' phone senses, one row each: on, off or what it still needs on the phone, and what the agent last heard of it, said as last heard and with when; a location as how closely it is known, never its coordinates |
+| `ConnectorFace+PhoneSenses.swift` | Connectors' phone senses, one row each per device: on, off or what it still needs on the phone, and what the agent last heard of it, said as last heard and with when; a location as how closely it is known, never its coordinates |
 | `ConnectorFace+Telegram.swift` | Connectors' Telegram, one row: its standing in one line with the act its present step needs (token, allow the sender, check again), who may reach the agent (allowed with Remove, turned away with Allow; a change that moves who can answer approvals asks first and names them, a group says everyone in it), mention, voice, and the bot token with its card and Disconnect; its records are one folded timeline; the Telegram verbs no other verb runs run here |
 | `ConnectorFaceState.swift` | Resolve connector readiness for presentation |
 | `ConversationPanes+Ask.swift` | A pane's asks: held (dimmed, a tap refused) while a turn runs in its conversation and every pane of it published again when that changes, the pane a tap's page names, the current control values a tap carries, and the words that say what on the pane asks |
 | `ConversationPanes+Declaration.swift` | A pane's declaration read back as a value: what pane.show last accepted for it (view, id, the title the agent gave, what it is a view of, face or code, reads and keys as given, until, its own glass, and the place and size the agent last gave a pane kept until closed), masked as the turn's trace masks arguments, with the showing it belongs to (`revision`) for an open pane; a closed pane kept until closed answers from its ask, marked closed, one that could not come back with its cause, and one kept until closed that has not come back since launch answers marked waiting; an id no pane or ask holds is no pane |
 | `ConversationPanes+Drawing.swift` | What a conversation keeps of each view shown in it: that showing's still (`PartFace.stilled`, a secret-named control or field masked by its name and every word masked as a face's input is) in one file beside its transcript (`chat/views/<conversation>/<showing>.json`, archived and cleared with it), known by its conversation and showing; the first is on disk before the view is shown (`saved` says why not), then it is written behind the view as it changes, one write at a time and the newest only, a write that failed staying owed until one lands, held back while its conversation is archived; the last, marked ended when the showing is over, tells it (`ViewSettled`) once it is written; read back off the main actor only for the conversation, showing and pane its row names, never past the size limit, with no source open; what of its open views' drawings has changed or gone to another place is one cheap value (`revisions`); a view that could not come back says why in its place, on its last still or, with none, on its title; and one come into sight (`sight`), a waiting showing woken, one that could not come back opened again or let go when the place asks, else its sources opened afresh: a file through the attachments' fence and only at the version drawn, a web picture by its address, a Make piece at its version, a movie or live page named, not played |
 | `ConversationPanes+Keep.swift` | Keep: a view asked to stay becomes a piece in Make, from the user's press on its bar or the agent's own act, once however often it is asked: its face or code, reads, keys, glass and admitted addresses as its declaration, what was set in it as settings that say whose hand set each, and a fixed face's own rows lifted out of it as rows with their ids, so each can be changed by itself; the pane stays open and is that piece from then on, and showing it again with a new face lays the new design on the same piece; and the one frame every pane's code is drawn in, which lays what was set over what it drew |
-| `ConversationPanes+Line.swift` | The line a view rests as (`line`): the words and tone its face gives, or its first figure; the end of the turn whose record it reads and a subject that is gone, both done; and a read that failed or went stale saying so in place of any value. Attention or failed is news until the user has read it or sent it back (`heard`): read, it is news again once the view has been read calm; sent back, that tone is never news again in that showing until the user opens it. A line that turns done ends a view the agent shows for its work: in its conversation at once, in the card once it is read, on the desktop unless the user took it out |
+| `ConversationPanes+Line.swift` | The line a view rests as (`line`): the words and tone its face gives, or its first figure; the end of the turn whose record it reads and a subject that is gone, both done; and a needed read that failed or went stale saying so in place of any value. Attention or failed is news until the user has read it or sent it back (`heard`): read, it is news again once the view has been read calm; sent back, that tone is never news again in that showing until the user opens it. A line that turns done ends a view the agent shows for its work: in its conversation at once, in the card once it is read, on the desktop unless the user took it out |
 | `ConversationPanes+Live.swift` | A pane drawn again: its reads read once through the calling turn, its face recomputed on CPU when a control changes its input or the live feeder tells it (a read's answer, a read going stale, the pane back in sight) (`{controls, contents, reads, now}`, prepared and masked once, its masked reads the only source its compositions bind from; a read's age is stamped only when it draws), a face that fails standing as it last drew, with what was set in it and the break said beside what broke it (or alone when it never drew), and the same words and fields for every answer about it (`brokeWords`, `drewFields`), an accepted user's move published even when it draws the same, and what the pane is doing in words, where it shows left to the window's one presentation, and what a piece in Make is, or how the pane becomes one and why Keep is unavailable when it is |
 | `ConversationPanes+Looked.swift` | What a drawing of a pane was, told by fingerprint and holding none of its data (`Looked`: its title and line, each section after its binds, and each source refused with its reason), and in words and fields what a later drawing does differently from it |
 | `ConversationPanes+Maker.swift` | The agent's own hand on its pane: pane.set moves its controls exactly as the user's moves do (kept, saved to its piece in Make when it is one, the face drawn again, nothing rebuilt, its reads untouched), each value checked against its control's kind and bounds first, answering that the value stands and whether the view drew with it or broke and why, and pane.look's face, levers and words for a drawing apart from every window (its face first drawn again from the answers it holds, nothing read again, so the drawing and the words agree on what is stale), a closed pane that a show brings back refused `pane_closed` with how to bring it back, nothing reopened |
@@ -4264,14 +4169,14 @@ calendar-day changes trigger a refresh.
 | `ConversationPanes+Sources.swift` | A pane's sources admitted where its face is published, never in the view: a file through the same fence attachments keep, reaching the Face as a read-only bookmark held per path; an http(s) address only where the door's own preview of browser.open_url, through the turn that showed the pane, says it would open with no card and no refusal, asked once per address per show (a pane restored with the HUD has no turn's door, so its addresses stay refused until it is shown again); a Make piece at its newest or named version (a picture by MakeStudio's measure of its file, one past 64 MB refused, a live view refused with how to open it), admitted again when the Make shelf's metadata moves, which is also when a pane that is a piece takes its newer version; a showing that is over keeps what was last drawn and reads none; each refused source kept with its plain reason for the drawing and the agent's reading, and the live pages and movies held to their budget in this pane and across panes; a file refused in a pane view's own words |
 | `ConversationPanes+Subject.swift` | What a view is a view of (`of`, `Subject`): anything the app opens by its address (a page, an item on one, a job, a chat, or a name some page shows), a file on this Mac, a web address, a Make piece, or a read of a door action; the read that keeps it live, named `of` beside a face's own reads and held to the same fence, and settled on the page and item the first answer names; the id a view of it takes when none is given; and the acts of an owner's own face drawn in a view, run as that owner's page runs them only for the showing, row and call that were pressed and are still drawn there (`passed`), Trust, the Inbox and a row that answers an approval only on their own page |
 | `ConversationPanes+TakeOut.swift` | A thing the user takes out of a page by hand (`takeOut`): the conversation's view of that same thing if one is live, else a new one of it by its address, standing out as one the user placed; it stays there past its end, until the user closes it |
-| `ConversationPanes+Until.swift` | How long a view stays, checked once at admission: done (its line ends it, `ConversationPanes+Line`, and what it is when nothing was said), closed (the user's own word: it stays past its end until it is closed), or a deadline for this showing alone (duration or ISO time, cancelled on replacement or retirement), a closed one staying closed on a re-show; an ending finishes that showing (`finish`): its reads and levers stop, the answers it held and its `turn.record` reads read once more are drawn, and it is a still, its last; in its conversation it ends there, taken out that still is published as leaving, which the HUD lets go unless the user has hold of it; every `turn.record` read of a pane, resolved as the door resolves it, is bound to the showing turn (a re-show in a later turn rebinds it), hears its record's moves and is read once more when that turn ends (`turnEnded`), and a read naming another turn is refused |
+| `ConversationPanes+Until.swift` | The answer that can end a view or settle a Desk question, and how long a view stays, checked once at admission: done (its line ends it, `ConversationPanes+Line`, and what it is when nothing was said), closed (the user's own word: it stays past its end until it is closed), or a deadline for this showing alone (duration or ISO time, cancelled on replacement or retirement), a closed one staying closed on a re-show; an ending finishes that showing (`finish`): its reads and levers stop, the answers it held and its `turn.record` reads read once more are drawn, and it is a still, its last; in its conversation it ends there, taken out that still is published as leaving, which the HUD lets go unless the user has hold of it; every `turn.record` read of a pane, resolved as the door resolves it, is bound to the showing turn (a re-show in a later turn rebinds it), hears its record's moves and is read once more when that turn ends (`turnEnded`), and a read naming another turn is refused |
 | `ConversationPanes.swift` | `ConversationPanes`: the live faces a conversation holds as panes (shown by `ConversationPanes+Show`), each by its id under its own page key (a fixed face, whose compositions' binds draw again from its reads' answers, or code whose face(input) is drawn again from the controls the user moves and its reads' answers), read once through the calling turn; the user's press on one of its controls (the value stands, and the answer says when the view broke with it), Send (drawn only on a face holding a control or an ask), Close (bound to the presentation it was drawn on, and refused, the pane left open, when the pane held then is a newer show; a taken-out one put back in its conversation, else ended where it stands), Take out (drawn while it is in its conversation), Close alone once it is over, Keep until it is a piece in Make (`ConversationPanes+Keep`), drawn unavailable, saying why in place, while its face fails or it follows one turn, by the same one calculation the words and the act use, its own glass look over the HUD's (published with the pane), the sessions answering now (which hold their asks), each published with the host it is out to, if any, and only for the showing it was drawn for, one pane or every pane closed (a pane not open closes with nothing changed, said already closed; one that could not come back is let go), the pane a call names, the pieces a close leaves in Make named with how each opens again, and each published face's sources admitted in one step and settled as the latest read of its own presentation (an older admission never publishes over a newer show), admitted again when another pane's close frees a live slot |
 | `DeskFaceItem.swift` | The selected Desk item's canonical details, dependencies, pursuit, notes and references as Desk packet facts; `DeskPieceShelf`, the Make records of only the pieces its items and the table name |
 | `HomeFace+Rows.swift` | Home's sections as keyed facts with the stem's verdict codes; approvals and the night's trials as the user's levers |
 | `HomeFace.swift` | Home packet for `native-home`: named owner facts, thoughts, owed, attention and gaps |
 | `InboxSettledRows.swift` | A settled Inbox card's drawn row, kept until its matter, its approval record or the day its clock words are told by changes |
 | `LiveFaces+Place.swift` | A read of a place the app opens (a page, or an item on one, `Read.place`): taken through the caller's own door, whose refusal is its answer, then drawn by the page's owner (`Drawn`: its face with its levers, and its own row's words and tone; an agent's work by its job's state), and heard again when its page is published |
-| `LiveFaces+Read.swift` | A live face's declared reads (`{action, args?, on?, every?}`, at most 8, every at least 5 seconds; a `turn.plan` cause in a saved read is let go, since no turn has a plan) and each read's answer as the face reads it (`{value, at, age, stale}`, `value` what an ability's run returned without its run receipt, and any other action's answer without the door's receipt, a change in value, drawing, error or error code reaching the view, `{error, at, age, stale}`, or a failed re-read's `error` beside the last good `value` and `at`, stale; a stale answer also says `confirmed`, the last time a read gave it; `past` holds its good answers as they changed, `[{at, age, value}]`, every answer merged into it by one bounded merge, at most 120 within the last hour and 256 KB, kept while the face is held, filtered by age when it draws and given only the room the face input has left after the current answers and controls) |
+| `LiveFaces+Read.swift` | A live face's declared reads (`{action, args?, on?, every?}`, at most 8, every at least 5 seconds; a `turn.plan` cause in a saved read is let go, since no turn has a plan) and each read's answer as the face reads it (`{value, at, age, stale}`, `value` what an ability's run returned without its run receipt, and any other action's answer without the door's receipt, incomplete answers marked `partial` for display only, a change in value, coverage, drawing, error or error code reaching the view, `{error, at, age, stale}`, or a failed re-read's `error` beside the last good `value` and `at`, stale; a stale answer also says `confirmed`, the last time a read gave it; `past` holds its good answers as they changed, `[{at, age, value}]`, every answer merged into it by one bounded merge, at most 120 within the last hour and 256 KB, kept while the face is held, filtered by age when it draws and given only the room the face input has left after the current answers and controls) |
 | `LiveFaces.swift` | `LiveFaces`: the one feeder of live faces (a conversation's pane, a kept page whose notebook declares reads, withdrawn when its notebook declares none; a showing's slot is its own, so an older showing of the page never reads or withdraws a newer one's): while the page is on screen its reads are read again under the app's own read authority by their causes (a signal, the turn record's `turn.step` among them and heard only by a `turn.record` read of the turn that moved, a file, a declared interval held on the one clock; a signalled read, or a turn record's read re-checked on sight, runs once at a time with at most one more owed, its slot taken before its work starts; the bus is heard before any read is checked) and each new answer goes to the face's owner, as does a read that stops answering on its interval and goes stale; unseen, nothing reads, and a page back in sight after its answers aged is drawn again so their ages are true |
 | `NativeAgentEngine+CognitionFace.swift` | Cognition and memory upkeep packets, held collection reads and canonical user commands |
 | `NativeAgentEngine+CollectionPackets.swift` | Dream and graph packets, revision-bound collection demands and canonical selected items |
@@ -4313,7 +4218,7 @@ Directory: `Modules/NativeAgentCore/Sources/BodyRuntime/ScheduledWork/`
 <!-- BEGIN GENERATED BLUEPRINT: Modules/NativeAgentCore/Sources/BodyRuntime/ScheduledWork/ -->
 | File | Owns |
 |---|---|
-| `ClockWork+Cycles.swift` | The dream and REM cards' wording and today's diary entries |
+| `ClockWork+Cycles.swift` | The dream and REM cards' wording and confirmed diary entries |
 | `ClockWork+ScheduledReads.swift` | Read watch deltas, without what a granted sense already heard, every changed row in the content it is heard by, and scheduled scan news |
 | `ClockWork.swift` | Settle dream and REM cycles and deliver their matters |
 | `IntentionClock.swift` | `IntentionClock`: a MY QUEUE rhythm's occurrences from its own anchors and end |
@@ -4422,6 +4327,7 @@ delivery hold.
 | `TelegramBotError.swift` | Telegram request and transport failure wording. |
 | `TelegramCallbackPayload.swift` | Shared Telegram callback envelope identity and command admission. |
 | `TelegramChatHandling.swift` | Sender identity stays separate from chat identity; what the message hands over from others travels beside its words; handlers return reply faces |
+| `TelegramChatSendLane.swift` | One send at a time per chat, cancellable while queued, respecting Telegram's retry interval without resending |
 | `TelegramCommandMenuStatus.swift` | `TelegramCommandMenuStatus`: command-menu synchronization status contract |
 | `TelegramCommandRegistry.swift` | Telegram command identity, registry and slash parsing. |
 | `TelegramCommandSender.swift` | Checked Telegram command sends to a selected chat or topic. |
@@ -4491,7 +4397,9 @@ Directory: `Modules/NativeAgentCore/Sources/BodyRuntime/Parts/`
 | `Parts+PuttingAway.swift` | The abilities that have not run for a month, with when they last ran, and the one act that puts the chosen ones away, each with the call that brings it back |
 | `Parts+Reading.swift` | Resolve part call identities and exact retained reads from the checked inventory |
 | `Parts+Rehearsal.swift` | Intercepted rehearsal and declared face input |
+| `Parts+Relive.swift` | Try a saved edit against recent runs without a live host and return a short comparison with its result page |
 | `Parts+Returns.swift` | What an ability's verbs say they return, checked against the part's own fixtures when it is saved |
+| `Parts+RunHistory.swift` | Read complete runs, direct returns with no child calls, and the original choices of attention |
 | `Parts+Save.swift` | `ability.save`: its declared arguments, checks and the exact candidate they make |
 | `Parts+Schedule.swift` | The clock's own reading of a part's or sense's schedule wake: checked before it is on, each part's declared to the clock on its own, and the next time promised only once the clock holds it |
 | `Parts+Staging.swift` | Stage a saved version, keep it once admitted or leave it a draft with what its examples missed, open or set aside its trial |
@@ -4523,32 +4431,31 @@ Directory: `Modules/NativeAgentCore/Sources/BodyRuntime/Copies/`
 <!-- BEGIN GENERATED BLUEPRINT: Modules/NativeAgentCore/Sources/BodyRuntime/Copies/ -->
 | File | Owns |
 |---|---|
-| `BackupTrigger.swift` | Why the daily rhythm makes a copy, as the cadence part answers it |
-| `CloudFiles.swift` | One file in iCloud Drive: whether its bytes are on this Mac, whether they have been sent, and bringing them down until they are here or iCloud says why not |
+| `CloudFiles.swift` | One file in iCloud Drive: whether its bytes are on this Mac, whether they have been sent, republishing a failed upload in place, and bringing them down until they are here or iCloud says why not |
 | `CopyArchive.swift` | One pack: its manifest first, then the files no earlier copy holds; read once, member by member, each checked against the manifest that names it |
 | `CopyFiles.swift` | What copies and exports share about files: an entry is present, confirmed absent or unreadable, digests, checked relative paths, consistent SQLite copies, durable JSON and an export registry row |
 | `CopyHistory+Evidence.swift` | Finds verified continuations across copy folders and brings forward only forgets and the clock's answers to declarations the chosen life already had, only for stores the copy replaces |
 | `CopyHistory.swift` | A history follows the agent across moves, a branch names one running life and the parent names the last snapshot it continued from |
 | `CopyKeeper.swift` | What is being done with copies now: one being made, a life being made ready with how far it is, one that is ready, or why the last try failed; every door asks and reads here |
 | `CopyLaw.swift` | One law of what a copy holds, what stays on this Mac, what is rebuilt, which folders anything can make again, which logs alone may stay behind in a crossing, and where no link may stand; the capture, the reader and the way back all ask it |
-| `CopyMaker.swift` | The one writer: makes a copy in this root's own folder, leans on the packs that already hold what has not changed, publishes it whole once its own reader accepts it and, for a daily copy, once no user is waiting, and retires only an older daily copy no other copy names |
+| `CopyMaker.swift` | The one writer: makes a copy in this root's own folder, leans on the packs that already hold what has not changed, publishes it whole once its own reader accepts it and, for the monthly copy, once no user is waiting, and retires surplus monthly copies only behind three confirmed uploads |
 | `CopyPlace+Adoption.swift` | The copies made before each root had a folder: read once, each judged by its own manifest, and moved into this root's folder only with every copy it leans on or that leans on it |
 | `CopyPlace.swift` | Where copies stand: this root's own folder in iCloud Drive, recorded in `backups/`, the same shape on this Mac when iCloud Drive is off, and the small file that says whose a folder is |
 | `CopyShelf.swift` | The one reader: every copy of this agent with the newest first, the other Macs' folders under their own names, and the older forms that still load |
-| `CopyStanding.swift` | What a copy stands on, answered once for the daily rhythm, Doctor, the app's readings and the page: the worst of its own archive and every pack it names, or not known while iCloud holds a record of one |
+| `CopyStanding.swift` | What a copy stands on, answered once for the monthly copy, Doctor, the app's readings and the page: local integrity apart from upload of the folder record and every required receipt and archive |
 | `CopyWords.swift` | How a moment, a size and what a copy holds are said to a person |
-| `CrossingPlan.swift` | The paths a restore will write and the room they need, charged where the download, staged life, database changes and scratch actually land |
+| `CrossingPlan.swift` | The paths a restore will write, matching local drafts to staged pairs, and the room they need, charged where the download, staged life, database changes and scratch actually land |
 | `EarlierLives.swift` | The lives set aside when the agent went back, each whole and itself a place to go back to; past the newest two, and past the newest two old restore points the old list names and nobody pinned, the disk clean-up offers them to the Trash |
 | `GoingBack+Launch.swift` | Before any owner opens: what the copy does not cover crosses, the two lives are exchanged in one rename, the people the copy knew join the contacts, and the life from before is put away whole; a failure before the exchange leaves this life as it was and says why, and so is a restore an earlier version left unfinished |
 | `GoingBack.swift` | Makes the next life ready beside this one while the agent keeps running: room first, each part brought down and read once, every file checked, links last |
 | `JSONDecoder+NativeAgent.swift` | The one decoder for records whose dates are ISO 8601 |
 | `LifeCapture+Databases.swift` | My moments and my mind held at one instant with the writes still owed to them, and every database copy left as one file that checks out |
-| `LifeCapture.swift` | One reading of the whole life: owners' stores held at one instant, unchanged files in verified packs stay there and the profile is staged with memory, the contacts go as who they are, a folder its tools can make again stays, and what is left out is named with its reason |
+| `LifeCapture.swift` | One reading of the whole life: the experience and cognition stores at one instant, selected files from the captured conversations, unchanged files in verified packs stay there and the profile is staged with memory, the contacts go as who they are, a folder its tools can make again stays, and what is left out is named with its reason |
 | `LifeCopy+Entry.swift` | `CopyEntry`: one copy of the agent as the backup actions answer and take it |
 | `LifeCopy.swift` | A copy of the whole life at one moment: its manifest, the receipt beside it, what a person can read about it, and the earlier forms it still loads from |
 | `LifeCrossing.swift` | What crosses from this life into the next before they are exchanged: everything a copy never holds, what the user had the agent forget, what the clock already did, and conversation versions no phone has seen |
 | `NextLife.swift` | The life being made ready beside this one: its folder, the one record that says which copy it is and whether it is whole, and taking it back |
-| `OffDiskBackupRunner.swift` | The daily rhythm: gives cadence the observed identity change and the newest sound copy off this Mac, has the one writer make the next, and reads the same standing to Doctor and the app |
+| `OffDiskBackupRunner.swift` | The monthly copy: checks publication at launch and daily, asks cadence about the newest usable capture, has the one writer make it, and reads the same standing to Doctor and the app |
 | `OldRestore.swift` | The restore an earlier version left unfinished in `backups/restore-intent.json`: which point it was going back to, what it had begun to replace and the safety copy it named |
 | `ProductionExport+Archive.swift` | Owner-selected copy scopes, coherent SQLite and credential exclusions. |
 | `URL+NativeRelativePath.swift` | A path inside the root, appended component by component |
@@ -4561,10 +4468,13 @@ Directory: `Modules/NativeAgentCore/Sources/BodyRuntime/AgentJobs/`
 <!-- BEGIN GENERATED BLUEPRINT: Modules/NativeAgentCore/Sources/BodyRuntime/AgentJobs/ -->
 | File | Owns |
 |---|---|
+| `ACPJobDoor+Grok.swift` | Grok CLI's background tool receipts and the saved updates of the exact prompt, read on file changes while its result is outstanding. |
 | `AgentJob+Attempt.swift` | The one saved attempt of a job: its id, the digest of its exact words, what it comes after, what the other side calls it, the stop asked of it and by whom, sent and answered, the ending proved for it and a program of it that did not confirm it closed; read once from jobs saved before it existed |
+| `AgentJob+Background.swift` | Work still owed after a turn, keyed by the other program's task identities, and the standing of a watch that lost sight of it. |
 | `AgentJob+Choices.swift` | What can be done with a commission now, each act named with its consequence and the exact attempt it means, derived once for the agent's reading, the return and the Desk |
+| `AgentJob+Delivery.swift` | Read the message of one attempt from the recipient’s evidence, separately from the job’s check, judgment and watch |
 | `AgentJob+Judgment.swift` | Accept, let go or continue one exact ending of one attempt without changing its delivery, and bind a commission to one Desk item |
-| `AgentJob+Relay.swift` | Successive questions and one report from the live Claude caller of this attempt, reconciled with the transcript under the job lock |
+| `AgentJob+Relay.swift` | The questions and the one report that come to this attempt's own reply address, during its turn or after, beside what its transcript says |
 | `AgentJob+Sight.swift` | Why the ending of an attempt is not known, in one saved value, with when it was last seen |
 | `AgentJob+Standing.swift` | How a commission stands, in one set of words: its short label, how it ended and what about it is not certain, said the same in the agent's reading, the return and the Desk |
 | `AgentJob.swift` | Saved commission, the one attempt it stands on, the ending it follows, Codex pickup evidence, shared progress and the identity of each request or ending. |
@@ -4583,7 +4493,7 @@ Directory: `Modules/NativeAgentCore/Sources/BodyRuntime/AgentJobs/`
 | `AgentJobs+Reading.swift` | Read, look again at or stop a job by the attempt that was seen, and the one reading of a job the agent gets, with its choices |
 | `AgentJobs+Receipt.swift` | The one receipt of the lines an await ended on: how each ended, its checked answer when small, what is uncertain and how to read the rest are placed first, and the long report takes what is left and says it is an excerpt |
 | `AgentJobs+Request.swift` | Checked job place, request envelope and completion requirements. |
-| `AgentJobs+Resume.swift` | Start an attempt in its own flight, end what runs when the app closes, and at launch bring each owed return and settle, follow or name unknown each open attempt by its own identity. |
+| `AgentJobs+Resume.swift` | Start an attempt in its own flight, end what runs when the app closes, and at launch bring each owed return and follow each open attempt by its own identity. |
 | `AgentJobs+Return.swift` | Bring a job's question or ending back to the conversation that gave it, once, in the same words its reading uses |
 | `AgentJobs+Settlement.swift` | Settle runner events and live sends: the attempt's ending is saved first, then its files, check and return, each kept as it is made so settling again finds them. |
 | `AgentJobs+Shape.swift` | Shape a commissioned line with its helper, notebook access, provider, conversation and answer contract |
@@ -4594,10 +4504,13 @@ Directory: `Modules/NativeAgentCore/Sources/BodyRuntime/AgentJobs/`
 | `ClaudeSessions+Catalog.swift` | Join Claude desktop's index with the sessions Claude Code's own records say are open, reading again only what changed; say each session's head and what was last asked, and give the story of one clear match |
 | `ClaudeSessions+Reading.swift` | Find a session's transcript by its ID, read its rows from the end, watch from a saved boundary, and prove what followed one exact message, distinguishing matched relay activity from verified endings |
 | `ClaudeSessions+Story.swift` | Read a Claude Code transcript from its end as exchanges, passing over the rows that say nothing about them, or only how its newest turn ended |
+| `ClaudeSessions+Tasks.swift` | Claude's stream and transcript identify background launches by tool use and task, and the notification that starts their reporting turn. With a report address, only the turn that heard the job leaves work that is the job's |
 | `ClaudeSessions.swift` | Claude Code session reads, and bounded cross-session sends through the approved contact to a session its own record says is open |
+| `CodexSessions+Children.swift` | Follow the child threads spawned by the matched Codex turn, through their own turn records, and the commands its app-server still runs, before handing back its answer. |
 | `CodexSessions+Reading.swift` | Codex threads and saved turns, how the turn of one exact attempt stands, and exact client matches that can wake the commissioning conversation’s active watch. |
+| `CodexSessions+Return.swift` | Follow one queued send through file changes or live Codex events to its exact turn and ending. |
 | `CodexSessions+Story.swift` | List Codex chats by their head and last ask, read one thread's saved turns as exchanges, and prove what one exact client message got |
-| `CodexSessions.swift` | Account limits and approved per-turn session reads, queue receipts and one return watch per send, with bounded file bursts and immediate live events. |
+| `CodexSessions.swift` | Codex account limits, approved connections, thread reads, queue submissions and exact stops. |
 | `DeliveryEntry.swift` | One retained reply delivery by destination and standing |
 | `JobDoorA2A.swift` | `A2AJobDoor`: a job as an A2A task under its attempt's message id, followed by its saved task id through read failures until it ends or is refused for good, asked to stop once with what was sent and answered saved, read first after a restart, and stopped only as the other side says so; its returned artifacts are written into the job's folder |
 | `JobDoorACP.swift` | `ACPJobDoor`: one ACP session in the job's folder, its attempt claimed as the session opens, a stop confirmed only by the prompt's own answer and a denial kept apart from it, what it had said kept when it does not finish, with permission requests delegated to `JobDoorBroker` |
@@ -4607,6 +4520,7 @@ Directory: `Modules/NativeAgentCore/Sources/BodyRuntime/AgentJobs/`
 | `JobDoorCodex.swift` | Start an exact Codex thread under the job envelope with the attempt's id on its message, find an earlier attempt by its saved turn or that id, and match an answer or a confirmed interruption to the admitted turn |
 | `JobDoorOut.swift` | One owner of a job's open requests and its published events: a question, its answer and the one ending go out in the order they became true |
 | `JobDoorRun.swift` | One run at a job door: its asks, the moment its words leave, and a halt that asks the other side to stop, waits for its answer and closes the connection only after |
+| `JobDoors+Record.swift` | Read a sent attempt from the program's record after either process leaves, without opening a new turn. |
 | `JobDoors.swift` | Shared job process launch, what an attempt without its own ending is called, import of an ending found on the other side, delivery of an answer apart from cleanup, and recipe checks. |
 | `JobEntry.swift` | The commission every job action answers and takes: where it stands, what it gave, what may be done with it now, and the awaited lines around it |
 | `JobPermissionRequest.swift` | Job request identity, words and which of them the other side wrote, who can answer it, how, the card it stands on, and the run that carries on from its answer. |
@@ -4633,7 +4547,8 @@ Directory: `Modules/NativeAgentCore/Sources/BodyRuntime/AgentJobs/`
 | `ReplyRecovery.swift` | Route wakes and deadlines to pending replies, saved destinations, requested results, conversations and pickup. |
 | `SessionEntries.swift` | The Codex thread and the Claude Code session every session action answers and takes, their lists, and the stop of a Codex turn |
 | `SessionExchange.swift` | One exchange as every read of another agent answers it, a contact's, a Codex thread's or a Claude session's: what was asked, what came of it and the evidence kept about it |
-| `SessionStory.swift` | The one shape a read of another agent's session answers in: its head, its exchanges newest first, and the page they fill |
+| `SessionStory+Ask.swift` | The ask a head read reached, passed privately from that call to its account and back into the next read of that peer and session, with the earlier exchange when the head changed |
+| `SessionStory.swift` | Shared coding session identifiers, result fields and paged stories. |
 | `SessionWords.swift` | The one judge, for both session readers, of which words in a saved message are the user's and what the rest of it is; and `Told`, a source text redacted whole, the only text a story may cut |
 | `WorkGiven+Now.swift` | The current work of other agents and helpers, from the same evidence and acknowledged rows as Ongoing work, optionally in one project |
 | `WorkGiven.swift` | The same page of commissioned jobs and separate reply receipts for agent.jobs and the agent's room. |
@@ -4686,7 +4601,7 @@ Directory: `Modules/NativeAgentCore/Sources/BodyRuntime/AppDoor/Admission/`
 | File | Owns |
 |---|---|
 | `AdmittingDoor.swift` | Invocation key for the admitting DoorPipeline |
-| `AppActionEnvironment.swift` | App effects and program-host binding for an admitted call |
+| `AppActionEnvironment.swift` | Bind the program host and settle app effects and permission remedies |
 | `AppActionExecution.swift` | Bound effects, execution context and notes |
 | `AppDoorReentry.swift` | Gated app re-entry port |
 | `AppDoorRoute.swift` | Held routing state for an admitted app call |
@@ -4698,12 +4613,12 @@ Directory: `Modules/NativeAgentCore/Sources/BodyRuntime/AppDoor/Admission/`
 | `DoorBoundCall.swift` | Held evidence from app action binding through settlement |
 | `DoorOperations.swift` | Bound action outcomes in completion order by outer invocation, projected once per result and together on the first |
 | `DoorPipeline+Approval.swift` | Call settlement, approval filing and replay resolution |
-| `DoorPipeline+CanonicalDispatch.swift` | Route normalized calls through the originating door and distinguish unbound job requests from contact lookups |
+| `DoorPipeline+CanonicalDispatch.swift` | Bind and route calls through the originating door to the workspace, conversations or traced admission |
 | `DoorPipeline+Execution.swift` | Execution of the admitted effect and its outcome; a press on a page that would send, buy, delete or sign in comes back with its terms and is judged again with them |
 | `DoorPipeline+Hand.swift` | Where a call meets the hand that stands before its verb: only the agent's own call does, never a card's replay, another's call or a call from inside that hand; the hand itself gets no decision and no reach, each act in it is decided as its own |
 | `DoorPipeline+Judgment.swift` | Trust judgments, replay identity and the owner of a decision |
 | `DoorPipeline+PeerTaint.swift` | Say whose words each answer holds, from its action's declaration and what the call read; the outermost answer carries the union, and an address, link or command that stands only in someone else's words is said there |
-| `DoorPipeline.swift` | File ceiling, Trust, exact replay and approval settlement for each call |
+| `DoorPipeline.swift` | Judge a bound call under the file ceiling, Trust, replay and approvals |
 | `PeerDataTaintDispatcher.swift` | Classify and preserve peer provenance |
 | `SecurityOriginContext+Turn.swift` | `SecurityOriginContext.currentTurn`: ingress-bound origin proof |
 | `ToolCausalBoundary.swift` | `ToolCausalBoundary` enum; `hasCanonicalMotorOwner`, `motorReference` |
@@ -4748,6 +4663,7 @@ Directory: `Modules/NativeAgentCore/Sources/BodyRuntime/AppDoor/Catalog/`
 | `ActionCatalogue.swift` | `ActionCatalogue`: every action, made when an ability or a sense changes and looked up by id, tool or page; the verbs a turn was served are laid over it |
 | `ActionDescriptor.swift` | Bind checked argument shapes, descriptions and executors |
 | `AppAction+Preview.swift` | Action-owned preview eligibility |
+| `AppAction+Understanding.swift` | Recognize goals, record subjects and wait causes before the door checks their ordinary form |
 | `AppAction.swift` | Action declarations, folded gates, argument policy and effect receipts |
 | `AppActions+AbilityGroup.swift` | Ability action declarations |
 | `AppActions+AgentGroup.swift` | Agent action declarations |
@@ -4757,12 +4673,12 @@ Directory: `Modules/NativeAgentCore/Sources/BodyRuntime/AppDoor/Catalog/`
 | `AppActions+CanvasCraft.swift` | pane.show guide topics for interaction, canvas, paths, kit, chart |
 | `AppActions+ChatGroup.swift` | Chat action declarations |
 | `AppActions+ChatHistoryGroup.swift` | ChatHistory action declarations |
-| `AppActions+ComesToMind.swift` | What an ask is offered at its opening: what asks like it used and what the agent does most lately, and for an ask with nothing near it what `find` sets apart by likeness, with the way the last such ask went; only what the hand does not hold |
+| `AppActions+ComesToMind.swift` | What an ask is offered at its opening: what asks like it used and what the agent does most lately, and for an ask with nothing near it what `find` sets apart by likeness, with the way the last such ask went; only what the hand does not hold, by its name alone |
 | `AppActions+CompositionCraft.swift` | pane.show guide topics for compositions, view |
 | `AppActions+Contracts.swift` | Argument shapes, dependency flags and canonical live contracts |
 | `AppActions+Declarations.swift` | Seed actions, owner schemas, fixed input and hot-action vocabulary |
 | `AppActions+DeskGroup.swift` | Desk action declarations |
-| `AppActions+Discovery.swift` | Guides, schema constraints, examples and scalar-list discovery |
+| `AppActions+Discovery.swift` | Guides, schema constraints, examples, argument binding and call advice |
 | `AppActions+FaceAuthority.swift` | What a page's call does, answered from this catalog for the marks `PartFaces` puts on what it sends a renderer. It carries authority when it is an action the catalog does not know, an irreversible one, one the user owns or reaches, one that takes or writes a secret, stages an approval or moves money, and a `setting.set` on a setting the registry decides for the user (owner-only, on Trust, or carrying a decision check that is not the mind's own) or does not know. It only looks when it carries none and its action is a read whose capabilities are all reads, or a `pane.show` that opens a Make piece or the table, which a press may do as it opens any other place. It grants when its action declares so (`AppAction.grants`), is unknown, or sets such a setting. No answer when the catalog or the settings cannot be read |
 | `AppActions+FilesGroup.swift` | Files action declarations |
 | `AppActions+HomeGroup.swift` | Home action declarations |
@@ -4810,6 +4726,7 @@ Directory: `Modules/NativeAgentCore/Sources/BodyRuntime/AppDoor/Dispatch/`
 | `ChatToolDispatchTracer+ActAccount.swift` | The account of an act at completion: what it did and came to, what it was about, what it answered and its steps in order |
 | `ChatToolDispatchTracer+BodyCall.swift` | A part the app asks for its value outside any act: what works leaves no act, anything else is recorded |
 | `ChatToolDispatchTracer+Called.swift` | A landed call of one action kept whole as a value (`called`): its own arguments exactly, only when no redactor would alter them, its action takes and writes no secret, and they fit 16 KiB |
+| `ChatToolDispatchTracer+Receipt.swift` | Select and redact result fields for dispatch receipts and act accounts |
 | `ChatToolDispatchTracer.swift` | One receipt for a call: an action and the tool it stands for, known before anything runs, are one act, and a call made to prepare it is its own; its no keeps owner, words and next step in the receipt, redacted |
 | `ChatToolInvocation+ToolParts.swift` | Typed invocation values for dispatcher, program and observation calls |
 | `ChatToolJSONRedaction.swift` | `ChatToolJSONRedaction`, `redactedResultJSON`: Redact before preview bounds. `redactedAnswer` hides every value under a credential's name; only where `find` and `ability.read` put an action's or ability's declared fields does the name stand with its description |
@@ -4822,12 +4739,11 @@ Directory: `Modules/NativeAgentCore/Sources/BodyRuntime/AppDoor/Dispatch/`
 | `RequestInteractionArgs.swift` | Declared arguments for `RequestInteractionArgs` |
 | `ResultPage.swift` | What reading a retained result answers: its whole value, one page, the lines that match, or the chosen paths |
 | `TimeNowArgs.swift` | Declared arguments for `TimeNowArgs` |
-| `ToolDispatchClient+Approval.swift` | Forward approval decisions through the dispatch client |
+| `ToolDispatchClient+Approval.swift` | Explain an unrecognized app action before execution or preview |
 | `ToolDispatchClient+Invocation.swift` | Dispatch with an explicit invocation |
-| `ToolDispatcher+ActionDispatch.swift` | Normalized execution, results and part-write receipts |
+| `ToolDispatcher+ActionDispatch.swift` | Consume exact admission before running the bound handler or scoped courier |
 | `ToolDispatcher+ActionValidation.swift` | Write-free action validation |
 | `ToolDispatcher+Approval.swift` | Resolve checked tool admission and approval; a native action's arguments are decoded as its run decodes them before any preflight, so a preview and an approval refuse what the run would |
-| `ToolDispatcher+ArgumentCoercion.swift` | `ToolDispatcher`: Boolean flag coercion |
 | `ToolDispatcher+HostRoutes.swift` | Grok, host-contact and desktop routes |
 | `ToolDispatcher+InlineInteraction.swift` | `ToolDispatcher`: `impl_request_interaction`, `requestedInteraction` with its permission and secret card stages |
 | `ToolDispatcher+ResultPage.swift` | Read retained results, distinguish script-only observations and flush pending receipts before offering an exact trace lookup |
@@ -4875,7 +4791,6 @@ Directory: `Modules/NativeAgentCore/Sources/BodyRuntime/AppDoor/Dispatch/ChatHis
 | `ToolDispatcher+ChatHistoryMessage.swift` | Keep selected-transcript gaps explicit. |
 | `ToolDispatcher+ChatHistoryMetadata.swift` | Session metadata and receipt coverage |
 | `ToolDispatcher+ChatHistoryMoment.swift` | Open one settled moment whole: every saved row of its exchange, words and receipts in order, a page at a time and how many lines of the conversation do not read, from the live conversation or its archive, with who it came from as its line had it |
-| `ToolDispatcher+ChatHistoryProjection.swift` | Project persisted messages and explicit receipts |
 | `ToolDispatcher+ChatHistoryReadout.swift` | Page transcript hits with trust and coverage |
 | `ToolDispatcher+ChatHistorySearch.swift` | Choose the messages a search may ask, then rank them by the words filed in the history index, all in one `HistoryPicture` and stopping when the search is stopped; receipts are opened and counted for the search that asks for them. Track row precedence only for conversations spanning files |
 <!-- END GENERATED BLUEPRINT -->
@@ -4938,12 +4853,14 @@ Directory: `Modules/NativeAgentCore/Sources/BodyRuntime/AppDoor/Dispatch/Desk/`
 | `DeskSetStatusArgs.swift` | Declared arguments for `DeskSetStatusArgs` |
 | `DeskUpdateItemArgs.swift` | Declared arguments for `DeskUpdateItemArgs` |
 | `DeskWaitArgs.swift` | Declared arguments for `DeskWaitArgs` |
-| `DeskWaitReading.swift` | `DeskWaitReading`: what the agent says work waits for, read into one row that can arrive, or refused with the two honest moves, a wait on a contact bound to the newest open message of mine it is to answer, a wait on a person's letter or text by their address or number, and the one reading of whether a committed row is it |
+| `DeskWaitReading+Moment.swift` | Read Desk and queue moments together, binding words and ids before filing one schedule or the first of several causes |
+| `DeskWaitReading.swift` | Validate the row that can arrive, bind a contact to an open send and recognize a committed answer |
 | `DeskWorkLogArgs.swift` | Declared arguments for `DeskWorkLogArgs` |
 | `ScheduleActions.swift` | Register scheduler actions and their private input shapes |
-| `ToolDispatcher+DeskMutations.swift` | `ToolDispatcher`; raw mutation admission; checked waits and close |
+| `ToolDispatcher+DeskMutations.swift` | `ToolDispatcher`; admit Desk edits and confirm saved work and closures |
 | `ToolDispatcher+DeskNotifications.swift` | `ToolDispatcher`; stable scopes, mute windows, nag settlement |
 | `ToolDispatcher+DeskRead.swift` | Canonical Desk paging with demand-driven text search and peer names |
+| `ToolDispatcher+DeskWaiting.swift` | Hand work back or wait for a party, cause, dependency or date |
 | `ToolDispatcher+TableChange.swift` | Checked board edits and placement |
 | `ToolDispatcher+TableRead.swift` | Table and piece reads with live facts |
 | `ToolDispatcher+WorkspaceDesk.swift` | Page Desk records, search hits, children, notes and links |
@@ -5001,7 +4918,7 @@ Directory: `Modules/NativeAgentCore/Sources/BodyRuntime/AppDoor/Dispatch/Helpers
 | `BotListArgs.swift` | Declared arguments for `BotListArgs` |
 | `BotPauseArgs.swift` | Declared arguments for `BotPauseArgs` |
 | `BotReply.swift` | The saved reply every helper reply action answers and takes, the page of them, the files it saved and a queued run |
-| `BotRunConversation.swift` | Preserve the initiating turn’s steering and recognize a requested check returned whole in its asking turn |
+| `BotRunConversation.swift` | Join only the same addressed check under the same permissions and recognize its whole answer in the asking turn |
 | `BotRunOnceArgs.swift` | Declared arguments for `BotRunOnceArgs` |
 | `BotSettingsFields.swift` | Helper settings with the notebook limits used when saving |
 | `BotUpdateArgs.swift` | Declared arguments for `BotUpdateArgs` |
@@ -5054,7 +4971,8 @@ Directory: `Modules/NativeAgentCore/Sources/BodyRuntime/AppDoor/Dispatch/Mac/`
 |---|---|
 | `ChatMacIntegrationToolBridge.swift` | Bind Mac integrations to the originating turn |
 | `FourVerbPixelAttachment.swift` | Crop before deduplication; a picture retains its capture provenance; a requested picture ends in one `Verdict`: attached, unchanged or unavailable with its reason; an act's comparable pictures say where the picture changed (its nearest clear change from the act's point), or that it differs only faintly or not at all at the sampled resolution, and crop the picture to a clear change, as evidence, never verification |
-| `MacActions+Act.swift` | One admitted Mac act and compound steps; an act or batch may name one of the app's windows by title |
+| `MacActArgs+Steps.swift` | Decode Mac gestures and ordered steps, including waits with an optional duration |
+| `MacActions+Act.swift` | Bind Mac act arguments and parsed steps for preview and execution |
 | `MacActions+Builder.swift` | File, Git, shell, SwiftPM, install, restart and remote nodes |
 | `MacActions+Controls.swift` | Clipboard, menus and Mac navigation |
 | `MacActions+Perception.swift` | Screen capture, Mac reads (a look may name one of the app's windows by title), pointing, wait and activity |
@@ -5067,12 +4985,13 @@ Directory: `Modules/NativeAgentCore/Sources/BodyRuntime/AppDoor/Dispatch/Mac/`
 | `SwiftToolDispatcherFourVerbLiveScene.swift` | Hold bounded visual motion and occlusion |
 | `SwiftToolDispatcherFourVerbPerceptionSource.swift` | `SwiftToolDispatcherFourVerbPerceptionSource`; masked capture; visual recognition; live preview |
 | `ToolDispatcher+ActivityQuery.swift` | `ToolDispatcher`: Bound reads by capture and origin gates. |
-| `ToolDispatcher+DesktopPixels.swift` | `ToolDispatcher`, `desktopPixelsRequested` (an app, part or window asks for that window, not the desktop), `desktopPixels`: the primary screen as the user sees it, in one picture; settled saves |
+| `ToolDispatcher+DesktopPixels.swift` | `ToolDispatcher`, `desktopPixelsRequested` (an app, part or window asks for that window, not the desktop), `desktopPixels`: the primary screen as the user sees it, in one picture; `screenPixels`: what every picture of the screen needs first, a model turn to show it in, the Screen Recording grant and a screen that is awake; settled saves |
 | `ToolDispatcher+MacControlNeed.swift` | `ToolDispatcher`: `macControlCategoryNeedEnvelope`, `builderFullMacRequired`, `fileOpsNeedEnvelope` |
 | `ToolDispatcher+MacIntegration.swift` | `ToolDispatcher`; declared integration admission; checked routes and maps |
 | `ToolDispatcher+MacPoint.swift` | `mac.point`: in a turn the user began, ring one control or spot a look found, or one of the app's own controls by name, with a one-line label; nothing is clicked |
-| `ToolDispatcher+MacVerbs.swift` | Execute the four admitted Mac verbs; an act's after is admitted as before, plus a plain text one judged on the act's window and quoted as the typed text when it holds text the call types; a step's until and within are admitted only together and a wait step is verb wait only; an act's deadline grows by the waits its steps declare; effects occurred only when input left the hand; a look, act or batch may name one of the app's windows by title |
+| `ToolDispatcher+MacVerbs.swift` | Resolve live Mac targets, run checked gestures and report observed effects |
 | `ToolDispatcher+MapAnswers.swift` | A place in Maps, the places near one and a route between two, as the maps actions answer them |
+| `ToolDispatcher+OwnWindows.swift` | `ToolDispatcher`, `ownWindowPixels`: a look at NativeAgent itself pictures each place its windows stand on the screen, as the user sees them, with their names; it keeps no frame, so no act and no ring can aim at it |
 | `VisionLiveSceneSnapshot.swift` | Dispatcher-local visual continuity snapshot |
 <!-- END GENERATED BLUEPRINT -->
 
@@ -5146,12 +5065,12 @@ Directory: `Modules/NativeAgentCore/Sources/BodyRuntime/Cognition/Attention/`
 | `Happening+Words.swift` | Give a turn whose words the news that opened it carried |
 | `MindStream+InHand.swift` | An hour of the agent's own given to the piece of work in hand, in its conversation, and counted as the hour it was |
 | `MindStream+Night.swift` | Night and rest admission, cognition settlement and handoff; every night runs on the mind's own turn, whoever asked for it; its dreams reach the mind through the record, as the owed happenings their publication posts, never handed over in memory. |
-| `MindStream+OwnPursuit.swift` | What a thought about a care says of its own thing: the open one and what it waits on, or the offer of a new one when the user has not refused one; and the one an hour goes back to |
+| `MindStream+OwnPursuit.swift` | Open pursuits on a care, what they wait on and the work in hand for an hour |
 | `MindStream+ReadQuestions.swift` | A thought compares the same checked passages at settlement and after reopening. Its terminal comparison releases the references and any redacted slices held only here. |
 | `MindStream+ReturnTurn.swift` | Run one return batch as a turn where it was asked for, under the narrowest reach of what made it; what has no place left is told in the agent's own stream |
 | `MindStream+Returns.swift` | Offer what is owed to a conversation in batches that share one destination, let go of what no longer stands and give every batch its one ending |
 | `MindStream+Settlement.swift` | Thought claims and checked completion from live, steered and recovered turns. Only source words from the successful reads of a thought no untrusted voice steers reach open questions. |
-| `MindStream+Thought.swift` | Thought admission and opening material. The mind notices, wanders, cares and rests; work runs in its own conversations. A dream is owed first and alone. Its thought opens only on its dreams, with no part offered, and asks what stays so the answer carries the dream into the lineage unsteered. |
+| `MindStream+Thought.swift` | Admit thoughts and gather their opening material, with owed dreams read together before other happenings |
 | `MindStream+Work.swift` | What woke a piece of work, checked against its Desk item before its conversation opens on it |
 | `MindStream.swift` | Attention-stream admission, held work, lifecycle and close settlement. |
 | `ResidentAttention.swift` | Hold the resident attention projection and its checked updates |
@@ -5169,7 +5088,8 @@ Directory: `Modules/NativeAgentCore/Sources/BodyRuntime/Contacts/Hosts/`
 | `AgentHostConfigWriter+Goose.swift` | `AgentHostConfigWriter`: `writeGooseEntry`, `removeGooseEntry` |
 | `AgentHostConfigWriter+Messaging.swift` | Messaging-permission grants and removal through checked host config splices. |
 | `AgentHostConfigWriter.swift` | Checked host file edits, staged replacement and owned backup transactions. |
-| `AgentHostConnection.swift` | `AgentHostConnection`, `builderWorkspaceRoot`, `isNamedConnect`, `verifySetup` |
+| `AgentHostConnection+Card.swift` | Describe proposed host settings and recognize the Claude inbound disclosure on an approval card. |
+| `AgentHostConnection.swift` | Propose, verify, connect and disconnect a host under its configuration lock. |
 | `AgentHostDirectory.swift` | `AgentHostDirectory`, `bridgeDiscoveryDirectory`, `peerDescriptorDirectory`, `installation.evidence`, `executables`, `discoveryWords`, `searchPaths`, `messagingPermissionsPath`, `messagingPermissionSyntax`, `worklog` |
 | `AgentHostRow+Codex.swift` | Discover the signed Codex client inside the registered Desktop app |
 | `AgentHostRow+SignedRelease.swift` | Keep an approved contact's program current across updates signed by the same vendor |
@@ -5243,20 +5163,21 @@ Directory: `Modules/NativeAgentCore/Sources/BodyRuntime/Conversations/Transcript
 | File | Owns |
 |---|---|
 | `ChatExport.swift` | Render conversation and message Markdown exports, each shown view as its title, time and text or table |
-| `ChatMessage.swift` | Checked transcript codec and shared chat protocol conformances |
+| `ChatMessage.swift` | Checked transcript codec and shared chat protocol conformances. Saved, live and drawn copies share the same metadata until edited |
 | `ChatMessageMetadata+Tags.swift` | Stored tags for setup, transcript and turn failure |
 | `ChatSecretRedactor.swift` | `ChatSecretRedactor` typealias |
 | `ChatSessionDirective.swift` | `ChatSessionDirective.recordURL`. |
 | `ChatSessionIndexReconciler.swift` | `ChatSessionIndexReconciler` actor; `reconcile` selects repairs and commits through ChatSessionIndexFile |
-| `ChatShellConversationRow.swift` | Project conversation titles, previews, sorting and room classification |
+| `ChatShellConversationRow.swift` | Choose conversation titles, classify automated openings and prepare previews |
 | `ChatShellEnvelope.swift` | Project message provenance and bridge routing metadata |
 | `ChatShellOpeningLine.swift` | Read and cache revision-keyed opening speech and last turns |
 | `ChatStreamingTailBox.swift` | Live streaming tail and its settled content |
 | `ChatTranscriptDidChange.swift` | Typed transcript invalidation notification |
 | `ChatTranscriptEvidenceRendering+Call.swift` | One earlier call in history: the agent's own words for the step, what it asked and what came back in brief, the smallest facts whole, then the longest words, clipped with their full length named, and a count of what was left out |
+| `ChatTranscriptEvidenceRendering+Finding.swift` | One redacted observation from a saved result, with room for both its subject and its finding. A preview, an empty answer and missing evidence say different things |
 | `ChatTranscriptEvidenceRendering+Script.swift` | Keeps a script’s return without undo cues, naming the original length when clipped |
 | `ChatTranscriptEvidenceRendering+Whose.swift` | Whose words an earlier call read, from its receipt; a row saved before that was kept says what its action declares, and a script or ability that never knew says not recorded |
-| `ChatTranscriptEvidenceRendering+Work.swift` | `Work` folds proved changes, reads, failures, missing evidence and steps never started into the line that opens a settled moment |
+| `ChatTranscriptEvidenceRendering+Work.swift` | `Work` folds proved changes, the finding echoed in the answer, failures, missing evidence and steps never started into the line that opens a settled moment |
 | `ChatTranscriptEvidenceRendering.swift` | An earlier call in history: the agent's own words for the step, what it asked, what came back (clipped, its full length named) and the receipt's facts; what steered it and whose words it read stay marked |
 | `ChatTranscriptToolMessageKind.swift` | `ChatTranscriptToolMessageKind` enum; `pendingApprovalID`, `pendingApprovalReason` |
 | `ChatTurnCompleted.swift` | Typed terminal-turn notification |
@@ -5264,13 +5185,12 @@ Directory: `Modules/NativeAgentCore/Sources/BodyRuntime/Conversations/Transcript
 | `NativeAgentEngine+OpenWords.swift` | What a conversation shows of its own open things: the row of the thing some words stand for, as its page draws it, and which of its changes the undo still holds, with the user's press that takes back exactly the one it names |
 | `OutReadout.swift` | `OutReadout`: what is out right now, the Desk's own reading and the messages still waiting for an answer watched together, with their reading state, and the one line of it the Mac face shows as presence, with the place its words were said |
 | `PhonePositions.swift` | `PhonePositions`: where the phone finds things in one revision of a conversation, worked out once for that revision: the rows it shows and the print of the saved lines each is drawn from, the place the newest line that does not read is told at, and the cards. The rows someone names open only those rows |
+| `ReceiptSteps+Crossed.swift` | A bounded account of the changes in an open act, from the redacted receipt before clipping. Only Mail can say which address it accepted |
 | `ReceiptSteps.swift` | `ReceiptSteps` matches each receipt to its numbered request, keeps the proof in a bounded operation row and reads the same outcomes for history and the window |
 | `ReturnedWords.swift` | The message that opened a return, saved by identity in its batch. For unbound deliveries read the step at reservation. Only the surviving message supplies words. |
-| `TranscriptAttachmentPreview+Path.swift` | The small picture a thing sent to the phone carries, drawn from its saved file as `Sight` first sees it |
-| `TranscriptAttachmentPreviews.swift` | Prepare and cache the phone's attachment thumbnails |
+| `TranscriptAttachmentPreview+Path.swift` | The small picture a thing sent to the phone carries, drawn from its verified bytes as `Sight` first sees it |
 | `TranscriptChanges.swift` | `TranscriptChanges`: what a saved step left changed, read from its own receipt and named by the thing the action works on: a file, a Desk item, a setting's old and new value and the page that draws its row, a message, a memory, an ability; a read, a preview, a change to nothing and an act that names no such thing leave none; a refused or failed act stands as left undone; one an undo ended says how, from its own row (`UndoEnding`) |
 | `TranscriptExtent.swift` | `TranscriptExtent`: how many of a conversation's newest messages a page shows, reaching back to the ones it was already showing |
-| `TranscriptReadout+Attachments.swift` | Attach prepared previews to the phone's transcript groups and cards |
 | `TranscriptReadout.swift` | Transcript/card structures and page-bounded inline mounts |
 | `TranscriptRowFace+Mac.swift` | A saved row's face for the Mac and the phone: whose it is and its words, or what a step left changed |
 | `TranscriptsFacade+Reading.swift` | Read Chat counts, folds and saved cards together without publishing a display or decoding thumbnails for text, single saved messages without opening the rest, and one saved row as the agent is told it with whoever else wrote it |
@@ -5389,7 +5309,7 @@ Directory: `Modules/NativeAgentCore/Sources/BodyRuntime/Face/Projections/`
 | `CountsFeedProjection.swift` | `CountsFeedProjection`: off-main assembly of the waiting list, Today's newest news, what is still out, panel freshness and statuses, comparison and feed publication |
 | `CountsStatusProjection.swift` | `CountsStatusProjection`: ordered off-main health, capture, download and toast values, plus phone page invalidation |
 | `DeskActivityPresentation.swift` | Desk availability, movement and expiry; one evidence per item from all of its jobs: a question first, then movement, a wait, an unjudged ending |
-| `DeskBoardRead.swift` | Checked Desk snapshot, what waits on the user as it stood, and independent source failures |
+| `DeskBoardRead.swift` | One circulation and job reading per revision, joined once for every view, with independently refreshed waiting and overview |
 | `DeskPagePresentation.swift` | Desk page snapshots, measured activity, parking and next state deadline; stuck-reason words |
 | `EngineFaceCognitionProjection.swift` | Frozen Observatory detail becomes finished controls, sections, body signals and provenance rows |
 | `EngineFaceContextProjection.swift` | Connection-held context summary rows; saved disclosure belongs to the document demand |
@@ -5402,7 +5322,6 @@ Directory: `Modules/NativeAgentCore/Sources/BodyRuntime/Face/Projections/`
 | `OtherRunningChats.swift` | Read concurrent work in other conversation rooms |
 | `PanelFreshnessOwner.swift` | `PanelFreshnessOwner`: canonical panel receipts, ordered refresh admission and off-main face publication |
 | `PresentationFaces.swift` | Root-scoped authored copy from frozen inputs; each copy key posts its finished snapshot to the face feed |
-| `PresentationValues.swift` | Display-string truncation |
 | `ProviderFaceProjection.swift` | Publish prepared composer controls in order, rebuilding off main only for changed provider or catalog inputs |
 | `RuntimeReadError.swift` | `RuntimeReadError`: unreadable feed detail shared by checked runtime readers |
 | `RuntimeReadProjection.swift` | Checked activity and the last observed input against the window of the model that ran |
@@ -5415,16 +5334,16 @@ Directory: `Modules/NativeAgentCore/Sources/BodyRuntime/Face/Projections/`
 | `TodayDay.swift` | `TodayDay`: the calendar agenda and open reminders the user lets the agent read, with the next change in either |
 | `TodayDreamDigest.swift` | Read the latest dream title and mood |
 | `TodayEndings.swift` | `TodayEndings`: the other agents' sessions that ended while the user was away from this Mac, the agent's own jobs left out; one stands until the user has seen it, its session goes on, or until the day after it ended is over |
-| `TodayReadout+Seen.swift` | What the user saw on the card or a finished piece shown in Today leaves the news: the matters behind each row they saw, and an agent's ending; a row that has changed since they saw it stays |
+| `TodayReadout+Seen.swift` | Only the matter shown in each seen row, an agent's ending or a finished piece leaves the news. A row that changed since it was seen stays |
 | `TodayReadout.swift` | Observe, coalesce and publish Today source changes, and tell the counts Today's newest news |
-| `TodaySource+News.swift` | What the user doesn't know yet: the matters `ForPerson` holds as news, those that finish something asked for in a conversation apart from the rest, one row for each conversation, its newest leading, with the matters each row stands for; only the rows held are put into words |
+| `TodaySource+News.swift` | News from `ForPerson`, finished requests apart from other changes, grouped by conversation. Each row counts the group and names only the newest matter it shows, by its conversation when that matter's own title is only the agent's name |
 | `TodaySource+Own.swift` | My day opens the version chosen, the outputs named by the work, or the exchange that left a finding. Each missing piece speaks for itself. |
 | `TodaySource+Piece.swift` | A finished Make choice on work the user continued, its exact read, the one completion matter and its place in What changed |
 | `TodaySource.swift` | Read Today sources with their gaps: the user's day with what they said they'd do, what they are counting on with what ended or broke it, and the agent's own day; what waits on the user is the waiting list's own section |
 | `TodayWords.swift` | Text as one line: markup out, and separate lines each ending as a sentence unless the next one carries it on |
 | `TurnCardReadout.swift` | `TurnCardReadout`; Off-main lifecycle and canonical approval projection |
 | `TurnFaceProjection+Record.swift` | Each posted turn face folded into its turn's `TurnRecord` with the lifecycle owner's clock (each conversation's shown turn and the newest 32 turns kept), a turn's record settled at its canonical settlement (its terminal trace persisted), when its conversation's lifecycle leaves or moves to another turn, or when the conversation goes, and each move told once as `TurnRecord.Moved` with the signals of the parts that moved; a settlement with no record is still told as an end |
-| `TurnFaceProjection.swift` | `TurnFaceProjection`: off-main finished turn faces, ordered from canonical owners, each made again only when its own conversation's reading moved, each posted face also folded into its turn's record |
+| `TurnFaceProjection.swift` | `TurnFaceProjection`: off-main finished turn faces, ordered from canonical owners, one movement deadline per eligible turn and the lifecycle changes folded into its record |
 | `TurnRecord.swift` | `TurnRecord`: one turn's record as a view reads it (its steps gathered by their stable ids across every face of the turn, each with the agent's own title when it named the step, with the outcomes their receipts gave and when each was first seen finished, the newest 50 kept and at least as many earlier as it saw counted, the ids it let go bounded to as many as it keeps, what is answering, its clock from the lifecycle owner, when the record last moved), settled when the turn ends, and the one message (`Moved`) that says which of its parts moved (`turn.step`) and whether it ended |
 | `TurnRecordEntry.swift` | `TurnRecordEntry`: a turn's record as turn.record answers it (`TurnReading`), its steps numbered with the outcomes their receipts gave |
 | `WhatIsOut.swift` | `WhatIsOut`: what the agent said it would do or handed to someone and that is still open: each with the words and turn it was said in, how it stands and when it is next due, and the one piece of work in hand, read from the Desk, its jobs and the messages still waiting for an answer |
@@ -5486,6 +5405,7 @@ Directory: `Modules/NativeAgentCore/Sources/BodyRuntime/Memory/`
 | `MindMemoryJudgment+Counted.swift` | One question to the agent's own model: which of a few open things does what came in end or break, and in which of its words; an answer whose words do not stand there is no answer |
 | `MindMemoryJudgment+DigestEvidence.swift` | Redact, shape and budget the bounded judgment evidence packet |
 | `MindMemoryJudgment+Interpretation.swift` | Run the selected after-turn digest and retain its checked answer |
+| `MindMemoryJudgment+Message.swift` | Bind a promise with the Desk reader as of the exchange in which it was made |
 | `MindMemoryJudgment+Promises.swift` | Group promises against checked open Desk items |
 | `MindMemoryJudgment+Validation.swift` | Check each returned after-turn part, and the memories the reply is said to stand on, against its evidence |
 | `MindMemoryJudgment.swift` | Resolve judgment routes, invoke the provider and map failures |
@@ -5507,7 +5427,7 @@ Directory: `Modules/NativeAgentCore/Sources/BodyRuntime/Parts/HostBindings/`
 | `ToolPrimitiveBroker+AX.swift` | Authorized accessibility reads |
 | `ToolPrimitiveBroker+Arrivals.swift` | Held input and waiters |
 | `ToolPrimitiveBroker+Connections.swift` | Socket and listener lifecycle |
-| `ToolPrimitiveBroker+Fetch.swift` | Fetch transport and receipts |
+| `ToolPrimitiveBroker+Fetch.swift` | Fetch admission, credential capture, transport and receipts |
 | `ToolPrimitiveBroker+HTTPWire.swift` | HTTP, upgrade and event framing |
 | `ToolPrimitiveBroker+Model.swift` | Nested model calls and their effects: the turn's own model, at the lighter effort a part asks for where the model offers one, with the pictures a part hands it; `sets_off` puts the one question about what a step sets off |
 | `ToolPrimitiveBroker+Programs.swift` | Owned subprocess lifecycle; a program that would not end is read from its process group until it is gone |
@@ -5531,7 +5451,6 @@ Directory: `Modules/NativeAgentCore/Sources/BodyRuntime/PhoneSync/iCloud/`
 | `ICloudIncomingVerifier.swift` | One phone message checked against the pairing secret it must be signed with |
 | `ICloudPhoneCall.swift` | Signed bridge message and admitted phone route identity. |
 | `ICloudPhoneRoute.swift` | Admitted signed phone route and exact reply destination. |
-| `PhoneArrivalOrder.swift` | Phone messages of one conversation start in the order they were pressed; no conversation waits for another |
 | `PhoneReceipts.swift` | `PhoneReceipts`: what became of everything sent to and heard from a phone, one saved row for each message or alert, found by its own names (`RowStore`); the earlier file of all of them is taken over whole, every line in its order |
 | `iCloudBridge+ChatAdmission.swift` | Signed phone chat admission, reply bindings, the turn that read a joined message, recovery and settlement. |
 | `iCloudBridge+ChatRecord.swift` | `ChatRecord`: how one message between the agent and the phone stands, kept in `Asked`; what it says goes when its time is over, and its signed digest stays, so a repeat is still known for what it is |
@@ -5539,7 +5458,7 @@ Directory: `Modules/NativeAgentCore/Sources/BodyRuntime/PhoneSync/iCloud/`
 | `iCloudBridge+DeliveryReceipts.swift` | Signed phone receipts accept their matter's phone obligation at arrival; what each send and arrival says of itself to `PhoneReceipts` |
 | `iCloudBridge+Pairing.swift` | Exact-item reconciliation gates signing; account claims and phone connection facts. |
 | `iCloudBridge+Publication.swift` | Pairing-bound canonical status/catalog groups, presence, the goodbye before sleep or quit, and progress. |
-| `iCloudBridge+Receiving.swift` | What a phone's letter does here, how a taken message is delivered to its turn, the beat that settles what is still owed, and what each read of the conversation says about the link |
+| `iCloudBridge+Receiving.swift` | What a phone's letter does here, how a taken message is delivered to its turn, pairing and retention at the incoming read, and what each read of the conversation says about the link |
 | `iCloudBridge+ReplyDelivery.swift` | Observed acceptance, retained signed recovery and stable control and reply identities. |
 | `iCloudBridge+Senses.swift` | What a phone's own record says of its senses: each reading not known yet kept in the order it was taken, so the morning's first movement stays, and the newest of a sense told to the agent when it changed, with its age when it is old |
 | `iCloudBridge+SessionDelivery.swift` | A turn bound to a phone's route settles its saved answer when it ends; its words reach the phone through the conversation |
@@ -5557,14 +5476,14 @@ Directory: `Modules/NativeAgentCore/Sources/BodyRuntime/PhoneSync/Zone/`
 | `PhonePageBody.swift` | One page made ready for the phones: the Desk with its table drawn, or without the drawing when it can't be read or doesn't fit, and a page that can't go replaced by one that says why |
 | `ZoneHand+Answers.swift` | A signed phone answer is saved with its request before either the waiting call or the asking conversation takes it. Both read the same checked photo. |
 | `ZoneHand+Carrying.swift` | Everything else this Mac sends a phone goes as a letter in the zone; how a turn ended is written on the message it answers, words too long for it whole in a file under it, and an answer is accepted once its conversation is saved in the zone, and an alert is its letter and the record iOS shows it from |
-| `ZoneHand+Files.swift` | The files under the Mac's messages: each named with its size and hash, owed in the store until the zone has it, the newest conversation's first, one that fails holds back no other, one larger than the zone takes goes as a smaller copy, named so, once that is made, and one no longer shown leaves its number empty and the zone |
+| `ZoneHand+Files.swift` | The files under the Mac's messages: each pinned when its size and hash are read, owed in the store until the zone has it, the newest conversation's first, one that fails holds back no other, one larger than the zone takes goes as a smaller copy, named so, once that is made, and one no longer shown leaves its number empty and the zone |
 | `ZoneHand+Growing.swift` | An answer as it is written: one record, named from its first word as the row it is saved as, that grows while a phone is looking, the words and the things shown among them with their files, each save after the last and no rest before the first word or words committed before work |
-| `ZoneHand+Held.swift` | What this Mac holds of a phone's messages, settled with the zone: once per road every take that was only prepared is compared with the record there, and a message's end is written for the pairing it came from, before its held copy goes |
+| `ZoneHand+Held.swift` | What this Mac holds of a phone's messages, settled with the zone: one order for waiting, prepared and owned messages, released at registration, and a message's end is written for the pairing it came from, before its held copy goes |
 | `ZoneHand+Laying.swift` | The Mac's transcripts laid into the zone: every conversation, every row in its place, only what differs written, and what left the Mac taken out with its files; one laying comes from one reading, let go when it ends, and a conversation that changed meanwhile starts over before anything is taken out; an answer that ended rings the phone in the save that brings it; a row is drawn again only when its place, the drawing's form or anything it was drawn from differs, whatever build drew it, the newest first, and at utility priority while nobody waits for its conversation |
 | `ZoneHand+Newest.swift` | The names of our conversation's newest rows, written as soon as those rows are laid, whatever other conversations do, and taken away when there is no conversation of ours; a phone that lacks many reads these first |
 | `ZoneHand+Now.swift` | What waits, page delivery and saved reply readings for the phones. Only a change in what waits rings. |
 | `ZoneHand+Pages.swift` | The agent's pages laid for the phones, each its own thing: written when its own reading moved and at no other time, only while a phone looks, when one asks for them once, or for the Doctor's repair, which writes them all; one that left the Mac is taken out, and none rings |
-| `ZoneHand+Reading.swift` | What the phones wrote after this Mac's place: their messages, their letters and their own presence, which a message brings with it, the conversation someone speaks in there opened as a composer opens it (`HeldOpenings`), how long their last talks took, times only, the newest reading of each sense, and the pages it asks for though nobody looks; a page that could not be fetched is asked for again; the zone is read first and made only when it is missing, and an answer to a request stays, so there is only ever one |
+| `ZoneHand+Reading.swift` | What the phones wrote after this Mac's place: their messages, their letters and their own presence, which a message brings with it, the conversation someone speaks in there opened as a composer opens it (`HeldOpenings`), how long their last talks took, times only, the newest reading of each sense, and the pages it asks for though nobody looks; a page that could not be fetched is asked for again; the zone is read first and made only when it is missing, and each device’s answer stays after handling |
 | `ZoneHand+Requests.swift` | The Mac's requests of the phone, one Asked row per ID holding its pairing, return address, signed letter until pickup and first answer through delivery |
 | `ZoneHand+Sources.swift` | What a phone row reads from outside its conversation, when a signal says it may differ: the conversations whose rows show a card, or name a Desk item by another title than it has now, are laid again, and so is the one being laid |
 | `ZoneHand+Taking.swift` | A phone's message becomes the Mac's: its files and the words too long for its record fetched, itself held here, then the pen taken only if nobody changed it first, and only then answered; one that cannot be started ends in words and the line moves on |
@@ -5582,7 +5501,6 @@ Directory: `Modules/NativeAgentCore/Sources/BodyRuntime/Settings/`
 | `ComposerState.swift` | `ComposerState`: a conversation's message box as the window holds it, answered by every action that works it; `ComposerReading` says it or why it could not be read |
 | `ConversationEntry.swift` | `ConversationEntry`: a conversation as chat.list finds it and every chat action takes and answers it; `ConversationList`, `ConversationExport`, `RepliesStopped`: the conversations whose reply a stop ended |
 | `InboxNote.swift` | `InboxNote`: a note in the Inbox as it is listed and read; `InboxSettled` and `InboxActed`: what putting notes away and acting on one answer |
-| `MobileTrustAction+PresetAction.swift` | trust preset action receipts |
 | `MobileTrustAction+PresetPolicy.swift` | Plan the policy changes for a mobile Trust preset |
 | `MoodTintPreference.swift` | Persisted mood tint preference |
 | `NotificationDefaults+ToolInput.swift` | `NotificationDefaults`: `parseInput` |
@@ -5611,7 +5529,6 @@ Directory: `Modules/NativeAgentCore/Sources/BodyRuntime/Settings/`
 | `QuietSettingsHostProvider.swift` | Resolve the mounted Settings host |
 | `QuietToolHost.swift` | UI-backed app actions |
 | `QuietToolPresentationPort.swift` | Page presentation interface |
-| `QuietTrustPresetOutcome.swift` | Receipt for applying a Trust preset |
 | `QuietWriteDetail.swift` | Owned readback detail after a Settings write |
 | `SettingsActions+Authority.swift` | Decision checks, direction rules and value decoding |
 | `SettingsActions+AuthorityRows.swift` | Trust, posture and Mac control settings |
@@ -5651,7 +5568,7 @@ Directory: `Modules/NativeAgentCore/Sources/BodyRuntime/Surfaces/Telegram/PollLo
 | `TelegramLongPollSession.swift` | Per-session offset and health checkpoint state for Telegram long polling. |
 | `TelegramMessage+Belonging.swift` | Which Telegram messages are one act of their sender: the pictures of one album, and what was forwarded together with the words sent along; what an edit changed, and what stands in the message after it |
 | `TelegramOffsetCursor.swift` | `TelegramOffsetCursor`: monotonic; only missing state bootstraps |
-| `TelegramPollBackoff.swift` | `TelegramExponentialBackoff`, `TelegramErrorLog`: bounded locked rotation |
+| `TelegramPollBackoff.swift` | `TelegramExponentialBackoff`, `TelegramErrorLog`: poll and menu backoff respect Telegram’s delay. The error log rotates under lock. |
 | `TelegramPollLoop+Approvals.swift` | `TelegramPollLoop`: an allowlisted sender's card answers go to the card's matter's Inbox row |
 | `TelegramPollLoop+Chat.swift` | Telegram chat turn execution, evidence and terminal outcome. |
 | `TelegramPollLoop+ChatProgress.swift` | `TelegramPollLoop`, `makeTurnProgressCard`, `makeAssistantDelivery`, `makeProgressSink` |
@@ -5663,7 +5580,7 @@ Directory: `Modules/NativeAgentCore/Sources/BodyRuntime/Surfaces/Telegram/PollLo
 | `TelegramPollLoop+SessionDelivery.swift` | Resolve bound destinations and join previews before journal recovery |
 | `TelegramPollLoop+StateReceipts.swift` | `TelegramPollLoop`: sole checked state.json reader and mutation owner (`readState`, `mutateState`) for polling and status consumers; only missing state is empty, and unreadable/non-object state fails with a dedicated telegram/state.json error and is never overwritten; bot ingress validates its current identity without global-storage migration; `writeStatePatch`, `botTokenFingerprint`, `discoverSenders`; bounded setup pages persist in the canonical inbox before the bot cursor advances |
 | `TelegramPollLoop+Status.swift` | Telegram command status and bounded turn previews. |
-| `TelegramPollLoop+Transport.swift` | Checked Bot API calls; one send per admission; server-prescribed pacing and per-chat serialization |
+| `TelegramPollLoop+Transport.swift` | Checked Bot API calls for messages, files, chat actions, callbacks and commands |
 | `TelegramPollLoop+TurnControls.swift` | `TelegramPollLoop`: `handleTurnControlCallback`, `refreshLiveTurnCard`, `requestLiveTurnStop` |
 | `TelegramPollLoop+Updates.swift` | `TelegramPollLoop`: one claimed update's stages from durable claim to settlement: `processUpdate` (claim, offset, processing, completion), `routeUpdate` (card buttons, then the message), `readIncomingMessage` (sender, mention and attachment admission), `routeCommand`, `startChatTurn` (pinned session, Stop, and the tracked turn that holds its readings and its opening until it ends) |
 | `TelegramPollLoop.swift` | Durable admission; admitted generation never replays from missing output; `tickOutcome` reconciles and processes durable claims before polling and processing new updates |
@@ -5684,8 +5601,11 @@ Directory: `Modules/NativeAgentCore/Sources/BodyRuntime/Turns/Admission/`
 <!-- BEGIN GENERATED BLUEPRINT: Modules/NativeAgentCore/Sources/BodyRuntime/Turns/Admission/ -->
 | File | Owns |
 |---|---|
+| `ChatTurnSteering+Speech.swift` | One speaker entering another conversation at a time, through the saving of its words. A turn waiting on the speaker hears it in place |
 | `ChatTurnSteering.swift` | Open turns and waiting arrivals; joined-message evidence prevents guessed approval attribution |
+| `CrossedMessage.swift` | Read the sending conversation against the receiving one at admission. Hold that reading on the user's row, and the open act's outcome there once, independently of delivery |
 | `GlobalHotkeyVoiceTurn.swift` | `GlobalHotkeyVoiceTurn`: each hold is one recording, begun at the press and bound to the conversation it began in, whose turn is prepared with the words as they come (`HeldOpenings`), then handed to normal chat admission or kept there unsent |
+| `HeardPromises.swift` | The opening and joined words held through their reader's settlement and judgment, the promises filed from its conversation meanwhile, and per-message subject decisions for catch-up after both |
 | `MessageAttribution+Admission.swift` | Bind verified senders and answering doors to incoming words |
 | `MessageDelivery.swift` | Bind a saved message to the turn that took it, finish interrupted deliveries from the reader's checkpoint and resolve replays under the transcript lock |
 | `NativeAgentEngine+IntentChat.swift` | `NativeAgentEngine.replyToIntent`; Capture location before queue admission; files come already read by the tray's rules |
@@ -5726,7 +5646,7 @@ Directory: `Modules/NativeAgentCore/Sources/BodyRuntime/Turns/Presentation/`
 | `MacChatRetrySnapshot.swift` | `MacChatRetrySnapshot` struct; `capture`, `stillMatchesLocal` |
 | `MacChatSessionTransactions.swift` | `LatestRead`; `write`; Transactional selection and rename |
 | `MacChatTurnActivity.swift` | Classify native chat movement and unstarted results at its activity boundary |
-| `MacChatTurnExecution.swift` | `NativeAgentEngine`, `TurnsFacade.runtime`, `MacChatTurnPresentationPort`; Ordered stream settlement; a conversation cleared with its panes and their drawings, and let go through one door (`letGo`: its panes, drawings, messages and standing transcript), when the user archives it or when retention says it is past its time and nothing of it is in use (a live or waiting view, a running turn, the selected conversation) |
+| `MacChatTurnExecution.swift` | Run, resume and regenerate Mac chat turns and present their ordered stream |
 | `MacChatTurnLifecycleReducer.swift` | Reduce checked lifecycle facts into native presentation state |
 | `MacChatTurnLifecycleRestartRepair.swift` | Reconcile persisted lifecycle state with exact transcript proof |
 | `MacChatTurnLifecycleState.swift` | Hold payload-free lifecycle state and accepted evidence |
@@ -5739,7 +5659,8 @@ Directory: `Modules/NativeAgentCore/Sources/BodyRuntime/Turns/Presentation/`
 | `MacChatTurnRuntime.swift` | Canonical Mac admission, lifecycle and preview state |
 | `MacChatTurnStreamSettlement.swift` | Joined Mac/helper stream settlement |
 | `MacChatTurnTranscriptProofReader.swift` | Read bounded exact terminal proof from a transcript; a turn with no reply that left the no-account card open waits on the person |
-| `ReadAloud.swift` | What this Mac reads aloud, each reading held by its operation from the first moment and shown to the window: an answer as it grows, once, in the conversation the user has open and only when they asked for it, taken up again when their words join its turn, or one message they chose; and where they cut in on it, kept for their next words there; one heard to its end is known (`ForPerson`) |
+| `NativeAgentEngine+TranscriptLifetime.swift` | Clear a conversation and share one archive path between the user and retention |
+| `ReadAloud.swift` | What this Mac reads aloud, each reading held by its operation from the first moment and shown to the window: an answer as it grows, once, in the conversation the user has open and only when they asked for it, taken up again when their words join its turn, or one message they chose; and where they cut in, held for their next words and resumed only by the saved answer to that question; one heard to its end is known (`ForPerson`) |
 | `StepThing.swift` | `StepThing`: the one thing a finished step read or opened, as the link that opens it for the user: a file at the path its owner resolved in the answer, a Desk item, a memory, a message, a web page, an agent's thread or a page of the app; a step has it only when every operation in it names that same thing |
 | `TurnPresentationReducer+Stream.swift` | `TurnPresentationReducer`: a turn's stream events folded into its one presentation, for every door that renders it |
 | `TurnsFacade+ScreenPreview.swift` | `TurnsFacade.receiveScreenPreview`: off-main encoded masked preview, scoped to its exact active turn |
@@ -5775,7 +5696,7 @@ Directory: `Modules/NativeAgentCore/Sources/BodyRuntime/Turns/Runner/`
 | `ChatTurnFailure.swift` | `ChatTurnFailure`; Retry from exact dispatch/effect evidence |
 | `ChatWrittenFileArtifacts.swift` | `ChatWrittenFileArtifacts`: whole-file receipt selection and canonical recovery references |
 | `CodexCompletionTranscriptEvidence.swift` | Read exact completion, attachment and saved-input evidence |
-| `MacChatFiles.swift` | The Mac composer's read-only snapshots, screen originals with pointer fractions, sources and live folder grants by id, released with the last draft or message |
+| `MacChatFiles.swift` | The Mac composer's read-only snapshots, screen originals with pointer fractions, sources and live folder grants by id, pinned for copies by saved messages and checkpoints, released after the last use |
 | `NativeAgentEngine+SessionDelivery.swift` | Bound-route reply delivery through canonical transcript and transport journals |
 | `ProactiveAssistantSpeech.swift` | `speakProactively`; Locked deduplicated speech and destination reconciliation |
 | `ProducedChatTurn.swift` | Result and delivery evidence held for settlement, one reference to everything that settles it |
@@ -5801,7 +5722,7 @@ Directory: `Modules/NativeAgentCore/Sources/BodyRuntime/Turns/Runner/`
 | `TurnRunner+Standing.swift` | The account and model a turn thinks with: what is chosen now, the wait while none of it stands, and the turn carried on from its own checkpoint when the choice changed under it |
 | `TurnRunner+StandingBotModel.swift` | Helper rounds, budget and stop boundaries, validated reports and action-free correction |
 | `TurnRunner+StreamFacade.swift` | `TurnRunner`,`chatStreamExecution`,`ChatStreamExecution` |
-| `TurnRunner+StructuredChat.swift` | Execute and settle structured chat with current helper notebook access |
+| `TurnRunner+StructuredChat.swift` | Run structured chat with current helper notebook access and hand its outcome to settlement |
 | `TurnRunner+ToolDispatching.swift` | `TurnRunner`: `makeTracedGatedDispatcher` |
 | `TurnRunner+ToolReceipts.swift` | `ToolReceipt`, `ToolProgress`; `TurnRunner.persistToolReceipt` |
 | `TurnRunner+TranscriptAppend.swift` | Compose transcript rows, measure what a row shows, whoever sent it, stamp provenance and what an answer stood on, commit under lock and publish, a piece in Make the user held as they wrote keeping where they said it; a replay returns the reader of the original message |
@@ -5820,7 +5741,8 @@ Directory: `Modules/NativeAgentCore/Sources/BodyRuntime/Waiting/`
 <!-- BEGIN GENERATED BLUEPRINT: Modules/NativeAgentCore/Sources/BodyRuntime/Waiting/ -->
 | `NativeAgentEngine+Waiting.swift` | Give each waiting list published to the Mac face, Today and the Inbox |
 | `WaitingFace+Reading.swift` | What waits on the user as facts a page reads (`waiting`), and as the agent reads it: a turn shown a matter another agent's words are in is marked with whose they are, and a passing glance names such a matter without its words |
-| `WaitingList+Matters.swift` | Which held records wait on the user, each once and whole: a pending approval owns the Inbox ask, job card and Desk wait that mirror it, a Desk item owns its question, every asking for the same grant is one matter its newest leads, an ask whose approval is gone says so and can be let go, each phone waiting to pair is its own, another agent's session that waits on the user is one with its question and where to answer it, and one still waits until it is answered, let go or withdrawn; whose words each carries, and the conversation its card stands in |
+| `WaitingList+Matters.swift` | Which held records wait on the user, each once and whole: a pending approval owns the Inbox ask, job card and Desk wait that mirror it, a Desk item owns its question, every asking for the same grant is one matter its newest leads, an ask whose approval is gone says so and can be let go, each phone waiting to pair is its own, another agent's session that waits on the user is one with its question and where to answer it, until answered or passed by; whose words each carries, and the conversation its card stands in |
+| `WaitingList+Questions.swift` | An ended coding question stays in the session but leaves the waiting list when the user writes there, elsewhere in that program or project, or to the agent about it |
 | `WaitingList.swift` | `WaitingList`, the one owner of what waits on the user: approvals, Inbox asks, Desk items, jobs, iPhone pairing and other agents' sessions held apart, a change reading its own source again, one publication, and the sources it could not read named beside what it holds; it has the owners put right a card its approval has no card for or has already settled, and a Desk question its approval answered |
 <!-- END GENERATED BLUEPRINT -->
 
@@ -5858,7 +5780,7 @@ that declines leaves earlier reads eligible; a committed `write` ends their righ
 | `ChatThreadKind.swift` | Chat thread classification and surface routing |
 | `ConversationAnchorPin.swift` | Saved transcript anchor session ID, source and update timestamp |
 | `DraftRevision.swift` | The answer and version opened in Revise, with the visible draft as it stood before the edit. The user row itself holds the edit |
-| `HeardTo.swift` | `HeardTo`: where an answer spoken aloud was cut short, by the answer it was and the last phrase heard whole, and whether the user cut in or the voice was stopped: kept on the next message they send in that conversation, told to the agent in one line there and drawn in the answer where it happened. A sender that knows none sends none |
+| `HeardTo.swift` | `HeardTo`: where an answer spoken aloud was cut short, by answer and checked phrase occurrence, and whether the user cut in or the voice was stopped: kept on the next message they send in that conversation, told to the agent in one line there and drawn in the answer where it happened. A sender that knows none sends none |
 | `InHand+Handed.swift` | `InHand.Part`: one thing a message hands over that its sender did not write there and then, with what it is and whose words it is; `InHand.handed` makes one thing in hand of all of them, every line of theirs marked so none can pass for a heading |
 | `InHand.swift` | `InHand`: the one thing the user holds in a conversation, words selected there or one thing by its name (a Desk item with the question it asks among them, `asked` naming that very question by the waiting row it is and its words), by the message, block and place it stands at and never by a character range, or, for a piece in Make, by its ref and version; or a thing from outside every conversation (`outside`), words selected in another app, what stood under the pointer, what a message hands over from others or a notification, which carries the conversation and message it names until the body looks them up; a chart reading frozen at the press (`Point`), an area of a picture or of one moment of a movie as parts of the whole (`Spot`), with the revision of the copy on screen and the file the body found it in; how it goes with a message from the phone; its words whole up to what a window carries, so the body can take secrets out before anything is shortened; the line it is shown as, cut at a word; what stands in its place when its words are gone; and, on the message it was sent with, the sentence the body told the agent once, unreadable to everyone when what the user would see beside it is missing |
 | `MadeFile.swift` | One version of a thing the agent made, asked for by the phone and carried from the Mac part by part: which piece, which part, what the file is called and how many parts it has |
@@ -5896,14 +5818,15 @@ that declines leaves earlier reads eligible; a committed `write` ends their righ
 | `DeviceSyncTransportResolver.swift` | Checked device-sync transport configuration |
 | `ICloudBridgeConstants.swift` | Bundle-owned iCloud identity and shared wire/storage namespaces |
 | `ICloudChatFileAccessPolicy.swift` | `ICloudChatFileAccessPolicy.Mode`, `normalized`: invalid modes stay refused; a saved ceiling is read in one place (`Ceiling(saved:)`), and written back as it was read; the `asked` mark older records carry holds nothing |
-| `ICloudTransactionRecord.swift` | Durable request and response identity and state |
-| `KnownWord.swift` | `KnownWord`: one alert or finished piece the user now knows, as a phone and its Mac tell each other in a letter; a letter that names neither says nothing |
+| `ICloudTransactionRecord.swift` | Both devices merge a transaction only for the same request, keeping its first date and evidence |
+| `KnownWord.swift` | `KnownWord`: one alert, finished piece or exact Today row the user now knows, as a phone and its Mac tell each other in a letter; a letter without one says nothing |
 | `NADeviceRole.swift` | Mac and phone sync roles |
 | `NADeviceSyncRecordType.swift` | CloudKit device-sync record families |
 | `NAMacPresence.swift` | Mac presence renewal, phone contact window and the word the Mac leaves with |
 | `NAPhoneForegroundPresence.swift` | Signed phone activity and verification window |
 | `PhoneAlert.swift` | The only words outside a phone alert, from the agent's name, kind, count and due time, even for an old letter or one the phone cannot read |
 | `PhoneConnection.swift` | `NAPhoneConnection`: pairing steps shared by the phone and Mac, transport and exchange assessment; `NAPhoneStanding`: connected and can-approve |
+| `PhoneDevice.swift` | The device's word for itself, read from UIKit at launch for use even off the main actor |
 | `PhoneMacControlAction.swift` | Phone Mac-control routes with native executors; Trust admission stays separate |
 | `PhonePlaceEvent.swift` | `PhonePlaceEvent`: authenticated cross-device place observations |
 | `PhoneRequest.swift` | `PhoneRequest` and `PhoneRequestResult`: typed signed bodies over the device chat lane; an ask for a photo or a place waits until it is answered or taken back, a settings change names the open session and the value it replaces |
@@ -6025,7 +5948,7 @@ that declines leaves earlier reads eligible; a committed `write` ends their righ
 | `PartFace+CardRow.swift` | Card row projection from a published page |
 | `PointerPresentation.swift` | Pointer position and current presentation |
 | `ProtectedWindow.swift` | Native window identity and bounds |
-| `ProtectedWindowsReport.swift` | Renderer-protected window inventory |
+| `ProtectedWindowsReport.swift` | Renderer-protected window inventory and the process it speaks for |
 | `RendererInspectorReport.swift` | Renderer Inspector subscription and observation state |
 | `RunFace.swift` | Checked run record and read state |
 | `SaidWords.swift` | `SaidWords`: the newest thing the agent said to the user in a conversation, known by its turn (its message when it has none), which settlement does not change; the message that draws it, whether it is still being written, its length, and whether it asks something or the conversation waits on the user |
@@ -6047,6 +5970,7 @@ that declines leaves earlier reads eligible; a committed `write` ends their righ
 | `Color+Hex.swift` | Fixed and appearance-aware SwiftUI hex colors |
 | `ContextFillPresentation.swift` | `ContextFillPresentation`: context usage share of a session's window; missing measurements remain unavailable |
 | `ConversationHand.swift` | `ConversationHand`: the one owner of what the user holds in a conversation (`InHand`), shared by every window that shows it: what was taken last, whatever it was, until another is taken, it is let go or a send reserves it; a name held on a live face (`FaceAttention`) is held here too and either one's letting go lets go of both; `HandTake`: what one press of a send took out of the hand, there for no other send, gone once it went and back in the hand when it was refused, or dropped with neither said, unless something was taken since; and `ConversationHands`, one hand for each conversation and each ask bar, every one of them letting go of a Desk question once it is answered from any |
+| `FaceAction.swift` | A view's environment action keeps its identity across redraws and calls the current handler |
 | `FaceActionButtonStyle.swift` | SwiftUI action button appearance and press state, each giving under the press like every button (`gives`): a filled one, the plain chip a row's lead action wears, or a quiet word (secondary ink, the door's hover wash on hover and the chip's wash on press) for the rest, wrapping at accessibility text sizes; an unfilled one takes the style's `lever` look when the door supplies one; `faceQuietButton()` gives a face's own quiet control that look on the Mac and leaves the phone's automatic button, so a tap on its List row still fires it |
 | `FaceArrivals.swift` | `FaceArrivals`: what a face was given and what it draws of it (`GivenFace`), and the one place a change to what is drawn is named, a row matched by its own id wherever it now stands on the page, unless its address says it is another thing (`Row.same`): arrived, moved, changed or left, and whose doing it was (the user's when an act of theirs began or ended since, or only what they folded changed). The user's goes in at once; the world's waits while a finger or the pointer is pressing there and the newest goes in when it lets go, except in a pane, whose words are asked about as they were shown. A first draw, another session, a page out of sight and what Find leaves move nothing in sight, but which row went where is worked out every time, so what is held for a row follows it. In a list, whose rows move only in the change that made them, what is given goes in inside its own animation |
 | `FaceAttention.swift` | `FaceAttention`: what the user points at in one face, held by its page session so it lives through redraws and goes with a pane: a canvas name explored independently of the question until Ask attaches it by showing, the name under the pointer or keyboard focus (and, on a chart, its link and the reading there), else the one a click holds until another click, a click on empty ground, Escape or a version without that name; what is held is told to a pane's body, one telling at a time in order, and, when a person's own press or key held it, is what the conversation its door speaks in has in the user's hand (`ConversationHand`, `FaceDoor.hand`), or the very thing its owner says that name is (`asks`, a charted table's row), let go there when the face lets go; the drag a mark is held by, which Escape ends first; and `FaceAttentionGround`, there only while something is held: empty ground whose click lets go, and Escape in its window |
@@ -6073,9 +5997,11 @@ that declines leaves earlier reads eligible; a committed `write` ends their righ
 | `FaceChartNotes.swift` | A chart's reference labels, placed by the face rather than Swift Charts so none sits on another: each reference's label (its words, else its value or ends; in small multiples the given words and movable labels) in medium caption type in its tone's ink (quiet when it names none or `secondary`) on the label plate, cut at the plot's width, a callout's above its dot (else below it), a line across's above it at the plot's leading edge (else below), a band's inside its top trailing corner, a line up's and an x range's at the plot's top over its x; each measured as drawn and set at its first spot inside the plot clear of every label already set (callouts first), else on the next free row of the plot, else at its own spot; only the grips stay up while the pointer rests, with keys and VoiceOver on the same slider |
 | `FaceChartPointing.swift` | A chart in its face's one attention: `FaceChartPlot`, where a chart's own proxy last drew its plot and every point of its series in it, stacked and grouped as the marks are, and what is under a point there (`FaceChartSpot`: a reference's own mark, else the nearest point or line of the plotted series by both x and y, else the band it lies in); `FaceChartPointing`, the exact endpoint or reference, its written value, column and drawing under the pointer told to the attention with the chart's link, and a keyboard and VoiceOver stop per name or charted cell behind the chart; and `FaceChartSense`, that spot as the pointer moves, held with its link and x by a click or tap, a click on nothing letting go |
 | `FaceChartScale.swift` | `FaceChartScale`: the chart family's numbers that never overflow: an extent over the finite values given (halved gaps before subtracting, so a bar's half-step padding stays finite; a single value widened by a hundredth of its size or by 1, whichever is larger, every end held to the largest finite number), x ticks at a round step chosen so the labels drawn (the last x among them) never number more than asked, and the nearest of a chart's x values to a pointer, so a cursor rests on an x the data holds |
-| `FaceChartView.swift` | A chart block drawn with Swift Charts in the family's inks on the door's caption type: smooth round-capped lines, each series after the first on its own dash (eight patterns, none repeated), rounded bars stacked, grouped or normalized on a zero baseline in the rule ink (stacked segments on one width parted by a thin seam in the label plate), areas fading down under their line (several stacked at a weight whose every boundary carries its series' line on its dash, grouped ones as a wash under each line), points each series in its own symbol, a series' uncertainty bands drawn behind its marks by `FaceChartBands` on a line, point, single or grouped area chart, a series' last point marked and a lone series' last value labelled on the label plate (the y scale padded to hold it inside the plot, so it never meets the axis name above), a sector ring of parts with its total on the door's figure type over its words in caption type, the pair centred in the ring and scaled down together by one factor when it would not fit inside the hole, its key beside the ring, or beneath it when the block is under 320 points wide so the ring keeps the width, a part worth 0 kept in the legend and the domain without a slice, a cell grid handed to `FaceCellGrid` and a line or point chart's small multiples to `FaceChartMultiples`; one series in the lead ink and several, or a ring's parts, in the inks' series palette, a series' picked ink (1 to 12) its palette place, a highlighted series keeping its hue on the full stroke while every other steps back to the muted greys (alternating two strengths, each 3:1 or more) on the fine stroke, its own dash and seams, drawn last only where nothing stacks, so stacked and grouped data keep their order; `accent` drawing in the lead ink and only good, warn and bad in their status inks; only horizontal gridlines, in the faint grid ink, and the zero line in the rule ink when the values cross it; tick labels with steady digits held off the plot, each given one place finer than the smallest step its axis can take (large numbers in short form only while that keeps them apart, years plain), a numeric x labelled at a round step chosen so its labels (the last x among them) never number more than asked or than one per 56 points of the block's width, a labelled x asking Swift Charts for about that many, each axis's name at its own end of its axis, every secondary word in the quiet ink; several lines (or grouped areas) named at their own ends (`FaceChartEnds`) while every name fits, else, or where the legend is asked, the key (`FaceChartKey`) beneath the plot; a numeric x spanning the data's and its references' extent through `FaceChartScale` (never overflowing) with its last x labelled, reference lines, bands, x ranges and callouts (a dot at the point), their labels set by `FaceChartNotes` so none sits on another and only movable labels stay up while the pointer rests; the pointer resting on the nearest x the chart holds, that one x shared through the face's `FaceAttention` with every chart naming the same link, or the x a name pointed at anywhere in the face stands at, what is not about that name receding, each showing a rule there with each series' value and band at that exact x on the plate at the plot's top inside it (or "no reading here"), a chart with no point at that x saying so on the plate; every value a reader asks for the exact value, or, when the chart's source wrote its values and places down (`FaceChartWords`), those very words, its axes in the same unit, its x labelled at the places it holds and a missing value a gap in the line; a ring's parts spoken with their share and a part worth 0 spoken from its legend row; non-finite values left out, and when nothing remains "Nothing to draw yet", inside the plot under the chart's own reference lines and bands when it declares them; changes easing on the door's glide (still under Reduce Motion), one stale note beneath when a bound read is stale; set from the block's top when a levelled row of columns makes the card taller |
+| `FaceChartView+Plots.swift` | Projects series and references onto the chart's x axis, keeping runs, bands and endpoints |
+| `FaceChartView.swift` | Swift Charts drawing, axes, legends, annotation placement and interaction for a chart block |
 | `FaceChartWords.swift` | What a chart's source wrote down, said by the chart in those very words: each value's own words by series and place, each numeric place's own words, the order its named places stand in, the unit its axis is labelled in, and which of its places are labelled so none meets the next |
-| `FaceCollectionView.swift` | Session-held collection continuations, nested item reads (an item read again keeps the reading it has on screen until the new one is here, and releases it then, or when that read fails or is stopped, so an older reading never answers for it; asked with other words it stays drawn, lit by the words it was read for, until theirs is here; the first reading of a collection goes on to the row the user's place names when its first part does not hold it; a collection whose source changed and could not be read again keeps only what the new source says) and a page's list with the item chosen from it (`FaceSelectionView`, in `FaceBeside`): the choice is the session's own (`FaceRecord.open`) unless the page supplies it, a row's link to its own page chooses that row, a chosen row that leaves a whole list gives way to its neighbour, and what a page's search found covers the list, which stays built and in its place beneath it |
+| `FaceCollectionView.swift` | Revision-bound collection and item demands, restoration and selection once a complete list establishes absence |
+| `FaceColumns.swift` | Grouping, spans and measurement for sections drawn beside one another |
 | `FaceControlLook.swift` | The look of a face's own controls: on a page drawn in the house hand (`facePageKit`, the Mac only) a typed field on the hover wash with a grid-ink rim and a rail-ink focus ring, a switch in the primary ink (solid with its knob cut through when on, hollow with a rim and a lit knob when off, so on and off part without colour; spoken and worked as the system's switch), a required choice of four or fewer flat options (on a row whose call stays put, `faceStaysPut`, the system's segments instead, so a press sends exactly the system's one call) as words on a quiet track with the chosen one on the rail ink (3:1 or more on the track, raised under Increase Contrast) and its word cut through, one keyboard stop whose arrows move the choice the way the track reads (the first arrow on an unset choice picks the near or far end) and a tap on the chosen one sends nothing, and any longer or nested choice the face's chip menu; elsewhere the system's field, switch, segments and menu; in either look, on either device, a choice whose segments are wider than all the room its row has is the menu instead; the phone's switch on the door's `on` track ink when on rather than the inherited tint |
 | `FaceDetailLines.swift` | A row's detail on its own full-width lines in the door's detail type and quiet ink: whole as written, never folded or cut, unless the row may be rearranged (`folds`); then to two lines (its lines joined into one run, or kept as they are when the row is whole) and truncated at the tail; only when words are hidden a quiet chevron beside the last line opens the whole detail as written and folds it again, held open by the page's session under the row's item so it stays open when the row is built again, measured at the width it is given; a detail that holds the words Find is looking for is open while it does, the user's own fold untouched, with them washed where they stand (`FaceFound`); the row's spoken label already carries every word, so the chevron is not spoken |
 | `FaceDocumentView.swift` | Held document reads, with the names a markdown one was found to hold, and the shared read-only TextKit view, its text on the same left edge as the rows around it (no side inset, no line padding), as tall as its text up to 480 points, markdown with its headings, lists, quotes and code blocks drawn, selection, Find and Copy |
@@ -6083,8 +6009,9 @@ that declines leaves earlier reads eligible; a committed `write` ends their righ
 | `FaceEscape.swift` | What Escape does in a window, decided in one place (`FaceEscapes.press`), nearest first: a thing being dragged goes back, an open find closes, then the field typed in has it, a character being composed or an open list (`FaceEscapeUser`), then what is held is let go; one key monitor for every window; what is held or open says so by a `FaceEscape` in its window, heeded where its holder `listens`; a window that has more for Escape to do (`FaceEscapeWindow`, a HUD pane, which folds last) hears the key itself and asks here first |
 | `FaceFence.swift` | The gates on the house hand (`facePageKit`). `keepsMain`: what keeps main's drawing exactly, untouched by the house look: Trust, the Inbox, a single item's sheet and the approvals list; a protected form or a secret field's section, and any section holding such a row; a row that, under it or in its cells, opens an approval or carries an approve or reject answer or an ability's approval (by its id, its call's verb or an interaction card's answer). `staysPut`: what the house look may restyle but never rearrange, a row (or a section with such a row, or a form submit) carrying a destructive action, an action that neither calls nor opens, a control without a call, or an action's or control's call the body did not mark `plain` from its catalog (an unmarked call, the default, carries authority; a row's ask is the user's word to the agent and never counts). And what a row's own press may do: `follows`, an action that opens something or whose call the body marked `looks`, never a destructive one or one that stands aside; `capsule`, a flow row drawn as one button because it opens, follows, or is named for its act, so any other act is drawn as its own button beside the row's words |
 | `FaceFilterPlace.swift` | Where a page's one filter field stands when its heading scrolls: over the gap the heading keeps for it, moving with the scroll, and at the top of the page with the scroll beginning under it while it is typed in or holds words; the same field throughout, so taking its place at the top never takes its focus |
+| `FaceFlow.swift` | Wrapping layout for controls and actions with explicit line starts |
 | `FaceFoldRow.swift` | `FaceFoldRow`: the one fold row every folded section and any page's own fold draw: its title in the door's row title type at the row's height and insets, a chevron that turns as it opens, the door's hover wash outside a list, the toggle on the shared motion, and a heading with its state spoken as open or folded; the card around it is the caller's |
-| `FaceFormView.swift` | Shared public and protected field drawing (each field's control drawn by `FaceControlLook`, a protected form always in the system's look; a protected form whose host draws its actions draws its secret field as the sheet's hero, full width and 36 pt tall with a visible focus ring, puts focus in it, leaves Return to the host's default button, and draws nothing while it has no field and nothing to report), validation and retained form settlement (main's drawing where the form is not in the house look: a protected or secret form, the phone, and every section `FaceFence.keepsMain` keeps; in the house look, `look`, the outcome said once as a row's is (`FaceActOutcome.said`), its words only when they say something else, a reason a field error already gives drawn only at the field, and refusals, field errors and an unresolved act in the trouble ink), a form refused by its own validation or the owner scrolled to its first wrong field in the order drawn with the caret in it and the field and reason spoken, and whether a form holds edits not yet submitted |
+| `FaceFormView.swift` | Public and protected form fields, explicit confirmation, validation, conflicts and outcomes |
 | `FaceFound.swift` | `FaceFound`: Find's one rule for a row (the words asked for, in its title, its detail, its value or its inline cells' titles, each by itself: `holds`) and the wash behind those words where the row draws them, the text that holds them drawn whole; a section hands its rows the words it was matched by as `faceFinds`, or the words a search outside it was read for (`faceLights`, from the reading's own request: the whole phrase, or each of its words where the phrase is not); where the chat's Find holds the row (`findMarks`) its own marks stand instead, and the text that holds the found place is drawn whole |
 | `FaceGaugeBar.swift` | A gauge's `bar` form, a bullet bar across the block's width: its label in the family's label and, on the same line at the trailing edge, its figure and unit (steady digits, rolling on change) over its state word in the state's ink; a 12-point track in the family's track ink with each zone a stronger band of it (critical stronger than warn) and, beneath the track, the zone itself drawn as warn a dashed 3-point line (from its line to the critical line, or to the worse end) and critical a solid 4-point line (from its line to the worse end) in the trouble and bad inks, a rule in the rule ink down through the track to that line where each zone begins, so the zones part by weight, pattern and place as well as hue; the value a 4-point round-capped bar along the track's middle in its state's ink (a dot above 0, nothing at 0); the target a 2-point primary rule across the whole track with "target" and its exact value beneath it, measured and centred on the marker but held inside the bar's width, wrapping on its own line rather than ever being cut when it is wider than the bar; the range's ends beneath at the two ends unless it is the plain 0 to 100 percent; the outside note and stale note as the dial has them |
 | `FaceGaugeView.swift` | A gauge block, a drawn instrument in its form: `bar` handed to `FaceGaugeBar`; otherwise its label in the family's label above a dial (as wide as it is given up to 176 points; a three-quarter ring open at the bottom, or with `ring` a full ring from the top): a round-capped track in the family's track ink, on the dial eleven one-point ticks inside it (the two ends and the middle longer, in the rule ink; the rest shorter, in the faint grid ink), its warn and critical zones told apart from each other and from the track without hue (outside the track, warn a dashed 3-point arc from its line to the critical line, or to the worse end when there is none, critical a solid 4-point arc from its line to the worse end, toward the start with low_is_bad, in the trouble and bad inks; the track itself stronger inside each zone, more in critical; and a rule across the track where each zone begins), its target a 2-point primary marker across the track and out past it, with "target" and its exact value in medium caption type printed in the centre under the state word when that line, measured, fits the hole and the type is not an accessibility size, else on its own line beneath the dial, wrapping rather than ever being cut, the shown, rounded value's share as the gauge reports it (each place found after scaling the range by its largest magnitude, so a range whose width overflows still places it) as a round-capped arc in its state's ink (the lead ink while normal, the trouble ink when its exact value is at or past its warn line, the bad ink at or past its critical line; a dot above 0, the arc hidden at 0, never past the end), its figure and unit centred in the ring on the door's figure type with steady digits over its state word (its zone's name, Normal, Warning or Critical by default, in the state's ink, medium caption) when it has a line or named zones, both fitted to the hole, the range's ends under the dial's two ends (under the ring as one line) unless it is the plain 0 to 100 percent, a plain note when the value is outside its range, the arc easing and the figure rolling on the door's glide (still under Reduce Motion), its track and ticks stronger under Increase Contrast through the family's inks, the figure, arc and word in the quiet ink when stale unless contrast is raised, and one spoken line with its state and its target said exactly; set from the block's top when a levelled row of columns makes the card taller |
@@ -6100,9 +6027,9 @@ that declines leaves earlier reads eligible; a committed `write` ends their righ
 | `FaceProtectedForm.swift` | Transient secret fields use named native receivers outside page edits and retained operations; a host may draw the form's actions and its close through a `FaceProtectedFormHandle` while the secret still travels only through the form, and that close waits while a write is in flight or unconfirmed |
 | `FaceRowLine.swift` | A row's line laid out in one pass the way a stack with fixed spacing lays it out when one part fills: every other part, in order, is offered an equal share of the room still left and keeps what it takes, and the filling part (the first, or the last when `fillsLast`) takes the rest; each part is measured once per proposal and placed with the very proposal it was measured with, its offers and sizes held until the parts change, so a row never measures a part at nothing and at infinity to rank it and a nested line is never fitted again to be placed; centred across, or top-aligned when `top` |
 | `FaceRowNote.swift` | `FaceRowNotes`: what the window itself has to say under a row, one owner handed to a face's rows by reference so no row draws again when nothing is said; `FaceRowNote`: that line inside the row's own insets, or for a flow of pills once on its own line under them |
-| `FaceRowView+Act.swift` | `FaceRowAct`: what a `FaceRowView`'s parts do, read live when they do it: open the row's link (the row noted in the session as the one touched, so a refusal is said on it), do the row's one deed (`deed`: open, else unfold, else its lead action where `FaceFence.follows` it, so a press on a row never writes, sends, decides or removes), press a pill's own button, perform an action (a destructive one, one that carries its own question, or a control whose call asks to confirm, only through the user's confirmation), set and step a control, drag a slider live, submit, cancel and copy the row's words; record its trailing control's measured width in the page's drawing; and the action and Cancel buttons its parts draw |
-| `FaceRowView+Actions.swift` | A `FaceRowView`'s actions: the strip (`FaceRowStrip`: every action in main's order and emphasis on a wrapping line for a row held in place, the answers and More for a whole row, else as many answers as fit and the rest in More, the lead in the door's answer ink only where it answers what the row asks), the More menu (`FaceRowMore`), the slot in the status (`FaceRowSlot`: the strip and, while an act waits, the wait beside it) and the wait with its Cancel, whose place the check takes when the act is done (`FaceRowPending`) |
-| `FaceRowView+Exposure.swift` | The finished pieces in full view on an active Today or waiting card, reported on a press or when the reader leaves |
+| `FaceRowView+Act.swift` | `FaceRowAct`: what a `FaceRowView`'s parts do, read live when they do it: open the row's link (the row noted in the session as the one touched, so a refusal is said on it), do the row's one deed (`deed`: open, else unfold, else its lead action where `FaceFence.follows` it, so a press on a row never writes, sends, decides or removes), press a pill's own button, perform an action (a destructive one, one that carries its own question, or a control whose call asks to confirm, only through the user's confirmation), set and step a control, drag a slider live, submit, cancel and copy the row's words; record its trailing control's measured width in the page's drawing; and the action and Cancel buttons its parts draw, a menu's entry with the reason it is unavailable under its name |
+| `FaceRowView+Actions.swift` | A `FaceRowView`'s actions: the strip (`FaceRowStrip`: every action in main's order and emphasis on a wrapping line for a row held in place, the answers and More for a whole row, else as many answers as fit and the rest in More, the lead in the door's answer ink only where it answers what the row asks and can be pressed here, an unavailable one with its reason beside or beneath it), the More menu (`FaceRowMore`), the slot in the status (`FaceRowSlot`: the strip and, while an act waits, the wait beside it) and the wait with its Cancel, whose place the check takes when the act is done (`FaceRowPending`) |
+| `FaceRowView+Exposure.swift` | Changes on Today and news on the waiting card, reported from full view or VoiceOver focus when the reader leaves or presses a piece |
 | `FaceRowView+Fields.swift` | A `FaceRowView`'s fields outside a pill (`FaceRowFields`): a title beside or above its inline group, or the row's words (`FaceRowSpoken`), the action strip or slot beneath when the row keeps it there, and a timeline's connecting rule; the row's words in either look in one structure, so the status and a control in it keep their identity when the section's look changes: the title (`FaceRowKitTitle` in the house look, else `FaceRowHeading`) and its status on one line, or in a narrow row the status beneath, and a choice beside its title when both fit whole, else on the line beneath; in the house look, and on any page (`facePage`), the detail on its own full-width lines (`FaceDetailLines`, folded only for a row that `moves`, or on a page kept from the house look one that carries nothing to decide, whole for the rest, so what a switch or an act does is never cut), a typed field on a line of its own, measured there, and a wait with its Cancel wherever the row has room for it, beneath when it has none; and the title with its marks and detail (`FaceRowHeading`) |
 | `FaceRowView+Item.swift` | A `FaceRowView` line as one focusable item (`FaceRowItem`: its context menu, unless its words are selectable text, its spoken actions and its keys: a click, Return and VoiceOver's press all do its one deed (`FaceRowAct.deed`), a click anywhere on it on a Mac page and on its words elsewhere (`FaceRowPress`), a drag or its menu takes it out of the page where a window can hold it (`FaceRowLift`), arrows move and disclose, Space flips a switch, Command-C copies; a swipe on the phone), its surface over its settled act and the window's own line about it (`FaceRowContent`), the surface itself (`FaceRowSurface`: a flow's pill, or the framed fields with the hover band and, on the Mac, the hover actions floating in an overlay that is always there, so the fields keep their identity), the floating wait only for a row with an inline group or no words; the floating chip (`FaceRowFloat`), the fields or selectable words (`FaceRowBody`) and a flow's plain pill (`FaceRowPill`) |
 | `FaceRowView+Kit.swift` | `FaceRowView`'s house-look parts, for a row `FaceFence.keepsMain` does not keep on a page that draws it (`look`): the title with its marks (`FaceRowKitTitle`), and a tool strip's pill (`FaceRowKitPill`) as the lead chip or a quiet word with its wait and Cancel beside it |
@@ -6116,14 +6043,14 @@ that declines leaves earlier reads eligible; a committed `write` ends their righ
 | `FaceStaleNote.swift` | The one word a composition says when a bound read has gone stale: "Stale, as of" its oldest last good answer as a short time, in the trouble ink inside the door's status well, and nothing while every source is fresh |
 | `FaceStatView.swift` | A stat block: its label in the family's label (caption, medium, quiet) above one leading figure on the door's figure type (steady digits for a number, proportional for words; in its tone's status ink when it names one) and its unit beside it in the quiet ink, the signed change beneath (in the good ink when it moves the way `better` names, the bad ink the other way, else quiet), a trace under it of the stat's own trace once it holds three finite numbers (the numbers the agent gave or bound, or the past its bound value's read remembers; drawn only while the value is a number): a round-capped line on the family's data stroke in the lead ink (its tone's ink when it names one) over one fill of the area under the line only, a gradient of that ink from under a fifth of it at the line's highest point, easing, to nothing at the baseline (each point's height worked out once per trace, the area drawn as one path), scaled to the trace's own lowest and highest (each point placed after scaling by the trace's largest magnitude so huge numbers never overflow; a flat trace drawn level through the middle), its last point a dot in that ink inside a quiet ring, 36 points tall, and inside a levelled row of columns (`faceFillsRow`) growing to fill the height the row gives the card, so the card holds what it shows with no empty floor; a plain "No value" while nothing is there, the value rolling to a new number on the door's glide (still under Reduce Motion), dimmed when its source is stale unless contrast is raised, and one spoken line |
 | `FaceStatusTableView.swift` | A status table block on one grid: its column headers in the family's label (caption, medium, quiet ink) on the rows' own columns when it has them, then rows of a label in the quiet ink, a magnitude bar in its own column between them when the values are numbers (the labels at their own width and the bar column taking the rest of the row, from 64 to 320 points, so label, bar and value read as one row and the bars as a chart; narrowing to 36 and then left out where the block is too narrow, so the bar yields before a label or value would be cut), and a value on the trailing column (a file path in either drawn as its name, the whole path its tooltip, long words cut in the middle; a name in a label's words under its dotted line, pointed at by itself); a numeric column in steady digits at one precision (the most decimals any cell has, at most one), each row's bar a 6-point round-capped run in the quiet ink exactly as long as its magnitude's share of the column's largest (at least one point when it is not zero, nothing for zero), growing from the column's leading edge when every value is 0 or more, from its trailing edge when every value is 0 or less, and when signs are mixed diverging from a zero rule at the column's middle (a negative running left, a positive right), none for zero; a calm row in neutral ink and a trouble or needsYou row's value in its status ink with the status's word before it in the same ink, said in words where there is no value, no chip or well behind it; the rows set from the block's top when a levelled row makes it taller, a plain "No rows" when empty, a value dimmed (a status ink to its own secondary level) when its row or the whole list is stale, unless contrast is raised, and one stale note for the table, each row known by its label (`LineKey`), so one that comes, goes or changes places moves itself, changes easing on the house glide (cross-fading under Reduce Motion), and the table spoken row by row |
-| `FaceStyle.swift` | Door-supplied card and group surfaces, the look of a quiet action button (`lever`; the face's own filled button when nil), the folded-run gap, the one gap between a face's sections the door may set (`gap`, the space seen between them at every boundary, folded runs included: the stack and its columns take off what each section's edges carry in the insets, a section that opens on its heading or closes on its words padding them by the same insets, and a heading sits a small step over its content; unset, the window's section spacing and the folded-run gap), how far a section's heading steps in to meet its content where the card draws no plate, row density, insets, type (a composition's leading figure and caption among it, and the page title and the line under it a face draws itself, the system's large title and title 3 until the door names its own), the inks a drawing wears (`Inks`: calm, trouble and needsYou from the one table of materials unless the door names its own, a `bad` red at 4.5:1 or more on the light and dark card and the phone, the ink the house look says an act's outcome in (`outcome`: `bad` when its effects are known, else trouble), the track a switch shows when on (`on`, by default a green that keeps 3:1 or more against the system's white knob and against the light and dark row ground), `glass` the status inks pale enough to read 4.5:1 on clear glass's worst ground by `GlassLook`'s contrast model, its label plate the default glass look's shade (#121D22 at 94% in dark) unless the door builds it with its live look's own shade, the `lead` ink a lone series and a gauge's value draw in, the door's own `live` ink or none so live wears the foreground's full level, the near-opaque `plate` a label over marks sits on, and `series`, the public twelve-colour `palette` by default: blue, wheat, orchid, lilac, violet and rose, then each again at the other lightness, a dark and a light variant apiece, alternating light and deep so neighbours part in greyscale and for colour-blind readers, none on a status hue or the teal), the well that keeps status words legible, and the quiet ink a door may name for a drawing's secondary words (`faceSecondaryInk`, the HUD's glass ink there, so a chart's or canvas's captions never fall to a dimmer system level), and `facePageKit`, the house look, set by a page `FaceFence.keepsMain` does not keep and narrowed again by each section and row it keeps (those are drawn exactly as before, but that on a page, `facePage`, a row's detail stands beneath it and is read whole): on the Mac a row's name and status on one line with its detail full width beneath, a typed field on its own line, actions never over its words, switches, choices and fields in the house look, a status in one type with colour only for trouble, a glyph every row of a named group shares, carrying no state, left out, and the page's summary, headings and unplated rows on the heading inset; what may also be rearranged (the detail folded to two lines behind a chevron, actions in the status slot, one lead and the rest quiet, a destructive action or a flow's overflow in More) is only a row `FaceFence.staysPut` does not hold; `faceStaysPut`, set by such a row on its own controls, so a choice it sends at once keeps the system's segments; `facePageStage` and `chatStage`, the one `FaceStage` a kept page or a chat holds (`faceStage`, set once and never replaced, so showing or hiding it changes no environment value; elsewhere the standing one, always shown) saying whether the page or chat a view sits in is shown, or only folded out of sight with all it holds, or left, one inside another following it: self-running motion follows shown, while a reader, a presentation and what is typed end only when it is left, a face's confirmation out of sight with a fold and closed when the page is left, and a text input or shortcut under a left one disabled at the input (`faceInput`); and `faceAsksMarkWaiting`, set by a page whose face marks what waits on the user with an ask, so only an ask wears the door's answer ink there, every other page keeping the answer ink on an attention row's lead |
+| `FaceStyle.swift` | Door-supplied card and group surfaces, the look of a quiet action button (`lever`; the face's own filled button when nil), the folded-run gap, the one gap between a face's sections the door may set (`gap`, the space seen between them at every boundary, folded runs included: the stack and its columns take off what each section's edges carry in the insets, a section that opens on its heading or closes on its words padding them by the same insets, and a heading sits a small step over its content; unset, the window's section spacing and the folded-run gap), how far a section's heading steps in to meet its content where the card draws no plate, row density, insets, type (a composition's leading figure and caption among it, and the page title and the line under it a face draws itself, the system's large title and title 3 until the door names its own), the inks a drawing wears (`Inks`: calm, trouble and needsYou from the one table of materials unless the door names its own, a `bad` red at 4.5:1 or more on the light and dark card and the phone, the ink the house look says an act's outcome in (`outcome`: `bad` when its effects are known, else trouble), the track a switch shows when on (`on`, by default a green that keeps 3:1 or more against the system's white knob and against the light and dark row ground), `glass` the status inks pale enough to read 4.5:1 on clear glass's worst ground by `GlassLook`'s contrast model, its label plate the default glass look's shade (#121D22 at 94% in dark) unless the door builds it with its live look's own shade, the `lead` ink a lone series and a gauge's value draw in, the door's own `live` ink or none so live wears the foreground's full level, the near-opaque `plate` a label over marks sits on, and `series`, the public twelve-colour `palette` by default: blue, wheat, orchid, lilac, violet and rose, then each again at the other lightness, a dark and a light variant apiece, alternating light and deep so neighbours part in greyscale and for colour-blind readers, none on a status hue or the teal), the well that keeps status words legible, and the quiet ink a door may name for a drawing's secondary words (`faceSecondaryInk`, the HUD's glass ink there, so a chart's or canvas's captions never fall to a dimmer system level), and `facePageKit`, the house look, set by a page `FaceFence.keepsMain` does not keep and narrowed again by each section and row it keeps (those are drawn exactly as before, but that on a page, `facePage`, a row's detail stands beneath it and is read whole): on the Mac a row's name and status on one line with its detail full width beneath, a typed field on its own line, actions never over its words, switches, choices and fields in the house look, a status in one type with colour only for trouble, a glyph every row of a named group shares, carrying no state, left out, and the page's summary, headings and unplated rows on the heading inset; what may also be rearranged (the detail folded to two lines behind a chevron, actions in the status slot, one lead and the rest quiet, a destructive action or a flow's overflow in More) is only a row `FaceFence.staysPut` does not hold; `faceStaysPut`, set by such a row on its own controls, so a choice it sends at once keeps the system's segments; `facePageStage` and `chatStage`, the one `FaceStage` a kept page or a chat holds (`faceStage`, set once and never replaced, so showing or hiding it changes no environment value; elsewhere the standing one, always shown) saying whether the page or chat a view sits in is shown, or only folded out of sight with all it holds, or left, one inside another following it: self-running motion follows shown, while a reader, a presentation and what is typed end only when it is left, a face's confirmation out of sight with a fold and closed when the page is left, and a text input or shortcut under a left one disabled at the input (`faceInput`); `faceDrawing`, the stage for motion and measurement behind a covering layer or in a hidden pane; and `faceAsksMarkWaiting`, set by a page whose face marks what waits on the user with an ask, so only an ask wears the door's answer ink there, every other page keeping the answer ink on an attention row's lead |
 | `FaceTakeOut.swift` | A row taken out of the page it is on, to stand by itself: `FaceTakeOut`, what the window that can hold it does as a row is lifted, let go or taken out from its menu (`faceTakesOut`, absent where nothing can hold one); the row's address (`FaceRowAct.address`), the page, item or conversation it opens, else its own place on the page that draws it (`faceRowsPage`, none inside an opened item or past the first page of a list), and none for a row that answers an approval or for Trust; and the lift itself (`FaceRowLift`), one drag past `FaceTakeOut.slop`, lifted once and over however it ends, on a row with no control to drag instead |
 | `FaceTimelineView.swift` | A timeline block: events in their given order, each known by its time and words (`LineKey`), on one grid: a mark for each on a rail in the family's rail ink drawn behind the rows between the marks (broken evenly, the same whole-point gap above and below each mark, and easing with the rows on the door's glide), each mark a ring in the full quiet ink (a calm ring for a good event, a heavier trouble ring for a warn one, a dot filled in the bad ink for a bad one), the newest event's mark filled (in its tone's ink, else the lead ink) inside a quiet halo whenever there are two or more events and every time is an instant, or every time a clock time such as 09:30 (read as `PartFace.Timeline` reads them; otherwise no event is named newest and the given order stands alone), then each time in caption type with steady digits in the quiet ink in the grid's time column (an ISO instant as a short time, seconds on every time when two neighbours fall in the same minute, the day added when it is not today, other words as written; a span's start and end joined by a dash) beside what happened in primary ink (a name in its words under its dotted line, pointed at by itself), under which a span (an event whose end is the same kind as its time and not before it, every span of the timeline's first span's kind) draws in its own row 3 points under its own words as a 4-point round-capped bar in its tone's ink, else the lead ink, on a hairline track every span of the timeline shares (one leading edge and one width: as wide as the widest spanned event's words, at least 96 points, but never wider than the words column, so equal spans draw equal and equal times line up) standing for the timeline's whole window (every start and end of that kind), at its place in that window, an event whose span cannot be drawn keeping its words and leaving the others' spans as they are; a plain "Nothing yet" when empty, one stale note, changes easing on the door's glide (still under Reduce Motion), and the events spoken in order with their ends, tones and the newest named; set from the block's top when a levelled row of columns makes the card taller |
 | `FaceTone.swift` | `FaceTone`: the shared drawing's one palette read through the door's inks: a row tone's ink (quiet ones the secondary level, attention the trouble ink, done the calm ink, failed the `bad` ink, live the door's live ink or else the foreground's full level, lit rather than coloured, never the accent or the teal), the status colour a drawing token wears (`good`, `warn` and `bad` only, so `accent` and every other token draws in the primary ink), the series hues (the inks' series, the public palette by default, repeating past its twelve) and the sequential ramp a cell grid shades by (the first series hue stepped in lightness from near the door's label plate (the ground it reads on) to full, mixed in a perceptual space so neighbouring values part by lightness rather than by see-through) |
 | `FaceToolStrip.swift` | A flow of single-action rows in a section the house look may rearrange (no row `FaceFence.staysPut` holds), on one line: the row whose action the face marks primary drawn as the chip and every other a quiet word, in the face's order as many as fit the width, the rest under a quiet More menu that stands where the first hidden row would, takes that row's keyboard place and moves on with the arrows as a row does, and holds each hidden row's link and action (unavailable or held ones disabled); a tool in flight always stays on the line with its wait and Cancel, and when a tool has an outcome, refusal or reason to show and not every tool fits, or the tools in flight do not fit, the flow wraps as it did before so nothing is hidden; the rows it hides are handed up (`FaceStripHidden`) so arrow keys skip them |
-| `FaceView.swift` | Shared page renderer, adaptive sections, the face's columns and folded runs on the door's one section gap (across and down alike as seen), the session's one attention (`FaceAttention`: what is pointed at) handed to all it draws, with the ground whose click lets go, what it draws of what it is given the newest `FaceArrivals` let in, moved by the change it names, its sections as `FaceDrawing` drew them (levers first, a folded lever at the page's end) and one pass over what changed (`follow`: reads, keyboard order, the place held); given a `FacePageFrame` it is a page: its title, find field and the sections that say they are its tools (`tools`), wherever they stand, stay above its one scroll, the page is put back where the user was (`FaceRecord`: its place, and the keyboard on the row, control, button or Find that had it) and Escape in Find puts folds and place back; what its rows need of it handed down in one object kept for its life (`FaceHost`); columns measured once per width, a card in them starting at the width its column has so it is laid out once, and keyboard row navigation over the rows drawn (a tool strip's hidden rows skipped; where its scroll reveals a row by its item (`FaceScroll`), a move or a moved selection to a row not built yet asks it to reveal the row and holds the focus in the session until the row is built); the page's own title and line on the door's page type, a line with no title above it in the door's detail type; in a list it is the list's own rows, its title, filter and sections handed to the list with nothing around them (no scroll reader, no stack), so the list lays out and scrolls each row |
+| `FaceView.swift` | Shared page host, adaptive sections, focus and row navigation |
 | `FaceWaitingLine.swift` | The one line a face shows while it waits on a read, a document or an act: a small spinner, the words in the door's detail type and the quiet ink, and a Cancel when the wait can be stopped (held while cancelling), its spinner still while its page is hidden (`facePageStage`), all on one line where they fit and otherwise the words wrapping with Cancel beneath them, its words never cut; on the Mac Cancel is the face's quiet button, on the phone the automatic button at least 44 points tall, fired by a tap on its List row unless the row keeps its own taps |
-| `FaceWindowWatch.swift` | `FaceWindowWatch`: tells a face block whether its window is shown and uncovered, read when the block joins a window and each time the window's occlusion changes, never polled |
+| `FaceWindowWatch.swift` | `FaceWindowWatch`: tells a face block whether its window is ordered in and whether it is seen, read when the block joins a window and each time the window's occlusion changes, never polled |
 | `FaceWordTitle.swift` | Bounded one-line titles, whole titles at accessibility sizes, a title that holds the words Find is looking for drawn whole with them washed, and full accessibility labels |
 | `FaceWords.swift` | A face's words (its title, line, footers and its rows' title, detail and value) drawn whole as text: what Find holds in them washed where it stands (a row's by the page's Find, the chat's by `findMarks`, the found place telling where it landed), and a run named by a link of the face's own (`[the spike](about:spike)`) under a quiet dotted line with a ground and a target of its own wherever its line breaks put it, both at once; never a web link; and `FaceLineView`, a face's line where a host draws it itself |
 | `HUDChat.swift` | `HUDChat`: the three sizes the HUD's chat has, away in the card, small beside it, or full (`open` to the agent); `folded` is read as away |
@@ -6155,16 +6082,19 @@ that declines leaves earlier reads eligible; a committed `write` ends their righ
 | `View+Message.swift` | Synchronous main-actor notification delivery for mounted views |
 | `AppDoorNames.swift` | Page and item aliases and authored-page identity |
 | `CountStatusValues.swift` | `CountStatusValues`: health, capture, download and notice facts drawn through the counts slot |
-| `CountsFace.swift` | `CountsFace`: what waits on the user, the newest news on Today by its title and how many more (`newsLine`; `words`: the one sign of what they don't know yet), what is still out, panel freshness and status values for the Mac face |
+| `CountsFace.swift` | `CountsFace`: what waits on the user, the newest news on Today (`NewsFace`: its title and how many more, leaving out the answer in one chat when that is already said beside it; `words`: the one sign of what they don't know yet), what is still out, panel freshness and status values for the Mac face |
 | `DeskReply.swift` | `DeskReply`: the link a Desk item's Reply carries on the Mac, by the item's handle, and what taking it puts in the user's hand (`InHand`): the question that waits on the user there, by the waiting row's own identity and as it was asked, or the item by its title when it asks nothing and the Desk still offers it |
 | `DisplayFrame.swift` | `DisplayFrame`: the Mac window's display rhythm (macOS only); the face feed applies what arrived once per frame |
 | `FaceActLedger.swift` | What became of each act a window or phone pressed, by the id made at the press: still running, or its own outcome; an id it holds is handed back and never admitted twice; this process's record only, the oldest ended ones leave first |
 | `FaceDeliveryReceipt.swift` | Event-settled pipeline delivery with cancellation and owner-close settlement |
 | `FaceDoor.swift` | Drawn acts, held document and page reads (a coded refusal from either device's wire is a `PartCallError` again here, once) and navigation shared by native page doors, and the conversation an ask or Send through one speaks in, by its hand (`FaceHandPlace`) |
+| `FaceEditDrafts.swift` | Draft values, their origin and baseline, and acceptance of the exact edit read back |
 | `FaceFeed.swift` | `FeedValue`, what a feed carries, and `FaceValue`, one that may cross to the other process; publish finished slots together, tell a turn only to who shows its conversation (`show`, `leave`), report slots removed or omitted by a full replacement to `removed`, let go of a slot when the last view it belongs to releases it or nothing ever read it, stand on values a window kept until the body posts its own settled one, keep what the body last said when it has gone, less what was live (`disconnect`), replay to connection sinks and honor remote applied-frame barriers |
 | `FacePageSession+Decisions.swift` | An approval answered once, held by its id wherever this process draws it (the Inbox, a chat card, Today, a sheet): `Call.decides` names the approval a call answers; from the press every row offering that answer says "Recording your decision…" and takes no second one, and only the approval's own record settles it (`FaceActOutcome.decision`): recorded, never offered again, whatever became of the work; decided otherwise (another device, another scope), closed with the record's own words for what was decided and where; still waiting, offered again; not known, held with Check on every row that offers it. A row whose reading no longer offers the answer says what the act still waits for |
+| `FacePageSession+Forms.swift` | Public form drafts and the revision and pane showing the first edit belongs to |
 | `FacePageSession+Standing.swift` | Which value a control draws, one rule for every control on every page, and whether the user is dragging one now (`dragging`): a plain one keeps the value the user gave it from the click until the page draws a reading as new as the one its act was answered from (`FaceActOutcome.revision`), and a refused one stays as a draft until the user puts the saved value back; one whose call `grants` (what the agent may do, see or keep) always draws the saved reading, with what was asked said beside it (`asking`) until that reading is drawn, and a text one that holds a draft names the saved text beside the draft (`unsaved`); a refusal belongs to the draft it refused, so putting the saved value back never takes a newer one; a field's and a form's accepted drafts give way at that same reading; and a `pane.set` slider's moves sent while dragging at the Mac: one in flight, the next only after it was accepted, and a refused step ends the steps but never the release, which sends the value the user let go of once the step is known, and nothing when that is the value that already stands, which only clears a refused draft; a drawing's mark goes the same way everywhere, its value kept until the release where a slider sends nothing live, and the value a write was answered with (`Answer`) kept for the hand that waits for it |
-| `FacePageSession.swift` | Door-held edits, document demands and subject-owned operations above disposable rows (whether one is under way on a row, and what stopped it), each begun, done and refused through the motion table (`show`), a row whose act is under way or has just been done staying where it is (`staying`) until the check that says so has landed (`landed`), and what is held for a row following it to the group it moved to (`carry`), a decision always, as words, and any other act still under way or unsettled only where the same call is offered, else it stays with the row it was pressed on and what became of it is said by itself; on a conversation pane (its host hands the session the presentation it draws: version, publication, face), an act that hands the face's values onward (an ask, Send or Keep) first sets each edit still pending in the pane's own setters, found under the section identity the face draws them with (`FaceView.drawnID`) (text fields, folded or filtered or not, and pane forms, through the form's own validation), one at a time, each once the last one is drawn back, checking before each step that the same presentation still holds that control, and before them waits for every control's write still under way (a mark moved a moment ago), then acts; an ask or Send reserves what the conversation its door speaks in has in the user's hand at the press (`HandTake`), and the act's own settlement, a Check included, spends it or puts it back; any other setter's draft waits for the user's own submission, protected entry is never touched, and an edit not taken keeps every draft and sends nothing; what is held is told to the pane's body for the showing it was held on, and again when another is presented; and the page's drawing (`FaceDrawing`: its drawn sections and each control's measured width, observed per control so only a row that reads its control's width is redrawn by it), which `FacePageSessions` hands to every session it makes for that page and keeps for the dozen pages shown last, so what the page drew outlives an idle session's release, with the width its pages last measured (`FaceColumn`) shared by all of them; where the user was on the page (`FaceRecord`: the place, the item open beside its list, what is chosen, Find and the folds), which `FacePageSessions` keeps for every page it has made; the rows built now, the row a keyboard move waits on to take the focus when it is built, the row in focus (observed by item, so a move redraws the two rows it concerns) and the row last touched, on which a link that will not open is refused; and whether its lists are cut to eight rows (`cutsRows`: a conversation's, a card's and the phone's, never a Mac page's) |
+| `FacePageSession.swift` | One page's operations, edit settlement before handing on pane values, focus and retention while descendants have work |
+| `FacePageSessions.swift` | The registry retains a page while it or a descendant still has work and reuses recent drawings |
 | `FaceReadPage.swift` | Revision-bound document chunks for the signed phone read door |
 | `FaceRecord.swift` | `FaceRecord`: where the user was on one page, kept by the sessions of the window for every page and item it has shown, however long ago (`FaceRecords`), so it outlives the page's session and its drawing: the row or block at the top and how far into it, or past its end (`FacePlace`), the item opened beside the list, the row last chosen, what last had the keyboard (a row, its control, one of its buttons, or Find), the filter, the folds opened (each observed by itself, the ones that change which rows are drawn also as a set), and the place Find started from |
 | `InspectorFace.swift` | Inspector membership, redacted cards and pure shared collection/document projection |
@@ -6202,7 +6132,7 @@ that declines leaves earlier reads eligible; a committed `write` ends their righ
 | `KnowledgeGraphEdgeWireSnapshot.swift` | `KnowledgeGraphEdgeWireSnapshot`: checked edge decoding; platforms own UI identity |
 | `MacControlPolicyWireSnapshot.swift` | `MacControlPolicyWireSnapshot`: policy projection; TrustCenter owns authority |
 | `MacControlWorkbenchAction.swift` | Workbench action routes and category-policy availability shared by body and renderer |
-| `MacVolumeRequest.swift` | Absolute Mac output volume percentage bounds and range text |
+| `MacVolumeRequest.swift` | Mac output volume limits and mutually exclusive level and adjustment |
 | `MemoryModels.swift` | Memory/proposal values preserve absence and source timestamps |
 | `MobileAppSettings.swift` | `MobileAppSetting`: owner-projected settings; unavailable rows retain read failures |
 | `MobileConnectorSnapshot.swift` | MobileConnectorSnapshot: credential-free connector state and available phone controls |
@@ -6222,6 +6152,7 @@ that declines leaves earlier reads eligible; a committed `write` ends their righ
 | `ProviderInfo+ShownName.swift` | `ProviderInfo.shownName`: the name the user reads for an account on the Providers page and its sheet (Claude account, ChatGPT account, Anthropic API, OpenAI API, xAI Grok, Google Gemini, DeepSeek, else the runtime's `display_name`); routing, sorting, Telegram, the phone snapshot and the agent's account list keep `display_name` |
 | `RuntimeHealth.swift` | RuntimeHealth: Doctor verdict, independent runtime reachability and report availability |
 | `TrustPolicy.swift` | Shared checked policy presentation and its typed surface values |
+| `PageFaceKey.swift` | Page addresses, titles and the PartFaceCatalog of claims |
 | `PartFace+About.swift` | What a thing on a face is about: the short name (`about`) a mark, row, block, chart series or data point, table row, timeline event or link in its words carries, everything sharing one standing out together when the user points at any of them; a face's words with such a link (`[the spike](about:spike)`) made plain at admission, each named run kept beside them (`Named`), so no reader downstream meets a link; every name a face draws and how often, the documents whose names are known only once they are read (`unread`); and the rows its marks alone show, a hidden row's own children standing in its place |
 | `PartFace+Ask.swift` | `PartFace.Ask`: a thing on a face (a row's button, a canvas item) whose tap is the user's word to the agent, its bound `page.ask` call, its hold while the agent answers, its button, and where a face's asks are found |
 | `PartFace+Binding.swift` | Binding by name: a composition field's path into its view's reads (`reads.<name>.<key>…`, one `[]` taking each element of a list) bounded before it is split and refused with its shape (a refusal never echoes the path; a miss echoes it clipped to 60 UTF-8 bytes), resolved to the value there or to why it is not there, a list's fields all taken from one list (its first rows only, each element's missing key or wrong kind named with its row), each bound field marked stale with the last time its read confirmed its answer, and a bound field that does not resolve left empty, never guessed |
@@ -6242,8 +6173,9 @@ that declines leaves earlier reads eligible; a committed `write` ends their righ
 | `PartFace+Text.swift` | Page prose, committed form values and Table boundary readings |
 | `PartFace+Timeline.swift` | A timeline composition: events in the order given, each a time (an ISO 8601 instant drawn as a short time, or the agent's own words) and what happened, with an optional end that makes it a span (the same kind as its time, both ISO 8601 instants or both clock times such as 09:30, never before it, every span in one timeline of one kind; a bound end that breaks this dropped from its own event alone and named among the misses) and a tone (good, warn or bad), both ignored by an older renderer, the clock-time and instant reading the view shares, given or taken from one list in the view's reads (an element's missing key or wrong kind named with its row), which fields are stale, and its reading |
 | `PartFace+View.swift` | A view: one source of pixels the agent names with `src` (a file on this Mac, an http(s) address, a Make piece, or the path or address a read gives through bind), drawn at its section's full width or as a canvas image; its grammar, its medium decided by what it names (a picture, a movie, a document Quick Look shows, a live page, a piece; an address with no telling extension is a page, a picture where a picture is asked for), its frame from aspect or height before any pixel arrives, what the core admitted for each source or why not, the live budget a pane and all panes keep, and its reading |
-| `PartFace.swift` | Shared page values, documents, typed forms, charts, canvases, compositions, views, columns and installed-phone notes; feed keys and catalog, the tone a face's line carries; a pane's snapshot naming the host it stands in while it is out of its conversation and the line it rests as; a call's `plain`, the body's mark that its catalog finds no authority in it, which call equality ignores; a row's control, read and ask and a section's block are each kept once and shared (`SharedValue`); the face a snapshot draws, its keyed levers riding the rows they name, worked out once (`FaceOnce`) |
+| `PartFace.swift` | Shared page vocabulary and coding. Drawings include catalog marks, calls match taps by action and arguments. |
 | `PartFaceSnapshot+Text.swift` | Snapshot prose and native levers for the agent door and Telegram, in the order the page draws them: levers first, a folded lever last |
+| `PartFaceSnapshot.swift` | Wire snapshot, its source changes and the drawing with keyed levers merged once |
 | `Base64URL.swift` | `Data.base64URLEncodedString`: unpadded base64url (RFC 4648 §5) for tokens and credentials |
 | `ContinuationOnce.swift` | `ContinuationOnce`: first outcome wins; typed Stop/deadline waits preserve writes |
 | `JSONByteScanner.swift` | JSON byte spans; callers own validation and duplicate keys |
@@ -6258,17 +6190,19 @@ that declines leaves earlier reads eligible; a committed `write` ends their righ
 | `ProductLinks.swift` | Where each half of the app is had: the iPhone app's App Store page and the Mac app's download |
 | `SHA256Hex.swift` | `SHA256Hex`: lowercase hexadecimal SHA-256 of bytes or UTF-8 text, and of any bytes already in hand, such as a digest or its prefix |
 | `ScopedWaiter.swift` | `ScopedWaiter`: one-shot parking; cancellation and deadlines release only their parker |
+| `SecretComparison.swift` | Compare exact UTF-8 bytes across the longer input for credentials and signatures |
 | `SecretPatterns.swift` | `SecretPatterns`: credential patterns, each with the literal signs no match can be without; one pass over a text's bytes finds every sign it holds, and only the patterns whose signs are all there are run. |
 | `SentenceEnd.swift` | Sentence endings for joined lines and previews, including stops inside quotes or brackets and sentences written without spaces |
 | `SharedValue.swift` | `SharedValue`: a large value kept once and shared, so handing on what holds it hands on one reference; it is saved, sent and compared as the value itself |
 | `StableHash.swift` | SHA-256 identity UUIDs over exact UTF-8, full hex over sorted JSONEncoder output, and FNV-1a-64 |
 | `StoreReloadDebouncer.swift` | `StoreReloadDebouncer`, `Timer`: the first signal sets the reload, later ones ride along, and one is in flight until actual exit |
 | `TextBoundary.swift` | How to split search terms, where to shorten a line at a word and whether adjacent writing needs a space, using the system word breaker and Unicode line break classes |
-| `TextClipping.swift` | Character prefixes with required nonnegative limits or negative limits meaning unlimited |
+| `TextClipping.swift` | Character prefixes and inclusive limits for ellipsized text |
+| `TextMemo.swift` | `TextMemo`: a UTF-8 digest remembers a verdict or a changed string. Unchanged text comes from the caller. Two halves count the dictionary space and the strings they keep, promoting hits out of the older half |
 | `TextNormalization.swift` | Trimmed lowercase, collapsed whitespace and lowercase word keys shared across surfaces |
 | `TextPassages.swift` | A text cut at its blank lines into passages that join back to it exactly, each also as its exact words and the line ends after them, and the name one passage's words go by |
 | `TrimmedText.swift` | `trimmedNonEmpty` on `String` and `String?`: whitespace and newlines trimmed, nil when nothing is left |
-| `TurnSecretRedactor.swift` | `TurnSecretRedactor`: shared credential recognition; callers own size bounds. `TextMemo` holds what a text came to, in two halves: a full half becomes the past one and what is asked for again moves out of it, so a long reading never drops what every turn asks |
+| `TurnSecretRedactor.swift` | `TurnSecretRedactor`: shared credential recognition; callers own size bounds. |
 | `UserLocale.swift` | The user's preferred language with the device's region and clock |
 | `UserWaiting.swift` | `UserWaiting`: the one owner of whether a user is waiting on a turn; `Serving` and `LongWork` name whom long work serves, and upkeep gives way until nobody waits or the user needs that same work |
 | `VolumeIO.swift` | Serial off-pool filesystem work, with whole-archive hashing and the listing of copies each on its own lane; issued writes own physical completion |
@@ -6296,8 +6230,10 @@ that declines leaves earlier reads eligible; a committed `write` ends their righ
 | `SpeechUtterance.swift` | `SpeechUtterance`: original recognition evidence with doubts confined to untouched speech |
 | `SpokenExchange.swift` | One device's clock from the last timed word through playback start, keeping only measured intervals for the receipt |
 | `SystemPhraseSpeaker.swift` | Apple's voice saying one phrase, on iPhone and Mac, in the voice chosen for that phrase's words or not at all with the reason; a phrase that was silenced never speaks for the next |
-| `TalkPlayback.swift` | Answers spoken as they grow, one phrase at a time, on iPhone and Mac: silenced at a sound, resumed at the interrupted phrase, retired by words, and where an answer was cut short said once with the last phrase heard whole (`HeardTo`) |
+| `TalkPlayback.swift` | One phrase queue on both devices. Only a completed sound counts, once per occurrence. A spoken aside can give the interrupted reading back to the queue with the same coverage as Continue reading |
 | `VoiceSound.swift` | What the microphone heard in one press, handed to recognition in the order it came, on iPhone and Mac: up to two minutes wait for a recognizer still getting ready, and past that the press is told |
+| `AnswerEdge.swift` | One exact answer over whole counts, the named terms behind it, the changes of verdict in order and the adjacent cases a reader can take in hand |
+| `AnswerEdgeLook.swift` | Reader-local exploration of one quantity, one tick per crossing sample, named choices for a leap and a frozen pair only on Ask |
 | `ChatContentBlock.swift` | Literal code fences and rendered prose blocks |
 | `ChatContentCache.swift` | Process-local bounded FIFO storage for parsed chat |
 | `ChatLinkPolicy.swift` | Allowed link schemes, stripping untrusted links, and where a link goes in a few letters when its own words do not say it, read from the parsed address: the host first and never cut from its end, http named, no user name or password, the path cut when it is long |
@@ -6311,6 +6247,7 @@ that declines leaves earlier reads eligible; a committed `write` ends their righ
 | `FindWords.swift` | `FindWords`: words the user looks for and the one spelling a conversation, the palette and the sidebar are matched in: case, character width and optional marks ignored, decimal digits alike across scripts, straight and curly quotes alike, a line break or a hard space the same as a space, each match kept at its place in the text as written |
 | `HeldRow.swift` | `HeldRow`: one row of a conversation with everything drawn for it, its face and its resolved things, and a digest that is the same in every process for the same row |
 | `HeldStretch.swift` | `HeldStretch`: rows of a conversation that stand together, and how many are missing before them; and the joints between several of them as the press is told them |
+| `MessageViewpoint.swift` | The newest answer with words in sight, their byte range and prefix fingerprint, and any act shown at Send |
 | `OpenWords.swift` | `OpenWords`: words of a reply that stand for something still open, marked in the paragraph that says them, once, by the letters and the signs that change what they say, never on a link, which keeps its own address, with the thing they stand for beneath them until it is pressed |
 | `ReplyReading.swift` | Where the user reached in one conversation, by saved answer, joined to the rows in their own order from a bookmark or the first recorded reply. A live or missing row ends the stretch. |
 | `SheetTable.swift` | A table kept as a CSV or TSV file, read and written by the standard quoting rules |
@@ -6346,8 +6283,9 @@ that declines leaves earlier reads eligible; a committed `write` ends their righ
 | `TranscriptPlace.swift` | `TranscriptPlace`: where a shown thing stands in a reply's words, counted in the letters and digits of the words as shown so marks and spacing never move it: after the paragraph that holds the last word said before it, between the drawn pieces or between the paragraphs of the raw text a messaging door or an export carries |
 | `TranscriptPress.swift` | Actor-owned transcript blocks, rendered paragraphs, none of which leave the process that draws them, and what is next for each reader after the version it shows (`next`), which it asks for once that one stands: its opening page alone first, a bigger step for a slow one, and after a step that could not be laid nothing until the page changes |
 | `TranscriptQuietLine.swift` | A quiet line that stands under a row or over the first one, and the detail it opens to or the place its press goes to |
-| `TranscriptReaderCore+Answer.swift` | An answer holds still for its reader: a new answer is followed as it grows until its first line reaches the top, where following stops and the rest goes on below; when all of it fits again, as when its window grew or a picture in it was taken out, following goes on; the reader's own move to the end follows that answer to its end |
+| `TranscriptReaderCore+Answer.swift` | An answer holds still for its reader, except where the reader keeps the end (`holdsAnswers`, false in the HUD chat and on the phone while its user is writing): a new answer is followed as it grows until its first line reaches the top, where following stops and the rest goes on below; when all of it fits again, as when its window grew or a picture in it was taken out, following goes on; the reader's own move to the end follows that answer to its end |
 | `TranscriptReaderCore+Copy.swift` | Visible selection, its block endpoints and Markdown copy projection, without the line of what the user held over a message |
+| `TranscriptReaderCore+Edges.swift` | Put a grip over the actual selectable quantity on either screen and reserve the same space below its paragraph throughout exploration |
 | `TranscriptReaderCore+Extent.swift` | The reader's place in the whole conversation and the way back from a place asked for: what the scroller shows, the paragraph its thumb was put on, the day it is in, heights kept as paragraphs leave the document |
 | `TranscriptReaderCore+Growth.swift` | A shown view, or a table turned to its other look, changing height in the document: its room opens or closes on the door's own ease (`growthEased`), one step per display frame, each step holding the reader's place (`keepingPlace`); at once under Reduce Motion or while its window is not drawn |
 | `TranscriptReaderCore+Ink.swift` | The growing edge on Mac and phone, paced in sight or while followed. A continuing paragraph takes its new source and ink together. Packets and frames splice from the first changed character or attribute, leaving the visible prefix in place. |
@@ -6355,7 +6293,7 @@ that declines leaves earlier reads eligible; a committed `write` ends their righ
 | `TranscriptReaderCore+Sent.swift` | The user's messages this window sent, each drawn after everything that stood in the conversation when it went, only while its own row is not there; what is said under one that did not go stands under its row once it has one |
 | `TranscriptReaderCore+Sight.swift` | The replies with a line or attachment in sight and those whose final block the reader reached, across the whole held document on either screen, with one reading action per visible reply in document order |
 | `TranscriptReaderCore+Stretch.swift` | The part of the conversation the text document holds: formed around what the reader seeks, their place or the newest words, slid a step at a time as they move and never while the page is hidden (`isSeen`), never across rows that are missing, which it says it nears, widened for a command that needs more and saying whether it got it, kept while words are selected but for a far jump, which lets the selection go instead of joining the two, the whole conversation while the reader's window asks for all of it |
-| `TranscriptReaderCore.swift` | TextKit document edits on the stretch a reader holds, the reader's place held by line while the document lays out in timed slices, and by the first text in sight outside a hosted view that changes height, at the end too when a view arrives or changes height in a chat whose new answer is being read, eased or at once (`grown`, until the next words; with no new answer the end is held, so a conversation opens at its newest line; a view that runs past the end leaves the reader not `atEnd`), a table turned to its other look here (`turning`) held by its top while that is in sight and by the words after it when not, brought down only when nothing of it would be left in sight, paced reveal, folds and hosted views; paragraphs fitted to the reader's own width and, on the Mac, given the window's own inks |
+| `TranscriptReaderCore.swift` | TextKit paragraph edits, viewport fitting and hosted views on the stretch held by the reader, keeping the reader's place or the end through each |
 | `TranscriptReaderRules.swift` | Platform policy inputs for transcript readers, including how many lines a reader keeps drawn past the window (none given: the whole conversation) and how an answer's words come (none given: as they are written) |
 | `TranscriptRenderer+Direction.swift` | The direction of each paragraph, list tabs from its leading edge, code in logical order and the user's paragraphs in one trailing bubble through a width change |
 | `TranscriptRenderer.swift` | `TranscriptRenderer`, `TranscriptLook`, `TranscriptOwnLink` (a fold's, and the line of what the user held over a message): a block as styled paragraphs on the press, shared header and provenance heights, and each platform's look, the Mac's whole look here so the body's press and the window draw a paragraph alike, its inks travelling and kept by name (`name`) and drawn as the window's own (`ink`) |
@@ -6407,7 +6345,7 @@ for their call shapes and lifecycle.
 <!-- BEGIN GENERATED BLUEPRINT: Resources/abilities/ -->
 | File | Owns |
 |---|---|
-| `backup-cadence.js` | ability `backup-cadence`: Choose off-disk backup freshness and identity-change cadence from native timestamps. |
+| `backup-cadence.js` | ability `backup-cadence`: Whether the next copy of me in iCloud Drive is due, from the time of the newest one: once a month. |
 | `desk-notify.js` | ability `desk-notify`: My Desk interruption policy: changed work, earned nudges, quiet-window drift and exact deadlines. |
 | `desktop-courier.js` | ability `desktop-courier`: Prepare the desktop courier's reply address and constrained tool-turn procedure. |
 | `due-reminders.js` | ability `due-reminders`: The day split behind reminders.due_today: one native reminders query cut at the local day's start into today and overdue parts. |
@@ -6440,7 +6378,7 @@ for their call shapes and lifecycle.
 | `telegram-commands.js` | ability `telegram-commands`: My Telegram command menu, help, and memory-command reply words. |
 | `telegram-model-picker.js` | ability `telegram-model-picker`: Pick the shared Chat model in Telegram. |
 | `telegram-progress.js` | ability `telegram-progress`: My Telegram progress and status voice over sanitized native lifecycle facts. |
-| `today-readout.js` | ability `today-readout`: Draw Today from current news: the answers they haven't read, what changed, then their day with what they said they'd do, and what they are counting on with what ended or broke it; the agent's own day folds into one row, and named source gaps close it. |
+| `today-readout.js` | ability `today-readout`: Draw Today with unread answers, changes, the user's day and plans, what they're counting on and what ended or broke it. |
 | `turn.js` | turn `turn`: My last clean thought, body, inner cues and private working memory lead every turn; I think, act and stream the answer. |
 | `weather.js` | ability `weather`: Read current weather and daily temperature high/low, rain chance, wind, sunrise and sunset from Open-Meteo. |
 | `workspace-readout.js` | ability `workspace-readout`: Compose Today, Music and helper workspace faces from native read facts, selecting only bound item and action keys. |
@@ -6466,7 +6404,7 @@ before removing the reader. See [Mobile companion](mobile_companion.md).
 |---|---|
 | `ChatBox+Attachments.swift` | The draft chosen before permission or selection holds the preparation and takes the finished attachments, even while another conversation is open |
 | `ChatBox.swift` | The draft on screen and the drafts still held by a choice: each belongs to one pairing and conversation, including a first draft waiting for its conversation |
-| `ChatBoxView.swift` | The box as it is drawn and what stands above it: each part reads its own (the field its words, the keys what is running, the queue what waits), so nothing that lands elsewhere draws the field again; at accessibility text sizes a tall foot scrolls in the available room |
+| `ChatBoxView.swift` | The box as it is drawn and what stands above it: each part reads its own (the field its words, the keys what is running, the queue what waits), so nothing that lands elsewhere draws the field again; the voice and send keys keep one place, Stop comes in beside them, and a part with nothing to show takes no room; at accessibility text sizes a tall foot scrolls in the available room |
 | `ChatChoices.swift` | The chat's options as forms over the Mac's model choice and this phone's file access, and both as every send from this phone carries them (`phone`) |
 | `ChatDraft.swift` | What is in the box and not sent, kept by pairing and conversation with its photos, its files and what the user holds |
 | `ChatHeader.swift` | The conversation's own header: whose it is or what it is called, what the agent is doing in it, the way to everything else, and the chat's actions with the options sheet |
@@ -6485,7 +6423,7 @@ before removing the reader. See [Mobile companion](mobile_companion.md).
 | `ChatStore+News.swift` | What a change in the open conversation means here: words as they come, an answer that is finished, even at its first sight, a message that joined another and one that ended without an answer |
 | `ChatStore+Outgoing.swift` | What becomes of each message the user wrote here: what stopped one and starts it again, how far it got by its own record, and what the user wants of it |
 | `ChatStore+Pairing.swift` | A confirmed change of Mac: what was written for the earlier pairing stays with it, stopped and copyable, every wait on it ends, and the chat starts clean for the new one |
-| `ChatStore+Sending.swift` | Sending: kept here first, then on its way in the order it was said, with where a spoken answer was cut short before it; Send now, Answer again and Stop |
+| `ChatStore+Sending.swift` | Sending: kept here first, then on its way in the order it was said, one at a time in the conversation and the rest above the box until their turn, with where a spoken answer was cut short before it; Send now, Answer again and Stop |
 | `ChatStore+Sessions.swift` | Which conversation is open on this phone: another one opens at once from what the phone holds, or a new one starts; ours is the one the Mac names, begun here only when the Mac has said that none exists, and never the one the user started |
 | `ChatStore+SharedInbox.swift` | What the user shared from another app and has not gone yet: each a message in the line of the conversation it was shared to |
 | `ChatStore+Steps.swift` | One change at a time for each message on its way: written with its exact envelope saved first, looked for after a whole read when iCloud did not say, moved, taken back or stopped, and what the user wants of it kept until iCloud has confirmed it |
@@ -6505,7 +6443,7 @@ before removing the reader. See [Mobile companion](mobile_companion.md).
 | `MobileLocalStorage.swift` | The phone's small saved records off the main thread: defaults values, atomic files and voice recordings |
 | `MobileSentMessage.swift` | A message of ours in a contact's thread with one quiet line under it: when it went and what became of it, saying more when pressed |
 | `OutgoingAttachments.swift` | The one protected file behind each attachment of a saved message or draft: written before the record, read back into it, and let go with the last record that names it |
-| `OutgoingSend.swift` | What the user wrote here, its local save receipt kept only in memory, and what waits until the Mac has it: the pairing and conversation it was made for, what they held, the exact envelope that may already be in iCloud, how far it got, why it stopped and whether they took it back; one that was taken back goes again under a new id |
+| `OutgoingSend.swift` | What the user wrote here, its local save receipt kept only in memory, and what waits until the Mac has it: the pairing and conversation it was made for, what they held, the exact envelope that may already be in iCloud, how far it got, why it stopped and whether they took it back; only a confirmed withdrawal of an existing message releases its id |
 | `OutgoingStop.swift` | Why a saved message stopped, in the words shown beside it, and the one signal that starts it again |
 | `PhoneCamera+Permission.swift` | The camera permission a photo needs, for the message box and the agent's own ask: asked once, after a line of what it is for |
 | `PhoneCamera.swift` | Native camera picker and image selection delivery |
@@ -6546,6 +6484,7 @@ Directory: `iOS/NativeAgentMobile/Sources/Design/`
 | `Haptics.swift` | The phone's gate on `NativeAgentTick`: silent while the phone hears the user, and the ticks of a message sent and a reply finished |
 | `NativeAgentDesign.swift` | `NativeAgentAppearance`: the phone's color-scheme control |
 | `NativeAgentMobileTheme.swift` | `AlivePalette`, the phone's names for the shared inks, answer fill and washes (`NativeAgentMaterial`) with the surfaces only the phone has (plate fill, highlight, rim, solid surface, its quiet fill and hairline), plate glass, spacing, radius and layout, and the card presentation; compiled into the Share extension too, whose four `Colors` names read the palette |
+| `PhoneLook.swift` | `PhoneLook`: the phone's saved color scheme and haze, the one place every view and setting reads them from and saves them to, with the scheme put on each window as it appears and on all of them when it changes, so whatever a window shows follows |
 | `SystemToastBar.swift` | Phone toast presentation and dismissal |
 <!-- END GENERATED BLUEPRINT -->
 
@@ -6703,7 +6642,7 @@ Directory: `iOS/NativeAgentMobile/Sources/Room/`
 | File | Owns |
 |---|---|
 | `PhoneCommands.swift` | The Mac's shortcuts on an iPad's or iPhone's keyboard: places, the search, a new conversation and what the composer does |
-| `PhoneConversations.swift` | The conversations in the drawer: the main one, the ones kept at hand and the rest by when they last moved; choosing one stands in it, and letting one go from hand says what the Mac answered |
+| `PhoneConversations.swift` | The conversations in the drawer: the main one, local drafts, the ones kept at hand and the rest by when they last moved; choosing one stands in it, and letting one go from hand says what the Mac answered |
 | `PhoneDrawer.swift` | The drawer: the table and recent things, the conversations and the agent, with one search under the thumb over all three |
 | `PhoneDrawerSlide.swift` | The conversation with its drawer beside it out of sight: both move together under the finger, and a touch on what is left of the conversation puts the drawer away |
 | `PhoneDrawerSwipe.swift` | The swipe that brings the drawer under the finger and puts it away: sideways moves only, never over something that scrolls sideways itself, and never while words under it are selected |
@@ -6757,7 +6696,7 @@ Directory: `iOS/NativeAgentMobile/Sources/Sync/`
 | `SyncError.swift` | Phone syncing, delivery and persistence failures |
 | `iCloudSyncEngine+Actions.swift` | Signed submissions, verified response settlement and event-held action waits |
 | `iCloudSyncEngine+AgentThreads.swift` | One contact's thread and what became of a message sent to them, asked of the Mac by the message's identity; the newest reading by its revision stays, however late an older one lands |
-| `iCloudSyncEngine+Commands.swift` | Signed phone commands for Mac controls, settings and provider selection |
+| `iCloudSyncEngine+Commands.swift` | Signed phone commands for Desk edits, face outcomes, Inbox decisions, Mac controls, settings and provider selection |
 | `iCloudSyncEngine+FaceReads.swift` | Signed document and structured page demands, revision-checked cursors and owner release |
 | `iCloudSyncEngine+ProviderSnapshots.swift` | Provider catalog, model group and controls refresh |
 | `iCloudSyncEngine+SettingsSnapshots.swift` | Settings and Trust snapshot refresh |
@@ -6775,14 +6714,15 @@ Directory: `iOS/NativeAgentMobile/Sources/Sync/Conversation/`
 <!-- BEGIN GENERATED BLUEPRINT: iOS/NativeAgentMobile/Sources/Sync/Conversation/ -->
 | Source | Responsibility |
 |---|---|
-| `BackgroundTime.swift` | Time to finish what the user started after they lock the phone or leave the app |
+| `BackgroundTime.swift` | A single grant of background time, released by completion or inline at expiry, including short local writes off main |
+| `ConversationDatabase.swift` | The app prepares its three connections and first saved page off main and closes every connection before replacing or retiring a store, clearing retired folders on the same actor |
 | `ConversationFiles.swift` | A message's file brought from iCloud: held to the size and hash its record names before anyone sees it, kept under that hash for its pairing, and laid where it was asked for only while the phone still belongs to that pairing |
-| `ConversationReader.swift` | Reads the phone's own store off the main thread: the live end and a page around a named message, joined where they meet, the spoken question and its answer, the list, whether the Mac said no conversation exists yet, a search, a file and the last few trips |
+| `ConversationReader.swift` | The saved index, pages, answers by question, search, files and trips |
 | `ConversationRecord.swift` | One form for the structured text a saved row carries, so the same row always reads the same, without a step's input and its result's words |
 | `ConversationRoom.swift` | One conversation as its records stand: the saved rows, the answers still being written, what became of each of the user's messages and the ones the Mac has not taken |
 | `ConversationShelf.swift` | Every conversation as this phone holds it: the live end at once, a separate page at the reading place, a search over all the words and where the user stopped reading; a change is told to that conversation's readers alone, and words that only grow go straight to the page they are written on (`grew`) |
 | `ConversationTrip.swift` | When each step of one message's way happened, from the press to the answer drawn on this phone |
-| `PhoneHand+Speaking.swift` | What this phone writes, and what became of it: a message said, changed or taken back through the one pen, laid in the store only where nothing newer was read; letters; and this phone's own record: whether someone is looking and at which conversation, which a message carries with it, the conversation they are speaking in, how long their last talks took and the newest reading of each sense, one save after another, ringing only when someone starts to look or asks for the pages |
+| `PhoneHand+Speaking.swift` | What this phone writes, and what became of it: a message said, changed or taken back through the one pen, laid in the store only where nothing newer was read; letters; and this phone's own record: whether someone is looking and at which conversation, which a message carries with it, the conversation they are speaking in, how long their last talks took and the newest reading of each sense, one save after another, ringing when someone starts to look, the visible conversation changes or someone asks for pages |
 | `PhoneHand.swift` | The phone's hand on the conversation's zone: the store it holds for its pairing, one read at a time after its place, the Mac's letters handed over in turn, the agent's pages that came, what stands now, whose newer pages are fetched while the app is in front, and whether the zone is there at all; when it is not, the Mac's key is read again, since the key names the zone |
 | `PhonePages.swift` | The agent's pages as this phone holds them, each watched alone: read off the main thread out of the conversation's store, opened only when its seal is new, so one that moved redraws and the others stand; until the first one comes, the pages this phone last kept in one file |
 | `ShelfLine.swift` | One projected message and its files from a sealed record. The same visible words feed the phone index, the matching excerpt and the opened message. A file hit carries its own slot and rendition |
@@ -6812,16 +6752,17 @@ Directory: `iOS/NativeAgentMobile/Sources/Transcript/`
 | `HostedEnvironment.swift` | What a view hosted in the chat (the box; a picture, a card, a table) draws in: its surroundings handed over once, and again only when how things look has changed (text size, appearance, VoiceOver, Reduce Motion, width class) |
 | `MobileTranscriptAttachments.swift` | The phone's hosted attachment views on the Shared hosts: message and Inbox data, box, host, model and what each attachment draws, a movie, a document, a page or a 3D object as itself, a picture, file, table or shown view opened whole from where it stands, a shown view as its last drawing with its time or the words that it is on the Mac, what has not arrived in plain words, and a table whose rows make a chart (`TableChart`) turned to it and back by one press in its corner, its menu or for VoiceOver, left as its `TableLook` says |
 | `MobileTranscriptBuilder.swift` | Off-main phone rows, the window of them a reader holds, and door inputs; the pictures its rows show, decoded before the rows are drawn; which own bubbles name their device, each own message's sending state as its own line; Shared press and the display frames its steps are laid in; the views' last drawings read off the rows |
-| `MobileTranscriptController+EditMenu.swift` | The phone transcript's edit menu: reply to selected words or a saved answer, copy code, copy a message as text or Markdown, read aloud and answer again, with the same reading and stop on the transcript for VoiceOver |
+| `MobileTranscriptController+EditMenu.swift` | The phone transcript's edit menu: reply to selected words or a saved answer, copy code, copy a message as text or Markdown, read aloud and answer again, with reading, stop and a single spoken response to a saved reply for VoiceOver |
 | `MobileTranscriptController+Hand.swift` | The phone's way from the line above a return to its ask, or above a message to what the user held: its block a third down the glass, or the row of its table that has those cells, a table seen as its chart turned back to its rows first, its fold opened, the page around the named message brought in when needed, and said when it is not among them or came from outside the conversation |
 | `MobileTranscriptController+Pictures.swift` | The pictures near what is on the screen, decoded off the main thread before the finger brings them into sight |
 | `MobileTranscriptController+Reach.swift` | Going to the message a link names on the phone: a held passage returns to its own block and offset, a named row stands at the top of the page and lights briefly before the destination is let go |
 | `MobileTranscriptController+Standing.swift` | Opening at the first unread answer once, holding a reader's place and reporting which saved replies appeared and which ends the user reached. |
-| `MobileTranscriptController.swift` | The phone's glass on the Shared reader core: text view and scroll, press calls, the window of latest rows it holds and grows as the reader nears the top, earlier rows laid out one slice a frame with the reader's place held, a growing answer's words taken straight from the shelf (`grow`), its first paint counted from the process launch, and action links; own-message state changes spoken to VoiceOver |
+| `MobileTranscriptController+Window.swift` | The rows kept for this press, how many more to ask for and commands waiting for all the supplied rows |
+| `MobileTranscriptController.swift` | The phone transcript’s text view, scroll and layout, standing on the foot below it and gliding to a kept end, press submissions, live growth, first paint, VoiceOver and action links |
 | `MobileTranscriptFragments.swift` | The phone's user bubble (with its provenance line, as on the Mac) and code fragments; the shared delegate picks them |
 | `MobileTranscriptSince.swift` | The first unread answer after the stretch the user finished. A saved bookmark is located by ID. Times place Today's activity between messages and describe the interval. |
 | `MobileTranscriptStyle.swift` | The phone's transcript look (UIKit tokens at the reader's text size) for the press's Shared renderer, and action links, the line of what the user held over a message and the place a line of what the agent did opens among them |
-| `MobileTranscriptView.swift` | The phone's conversation as one selectable document: the text view, its host handle and actions, the Inbox rows its cards show, and the bar below it, given what it draws once |
+| `MobileTranscriptView.swift` | The phone's conversation as one selectable document: the text view, drawn half a screen above what shows, its host handle and actions, the Inbox rows its cards show, and the bar below it, given what it draws once |
 | `TranscriptAliveView.swift` | A movie or a 3D object in the phone's conversation while it is in sight, the app in front and nothing open over it: its file from this phone, else brought from the conversation once the network costs nothing, or at once when it is pressed, with how far it has come and what stopped it |
 | `TranscriptTableView.swift` | The same table and selection in a phone reply and its sheet. A tap inspects the printed cell. Only Ask puts the reading in hand with its source message, block, row and column |
 <!-- END GENERATED BLUEPRINT -->
@@ -6845,37 +6786,239 @@ Directory: `iOS/NativeAgentMobile/Sources/Voice/`
 <!-- BEGIN GENERATED BLUEPRINT: iOS/NativeAgentMobile/Sources/Voice/ -->
 | File | Owns |
 |---|---|
-| `MobileReplyVoice.swift` | The Mac's chosen Apple voice at the best quality this iPhone has of it, or why it cannot be used; never another one |
+| `MobileReplyVoice.swift` | The Mac's chosen Apple voice at the best quality this device has of it, or why it cannot be used; never another one |
 | `TalkTimings.swift` | Elapsed times of recent talk exchanges on this iPhone's own clock, by exchange identity, with no words or audio, each told to the Mac once nothing more of it can be timed |
 | `VoiceActivity.swift` | One phone voice Live Activity from admission to dismissal, with ordered changes and an end bound to that activity alone |
-| `VoiceKey.swift` | The one voice key in the composer: hold to say one thing, tap to keep the line open and tap to end it, slide away to cancel; lit in the agent's own light by the voice it hears or speaks |
+| `VoiceKey.swift` | The one voice key in the composer: hold or choose Say one message to say one thing, tap to keep the line open and tap to end it, slide away to cancel; lit in the agent's own light by the voice it hears, or, as a speaker, by the one it speaks until a tap turns it off |
 | `VoiceLine+Answers.swift` | One spoken question from local save through verified pickup or join, the answer's last playable phrase and the outcome kept while the line is open |
 | `VoiceLine+Carrying.swift` | Recognised words on their way with what recognition doubted in them: saved as unsent under one identity first, then the outgoing message in one step and the cue, in the order they were said, or left unsent with the reason |
 | `VoiceLine+Handoff.swift` | The open line and its Live Activity speak from the same question, the saved send and the audio actually left to play |
-| `VoiceLine+Interruptions.swift` | What takes the voice line from the user: a call or another app, iOS restarting its audio, headphones going, the screen left during a hold. The words so far are kept, and on iOS 27 an open line a call ended opens again when the system says it may |
+| `VoiceLine+Interruptions.swift` | What takes the voice line from the user: a call or another app, iOS restarting its audio, headphones going, the screen left during a hold. The words so far are kept, and only the same paused line with a surviving control can return after a call on iOS 27 |
 | `VoiceLine+Listening.swift` | One take from the press to its last word: its conversation and pairing held from the press, outside recording only with its Live Activity, recognition fed off the main actor, words carried at their pause on an open line and whole when a hold ends, takes landing in the order they were spoken |
 | `VoiceLine+Session.swift` | What holds a voice line up and is let go with it: message receiving, the conversation spoken in as the Mac is told it, time in the background for an answer, the audio route and the Live Activity iOS asks for while the microphone is open |
-| `VoiceLine.swift` | The phone's one voice line: every press comes through here, a hold says one thing and letting go sends it, a tap keeps the line open, a press while it listens ends it, sliding away cancels, and whatever interrupts it keeps what was said as the unsent message |
+| `VoiceLine.swift` | The phone's one voice line: every press comes through here, a hold says one thing and letting go sends it, a tap keeps the line open, a press while it listens ends it, a tap while I answer turns it off and a hold then asks the next thing, sliding away cancels, and whatever interrupts it keeps what was said as the unsent message |
 | `VoiceLineAudio.swift` | The phone's one audio route: a microphone with echo cancelled that checks the required activity at every start and follows the device, the answer spoken after it closes, or one reading aloud, never two at once |
 | `VoiceLineSpeaker.swift` | One phone speaker for answers and brief local sounds, with only the answer's events reaching the phrase queue |
 | `VoiceOutputController.swift` | Completed replies in Talk's phrase queue, on the foreground reading route, from the beginning or the verified place where the voice stopped |
 | `VoicePermission.swift` | The microphone and on-device speech permission a press needs: known at once when given, asked once after a line of what it is for when not, and the reason when refused |
-| `VoiceTake.swift` | One opening of the microphone: the conversation and pairing it was pressed in, its sound, the recognition it alone prepares and feeds, what was heard and how it ended |
+| `VoiceTake.swift` | One opening of the microphone: its conversation and pairing, sound and recognition, what was on screen as each utterance began, what was heard and how it ended |
 | `VoiceWords.swift` | What is being said on the voice line right now, drawn as the user's own words at the end of the conversation, with why the line stopped when it did and the pairing it needs |
+<!-- END GENERATED BLUEPRINT -->
+
+## Extensions and Senses
+
+### `iOS/NativeAgentMobile/ControlSupport/`
+
+<!-- BEGIN GENERATED BLUEPRINT: iOS/NativeAgentMobile/ControlSupport/ -->
+| File | Owns |
+|---|---|
+| `PhoneGlance.swift` | The one thing for the user now, as the app leaves it for the widget: its kind, since when, where it opens, the pairing it came from and when that Mac was last heard, never the words |
+| `VoicePressIntent.swift` | One press of the voice line from the Action button, a control or the Lock Screen: a Live Activity before the microphone, a second press finishes talking or turns the answer off, and a foreground continuation belongs to the press that asked for it |
+<!-- END GENERATED BLUEPRINT -->
+
+### `iOS/NativeAgentMobile/Controls/`
+
+<!-- BEGIN GENERATED BLUEPRINT: iOS/NativeAgentMobile/Controls/ -->
+| File | Owns |
+|---|---|
+| `NativeAgentControls.swift` | What the user can place on the phone's own surfaces: the glance as a widget and the voice press as a control |
+| `PhoneGlanceWidget.swift` | The one widget, on the Home Screen, the Lock Screen and in StandBy: what kind of thing waits for the user, how old it is, or the agent at rest |
+<!-- END GENERATED BLUEPRINT -->
+
+### `iOS/NativeAgentMobile/LiveActivity/`
+
+<!-- BEGIN GENERATED BLUEPRINT: iOS/NativeAgentMobile/LiveActivity/ -->
+| File | Owns |
+|---|---|
+| `NativeAgentActivityWidgets.swift` | The Live Activities this app shows: an open voice line and nothing else |
+| `PhoneVoiceWidget.swift` | An open voice line on the Lock Screen and in the Dynamic Island: what it is doing, how long the microphone has been open and the key for this take, never the words |
+<!-- END GENERATED BLUEPRINT -->
+
+### `iOS/NativeAgentMobile/LiveActivityShared/`
+
+<!-- BEGIN GENERATED BLUEPRINT: iOS/NativeAgentMobile/LiveActivityShared/ -->
+| File | Owns |
+|---|---|
+| `PhoneVoiceAttributes.swift` | The voice line's Live Activity carries the take and question, microphone start and operation offered there, never the spoken words |
+<!-- END GENERATED BLUEPRINT -->
+
+### `iOS/NativeAgentMobile/NotificationService/`
+
+<!-- BEGIN GENERATED BLUEPRINT: iOS/NativeAgentMobile/NotificationService/ -->
+| File | Owns |
+|---|---|
+| `NotificationService.swift` | Prepares each received alert: where it leads, whose words it carries, what a locked phone shows, and which earlier alerts the user already knows |
+<!-- END GENERATED BLUEPRINT -->
+
+### `iOS/NativeAgentMobile/NotificationSupport/`
+
+<!-- BEGIN GENERATED BLUEPRINT: iOS/NativeAgentMobile/NotificationSupport/ -->
+| File | Owns |
+|---|---|
+| `CommunicationNotification.swift` | Verified remote notification fields and communication presentation |
+| `ConversationHold.swift` | The app marks the prepared conversation under an exclusive claim. An alert borrows it through close, fetches one page and checks both file and place on return |
+| `KnownAlerts.swift` | Takes back the delivered alerts whose matter the user now knows, by the alert itself, for the app when it runs and for its notification extension when the next alert comes |
+| `MobileNotificationRouting.swift` | Phone notification category, what a locked phone says in place of the words, and where an alert leads, read from its letter in the conversation |
+<!-- END GENERATED BLUEPRINT -->
+
+### `iOS/NativeAgentMobile/ShareExtension/`
+
+<!-- BEGIN GENERATED BLUEPRINT: iOS/NativeAgentMobile/ShareExtension/ -->
+| File | Owns |
+|---|---|
+| `ShareSending.swift` | The share extension's own road to the Mac: the message signed once and kept, then written into the conversation as it was kept, by the same pen as the app |
+| `ShareViewController.swift` | The share sheet: what is being shared, a note, the conversation it goes to, and Send |
+<!-- END GENERATED BLUEPRINT -->
+
+### `iOS/NativeAgentMobile/Shared/`
+
+<!-- BEGIN GENERATED BLUEPRINT: iOS/NativeAgentMobile/Shared/ -->
+| File | Owns |
+|---|---|
+| `MobileChatAttachmentPreparation.swift` | Phone files and photos for Chat, Share and requests. Chosen pictures keep capture time and, while Location is on, place. Files retain their size. |
+| `SharedChatInbox.swift` | What the user shared, kept until it has gone: what the user typed beside what they shared, the signed message, where it goes and whose pairing it was made for; and what the app tells the share sheet: the open conversation, the agent's name, and whether pictures may say where they were taken |
+| `SharedPairingKey.swift` | Where the pairing key lives in the Keychain: one item in the app group, read and written nowhere else, so the share extension signs with the key the app paired with; the item an earlier version kept to the app alone is moved in whole, its confirmation with it, and a failure stays a failure |
+<!-- END GENERATED BLUEPRINT -->
+
+### `Extensions/NativeAgentWidget/`
+
+<!-- BEGIN GENERATED BLUEPRINT: Extensions/NativeAgentWidget/ -->
+| File | Owns |
+|---|---|
+| `NativeAgentStatusWidget.swift` | Mac status widget configuration |
+| `StatusEntry.swift` | Status snapshot and its timeline presentation state |
+| `StatusProvider.swift` | Widget timeline with activity expiration |
+| `StatusView.swift` | Widget status, waiting count and update time |
+<!-- END GENERATED BLUEPRINT -->
+
+### `Resources/Senses/`
+
+<!-- BEGIN GENERATED BLUEPRINT: Resources/Senses/ -->
+| File | Owns |
+|---|---|
+| `face-kit.js` | Facts over fresh reads, localized face components, typography and drawing primitives |
+| `frame.js` | Document addresses, folding, publication and live source changes |
+| `part-kit.js` | Script call tracking, part controls, questions over reads and turn bindings |
+| `sense.js` | JavaScript API for sandboxed senses |
+<!-- END GENERATED BLUEPRINT -->
+
+### `Extensions/NativeAgentChrome/src/`
+
+<!-- BEGIN GENERATED BLUEPRINT: Extensions/NativeAgentChrome/src/ -->
+| File | Owns |
+|---|---|
+| `background+act-watch.js` | What followed a click or a key, watched from before it: the document, a dialog, the control, a tab it opened |
+| `background+debugger.js` | Chrome debugger leases, rendering and history commands |
+| `background+navigation.js` | Owned-tab navigation, arrival, readable content and cancellation |
+| `background+page-actions.js` | Routed page actions, trusted input and settlement |
+| `background+page-changes.js` | Passive page-change capture and publication |
+| `background+page-reader.js` | Document reader injection, readiness and request transport |
+| `background+snapshots.js` | Structured page capture, route publication and invalidation |
+| `background+waits.js` | A page wait and the page that ended it, one read that says so when the two disagree |
+| `background+walls.js` | Tabs handed to the user at a wall: which walls still stand and in which tabs, kept across restarts, and when an address says one is past |
+| `background.js` | Native messaging service-worker entry, listener registration and dispatch |
+| `browser-workspace.js` | Chrome tab custody, group membership and ownership changes |
+| `page-agent+access.js` | Whether a page is a sign-in, a one-time code, a challenge or a consent wall instead of what was asked for |
+| `page-agent+fields.js` | Injected first: which text of a page is protected or never typed, and what a field kept of the text it was sent |
+| `page-agent+form.js` | The controls a page read showed, the form, section and requested state an act is held to, and whether a form only searches |
+| `page-agent+input.js` | Clicks, drags, text, choices and switches on a page's own controls, whether the page itself shows that a press leaves nothing behind it, and the receipt of what each did |
+| `page-agent+media.js` | Player admission and settlement by playback events or cancellation |
+| `page-agent+order.js` | The one descent through a page in reading order, its columns, and the regions a read is about |
+| `page-agent+scroll.js` | One scroll and the viewport evidence kept until readback |
+| `page-agent+snapshot.js` | One frame capture, continuations and the shared cost of prose, choices and their targets |
+| `page-agent+survey.js` | What each element of a page is, settled once per read from its parent's facts and its own style |
+| `page-agent+targets.js` | Live controls by name and place, retained action evidence and dialog admission |
+| `page-agent+text.js` | Rendered words and links, names, structure and stable reading places |
+| `page-agent+waits.js` | A wait held by one element, one region or one text, answered by the page's own changes |
+| `page-agent.js` | One reader per document, arrival, embedding, observation and routed operations |
+| `page-evidence.js` | Bounded page snapshots and action receipts for transport |
+| `page-load.js` | Observed document arrival for navigation and page reads |
+| `protocol-error.js` | Shared request and action failure identity |
+| `protocol.js` | Native request envelopes, action payload validation and result encoding |
+| `screen-preview.js` | Every picture of a tab: what is protected in any frame, painted over before the picture goes anywhere |
+| `trusted-key-events.js` | Trusted key grammar and Chrome event encoding |
+<!-- END GENERATED BLUEPRINT -->
+
+### `Resources/Senses/analyzer/`
+
+<!-- BEGIN GENERATED BLUEPRINT: Resources/Senses/analyzer/ -->
+| File | Owns |
+|---|---|
+| `acorn.js` | Vendored Acorn JavaScript parser for the source analyzer |
+| `program.js` | Acorn scope, entry and call analysis for authored programs |
+<!-- END GENERATED BLUEPRINT -->
+
+### `Resources/Senses/builtin/`
+
+<!-- BEGIN GENERATED BLUEPRINT: Resources/Senses/builtin/ -->
+| File | Owns |
+|---|---|
+| `app.js` | Accessibility tree reader and control verbs |
+| `canvas-accessibility.js` | Figma canvas from accessibility and recognized window text |
+| `docx.js` | Word document reader |
+| `epub.js` | EPUB spine and chapter reader |
+| `key.js` | Keynote slide reader |
+| `numbers.js` | Numbers sheet and table reader |
+| `pages.js` | Pages document reader |
+| `pptx.js` | PowerPoint slide reader |
+| `rtf.js` | Rich text reader |
+| `rtfd.js` | Rich text package reader |
+| `site.js` | Site example for captured pages and live documents |
+| `xlsx.js` | Excel worksheet reader |
+<!-- END GENERATED BLUEPRINT -->
+
+### `Resources/Senses/lib/`
+
+<!-- BEGIN GENERATED BLUEPRINT: Resources/Senses/lib/ -->
+| File | Owns |
+|---|---|
+| `documents.js` | Document format entry points and table projection |
+| `iwork.js` | iWork archives, objects and table cells |
+| `rtf.js` | RTF controls, text and tables |
+| `xml.js` | XML parsing and entity decoding |
+| `zip.js` | Bounded ZIP directory and member decoding |
 <!-- END GENERATED BLUEPRINT -->
 
 ## Executable Architecture Policy
 
-`script/generate_architecture_blueprint.swift --check` checks source row
-coverage, a table for every row, tables that are empty or filled whole, and
+`script/generate_architecture_blueprint.swift --check` checks row headers in enforced paths,
+placement of declared rows, empty or fully populated tables and
 the file, marker and import rules in this block. `blueprintRoots` selects sources and bundled parts for the tables.
 `sourceRoots` supplies the production scope for `script/check_timer_inventory.swift`.
+`script/generate_architecture_blueprint.swift --check` checks source row
+coverage, a table for every row, tables that are empty or filled whole, and
+the file, marker and import rules in this block. `sourceRoots` supplies the production
+Swift directories for the map and timer inventory. `blueprintRoots` adds other
+source directories and `blueprintFiles` lists individual entry points.
 The block uses repository-relative paths.
 
 ```json architecture-policy
 {
-  "sourceRoots": ["Sources", "Modules/NativeAgentCore/Sources", "Modules/NativeAgentShared/Sources", "iOS/NativeAgentMobile/Sources"],
-  "blueprintRoots": ["Modules", "Sources", "Resources/abilities", "iOS/NativeAgentMobile/Sources"],
+  "sourceRoots": ["Sources", "Modules/NativeAgentCore/Sources", "Modules/NativeAgentShared/Sources", "iOS/NativeAgentMobile/Sources",
+    "iOS/NativeAgentMobile/ControlSupport",
+    "iOS/NativeAgentMobile/Controls",
+    "iOS/NativeAgentMobile/LiveActivity",
+    "iOS/NativeAgentMobile/LiveActivityShared",
+    "iOS/NativeAgentMobile/NotificationService",
+    "iOS/NativeAgentMobile/NotificationSupport",
+    "iOS/NativeAgentMobile/ShareExtension",
+    "iOS/NativeAgentMobile/Shared",
+    "Extensions/NativeAgentWidget"],
+  "blueprintRoots": ["Modules", "Resources/abilities", "Resources/Senses", "Extensions/NativeAgentChrome/src"],
+  "sourceExtensions": ["swift", "js", "sh", "rb", "py", "yml", "yaml"],
+  "blueprintFiles": [
+    "Package.swift",
+    "project.yml",
+    "project.widget.yml",
+    "iOS/NativeAgentMobile/project.yml",
+    "script/sync_build_declarations.rb",
+    "script/build_and_run.sh",
+    "script/install_app.sh",
+    "script/release.sh",
+    "script/release_github.sh",
+    "script/ios_release.sh",
+    "script/hooks/pre-commit",
+    "script/chatgpt_dot_ipc.js"],
   "forbiddenFiles": [
     "Modules/NativeAgentCore/Sources/PersistenceCore/PersistenceCore/OperationalTransitionShadowModel.swift",
     "Modules/NativeAgentCore/Sources/MacNerves/ApprovalInbox/ApprovalInbox+TransitionShadowAuthorization.swift",
@@ -6887,7 +7030,6 @@ The block uses repository-relative paths.
   "rules": [
     {"id": "retired-identity", "files": ["README.md", "AGENTS.md", "SECURITY.md", "PROJECT_STATUS.md", "docs/ARCHITECTURE_BLUEPRINT.md", "docs/PROJECT_DIRECTION.md", "docs/data-bounds.md", "docs/mobile_companion.md", "docs/approval-schema.md", "docs/threat-model.md", "docs/apns-push.md"], "optionalFiles": ["docs/HANDOFF_CURRENT.md"], "forbiddenPatterns": ["\\bJen(?:na)\\b"], "caseInsensitive": true},
     {"id": "retired-daemon-http", "files": ["AGENTS.md"], "forbiddenPatterns": ["127\\.0\\.0\\.1:8765|/v1/consolidation/audit"], "caseInsensitive": true, "message": "agent instructions must not call retired daemon HTTP endpoints"},
-    {"id": "retired-smoke-runtime", "files": ["script/smoke_all.sh"], "forbiddenPatterns": ["127\\.0\\.0\\.1:8765|native_agentd\\.py|daemon HTTP"], "caseInsensitive": true, "message": "the active smoke workflow must not direct operators to the retired daemon runtime"},
     {"id": "retired-codex-environment", "files": [".codex/environments/environment.toml"], "forbiddenPatterns": ["\\bdaemon\\b"], "caseInsensitive": true, "message": "Codex environment actions must describe the Swift-native app"},
     {"id": "retired-security-model", "files": ["SECURITY.md"], "forbiddenPatterns": ["daemon port|LAN with pairing token|LAN[^`]*daemon"], "caseInsensitive": true, "message": "security policy must describe the current Swift/iCloud trust model"},
     {"id": "retired-prune-owner", "files": ["docs/data-bounds.md"], "forbiddenPatterns": ["native_agentd\\.py|_prune_unbounded_state\\(\\)|Same prune pass"], "caseInsensitive": true, "message": "data bounds must attribute live retention to Swift app-owned paths"},

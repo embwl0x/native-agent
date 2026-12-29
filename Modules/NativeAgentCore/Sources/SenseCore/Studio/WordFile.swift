@@ -110,7 +110,7 @@ struct WordFile {
             at = NSMaxRange(range)
             var said = range
             while said.length > 0, text.character(at: NSMaxRange(said) - 1) == 10 { said.length -= 1 }
-            let face = words.attributes(at: range.location, effectiveRange: nil), style = face[.paragraphStyle] as? NSParagraphStyle
+            let face = unsafe words.attributes(at: range.location, effectiveRange: nil), style = face[.paragraphStyle] as? NSParagraphStyle
             let written = "<w:p>" + Self.paragraph(style, heading: face[DocumentWords.heading] as? Int) + runs(words, said, into: &made) + "</w:p>"
             if let cell = style?.textBlocks.first as? NSTextTableBlock {
                 if table?.whole !== cell.table {

@@ -73,7 +73,9 @@ public struct ContextQueryEmbeddingValue: Sendable, Equatable {
         self.modelID = modelID
     }
 
-    package var ask: [Float]? { readings.ownWords.first ?? readings.message.first }
+    package var passages: [Data: [Float]] = [:]
+
+    package var ask: [Float]? { readings.message.first }
 
     public var isUsable: Bool {
         !modelFingerprint.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty

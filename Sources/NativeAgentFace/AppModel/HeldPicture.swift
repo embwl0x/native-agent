@@ -14,6 +14,7 @@ final class HeldPicture {
     private(set) weak var model: AppModel?
     private(set) var listed: Set<String> = []
     private var shell: HeldShell?
+
     var conversations: [String: HeldConversation] = [:]
     let press = TranscriptPress<HeldRow>()
     let pages = HeldPages()
@@ -24,6 +25,7 @@ final class HeldPicture {
     var brought: Set<String> = []
     let drawn: HeldLine?
     private let unsent: HeldLine?
+    private var editedReplies: Set<UUID> = []
     private var releasing: Set<String> = []
     private var holds = false
     private var ended = false
@@ -51,7 +53,8 @@ final class HeldPicture {
         listed = Set(held.sessions.allIDs)
         var values = held.values
         if listed.contains(held.active) {
-            let last = conversation(held.active)
+            let last = conversations[held.active] ?? hold(held.active, files.read(HeldConversation.Kept.self,
+                                                                                at: files.paths.conversation(held.active)))
             if last.isHeld {
                 values[.conversation(session: held.active)] = AnyFaceValue(
                     ConversationFace(session: held.active, state: .ready, contactName: last.contactName))
@@ -132,6 +135,10 @@ final class HeldPicture {
         put(.only(Set(spoken.map(WindowPicture.name)), newest: Self.conversationLimit), at: files.paths.conversations)
     }
 
+    func hasPicture(_ session: String) -> Bool {
+        listed.contains(session) && shell?.sessions.emptyIDs.contains(session) != true
+    }
+
     func makeRoom() {
         trimPicture()
         guard let drawn, drawn.pending else { return }
@@ -164,17 +171,33 @@ final class HeldPicture {
     func release(_ ids: Set<String>) {
         guard !ids.isEmpty else { return }
         releasing.formUnion(ids)
+        releaseFiles()
+    }
+
+    func editedReply(_ id: UUID, in place: String) {
+        guard holds, !ended else { return }
+        editedReplies.insert(id)
+        keepWords(in: place)
         releaseSaved()
     }
 
-    private func releaseSaved() {
+    func releaseSaved() {
+        guard unsent?.pending != true else { return }
+        if settledPlaces == nil, let model {
+            for id in editedReplies { model.letGoReply(id) }
+            editedReplies.removeAll()
+        }
+        releaseFiles()
+    }
+
+    private func releaseFiles() {
         guard !releasing.isEmpty, unsent?.pending != true else { return }
         Task {
             guard unsent?.pending != true, let model else { return }
             let gone = releasing.subtracting(model.heldAttachments)
             releasing.removeAll()
             guard !gone.isEmpty else { return }
-            do { _ = try await model.checkedFaceAct(.releaseAttachments(Array(gone))) }
+            do { try await model.client.act(.releaseAttachments(Array(gone))).checkedAcknowledgement() }
             catch { model.setFailureStatus(error, action: "release the attachment") }
         }
     }

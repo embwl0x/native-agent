@@ -93,18 +93,18 @@ public actor AppRelaunch {
         let queue = kqueue()
         guard queue >= 0 else { return true }
         defer { close(queue) }
-        var change = kevent(ident: UInt(pid), filter: Int16(EVFILT_PROC),
+        var change = unsafe kevent(ident: UInt(pid), filter: Int16(EVFILT_PROC),
                             flags: UInt16(EV_ADD | EV_ENABLE | EV_ONESHOT),
                             fflags: UInt32(NOTE_EXIT), data: 0, udata: nil)
         let registered = unsafe kevent(queue, &change, 1, nil, 0, nil)
         if getppid() == pid {
             guard registered == 0 else { return true }
-            var event = kevent()
+            var event = unsafe kevent()
             while true {
                 let count = unsafe kevent(queue, nil, 0, &event, 1, nil)
                 if count < 0 && errno == EINTR { continue }
-                guard count == 1, event.flags & UInt16(EV_ERROR) == 0,
-                      event.fflags & UInt32(NOTE_EXIT) != 0 else { return true }
+                guard count == 1, unsafe event.flags & UInt16(EV_ERROR) == 0,
+                      unsafe event.fflags & UInt32(NOTE_EXIT) != 0 else { return true }
                 break
             }
         }
@@ -113,8 +113,8 @@ public actor AppRelaunch {
         if !WindowProcess.standing(from: window, under: pid).isEmpty { open.append("-g") }
         open.append(args[3])
         if args.count == 5 { open += ["--args", Receipt.option, args[4]] }
-        var argv: [UnsafeMutablePointer<CChar>?] = open.map { unsafe strdup($0) } + [nil]
-        defer { for value in argv { unsafe free(value) } }
+        var argv: [UnsafeMutablePointer<CChar>?] = unsafe open.map { unsafe strdup($0) } + [nil]
+        defer { for unsafe value in unsafe argv { unsafe free(value) } }
         unsafe execv("/usr/bin/open", &argv)
         return true
     }
@@ -164,8 +164,6 @@ public actor AppRelaunch {
         let spawn = spawnRelauncher
         let pid = self.currentPID
         let cooldown = Self.cooldownSeconds
-        let grace = Self.stalledTurnSeconds
-        let originRun = turn?.run
 
         do {
             return try await DurableFiles.withFileLock(stampURL, life: turn?.enclosingCall) {
@@ -198,93 +196,11 @@ public actor AppRelaunch {
                 guard !Task.isCancelled else { return await Self.stopped() }
 
                 let auditURL = auditDir.appendingPathComponent("\(runId).json")
-                var auditEntry: [String: Any] = [
-                    "toolName": "restart_app",
-                    "runId": runId,
-                    "requestedAt": NativeTimestampFormat.plainZulu(requestedAt),
-                    "reason": effectiveReason,
-                    "source": source,
-                    "pid": Int(pid),
-                    "appPath": appPath,
-                    "relauncherArgv": argv,
-                    "stalledTurnSeconds": grace,
-                    "cooldownSeconds": cooldown,
-                ]
-                if let last = lastRestartAt {
-                    auditEntry["lastRestartAt"] = NativeTimestampFormat.plainZulu(last)
-                }
-                do {
-                    try FileManager.default.createDirectory(at: auditDir, withIntermediateDirectories: true)
-                    let data = try JSONSerialization.data(withJSONObject: auditEntry, options: [.prettyPrinted, .sortedKeys])
-                    try data.write(to: auditURL)
-                } catch {
-                    return Self.failed(ToolDispatcher.builderFailureFields(error,
-                        tool: "restart_app", reason: "audit_write_failed", effects: .unknown,
-                        owner: auditURL.path,
-                        instruction: "Repair the restart receipt's reported storage error; preserve any partial receipt. No restart was scheduled."))
-                }
-
-                guard !Task.isCancelled else { return await Self.stopped(auditURL: auditURL) }
-                let stampEntry: [String: Any] = [
-                    "firedAt": NativeTimestampFormat.plainZulu(requestedAt),
-                    "runId": runId,
-                    "reason": effectiveReason,
-                    "source": source,
-                ]
-                do {
-                    let data = try JSONSerialization.data(withJSONObject: stampEntry, options: [.prettyPrinted, .sortedKeys])
-                    try data.write(to: stampURL)
-                } catch {
-                    var fields = ToolDispatcher.builderFailureFields(error,
-                        tool: "restart_app", reason: "stamp_write_failed", effects: .unknown,
-                        owner: stampURL.path,
-                        instruction: """
-                            Repair the restart stamp's reported storage error without inventing a restart time. The audit was saved; no restart was \
-                            scheduled.
-                            """)
-                    fields["audit_path"] = .string(auditURL.path)
-                    return Self.failed(fields)
-                }
-
-                guard !Task.isCancelled else {
-                    return await Self.stopped(auditURL: auditURL, stampURL: stampURL)
-                }
-                do {
-                    try await receipt.begin(turn: turn, auditURL: auditURL)
-                } catch {
-                    let settlement = await Self.recordUnscheduled(
-                        outcome: "receipt_write_failed", auditURL: auditURL, stampURL: stampURL)
-                    if let settlement { return settlement }
-                    return Self.failed(ToolDispatcher.builderFailureFields(error,
-                        tool: "restart_app", reason: "receipt_write_failed", effects: .none,
-                        owner: receipt.id, instruction: "Repair the launch receipt storage. The relauncher was not started."))
-                }
-                do {
-                    try Task.checkCancellation()
-                    try spawn(argv)
-                } catch {
-                    let stopped = error is CancellationError
-                    await receipt.endBeforeLaunch(stopped: stopped)
-                    if stopped { return await Self.stopped(auditURL: auditURL, stampURL: stampURL) }
-                    let settlement = await Self.recordUnscheduled(
-                        outcome: "relauncher_spawn_failed", auditURL: auditURL, stampURL: stampURL)
-                    if let settlement { return settlement }
-                    var fields = ToolDispatcher.builderFailureFields(error,
-                        tool: "restart_app", reason: "relauncher_spawn_failed", effects: .unknown,
-                        owner: "restart relauncher at \(argv[0]); stamp at \(stampURL.path)",
-                        instruction: "Repair the relauncher's reported launch error. The audit and unscheduled stamp were saved; no termination was scheduled.")
-                    fields["audit_path"] = .string(auditURL.path)
-                    return Self.failed(fields)
-                }
-
-                let fields = receipt.pending(AppLaunchPending(note: """
-                    Quit is requested when this turn settles, or after \(Int(grace))s if it has not. Quit stops turns in flight and waits for them and \
-                    resident work to settle before the process exits; the app log names each owner quit is waiting on. A detached relauncher reopens \
-                    \(appPath) once the old process has exited.
-                    """, runId: runId, auditPath: auditURL.path))
-                return .pending(receiptID: receipt.id, fields: fields, armTerminate: {
-                    Self.terminateAfterSettlement(originRun: originRun, grace: grace, scheduleTerminate: scheduleTerminate)
-                })
+                if let failure = await Self.recordRequest(at: requestedAt, lastRestartAt: lastRestartAt,
+                    auditURL: auditURL, stampURL: stampURL, runId: runId, effectiveReason: effectiveReason,
+                    source: source, pid: pid, appPath: appPath, argv: argv) { return failure }
+                return await Self.launch(receipt, turn: turn, auditURL: auditURL, stampURL: stampURL, appPath: appPath,
+                    argv: argv, spawn: spawn, scheduleTerminate: scheduleTerminate)
             }
         } catch is CancellationError {
             return await Self.stopped()
@@ -294,6 +210,108 @@ public actor AppRelaunch {
                 owner: stampURL.path,
                 instruction: "Repair the restart lock's reported storage error; preserve the stamp. No restart was scheduled."))
         }
+    }
+
+    private static func recordRequest(
+        at requestedAt: Date, lastRestartAt: Date?, auditURL: URL, stampURL: URL, runId: String,
+        effectiveReason: String, source: String, pid: Int32, appPath: String, argv: [String]
+    ) async -> RestartOutcome? {
+        var auditEntry: [String: Any] = [
+            "toolName": "restart_app",
+            "runId": runId,
+            "requestedAt": NativeTimestampFormat.plainZulu(requestedAt),
+            "reason": effectiveReason,
+            "source": source,
+            "pid": Int(pid),
+            "appPath": appPath,
+            "relauncherArgv": argv,
+            "stalledTurnSeconds": stalledTurnSeconds,
+            "cooldownSeconds": cooldownSeconds,
+        ]
+        if let last = lastRestartAt {
+            auditEntry["lastRestartAt"] = NativeTimestampFormat.plainZulu(last)
+        }
+        do {
+            try FileManager.default.createDirectory(at: auditURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+            let data = try JSONSerialization.data(withJSONObject: auditEntry, options: [.prettyPrinted, .sortedKeys])
+            try data.write(to: auditURL)
+        } catch {
+            return Self.failed(ToolDispatcher.builderFailureFields(error,
+                tool: "restart_app", reason: "audit_write_failed", effects: .unknown,
+                owner: auditURL.path,
+                instruction: "Repair the restart receipt's reported storage error; preserve any partial receipt. No restart was scheduled."))
+        }
+
+        guard !Task.isCancelled else { return await Self.stopped(auditURL: auditURL) }
+        let stampEntry: [String: Any] = [
+            "firedAt": NativeTimestampFormat.plainZulu(requestedAt),
+            "runId": runId,
+            "reason": effectiveReason,
+            "source": source,
+        ]
+        do {
+            let data = try JSONSerialization.data(withJSONObject: stampEntry, options: [.prettyPrinted, .sortedKeys])
+            try data.write(to: stampURL)
+        } catch {
+            var fields = ToolDispatcher.builderFailureFields(error,
+                tool: "restart_app", reason: "stamp_write_failed", effects: .unknown,
+                owner: stampURL.path,
+                instruction: """
+                    Repair the restart stamp's reported storage error without inventing a restart time. The audit was saved; no restart was \
+                    scheduled.
+                    """)
+            fields["audit_path"] = .string(auditURL.path)
+            return Self.failed(fields)
+        }
+
+        return nil
+    }
+
+    private static func launch(
+        _ receipt: Receipt, turn: Turn?, auditURL: URL, stampURL: URL, appPath: String, argv: [String],
+        spawn: @Sendable ([String]) throws -> Void, scheduleTerminate: @escaping @Sendable () -> Void
+    ) async -> RestartOutcome {
+        let originRun = turn?.run
+        let grace = stalledTurnSeconds
+        guard !Task.isCancelled else {
+            return await Self.stopped(auditURL: auditURL, stampURL: stampURL)
+        }
+        do {
+            try await receipt.begin(turn: turn, auditURL: auditURL)
+        } catch {
+            let settlement = await Self.recordUnscheduled(
+                outcome: "receipt_write_failed", auditURL: auditURL, stampURL: stampURL)
+            if let settlement { return settlement }
+            return Self.failed(ToolDispatcher.builderFailureFields(error,
+                tool: "restart_app", reason: "receipt_write_failed", effects: .none,
+                owner: receipt.id, instruction: "Repair the launch receipt storage. The relauncher was not started."))
+        }
+        do {
+            try Task.checkCancellation()
+            try spawn(argv)
+        } catch {
+            let stopped = error is CancellationError
+            await receipt.endBeforeLaunch(stopped: stopped)
+            if stopped { return await Self.stopped(auditURL: auditURL, stampURL: stampURL) }
+            let settlement = await Self.recordUnscheduled(
+                outcome: "relauncher_spawn_failed", auditURL: auditURL, stampURL: stampURL)
+            if let settlement { return settlement }
+            var fields = ToolDispatcher.builderFailureFields(error,
+                tool: "restart_app", reason: "relauncher_spawn_failed", effects: .unknown,
+                owner: "restart relauncher at \(argv[0]); stamp at \(stampURL.path)",
+                instruction: "Repair the relauncher's reported launch error. The audit and unscheduled stamp were saved; no termination was scheduled.")
+            fields["audit_path"] = .string(auditURL.path)
+            return Self.failed(fields)
+        }
+
+        let fields = receipt.pending(AppLaunchPending(note: """
+            Quit is requested when this turn settles, or after \(Int(grace))s if it has not. Quit stops turns in flight and waits for them and \
+            resident work to settle before the process exits; the app log names each owner quit is waiting on. A detached relauncher reopens \
+            \(appPath) once the old process has exited.
+            """, runId: receipt.runID, auditPath: auditURL.path))
+        return .pending(receiptID: receipt.id, fields: fields, armTerminate: {
+            Self.terminateAfterSettlement(originRun: originRun, grace: grace, scheduleTerminate: scheduleTerminate)
+        })
     }
 
     private static func terminateAfterSettlement(
@@ -595,10 +613,10 @@ extension AppRelaunch {
         defer { unsafe posix_spawnattr_destroy(&attr) }
         unsafe posix_spawnattr_setflags(&attr, Int16(POSIX_SPAWN_SETSID))
 
-        let cArgs: [UnsafeMutablePointer<CChar>?] = argv.map { unsafe strdup($0) } + [nil]
-        defer { for p in cArgs where p != nil { unsafe free(p) } }
-        let cEnvironment: [UnsafeMutablePointer<CChar>?] = ManagedProcess.agentEnvironment().map { unsafe strdup("\($0.key)=\($0.value)") } + [nil]
-        defer { for p in cEnvironment where p != nil { unsafe free(p) } }
+        let cArgs: [UnsafeMutablePointer<CChar>?] = unsafe argv.map { unsafe strdup($0) } + [nil]
+        defer { for unsafe p in unsafe cArgs where unsafe p != nil { unsafe free(p) } }
+        let cEnvironment: [UnsafeMutablePointer<CChar>?] = unsafe ManagedProcess.agentEnvironment().map { unsafe strdup("\($0.key)=\($0.value)") } + [nil]
+        defer { for unsafe p in unsafe cEnvironment where unsafe p != nil { unsafe free(p) } }
 
         var childPID: pid_t = 0
         let rc = unsafe posix_spawn(&childPID, executable, &fileActions, &attr, cArgs, cEnvironment)

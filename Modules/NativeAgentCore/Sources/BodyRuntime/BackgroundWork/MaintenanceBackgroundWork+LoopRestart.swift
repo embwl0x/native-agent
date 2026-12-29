@@ -52,7 +52,7 @@ public extension MaintenanceBackgroundWork {
 
     static func loopSettingFix(loopId: String, error: String) -> (step: String, ask: DoctorAskKind?)? {
         let e = error.lowercased()
-        if loopId == "offdisk_backup", e.contains("backup-cadence part failed (") { return (backupCadenceRepairStep, nil) }
+        if loopId == "offdisk_backup", e.contains("backup-cadence part failed") { return (backupCadenceRepairStep, nil) }
         if loopId == "offdisk_backup", e.contains("icloud drive") { return (DoctorLoopHealth.iCloudDriveStep, .permission) }
         if loopId == "telegram_poll", isTelegramTokenRejected(error) || e.contains("unauthoriz") || e.contains("token") {
             return ("Telegram → Bot token → Bot token, then Save.", .signIn)

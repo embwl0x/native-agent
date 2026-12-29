@@ -119,6 +119,10 @@ public struct QuietToolPage: Sendable, Equatable {
 
     public static var ids: [String] { all.map(\.id) }
 
+    public static func title(of key: String) -> String {
+        page(named: key)?.title ?? key.prefix(1).uppercased() + key.dropFirst()
+    }
+
     public static func page(named raw: String) -> QuietToolPage? {
         let key = AppDoorNames.resolve(raw)
         return all.first { $0.id == key }

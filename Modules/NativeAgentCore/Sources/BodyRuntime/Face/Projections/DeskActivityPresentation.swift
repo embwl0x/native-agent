@@ -22,25 +22,37 @@ public enum DeskLaneState<Row: Sendable>: Sendable {
         .unavailable(boundedReason("\(error)"))
     }
 }
-public enum DeskMovementPresentation {
-    public static func evidence(_ jobs: [AgentJob], on desk: DeskState?) -> [String: DeskExecutionEvidence] {
-        movement(jobs, on: desk).evidence
-    }
+public struct DeskMovementPresentation: Sendable {
+    let evidence: [String: DeskExecutionEvidence]
+    let live: Set<String>
+    let handles: [String: String]
 
-    static func movement(_ jobs: [AgentJob], on desk: DeskState?) -> (evidence: [String: DeskExecutionEvidence], live: Set<String>) {
-        var best: [String: AgentJob] = [:], live: Set<String> = []
+    init(_ jobs: [AgentJob], items: [DeskItem]) {
+        guard jobs.contains(where: { $0.desk != nil }) else {
+            self.evidence = [:]; self.live = []; self.handles = [:]
+            return
+        }
+        var index: [String: String?] = [:]
+        func indexName(_ name: String, for handle: String) {
+            guard !name.isEmpty else { return }
+            index.updateValue(index[name] == nil ? handle : nil, forKey: name)
+        }
+        for item in items {
+            indexName(item.handle, for: item.handle)
+            if item.alias != item.handle { indexName(item.alias, for: item.handle) }
+        }
+        var best: [String: AgentJob] = [:], live: Set<String> = [], handles: [String: String] = [:]
         for job in jobs {
-            guard let handle = handle(of: job, on: desk) else { continue }
+            guard let raw = job.desk else { continue }
+            let handle = handles[raw] ?? index[DeskState.reference(raw), default: nil] ?? raw
+            handles[raw] = handle
             if !job.state.isTerminal { live.insert(handle) }
-            if let prior = best[handle], (weight(prior), prior.updatedAt) >= (weight(job), job.updatedAt) { continue }
+            if let prior = best[handle], (Self.weight(prior), prior.updatedAt) >= (Self.weight(job), job.updatedAt) { continue }
             best[handle] = job
         }
-        return (best.mapValues { evidence(of: $0) }, live)
-    }
-
-    static func handle(of job: AgentJob, on desk: DeskState?) -> String? {
-        guard let desk else { return job.desk }
-        return desk.handle(of: job)
+        self.evidence = best.mapValues { Self.evidence(of: $0) }
+        self.live = live
+        self.handles = handles
     }
 
     private static func weight(_ job: AgentJob) -> Int {
@@ -55,15 +67,15 @@ public enum DeskMovementPresentation {
     public static func evidence(of job: AgentJob) -> DeskExecutionEvidence {
         let at = NativeTimestampFormat.fractionalZulu(job.updatedAt)
         let status = switch job.state {
-        case .working: job.codexWait?.rawValue ?? "running"
+        case .working: job.awaitingArrival ? (job.codexWait?.rawValue ?? "unconfirmed") : job.codexWait?.rawValue ?? "running"
         case .needsYou: job.isContinuing ? "running" : "blocked_on_approval"
         default: job.judgment == nil ? "returned" : job.state.rawValue
         }
         return DeskExecutionEvidence(deskHandle: job.desk, status: status, updatedAt: at, lastMovementAt: job.moving ? at : nil)
     }
-    public static func activity(_ item: DeskItem, evidence: DeskExecutionEvidence?, now: Date) -> DeskActivityState {
+    public static func activity(_ item: DeskItem, evidence: DeskExecutionEvidence?, deferred: Bool? = nil, now: Date) -> DeskActivityState {
         DeskActivityState.item(status: item.status.rawValue, kind: item.kind.rawValue,
-            deferred: DeskSequencing.isDeferred(item, now: now), updatedAt: item.updatedAt, evidence: evidence, now: now)
+            deferred: deferred ?? DeskSequencing.isDeferred(item, now: now), updatedAt: item.updatedAt, evidence: evidence, now: now)
     }
 }
 public enum DeskLiveActivityPresentation {
@@ -83,45 +95,26 @@ public enum DeskLiveActivityPresentation {
             return content.nextRefreshAt
         }
     }
-    public static func make(
-        deskItems: DeskLaneState<DeskItem>,
-        jobs: DeskLaneState<AgentJob>,
-        evidence: [String: DeskExecutionEvidence],
-        generatedTs: String?,
-        now: Date,
-        activeWindow: TimeInterval = defaultActiveWindow,
-        staleLimit: TimeInterval = staleAfter
-    ) -> State {
-        if let reason = deskItems.unavailableReason {
-            return .unavailable(reason)
+    static func make(_ board: DeskBoardRead, plan: DeskSequencing.Plan, now: Date) -> State {
+        if let reason = board.deskError ?? board.agentJobs.unavailableReason { return .unavailable(reason) }
+        var moving = false, deadline: Date?
+        for item in board.boardItems where !item.requiresOwnerInput {
+            let evidence = board.movement.evidence[item.handle]
+            let deferred = plan.byHandle[item.handle]?.isDeferred
+            guard DeskMovementPresentation.activity(item, evidence: evidence, deferred: deferred, now: now) == .working,
+                  let updated = NativeTimestampFormat.parseOptionalISO8601FractionalFirst(evidence?.lastMovementAt),
+                  max(0, now.timeIntervalSince(updated)) <= defaultActiveWindow else { continue }
+            moving = true
+            let expiry = updated.addingTimeInterval(defaultActiveWindow)
+            if expiry > now { deadline = min(deadline ?? expiry, expiry) }
         }
-        if let reason = jobs.unavailableReason {
-            return .unavailable(reason)
-        }
-        let window = max(0, activeWindow)
-        let moving = deskItems.items.compactMap { item -> Date? in
-            guard !item.requiresOwnerInput,
-                  DeskMovementPresentation.activity(item, evidence: evidence[item.handle], now: now) == .working,
-                  let updated = NativeTimestampFormat.parseOptionalISO8601FractionalFirst(evidence[item.handle]?.lastMovementAt)
-            else { return nil }
-            return max(0, now.timeIntervalSince(updated)) <= window ? updated : nil
-        }
-        guard !moving.isEmpty else { return .quiet }
-        guard let generatedTs,
-              let generatedAt = DeskPage.parseTimestamp(generatedTs)
-        else {
+        guard moving else { return .quiet }
+        guard let stamp = board.deskState?.generatedTs, let generatedAt = DeskPage.parseTimestamp(stamp) else {
             return .unavailable("The Desk snapshot has no readable generated timestamp.")
         }
-        let limit = max(0, staleLimit)
-        let stale = max(0, now.timeIntervalSince(generatedAt)) > limit
-        var boundaries = moving.compactMap { updated -> Date? in
-            let expiry = updated.addingTimeInterval(window)
-            return expiry > now ? expiry : nil
-        }
-        if !stale {
-            let staleBoundary = generatedAt.addingTimeInterval(limit + boundaryEpsilon)
-            if staleBoundary > now { boundaries.append(staleBoundary) }
-        }
-        return .rows(Content(isStale: stale, nextRefreshAt: boundaries.min()))
+        let stale = max(0, now.timeIntervalSince(generatedAt)) > staleAfter
+        let boundary = generatedAt.addingTimeInterval(staleAfter + boundaryEpsilon)
+        if !stale, boundary > now { deadline = min(deadline ?? boundary, boundary) }
+        return .rows(Content(isStale: stale, nextRefreshAt: deadline))
     }
 }

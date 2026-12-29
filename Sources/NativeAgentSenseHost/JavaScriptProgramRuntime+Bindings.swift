@@ -49,8 +49,10 @@ extension JavaScriptProgramRuntime {
         let child = path + "." + key
         if path == "host" {
             let spaces = OwnedProgramRunner.hostPrimitiveNamespaces
-            let doors = OwnedProgramRunner.hostDoorActions.map { String($0.prefix { $0 != "." }) }
-            if operation == "*" { return JSValue(object: spaces.union(doors).sorted(), in: context) }
+            if operation == "*" {
+                let doors = OwnedProgramRunner.hostDoorActions.map { String($0.prefix { $0 != "." }) }
+                return JSValue(object: spaces.union(doors).sorted(), in: context)
+            }
             return try make(child, spaces.contains(key) ? "primitives" : "doors", key)
         }
         if path.hasPrefix("host.") {
@@ -90,7 +92,7 @@ extension JavaScriptProgramRuntime {
     }
 
     func installBridge(in context: JSContext) throws(SenseFailure) -> JSValue {
-        var definition = kJSClassDefinitionEmpty
+        var definition = unsafe kJSClassDefinitionEmpty
         let type = unsafe JSClassCreate(&definition)
         defer { unsafe JSClassRelease(type) }
         let owner = unsafe JSObjectMake(context.jsGlobalContextRef, type, Unmanaged.passUnretained(self).toOpaque())
@@ -104,7 +106,7 @@ extension JavaScriptProgramRuntime {
 
     func jsonBytes(_ value: JSValueRef?, context: JSContext) throws(SenseFailure) -> Data {
         var error: JSValueRef?
-        guard let value, let string = unsafe JSValueCreateJSONString(context.jsGlobalContextRef, value, 0, &error) else {
+        guard let value = unsafe value, let string = unsafe JSValueCreateJSONString(context.jsGlobalContextRef, value, 0, &error) else {
             throw failure("bad_output", "The host argument has no JSON form.")
         }
         defer { unsafe JSStringRelease(string) }

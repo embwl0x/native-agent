@@ -143,13 +143,14 @@ extension FileSystemActions {
     package final class Listings: TurnPart, Sendable {
         package static let unset: Listings? = nil
         package let turnID: String
-        fileprivate typealias Reader = @Sendable (Turn, String) -> Bool
-        fileprivate let bind: @Sendable (Turn, String) -> Reader?
+        package typealias Reader = @Sendable (Turn, String) -> Bool
+        package let bind: @Sendable (Turn, String) -> Reader?
         fileprivate struct Held: Sendable {
             let request: DirectoryListingRequest
             let listing: Listing
             let access: [String: JSONValue]
             let reader: Reader
+            var pictures: PictureSheet?
         }
         fileprivate let held = Mutex<[String: Held]?>([:])
 
@@ -161,6 +162,47 @@ extension FileSystemActions {
                 return { @Sendable next, surface in
                     next.partID == part && (next.doorPreview != nil) == preview && reader(next, surface) == scope
                 }
+            }
+        }
+
+        func listing(of members: [PictureSheet.Member], turn: Turn, surface: String) -> String? {
+            guard turn.id == turnID, !members.isEmpty, members.allSatisfy({ $0.original != nil }) else { return nil }
+            let selected = Set(members.map { Data($0.path.utf8) })
+            var match: String?
+            for (key, source) in held.withLock({ $0 ?? [:] }) where source.request.pictures && source.listing.matches.count > members.count {
+                let root = source.request.resolved
+                guard source.reader(turn, surface) else { continue }
+                var left = selected
+                for entry in source.listing.matches {
+                    if Task.isCancelled { return nil }
+                    left.remove(Data(root.appendingPathComponent(entry.name, isDirectory: false).path.utf8))
+                    if left.isEmpty { break }
+                }
+                guard left.isEmpty else { continue }
+                guard match == nil else { return nil }
+                match = "\(source.listing.matches.count) listed \(Original.prefix)\(key)"
+            }
+            return match
+        }
+
+        @concurrent package func pictures(_ path: String, turn: Turn, surface: String) async throws -> PictureSheet? {
+            let key = String(path.dropFirst(Original.prefix.count))
+            guard turnID == turn.id, path.hasPrefix(Original.prefix), let source = held.withLock({ $0?[key] }),
+                  source.request.pictures, source.reader(turn, surface) else { return nil }
+            if let sheet = source.pictures { return sheet }
+            let paths = source.listing.matches.map { source.request.resolved.appendingPathComponent($0.name, isDirectory: false).path }
+            let members = try await PictureSheet.hold(paths) { name in
+                let file = URL(fileURLWithPath: name, isDirectory: false)
+                guard !connectorPathIsSensitiveData(file, dataRoot: turn.dataRoot, turn: turn) else {
+                    throw FileReadFailure(message: FileSystemActions.sensitiveReadRefusal(file), code: "path_not_allowed")
+                }
+                return file
+            }
+            let sheet = PictureSheet(address: path, members: members, source: "listing", listing: nil, days: PictureSheet.days(of: members), end: 0, map: nil)
+            return held.withLock { values in
+                if let existing = values?[key]?.pictures { return existing }
+                values?[key]?.pictures = sheet
+                return values?[key]?.pictures
             }
         }
 
@@ -351,7 +393,7 @@ extension FileSystemActions {
         while true {
             var head = rest
             while head.utf8.count >= Int(PATH_MAX), let cut = head.lastIndex(of: "/") { head = head[..<cut] }
-            let next = openat(at, String(head), O_RDONLY | O_NOFOLLOW_ANY | O_DIRECTORY | O_CLOEXEC | O_NONBLOCK)
+            let next = unsafe openat(at, String(head), O_RDONLY | O_NOFOLLOW_ANY | O_DIRECTORY | O_CLOEXEC | O_NONBLOCK)
             if at != base { close(at) }
             guard next >= 0, head.endIndex != rest.endIndex else { return next }
             at = next
@@ -392,8 +434,10 @@ extension FileSystemActions {
         let base = try openDirectory(request.resolved)
         defer { close(base) }
         var level = TreeFound()
-        let device = try read(openDirectory(request.resolved), "", device: nil, into: &level)
         var listing = Listing()
+        let fd = openFolder(".", under: base)
+        guard fd >= 0 else { throw FileReadFailure(message: unsafe String(cString: strerror(errno)), code: "read_failed") }
+        let device = try read(fd, "", device: nil, into: &level)
         while true {
             listing.matches += level.matches
             listing.visible += level.visible
@@ -461,7 +505,7 @@ extension FileSystemActions {
         }
         try order(&listing, sort: request.sort)
         var key: String?
-        if listing.matches.count > request.maxEntries, let reader, let store, ctx.turn?.id == store.turnID {
+        if request.pictures || listing.matches.count > request.maxEntries, let reader, let store, ctx.turn?.id == store.turnID {
             let id = UUID().uuidString
             let held = Listings.Held(request: request, listing: listing, access: ctx.fileAccess, reader: reader)
             key = store.held.withLock { values in
@@ -515,7 +559,8 @@ extension FileSystemActions {
                 allocatedBytes: bySize ? item.bytes : nil, sizeComplete: bySize ? item.complete : nil)
         }
         let complete = listing.gaps.isEmpty
-        return told(FolderListing(entries: entries, path: resolved.path, count: page.count, totalMatching: matches.count, totalVisible: listing.visible,
+        return told(FolderListing(entries: entries, path: resolved.path, count: page.count,
+            sheet: request.pictures && !matches.isEmpty ? key.map { Original.prefix + $0 } : nil, totalMatching: matches.count, totalVisible: listing.visible,
             observedAt: key != nil || request.recursive ? listing.observed : nil,
             hasMore: more, truncated: more, next: next, sort: request.sort, nameContains: request.nameContains, caseSensitive: request.caseSensitive,
             offset: start, coverage: coverage, allocatedBytes: allocated, sizeComplete: bySize ? complete : nil,
@@ -532,7 +577,7 @@ extension FileSystemActions {
         if !directory && info.st_nlink > 1 && !seen.insert(UInt64(info.st_ino)).inserted { return (0, true) }
         var bytes = Int64(info.st_blocks) * 512
         guard directory else { return (bytes, true) }
-        let fd = openat(parent, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        let fd = unsafe openat(parent, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
         guard fd >= 0 else { return (bytes, false) }
         guard let stream = unsafe fdopendir(fd) else { close(fd); return (bytes, false) }
         defer { unsafe closedir(stream) }

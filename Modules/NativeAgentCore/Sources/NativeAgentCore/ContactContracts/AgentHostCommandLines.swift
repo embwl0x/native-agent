@@ -184,14 +184,14 @@ public enum AgentHostCommandLines {
     private static let loginRead = Mutex<(Result<[String: String], ToolFailureError>, Date)?>(nil)
 
     private static func readLoginEnvironment() -> Result<[String: String], ToolFailureError> {
-        let shell = getpwuid(getuid()).flatMap { unsafe $0.pointee.pw_shell }.map { unsafe String(cString: $0) } ?? ""
+        let shell = unsafe getpwuid(getuid()).flatMap { unsafe $0.pointee.pw_shell }.map { unsafe String(cString: $0) } ?? ""
         func refused(_ reason: String) -> Result<[String: String], ToolFailureError> {
             let files = shell.hasSuffix("/zsh") ? "~/.zshenv, ~/.zprofile, ~/.zshrc, ~/.zlogin" : "\(shell)'s login startup files"
             return .failure(ToolFailureError("Login shell \(shell): \(reason). Repair its startup files; the app reads PATH again within 30 seconds.",
                 effects: .none, owner: "login shell \(shell) startup files",
                 tap: "Repair \(files); the app reads PATH again within 30 seconds", personDecides: true))
         }
-        guard shell.hasPrefix("/"), access(shell, X_OK) == 0 else { return refused("the account's shell is not executable") }
+        guard shell.hasPrefix("/"), unsafe access(shell, X_OK) == 0 else { return refused("the account's shell is not executable") }
         let process = ManagedProcess(), output = Pipe(), exited = DispatchSemaphore(value: 0)
         let bytes = Mutex(Data())
         process.executableURL = URL(fileURLWithPath: shell)
@@ -243,7 +243,7 @@ public enum AgentHostCommandLines {
     private static func resolveAbsoluteCommand(_ command: String) -> String? {
         let path = URL(fileURLWithPath: command).resolvingSymlinksInPath().path
         var info = stat()
-        return stat(path, &info) == 0 && info.st_mode & S_IFMT == S_IFREG && access(path, X_OK) == 0 ? path : nil
+        return unsafe stat(path, &info) == 0 && info.st_mode & S_IFMT == S_IFREG && access(path, X_OK) == 0 ? path : nil
     }
 
     public static func identity(ofExecutable path: String) -> String? {

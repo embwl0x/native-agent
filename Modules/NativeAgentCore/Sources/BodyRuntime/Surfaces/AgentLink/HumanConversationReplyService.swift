@@ -59,7 +59,7 @@ public actor HumanConversationReplies {
             return failure("unavailable", "This conversation's delivery connection is unavailable. Nothing was saved or sent.")
         }
         let claim = try await lifecycle.claim(deliveryId: deliveryID, requestDigest: requestDigest, sessionId: id,
-                                             responseRunId: deliveryID, route: route)
+                                             responseRunId: deliveryID, route: route, sentFrom: turn.verifiedSessionID)
         switch claim {
         case .start: break
         case .cached, .settled:
@@ -69,12 +69,22 @@ public actor HumanConversationReplies {
         case .conflict:
             return failure("reply_changed", "A reply is already bound to this conversation view. Reopen it before composing another.")
         }
+        guard let release = lifecycle.carry(deliveryID) else { return failure("already_attempted", "A reply is already underway.") }
+        defer { release() }
         var committed = false
         let readWith = MessageFacts.locator("chat.message", ["session_id": .string(id), "message_id": .string(deliveryID)])
         func facts(_ reached: JSONValue? = nil) -> JSONValue {
-            MessageFacts.project(id: deliveryID,
+            var facts = JSONValue.objectOrEmpty(MessageFacts.project(id: deliveryID,
                 accepted: committed ? MessageFacts.evidence("conversation_transcript", deliveryID) : nil,
-                reached: reached, readWith: readWith)
+                reached: reached, readWith: readWith))
+            switch reached?.objectValue?["state"]?.stringValue {
+            case "observed":
+                facts["standing"] = .string("Arrived at the destination")
+                facts["delivered_at"] = .string(NativeTimestampFormat.fractionalZulu(Date()))
+            case "failed": facts["standing"] = .string("Delivery failed before dispatch")
+            default: facts["standing"] = .string("I haven’t seen a matching destination receipt")
+            }
+            return .object(facts)
         }
         do {
             try await append(id, expected, text, deliveryID, turn)
@@ -106,7 +116,7 @@ public actor HumanConversationReplies {
                                                     detail: "explicit_reply_interrupted")
             return .object(["status": .string("outcome_unknown"), "session_id": .string(id), "message_id": .string(deliveryID),
                 "message_facts": facts(), "detail": .string(error.localizedDescription), "ok": .bool(false),
-                "message": .string("Reply completion could not be confirmed. Read the conversation before taking further action. Do not resend automatically.")])
+                "message": .string("I haven’t seen a destination receipt for this reply. Nothing was resent.")])
         }
     }
 

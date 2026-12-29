@@ -5,6 +5,11 @@ package enum ShellWords {
     package struct Command: Sendable {
         package enum End: Sendable { case sequence, success, stop }
         package var words: [String] = []
+        private static let openers: Set<String> = ["if", "then", "elif", "else", "while", "until", "do", "time", "!", "{"]
+        var invocation: ArraySlice<String> {
+            words.drop(while: { Self.openers.contains($0) || $0.prefixMatch(of: /[A-Za-z_][A-Za-z0-9_]*=/) != nil })
+        }
+        var program: String? { invocation.first.map { URL(fileURLWithPath: $0).lastPathComponent } }
         package var files: [String] = []
         package var isCut = false
         package var literals: [String?] = []

@@ -206,7 +206,7 @@ public struct MacAppAnatomy: Sendable {
         let limit = Self.fileLimit
         let data = try handle.read(upToCount: limit + 1) ?? Data()
         guard data.count <= limit else { return nil }
-        return try PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any]
+        return try unsafe PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any]
     }
 
     private func exactNames(_ query: String, in apps: [MacAppIndex.App]) -> [MacAppIndex.App] {

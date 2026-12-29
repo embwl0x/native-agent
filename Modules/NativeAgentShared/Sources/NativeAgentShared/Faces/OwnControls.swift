@@ -19,14 +19,14 @@ public enum OwnControls {
 
     public static func screenFrame(of name: OwnControlName) -> CGRect? {
         let showing = anchors.allObjects.filter { $0.name == name && $0.isShowing }
-        guard let view = showing.min(by: { rank($0) < rank($1) }), let window = view.window else { return nil }
+        guard let view = showing.min(by: { rank($0) < rank($1) }), let window = unsafe view.window else { return nil }
         let onScreen = window.convertToScreen(view.convert(view.visibleRect, to: nil))
         let primary = NSScreen.screens.first?.frame.height ?? 0
         return CGRect(x: onScreen.minX, y: primary - onScreen.maxY, width: onScreen.width, height: onScreen.height)
     }
 
     private static func rank(_ view: NSView) -> Int {
-        guard let window = view.window else { return 3 }
+        guard let window = unsafe view.window else { return 3 }
         if window.isKeyWindow { return 0 }
         return window.level.rawValue > NSWindow.Level.normal.rawValue ? 1 : 2
     }
@@ -52,7 +52,7 @@ private struct OwnControlAnchor: NSViewRepresentable {
         override func hitTest(_ point: NSPoint) -> NSView? { nil }
 
         var isShowing: Bool {
-            guard let window, window.isVisible, !window.isMiniaturized, window.alphaValue > 0,
+            guard let window = unsafe window, window.isVisible, !window.isMiniaturized, window.alphaValue > 0,
                   window.occlusionState.contains(.visible), !isHiddenOrHasHiddenAncestor else { return false }
             return !visibleRect.isEmpty
         }

@@ -50,11 +50,12 @@ extension NativeCognitionRuntime {
                 var result: LoopTickOutcome
                 repeat {
                     self.eventReplayAgain = false
+                    let tickStart = ContinuousClock.now
                     result = await self.runReplay(reason: reason, requiringFreshInput: true)
                     if !self.eventReplayAgain {
                         await self.handleEventDrivenReplayOutcome(result, reason: reason)
                     }
-                    await self.reportLoopOutcome(loopId: "cognition_replay", outcome: result)
+                    await self.reportLoopOutcome(loopId: "cognition_replay", outcome: result, since: tickStart)
                     let complete: Bool = switch result {
                     case .completed, .skipped(_, _, .notNeeded): true
                     case .skipped, .failed: false

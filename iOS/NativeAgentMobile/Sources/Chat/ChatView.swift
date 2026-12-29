@@ -17,10 +17,10 @@ struct ChatView: View {
     var body: some View {
         followed
             .task { await restoreConversation() }
-            .onAppear {
+            .onAppear { [weak box] in
                 PhoneRoom.shared.composer = box
-                PhoneRoom.shared.answer = { [weak box, bridgeClient] ask, target in
-                    box?.answer(ask, for: target, using: bridgeClient)
+                PhoneRoom.shared.answer = { [weak box] ask, target in
+                    box?.answer(ask, for: target)
                 }
                 conversationAppeared()
             }

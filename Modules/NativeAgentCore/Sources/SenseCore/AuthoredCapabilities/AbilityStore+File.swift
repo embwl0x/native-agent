@@ -272,17 +272,19 @@ extension AbilityStore {
             self.id = id; self.kind = kind; self.metadata = metadata; self.body = body; self.pathExtension = pathExtension
             self.bodyDigest = SHA256Hex.of(utf8: body)
             if self.metadata["version"] == nil { self.metadata["version"] = .int(1) }
-            let candidate = metadata["candidate"]?.objectValue ?? [:]
-            let manifest = candidate["manifest"]?.objectValue ?? [:]
-            let record = metadata["record"]?.objectValue ?? manifest["record"]?.objectValue ?? manifest
-            let properties = record.merging(manifest.filter { AbilityStore.partKeys.contains($0.key) }) { _, value in value }
-                .merging(metadata) { _, value in value }
-            self.metadata.merge(try AbilityStore.partHeader(properties)) { _, value in value }
+            self.metadata.merge(try Self.header(metadata)) { _, value in value }
             if var row = self.metadata["record"]?.objectValue {
                 row.removeValue(forKey: "permissions")
                 for key in AbilityStore.partKeys.union(kind == .sense ? ["kind"] : ["kind", "version"]) { row.removeValue(forKey: key) }
                 self.metadata["record"] = .object(row)
             }
+        }
+        static func header(_ metadata: [String: JSONValue]) throws -> [String: JSONValue] {
+            let manifest = metadata["candidate"]?.objectValue?["manifest"]?.objectValue ?? [:]
+            let record = metadata["record"]?.objectValue ?? manifest["record"]?.objectValue ?? manifest
+            let properties = record.merging(manifest.filter { AbilityStore.partKeys.contains($0.key) }) { _, value in value }
+                .merging(metadata) { _, value in value }
+            return try AbilityStore.partHeader(properties)
         }
         public var part: [String: JSONValue] { metadata.filter { AbilityStore.partKeys.contains($0.key) } }
         public var record: [String: JSONValue] {

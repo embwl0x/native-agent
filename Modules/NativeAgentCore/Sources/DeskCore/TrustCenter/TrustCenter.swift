@@ -45,32 +45,61 @@ public actor TrustCenter {
         return try TrustPolicy(policyObject: saved)
     }
 
-    package func applyPresetPatchChecked(
-        _ patch: [String: JSONValue], guardedByLockedPolicy: (@Sendable ([String: JSONValue]) throws -> Void)?
-    ) async throws -> TrustPolicy {
-        let defaults = defaultTrustPolicy()
-        let saved = try await applyPolicyPatchChecked(patch) { current in
-            _ = try TrustPolicy(policyObject: self.normalizedTrustPolicy(saved: current, defaults: defaults, freshInstall: current.isEmpty))
-            try guardedByLockedPolicy?(current)
-        }
-        return try TrustPolicy(policyObject: saved)
-    }
-
     public func applyPolicyPatchChecked(
         _ patch: [String: JSONValue],
         guardedByLockedPolicy: (@Sendable ([String: JSONValue]) throws -> Void)? = nil
     ) async throws -> [String: JSONValue] {
+        try await commit(patch, guardPolicy: guardedByLockedPolicy) { _, _, policy in policy }
+    }
+
+    public struct PolicyWrite: Sendable {
+        public let previous: TrustPolicy
+        public let policy: TrustPolicy
+        public let before: [String: JSONValue]
+        public let after: [String: JSONValue]
+    }
+
+    package nonisolated static func fields(_ keys: [String: JSONValue], in policy: [String: JSONValue]) -> [String: JSONValue] {
+        keys.reduce(into: [:]) { result, pair in
+            if case .object(let nested) = pair.value {
+                result[pair.key] = .object(fields(nested, in: policy[pair.key]?.objectValue ?? [:]))
+            } else {
+                result[pair.key] = policy[pair.key] ?? .null
+            }
+        }
+    }
+
+    package func writeSetting(
+        _ patch: [String: JSONValue], expecting: [String: JSONValue]? = nil,
+        guardedByLockedPolicy: (@Sendable ([String: JSONValue]) throws -> Void)?
+    ) async throws -> PolicyWrite {
+        let defaults = defaultTrustPolicy()
+        return try await commit(patch, guardPolicy: guardedByLockedPolicy) { current, merged, policy in
+            let keys = current.isEmpty ? merged : patch
+            let before = Self.fields(keys, in: current)
+            if let expecting, before != expecting {
+                throw ToolFailureError("Trust changed after that receipt. Nothing was written.", effects: .none)
+            }
+            let old = self.normalizedTrustPolicy(saved: current, defaults: defaults, freshInstall: current.isEmpty)
+            return try PolicyWrite(previous: TrustPolicy(policyObject: old), policy: TrustPolicy(policyObject: policy),
+                before: before, after: Self.fields(keys, in: merged))
+        }
+    }
+
+    private func commit<Result: Sendable>(
+        _ patch: [String: JSONValue], guardPolicy: (@Sendable ([String: JSONValue]) throws -> Void)?,
+        receipt: @Sendable ([String: JSONValue], [String: JSONValue], [String: JSONValue]) throws -> Result
+    ) async throws -> Result {
         let path = Self.policyURL(dataRoot: dataRoot)
         let defaults = defaultTrustPolicy()
-        let merged = try await DurableFiles.withFileLock(path) {
+        return try await DurableFiles.withFileLock(path) {
             let current = try Self.loadRawPolicyChecked(at: path, defaults: defaults)
-            try guardedByLockedPolicy?(current)
+            try guardPolicy?(current)
             let merged = try Self.merging(patch, into: current, defaults: defaults)
-            if merged == current { return current }
-            try await DurableFiles.writeJSON(.object(merged), to: path)
-            return merged
+            let result = try receipt(current, merged, self.normalizedTrustPolicy(saved: merged, defaults: defaults))
+            if merged != current { try await DurableFiles.writeJSON(.object(merged), to: path) }
+            return result
         }
-        return normalizedTrustPolicy(saved: merged, defaults: defaults)
     }
 
     package nonisolated func policy(after patch: [String: JSONValue], on saved: [String: JSONValue]) throws -> TrustPolicy {

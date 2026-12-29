@@ -5,6 +5,16 @@ import PersistenceCore
 // Blueprint: | `AgentWorkspaceMail.swift` | Read checked Mail coverage and bind workspace actions |
 
 enum AgentWorkspaceMail {
+    static func continuation(_ row: [String: JSONValue], shown: Int? = nil) -> (offset: JSONValue?, remaining: Int64)? {
+        guard case .int(let start)? = row["body_offset"], start >= 0,
+              case .int(let end)? = row["body_end"], end > start,
+              case .int(let total)? = row["body_total"], total >= end else { return nil }
+        let next = start + min(end - start, shown.map { Int64($0) } ?? (end - start))
+        guard next > start, next < total, next < end || row["truncated"] == .bool(true) else { return nil }
+        if next > (row["body_offset_limit"]?.strictInt64 ?? 2_000_000) { return (nil, total - next) }
+        return (.int(next), total - next)
+    }
+
     static func receiptTitle(tool: String, receipt: JSONValue) -> String? {
         guard tool == "mail.reply" || tool == "mail.draft", let row = receipt.objectValue,
               row["to"] != nil || row["cc"] != nil else { return nil }
@@ -68,9 +78,9 @@ enum AgentWorkspaceMail {
                 if let accountID = locator.accountID { bound["expected_account_id"] = .string(accountID) }
                 if let position = locator.position { bound["position"] = .int(Int64(position)) }
                 if input["message_id"] == .int(locator.id), input["expected_message_id"] == .string(locator.messageID), content["detail"] == .bool(true) {
-                    if object["truncated"] == .bool(true), case .int(let end)? = object["body_end"], end > 0, end <= 2_000_000 {
+                    if let end = continuation(object)?.offset {
                         rowActions.append(.init(label: "Read next part", action: .open(.record(tool: "mail.recent", input: bound.merging(["body_offset"
-                            : .int(end)]) { _, new in new }, title: title))))
+                            : end]) { _, new in new }, title: title))))
                     }
                     let actions = itemActions(input: bound, title: title)
                     if let reply = actions["reply"], case .perform(let tool, let input, let title, _, _)? = actions["reply-all"] {

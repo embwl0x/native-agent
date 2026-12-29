@@ -27,7 +27,6 @@ fi
 # 2. workspace/ directory
 if [ ! -d "$WORKSPACE_DIR" ]; then
     mkdir -p "$WORKSPACE_DIR"
-    touch "$WORKSPACE_DIR/.gitkeep"
     _log "Created workspace/ directory."
 else
     _log "workspace/ already exists — skipping."

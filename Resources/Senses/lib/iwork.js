@@ -1,3 +1,4 @@
+// Blueprint: | `iwork.js` | iWork archives, objects and table cells |
 // iWork 2013+ ZIP / Index.zip / IWA. Field numbers follow Apple's archive
 // descriptors (TSPArchiveMessages, TN/TP/KN, TST, TSWP), not byte-string guesses.
 var SenseIWork = (() => {
@@ -137,7 +138,7 @@ var SenseIWork = (() => {
             return { id, ...message };
         }
         function contentsUnder(ids, roles) {
-            const seen = new Set(), out = [];
+            const seen = new Set(), texts = [], tables = [];
             function walk(id, depth, role) {
                 if (seen.has(id)) return;
                 if (depth > 64 || seen.size > 10000) K.fail("IWA drawable graph exceeds reader limits");
@@ -148,8 +149,9 @@ var SenseIWork = (() => {
                     const kinds = { 1: "Slide number", 2: "Title", 3: "Body", 4: "Object" };
                     role = kinds[number(object.fields, 2)] || role;
                 }
-                if (object.type === 2001 || object.type === 6000) { out.push({ ...object, role }); return; }
-                if ([1,2,4,5,6000,6001,10000,10001].includes(object.type)) return;
+                if (object.type === 2001) { object.role = role; texts.push(object); return; }
+                if (object.type === 6000) { object.role = undefined; tables.push(object); return; }
+                if ([1,2,4,5,6001,10000,10001].includes(object.type)) return;
                 // Follow drawable/text ownership, not style/theme references:
                 // those can reach masters and material absent from this page.
                 object.refs.forEach(next => {
@@ -158,10 +160,9 @@ var SenseIWork = (() => {
                     if ([2001,2011,3001,3002,7,6000].includes(target.messages[0].type)) walk(next, depth + 1, role);
                 });
             }
-            ids.forEach(id => walk(id, 0, roles && roles.get(id))); return out;
+            ids.forEach(id => walk(id, 0, roles && roles.get(id))); return { texts, tables };
         }
-        return { get, textUnder: (ids, roles) => contentsUnder(ids, roles).filter(n => n.type === 2001),
-            tablesUnder: ids => contentsUnder(ids).filter(n => n.type === 6000) };
+        return { get, contentsUnder, textUnder: (ids, roles) => contentsUnder(ids, roles).texts, tablesUnder: ids => contentsUnder(ids).tables };
     }
     function dataList(book, id, rich) {
         const out = new Map(), seen = new Set();
@@ -276,9 +277,9 @@ var SenseIWork = (() => {
             if (text.trim()) rows.push(K.thing(name + ", paragraph " + (i + 1), "paragraph", K.address(at, "paragraph", i + 1), text));
         });
     }
-    function addText(book, ids, at, rows, roles) {
+    function addText(texts, at, rows) {
         let ordinal = 0;
-        for (const text of book.textUnder(ids, roles)) {
+        for (const text of texts) {
             const value = storageText(text.fields);
             if (value.replace(/\uFFFC/g, "").trim()) paragraphs(value, text.role || "Text " + (++ordinal), K.address(at, "text", text.id), rows);
         }
@@ -288,8 +289,9 @@ var SenseIWork = (() => {
         for (const id of refs(doc.fields, 1)) {
             const sheet = book.get(id, 2), at = K.address(base, "sheet", id), drawables = refs(sheet.fields, 2);
             rows.push(K.thing(string(sheet.fields, 1, "Sheet"), "sheet", at, ""));
-            addText(book, drawables, at, rows);
-            for (const info of book.tablesUnder(drawables)) {
+            const { texts, tables } = book.contentsUnder(drawables);
+            addText(texts, at, rows);
+            for (const info of tables) {
                 const modelID = refs(info.fields, 2)[0], model = book.get(modelID, 6001);
                 table(book, modelID, K.address(at, "table", string(model.fields, 1, String(modelID))), rows, true);
             }
@@ -424,9 +426,10 @@ var SenseIWork = (() => {
             for (const [field, role] of [[5, "Title"], [6, "Body"], [20, "Slide number"], [30, "Object"]]) {
                 refs(slide.fields, field).forEach(id => roles.set(id, role));
             }
-            addText(book, drawables, at, rows, roles);
-            addText(book, refs(slide.fields, 27), K.address(at, "notes"), rows);
-            for (const info of book.tablesUnder(drawables)) {
+            const { texts, tables } = book.contentsUnder(drawables, roles);
+            addText(texts, at, rows);
+            addText(book.textUnder(refs(slide.fields, 27)), K.address(at, "notes"), rows);
+            for (const info of tables) {
                 const modelID = refs(info.fields, 2)[0]; table(book, modelID, K.address(at, "table", modelID), rows);
             }
         }

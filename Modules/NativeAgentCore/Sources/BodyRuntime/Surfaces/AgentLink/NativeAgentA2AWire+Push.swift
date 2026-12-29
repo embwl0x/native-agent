@@ -91,8 +91,8 @@ struct AgentContactPushConfig: Codable, Sendable {
         let port = url.port ?? (url.scheme == "https" ? 443 : 80)
         guard !host.contains("%"), !host.contains("\n"), !host.contains("\r"),
               (1...65535).contains(port) else { throw invalid }
-        var hints = addrinfo()
-        hints.ai_family = AF_UNSPEC; hints.ai_socktype = SOCK_STREAM; hints.ai_flags = AI_ADDRCONFIG
+        var hints = unsafe addrinfo()
+        unsafe hints.ai_family = AF_UNSPEC; unsafe hints.ai_socktype = SOCK_STREAM; unsafe hints.ai_flags = AI_ADDRCONFIG
         var head: UnsafeMutablePointer<addrinfo>?
         let resolved = unsafe getaddrinfo(host, nil, &hints, &head)
         guard resolved == 0 else {

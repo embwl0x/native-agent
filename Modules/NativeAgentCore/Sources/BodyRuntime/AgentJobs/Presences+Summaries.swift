@@ -64,6 +64,7 @@ extension Presences {
             catch {
                 reading.unread["Claude Code " + here.session] = error.localizedDescription
                 reading.presences[index].request = nil
+                reading.presences[index].asked = nil
                 reading.presences[index].exchange = .init()
                 reading.presences[index].progress = nil
             }
@@ -123,7 +124,7 @@ extension Presences {
             }
             let folder = folders.first { place?.contains($0) != false }
             if place != nil, folder == nil { continue }
-            guard let id = CodexSessions.identifier(text(0).map(JSONValue.string)) else { throw JobDoorFailure("Unreadable Antigravity session ID.") }
+            guard let id = SessionStory.identifier(text(0).map(JSONValue.string)) else { throw JobDoorFailure("Unreadable Antigravity session ID.") }
             let standing: SessionStory.Standing = !active && text(3) == "CASCADE_RUN_STATUS_IDLE" ? .idle : .unknown
             let progress = Presence.kept(text(2), 480).map { "preview " + $0 }
             var here = Presence(peer: peer.id, name: peer.name, session: id, title: Presence.kept(text(1), 480),

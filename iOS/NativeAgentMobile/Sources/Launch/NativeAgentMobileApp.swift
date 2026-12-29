@@ -19,10 +19,11 @@ struct NativeAgentMobileApp: App {
     @State private var didApplyPairingSecretLaunchArgument = false
     @State private var didScheduleTestNotificationLaunchArgument = false
     @AppStorage("NativeAgentMobile.pairingSkipped") private var pairingSkipped = false
-    @AppStorage(NativeAgentAppearance.storageKey) private var appearanceRawValue = NativeAgentAppearance.system.rawValue
 
     init() {
+        PhoneDevice.identify()
         PhoneLaunch.began()
+        PhoneLook.shared.follow()
         let line = VoiceLine.shared
         VoicePress.perform = { await line.pressFromOutside($0) }
         VoiceEnd.perform = { line.endFromOutside(line: $0, take: $1, operation: $2) }
@@ -49,40 +50,12 @@ struct NativeAgentMobileApp: App {
     }
 
     @Environment(\.scenePhase) private var scenePhase
-    @State private var foregroundRefreshTask: Task<Void, Never>?
-    @State private var foregroundRefreshID: UUID?
-    @State private var foregroundRefreshPairing: Data?
-
     private func refreshOnForeground() {
+        guard PhoneHand.isInFront else { return }
         PhoneTurnActivity.shared.resume()
-        guard pairingStore.usesICloudTransport else { return }
-        let pairing = pairingStore.iCloudPairingSecret
-        guard foregroundRefreshTask == nil || foregroundRefreshPairing != pairing else { return }
-        foregroundRefreshTask?.cancel()
-        let generation = UUID()
-        foregroundRefreshID = generation
-        foregroundRefreshPairing = pairing
-        bridgeClient.isConnecting = true
-        bridgeClient.refreshConnection()
+        PhoneRequests.shared.refreshPermission()
         PhonePlaces.shared.resume()
-        foregroundRefreshTask = Task { @MainActor in
-            defer {
-                if foregroundRefreshID == generation {
-                    bridgeClient.isConnecting = false
-                    bridgeClient.refreshConnection()
-                    foregroundRefreshTask = nil
-                }
-            }
-            await iCloudBridge.shared.deviceIncomingSetupTask?.value
-            guard !Task.isCancelled, pairing == pairingStore.iCloudPairingSecret else { return }
-            let sync = iCloudSyncEngine.shared
-            await sync.refreshLightweightSnapshots()
-            guard !Task.isCancelled, pairing == pairingStore.iCloudPairingSecret else { return }
-            await chatStore.sendWhatWasShared()
-            guard !Task.isCancelled, pairing == pairingStore.iCloudPairingSecret else { return }
-            let group = sync.foregroundSnapshotGroup
-            await sync.refreshSnapshotGroup(group)
-        }
+        if pairingStore.usesICloudTransport { iCloudBridge.shared.startForegroundReceiving() }
     }
 
     var body: some Scene {
@@ -97,9 +70,8 @@ struct NativeAgentMobileApp: App {
                         .onAppear {
                             bridgeClient.onNetworkPathRestored = { [weak chatStore = chatStore] in
                                 chatStore?.outgoingCauseEnded(.path)
-                                Task { await chatStore?.sendWhatWasShared() }
-                                Task { await iCloudBridge.shared.registerFailedPush() }
                                 PhoneTurnActivity.shared.resume()
+                                PhoneRequests.shared.refreshPermission()
                             }
                             iCloudBridge.shared.onTransportSucceeded = { [weak chatStore = chatStore] in
                                 chatStore?.outgoingCauseEnded(.contact)
@@ -156,32 +128,12 @@ struct NativeAgentMobileApp: App {
             .onOpenURL { url in
                 if let destination = PhoneDestination(link: url) { PhoneDestinations.shared.open(destination) }
             }
-            .task { announcePhoneToMac() }
-            .onChange(of: pairingStore.iCloudPairingSecret) { _, _ in announcePhoneToMac() }
-            .preferredColorScheme(NativeAgentAppearance.resolved(appearanceRawValue).colorScheme)
-        }
-        .commands { PhoneCommands() }
-    }
-
-    private func announcePhoneToMac() {
-        guard shouldShowMainApp, let secret = pairingStore.iCloudPairingSecret, pairingStore.request == .closed,
-              !pairingStore.connectionRepairPending, !pairingStore.isRepairingConnection else { return }
-        iCloudSyncEngine.shared.pairingStore = pairingStore
-        Task {
-            guard secret == pairingStore.iCloudPairingSecret, pairingStore.request == .closed,
-                  !pairingStore.connectionRepairPending, !pairingStore.isRepairingConnection else { return }
-            do {
-                _ = try await iCloudSyncEngine.shared.sendAction(.make(action: "pairDevice", payload: [:]),
-                                                                 intentionalNewRequest: true, showUnconfirmedNotice: false)
-            } catch {
-                guard secret == pairingStore.iCloudPairingSecret, pairingStore.request == .closed else { return }
-                let notice = PhoneNoticeCauses.shared.noted("I couldn’t confirm your Mac heard from this iPhone.",
-                                                            cause: "Phone announcement: \(error.localizedDescription)")
-                let stop = OutgoingStop(error)
-                let covered = stop.cause == .conversation || (bridgeClient.interruption != nil && (stop.isCloudBlock || stop.cause == .connection))
-                if !pairingStore.isPaired || !covered { iCloudSyncEngine.shared.syncError = notice }
+            .task(id: pairingStore.iCloudPairingSecret) {
+                guard shouldShowMainApp else { return }
+                await pairingStore.checkPairing()
             }
         }
+        .commands { PhoneCommands() }
     }
 
     private func configureNotifications() {
@@ -230,6 +182,7 @@ struct NativeAgentMobileApp: App {
         bridgeClient.pairingStore = pairingStore
         PhonePlaces.shared.resume()
         PhoneTurnActivity.shared.resume()
+        PhoneRequests.shared.refreshPermission()
         if pairingStore.usesICloudTransport {
             bridgeClient.configureICloud()
         } else if pairingStore.connectionRepairPending {

@@ -19,8 +19,8 @@ extension AbilityStore {
         return names
     }
 
-    @concurrent public func settleRun(id: String, version: String, receipt: JSONValue, input: JSONValue?, dependencySnapshot: JSONValue? = nil,
-        turn: Turn?, at: Date = Date()) async -> JSONValue {
+    @concurrent package func settleRun(id: String, version: String, receipt: JSONValue, input: OwnedProgramRunner.Input?, dependencySnapshot: JSONValue? = nil,
+        turn: Turn?, at: Date = Date(), history: Data? = nil) async -> JSONValue {
         return await settle {
             var fields = receipt.objectValue ?? [:]
             fields["ability_run"] = .object(["id": .string(id), "version": .string(version),
@@ -33,7 +33,7 @@ extension AbilityStore {
                 if !recorded.written { fields.removeValue(forKey: "refreshed") }
                 if let upgrade = recorded.upgrade { fields["upgrade"] = .string(upgrade) }
                 if recorded.part {
-                    do { try await retainPartRun(id, turn: turn, fields: fields, at: at) }
+                    do { try await retainPartRun(id, turn: turn, fields: fields, at: at, history: history) }
                     catch {
                         nativeLog("[ability] Recorded run detail unavailable for %@: %@", id, TurnSecretRedactor.redactText(error.localizedDescription))
                     }
@@ -49,10 +49,10 @@ extension AbilityStore {
 
     @discardableResult
     public func recordRun(id: String, version: String, receipt: JSONValue, input: JSONValue? = nil, nativeSense: JSONValue? = nil,
-        turn: Turn?) throws -> String? {
+        turn: Turn?) throws -> Int? {
         var fields = receipt.objectValue ?? [:]
         return try accounting {
-            try recordRunEvidence(id: id, version: version, raw: &fields, input: input, nativeSense: nativeSense, dependencySnapshot: nil, turn: turn).upgrade
+            try recordRunEvidence(id: id, version: version, raw: &fields, input: input.map { OwnedProgramRunner.Input($0) }, nativeSense: nativeSense, dependencySnapshot: nil, turn: turn).readCount
         }
     }
     package func firstFace(id: String, version: String, at: Date) throws {
@@ -330,11 +330,50 @@ extension AbilityStore {
     ]
     private static let accountingReceiptKeys = lastRunKeys.union(["dependencySnapshot", "read", "hand_back"])
 
-    private func recordRunEvidence(id: String, version: String, raw: inout [String: JSONValue], input: JSONValue?, nativeSense: JSONValue?,
+    private static func recordOperation(_ input: JSONValue, inputDigest: String, file: File, receipt: JSONValue,
+                                        fields: [String: JSONValue], outcome: String, at: String, count: Int64,
+                                        field: String, evidence: inout [String: JSONValue]) throws {
+        let calls = (fields["calls"]?.arrayValue ?? []).map {
+            JSONValue.object(($0.objectValue ?? [:]).filter { ["call", "line", "status", "effects"].contains($0.key) })
+        }
+        let scope: JSONValue = .object([
+            "input_digest": .string(inputDigest),
+            "calls": .array(calls),
+        ])
+        let digest = try scope.serializedSHA256()
+        var operations = evidence["operations"]?.objectValue ?? [:], operation = operations[digest]?.objectValue ?? [:]
+        if operation["first_seen"] == nil { operation["first_seen"] = operation["at"] ?? .string(at) }
+        if let verb = input.objectValue?["verb"]?.stringValue, file.metadata["answers"]?.objectValue?[verb] != nil {
+            operation["verb"] = .string(verb)
+        }
+        operation["scope"] = scope
+        operation["input_preview"] = .string(String(try Self.inputDescription(input).serialize(pretty: false).prefix(1024)))
+        let result = outcome == "ok" ? "completed" : outcome
+        operation[result] = .int(try Self.increment(operation[result], field: field + ".operations.\(digest)." + result))
+        operation["at"] = .string(at); operation["last_run"] = .int(count); operation["last"] = .string(result)
+        if let needs = Self.returned(receipt)?["needs_me"], needs != .null, needs != .bool(false) {
+            operation["asked_judgment"] = .int(try Self.increment(operation["asked_judgment"], field: field + ".operations.\(digest).asked_judgment"))
+        }
+        operations[digest] = .object(operation)
+        if operations.count > CapabilityLifecycle.inputLimit {
+            operations = Dictionary(uniqueKeysWithValues: operations.sorted {
+                let lhs = $0.value.objectValue?["last_run"]?.integer ?? 0, rhs = $1.value.objectValue?["last_run"]?.integer ?? 0
+                let leftAt = $0.value.objectValue?["at"]?.stringValue ?? "", rightAt = $1.value.objectValue?["at"]?.stringValue ?? ""
+                return (lhs, leftAt, $0.key) < (rhs, rightAt, $1.key)
+            }.suffix(CapabilityLifecycle.inputLimit))
+            if let measured = evidence["input_rounds"]?.objectValue {
+                let retained = Set(operations.values.compactMap { $0.objectValue?["scope"]?.objectValue?["input_digest"]?.stringValue })
+                evidence["input_rounds"] = .object(measured.filter { retained.contains($0.key) })
+            }
+        }
+        evidence["operations"] = .object(operations)
+    }
+
+    private func recordRunEvidence(id: String, version: String, raw: inout [String: JSONValue], input: OwnedProgramRunner.Input?, nativeSense: JSONValue?,
                                    dependencySnapshot: JSONValue?, turn: Turn?) throws -> (
         written: Bool,
         upgrade: String?,
-        part: Bool) {
+        part: Bool, readCount: Int?) {
         return try Self.withLock {
             let files = try readFiles(id: id) { file -> (File, File?)? in
                 guard let current = try file(.current) ?? nativeSense.map({
@@ -342,13 +381,13 @@ extension AbilityStore {
                 }) else { return nil }
                 return (current, try file(.previous))
             }
-            guard let (current, previous) = files else { return (false, nil, false) }
+            guard let (current, previous) = files else { return (false, nil, false, nil) }
             let currentKey = versionKey(current), previousKey = previous.map(versionKey)
             let isCurrent = identity(current) == version
             let file: File, selected: String
             if isCurrent { file = current; selected = currentKey }
             else if let previous, let previousKey, identity(previous) == version { file = previous; selected = previousKey }
-            else { return (false, nil, false) }
+            else { return (false, nil, false, nil) }
             var row = try readState()[id]?.objectValue ?? [:]
             var runs = row["runs"]?.objectValue ?? [:], versions = runs["versions"]?.objectValue ?? [:]
             let now: Date
@@ -400,46 +439,19 @@ extension AbilityStore {
             let retainedReceipt = JSONValue.object(raw.filter { Self.accountingReceiptKeys.contains($0.key) })
             let fields = Self.redactedEvidence(retainedReceipt).objectValue ?? [:]
             if let snapshot = fields["dependencySnapshot"] { evidence["dependencySnapshot"] = snapshot }
+            var readCount: Int?
             if file.kind == .sense, outcome == "ok", fields["read"] == .bool(true) {
                 evidence["reads"] = .int(try Self.increment(evidence["reads"], field: field + ".reads"))
-                if isCurrent { row["uses"] = .int(try Self.increment(row["uses"], field: "state.\(id).uses")) }
+                if isCurrent {
+                    let uses = try Self.increment(row["uses"], field: "state.\(id).uses")
+                    row["uses"] = .int(uses)
+                    readCount = Int(exactly: uses)
+                }
             }
-            let inputDigest = try input?.serializedSHA256()
+            let inputDigest = try input.map { SHA256Hex.of(try $0.bytes.get()) }
             if let input, let inputDigest {
-                let calls = (fields["calls"]?.arrayValue ?? []).map {
-                    JSONValue.object(($0.objectValue ?? [:]).filter { ["call", "line", "status", "effects"].contains($0.key) })
-                }
-                let scope: JSONValue = .object([
-                    "input_digest": .string(inputDigest),
-                    "calls": .array(calls),
-                ])
-                let digest = try scope.serializedSHA256()
-                var operations = evidence["operations"]?.objectValue ?? [:], operation = operations[digest]?.objectValue ?? [:]
-                if operation["first_seen"] == nil { operation["first_seen"] = operation["at"] ?? .string(at) }
-                if let verb = input.objectValue?["verb"]?.stringValue, file.metadata["answers"]?.objectValue?[verb] != nil {
-                    operation["verb"] = .string(verb)
-                }
-                operation["scope"] = scope
-                operation["input_preview"] = .string(String(try Self.inputDescription(input).serialize(pretty: false).prefix(1024)))
-                let result = outcome == "ok" ? "completed" : outcome
-                operation[result] = .int(try Self.increment(operation[result], field: field + ".operations.\(digest)." + result))
-                operation["at"] = .string(at); operation["last_run"] = .int(count); operation["last"] = .string(result)
-                if let needs = Self.returned(receipt)?["needs_me"], needs != .null, needs != .bool(false) {
-                    operation["asked_judgment"] = .int(try Self.increment(operation["asked_judgment"], field: field + ".operations.\(digest).asked_judgment"))
-                }
-                operations[digest] = .object(operation)
-                if operations.count > CapabilityLifecycle.inputLimit {
-                    operations = Dictionary(uniqueKeysWithValues: operations.sorted {
-                        let lhs = $0.value.objectValue?["last_run"]?.integer ?? 0, rhs = $1.value.objectValue?["last_run"]?.integer ?? 0
-                        let leftAt = $0.value.objectValue?["at"]?.stringValue ?? "", rightAt = $1.value.objectValue?["at"]?.stringValue ?? ""
-                        return (lhs, leftAt, $0.key) < (rhs, rightAt, $1.key)
-                    }.suffix(CapabilityLifecycle.inputLimit))
-                    if let measured = evidence["input_rounds"]?.objectValue {
-                        let retained = Set(operations.values.compactMap { $0.objectValue?["scope"]?.objectValue?["input_digest"]?.stringValue })
-                        evidence["input_rounds"] = .object(measured.filter { retained.contains($0.key) })
-                    }
-                }
-                evidence["operations"] = .object(operations)
+                try Self.recordOperation(input.supplied, inputDigest: inputDigest, file: file, receipt: receipt, fields: fields,
+                                         outcome: outcome, at: at, count: count, field: field, evidence: &evidence)
             }
             versions[selected] = .object(evidence)
             let owedVersions = Set(try pendingSurpriseWindow()?.folds.filter { $0.part == id }.map(\.version) ?? [])
@@ -459,9 +471,14 @@ extension AbilityStore {
             row["useCount"] = .int(try Self.increment(row["useCount"], field: "state.\(id).useCount"))
             let lastRunAt = try Self.runTime(row["lastRun"]?.objectValue?["at"], field: "state.\(id).lastRun.at")
             var lastRunChanged = false
-            if lastRunAt == nil || lastRunAt.map({ $0 <= now }) == true {
-                let before = (row["lastRunVersion"], row["lastRun"]?.objectValue)
+            let lastUsed: Date?
+            if let seconds = row["lastUsedAt"]?.finiteDoubleValue { lastUsed = Date(timeIntervalSinceReferenceDate: seconds) }
+            else { lastUsed = row["lastUsedAt"]?.stringValue.flatMap(NativeTimestampFormat.parseISO8601) }
+            if now >= (lastUsed ?? lastRunAt ?? .distantPast) {
                 row["lastUsedAt"] = file.kind == .sense ? .double(now.timeIntervalSinceReferenceDate) : .string(at)
+            }
+            if isCurrent, now >= (lastRunAt ?? .distantPast) {
+                let before = (row["lastRunVersion"], row["lastRun"]?.objectValue)
                 row["lastRunVersion"] = .string(version)
                 var last = fields.filter { Self.lastRunKeys.contains($0.key) }
                 last["outcome"] = .string(outcome); last["at"] = .string(at)
@@ -479,7 +496,7 @@ extension AbilityStore {
             try writeRow(id, row)
             if lastRunChanged { NotificationCenter.default.post(name: Self.lastRunDidChange, object: nil) }
             if file.kind != .turn { turn?.abilityRounds?.ran(id: id, version: selected, input: inputDigest) }
-            return (true, upgrade, file.kind == .part)
+            return (true, upgrade, file.kind == .part, readCount)
         }
     }
     private static func runTime(_ value: JSONValue?, field: String) throws -> Date? {

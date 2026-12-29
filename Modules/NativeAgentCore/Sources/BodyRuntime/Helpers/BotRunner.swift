@@ -224,8 +224,8 @@ public actor BotRunner {
     private static func observation(_ last: ShelfEntry) -> String {
         let seen = last.actualReply.count > 4_000 ? String(last.actualReply.prefix(4_000)) + "\n[cut at 4,000 characters]" : last.actualReply
         return """
-            Your last good observation, run \(last.id.uuidString), covering \(NativeTimestampFormat.plainZulu(last.coverageStart)) to \
-            \(NativeTimestampFormat.plainZulu(last.coverageEnd)):
+            Your last good observation, run \(last.id.uuidString), covering \(NativeTimestampFormat.local(last.coverageStart)) to \
+            \(NativeTimestampFormat.local(last.coverageEnd)):
             \(seen)
             """
     }
@@ -257,18 +257,21 @@ public actor BotRunner {
         defer { queue.finish(bot: saved.id) }
         let report = BotJobReport.requested(by: message)
         let reservedAt: Date?
+        let checked: ModelAdmission?
         let paused: ShelfEntry?
         let last: ShelfEntry?
         do {
             paused = try parent.flatMap { UUID(uuidString: $0.run) }.flatMap { try shelf.recorded($0) }
             last = report?.compares == true ? try shelf.lastGood(bot: bot.id, assignment: bot.briefVersion) : nil
             guard bot.authored == saved.authored, !bot.paused, !(await holdUnattended(bot)) else { throw BotRunnerError.notPermitted }
-            reservedAt = try await prepare(bot, requestID: claimed.runID, savedAdmission: savedAdmission)
+            try Task.checkCancellation()
+            checked = try savedAdmission.map { try ProviderRouter(dataRoot: dataRoot).requireAdmittedRoute($0) }
+            reservedAt = try await prepare(bot, requestID: claimed.runID, resuming: checked != nil)
         } catch { throw retireRefusal(claimed, cause: error) }
         let turn = helperTurn(bot, parent: parent, message: message, run: claimed.runID)
         return try await perform(bot, message: message, requestID: claimed.runID,
             turn: turn, scope: scope.entering(bot.id), reservedAt: reservedAt,
-            judgesCondition: report?.judges == true, reports: report != nil, savedAdmission: savedAdmission,
+            judgesCondition: report?.judges == true, reports: report != nil, savedAdmission: checked,
             observes: paused?.scheduled == true, briefs: paused?.agentBrief != nil, last: last)
     }
 
@@ -297,11 +300,9 @@ public actor BotRunner {
         }
     }
 
-    private func prepare(_ bot: BotDefinition, requestID: UUID, automatic: Bool = false, savedAdmission: ModelAdmission? = nil) async throws -> Date? {
+    private func prepare(_ bot: BotDefinition, requestID: UUID, automatic: Bool = false, resuming: Bool = false) async throws -> Date? {
         try Task.checkCancellation()
-        if let savedAdmission {
-            try ProviderRouter(dataRoot: dataRoot).requireAdmittedRoute(savedAdmission)
-        } else {
+        if !resuming {
             if let problem = bot.modelChoiceProblem { throw BotRunnerError.cannotRun(problem) }
             if let problem = await providerCheck(bot) { throw BotRunnerError.cannotRun(problem) }
         }

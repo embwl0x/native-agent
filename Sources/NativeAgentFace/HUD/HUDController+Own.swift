@@ -256,21 +256,27 @@ extension HUDController {
     }
 
     func paneEnded(_ key: String, kept: String?, glass: GlassLook?, from feel: HUDGlassFeel?) {
-        let pane = HUDPane.own(key), ending = ownPanel(key, from: feel)
-        var place = ending == nil ? nil : standings[key]
-        if let ending, place?.folded != true { place?.spot.frame = resting(ending) }
-        if ending != nil, appModel?.face.slot(.page(key)).value(as: PartFaceSnapshot.self) == nil {
-            close(pane)
-            forget { $0 == key }
-        }
-        if let kept, var place {
+        defer { RendererProtection.shared.publish() }
+        guard isOn, let ending = ownPanel(key, from: feel) else { return }
+        let retired = appModel?.face.slot(.page(key)).value(as: PartFaceSnapshot.self) == nil
+        let frame = resting(ending)
+        if retired { close(ending.pane) }
+        if let kept, var place = standings[key] {
             let keeper = HUDPane.own(Self.keptPrefix + kept)
             place.glass = glass
             standings[keeper.key] = place
+            order.removeAll { $0 == keeper.key }
+            if let index = order.firstIndex(of: key) {
+                if retired { order[index] = keeper.key }
+                else { order.insert(keeper.key, at: index + 1) }
+            }
+            if retired {
+                asked[key] = nil
+                standings[key] = nil
+            }
             saveLayout()
-            stand(keeper)
-        }
-        RendererProtection.shared.publish()
+            stand(keeper, at: frame)
+        } else if retired { forget { $0 == key } }
     }
 
     func hidePane(_ key: String, from feel: HUDGlassFeel?) {

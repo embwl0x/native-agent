@@ -25,9 +25,6 @@ extension Parts {
 
     func functionReading(id: String, kind: String, source: String, version: String, name: String, body: String?,
                          observations: JSONValue?) async throws -> JSONValue {
-        guard !name.isEmpty, body == nil || body == "own" || body == "shipped" else {
-            throw PartError.invalid("Choose a function name and optionally body own or shipped.")
-        }
         var selected: [String: JSONValue] = ["name": .string(name), "version": .string(version)]
         if body != "shipped" {
             let own = id == Self.turnID ? OwnTurn.split(source).own ?? "" : source

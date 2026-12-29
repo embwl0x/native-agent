@@ -19,13 +19,13 @@ extension DoorPipeline {
         var work = self.policy.work.with(\.toolInvocation, invocation)
         work.handsBack = work.handsBack || invocation.handsBack
         if turn.doorPreview != nil {
-            return try await dispatchNormalized(tool: tool, input: input, surface: surface, turn: turn, work: work)
+            return try await judgeCall(tool: tool, input: input, surface: surface, turn: turn, work: work)
         }
         if let wait = invocation[HostInteractionWait.self] {
             work.waitForInteraction = { need, tool, input in await wait(need, tool, input, turn) }
         }
         guard holdsAuthoredCall(turn: turn, work: work) else {
-            let result = try await dispatchNormalized(tool: tool, input: input, surface: surface, turn: turn, work: work)
+            let result = try await judgeCall(tool: tool, input: input, surface: surface, turn: turn, work: work)
             guard input["preview"] != .bool(true), let need = InlineInteractionNeed.interaction(in: result),
                   let session = policy.verifiedSessionId else { return result }
             var held = input
@@ -59,7 +59,7 @@ extension DoorPipeline {
         let settlement = SettlementTicket("held host call")
         let outcome: Result<JSONValue, Error>
         do {
-            var result = try await dispatchNormalized(tool: tool, input: input, surface: surface, turn: turn.with(\.hostCallID, id), work: work)
+            var result = try await judgeCall(tool: tool, input: input, surface: surface, turn: turn.with(\.hostCallID, id), work: work)
             let reply = ToolResult(result)
             if let approval = (ChatTranscriptEvidenceRendering.receiptField("approvalId", in: result))?.scalarText.flatMap({ $0.trimmingCharacters(in:
                 .whitespacesAndNewlines).isEmpty ? nil : $0 })

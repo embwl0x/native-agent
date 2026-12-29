@@ -1,438 +1,303 @@
 import Foundation
-import SenseCore
 import NativeAgentCore
-import PersistenceCore
-// Blueprint: | `CognitiveSubstrate+CapsuleSoundEcho.swift` | `CognitiveSubstrate`: `soundEchoRegisterScore`, `soundEchoLandingFactor`, `soundEchoShouldSpeak` |
+import NativeAgentShared
+import NaturalLanguage
+// Blueprint: | `CognitiveSubstrate+CapsuleSoundEcho.swift` | Sound hears the user's continuations and measures a rising phrase or shape against the agent's own earlier speech |
 
 extension CognitiveSubstrate {
+    package struct Sound: Sendable {
+        private static let window = 64
+        package static let reach = window + 48
+        package typealias Exchange = (mine: String, theirs: String, at: Date)
+        package typealias Speech = (mine: Bool, text: String, at: Date, quotable: Bool)
+        let scope: String
+        let exchange: Exchange?
+        private let replies: [Speech]
+        private let echo: Echo?
 
-    public static let defaultDynamics = PersonalityDynamicsConfiguration.default
-
-    static func soundEchoRegisterScore(
-        warmth: Double,
-        valence: Double,
-        targetWarmth: Double,
-        targetValence: Double,
-        age: TimeInterval,
-        tolerance: Double = defaultDynamics.soundEchoRegisterTolerance,
-        halfLife: TimeInterval = defaultDynamics.soundEchoRecencyHalfLife
-    ) -> Double {
-        let dw = warmth - targetWarmth
-        let dv = valence - targetValence
-        let distance = (dw * dw + dv * dv).squareRoot()
-        let fit = 1 / (1 + distance / max(0.0001, tolerance))
-        guard age >= 0 else { return fit }
-        return fit * pow(0.5, age / halfLife)
-    }
-
-    static func soundEchoLandingFactor(landing: Double, weight: Double) -> Double {
-        1 + max(0, min(0.5, weight)) * landing.clampedSigned()
-    }
-
-
-    static func soundEchoShouldSpeak(
-        seed: Double,
-        dutyCycle: Int = defaultDynamics.soundEchoDutyCycle
-    ) -> Bool {
-        guard dutyCycle > 1 else { return true }
-        var x = seed.bitPattern &* 0x9E37_79B9_7F4A_7C15
-        x ^= x >> 29
-        x = x &* 0xBF58_476D_1CE4_E5B9
-        x ^= x >> 32
-        return Int(truncatingIfNeeded: x % UInt64(dutyCycle)) == 0
-    }
-
-
-    static func soundEchoRegisterTarget(
-        roomWarmth: Double,
-        mode: FeltMode?,
-        dynamics: PersonalityDynamicsConfiguration
-    ) -> Double? {
-        guard let mode else { return roomWarmth }
-        let maximumNudge = 0.20
-        let nudge: Double
-        switch mode {
-        case .play:
-            guard let humor = dynamics.playModeWeight else { return nil }
-            nudge = maximumNudge * (0.5 + humor * 0.5)
-        case .care:      nudge = maximumNudge * 0.5
-        case .repair:    nudge = -maximumNudge * 0.75
-        case .bracing:   nudge = -maximumNudge
-        case .frustration: nudge = -maximumNudge * 0.75
-        case .grief, .seeking: nudge = 0
-        }
-        return (roomWarmth + nudge).clampedSigned()
-    }
-
-    struct SoundEchoSelection: Sendable, Equatable {
-        var line: String?
-        var wornSignature: String?
-        var sourceNodeIds: Set<UUID> = []
-        var rutLine: String? = nil
-        var rutFedAgain: Bool = false
-
-        static let silent = SoundEchoSelection(line: nil, wornSignature: nil)
-    }
-
-    func soundEchoSelection(
-        from read: CognitiveFrozenRead,
-        mode: FeltMode?,
-        roomValence: Double,
-        currentSessionId: String?,
-        surface: String?,
-        emitReceipts: Bool = true,
-        turn: Turn?
-    ) -> SoundEchoSelection {
-        guard read.configuration.enabled else { return .silent }
-        let now = read.fixedAt
-        let dyn = read.personalityDynamics
-        guard dyn.playModeWeight != nil else { return .silent }
-        let fieldNodes = read.snapshot.nodes
-        let crossesSessions = surface.map(dependencies.surfaceIsPrivate) ?? false
-        let currentSession = Self.cleanedSessionId(currentSessionId)
-        let turns = fieldNodes.compactMap { node -> (node: CognitiveNode, peer: String?)? in
-            guard node.turnKind == .live, node.kind == .conversationFocus,
-                  node.subjectReference.type == "chat.assistant_turn", node.createdAt <= now else { return nil }
-            if let currentSession, currentSession == Self.cleanedSessionId(node.metadata["sessionId"]?.trimmedString) {
-                return (node, nil)
-            }
-            guard crossesSessions else { return nil }
-            return (node, Self.peerIdentity(metadata: node.metadata, dataRoot: conversationDataRoot))
-        }
-        let peers = Set(turns.compactMap { $0.peer })
-        let trusted = peers.isEmpty ? Set<String>() : dependencies.trustedPeers(Array(peers))
-        let agentTurns = turns.compactMap { entry -> CognitiveNode? in
-            if let peer = entry.peer, !trusted.contains(peer) { return nil }
-            return entry.node
-        }
-        let recentAssistantTurns = agentTurns
-            .sorted {
-                if $0.createdAt != $1.createdAt {
-                    return $0.createdAt > $1.createdAt
+        package init(scope: String, exchange: Exchange?, recent: [Speech], message: String, at now: Date, context: ContextPreparedTurn?) {
+            self.scope = scope
+            self.exchange = exchange
+            var replies: [Speech] = [], earlier: [String] = [], user = [message]
+            for line in recent {
+                let gap = (replies.last?.at ?? now).timeIntervalSince(line.at)
+                if replies.count == Self.window || gap > 3_600 || now.timeIntervalSince(line.at) > 21_600 {
+                    if line.mine { earlier.append(line.text) }
+                } else if line.mine {
+                    replies.append(line)
+                } else {
+                    user.append(line.text)
                 }
-                return $0.id.uuidString < $1.id.uuidString
             }
-            .prefix(dyn.soundRutRecentTurnLimit)
-        let ruts = Self.verbalRut(
-            in: recentAssistantTurns.map { node in
-                var full: Int?
-                if case .int(let count)? = node.metadata[Self.replyCharacterCountMetadataKey] {
-                    full = Int(clamping: count)
-                }
-                var tail: String?
-                if case .string(let text)? = node.metadata[Self.replyTailMetadataKey] {
-                    tail = text
-                }
-                let complete = full.map { $0 <= node.summary.count } ?? (node.summary.count < 500)
-                return (node.summary, tail, complete)
-            },
-            minimum: Self.verbalRutMinimumReplies
-        )
-        let rutSignature = Self.verbalRutSignature(ruts)
-        let rutLine = verbalRutLine(ruts)
-        let rutFedAgain = ruts.contains(where: \.inNewest)
-        func quiet() -> SoundEchoSelection {
-            SoundEchoSelection(
-                line: nil,
-                wornSignature: rutSignature, rutLine: rutLine, rutFedAgain: rutFedAgain)
+            self.replies = replies
+            echo = replies.count < 4 ? nil : Self.strongest(in: replies, user: user, context: context, earlier: earlier)
         }
-        let candidates = agentTurns.filter {
-            now.timeIntervalSince($0.createdAt) <= dyn.soundEchoWindow && $0.emotionalWarmth >= dyn.soundEchoWarmthFloor
-        }
-        guard !candidates.isEmpty, let latest = fieldNodes.lazy.map(\.lastActivatedAt).max(),
-              Self.soundEchoShouldSpeak(seed: latest.timeIntervalSince1970, dutyCycle: dyn.soundEchoDutyCycle) else { return quiet() }
-        guard let targetWarmth = Self.soundEchoRegisterTarget(
-            roomWarmth: read.affect.socialWarmth,
-            mode: mode,
-            dynamics: dyn) else { return quiet() }
-        let targetValence = roomValence.clampedSigned()
-        func score(_ node: CognitiveNode) -> Double {
-            let fit = Self.soundEchoRegisterScore(
-                warmth: node.emotionalWarmth,
-                valence: node.emotionalValence,
-                targetWarmth: targetWarmth,
-                targetValence: targetValence,
-                age: now.timeIntervalSince(node.createdAt),
-                tolerance: dyn.soundEchoRegisterTolerance,
-                halfLife: dyn.soundEchoRecencyHalfLife)
-            let landing = read.soundLandingScores[node.id] ?? 0
-            return fit * Self.soundEchoLandingFactor(
-                landing: landing,
-                weight: dyn.soundEchoLandingWeight)
-        }
-        let ranked = candidates.map { (node: $0, score: score($0)) }.sorted { lhs, rhs in
-            if lhs.score != rhs.score { return lhs.score > rhs.score }
-            if lhs.node.createdAt != rhs.node.createdAt { return lhs.node.createdAt > rhs.node.createdAt }
-            return lhs.node.id.uuidString < rhs.node.id.uuidString
-        }.map(\.node)
-        var dampedFragments = false
-        defer {
-            if emitReceipts, dampedFragments {
-                TurnTraceBus.fireFromContext(kind: "shim.fired", payload: .object(["id": .string("C04"), "site": .string(
-                    "CognitiveSubstrate+CapsuleSoundEcho.swift:soundEchoSelection")]), turn: turn)
-            }
-        }
-        let fragged: [(nodeId: UUID, fragment: String, tokens: Set<String>)] = ranked.compactMap { node in
-            guard let f = soundEchoFragment(node.summary, maxCharacters: dyn.soundEchoFragmentMaxCharacters) else { return nil }
-            if ruts.contains(where: { Self.containsRutPhrase(f, $0.phrase) }) {
-                dampedFragments = true
-                return nil
-            }
-            return (node.id, f, Set(RecallLexicalNormalization.tellingWords(f)))
-        }
-        guard !fragged.isEmpty else {
-            return quiet()
-        }
-        var tokenCounts: [String: Int] = [:]
-        for entry in fragged {
-            for t in entry.tokens { tokenCounts[t, default: 0] += 1 }
-        }
-        let wornFragmentTokens = Set(tokenCounts.filter { $0.value >= dyn.wornEchoThreshold }.keys)
+    }
 
-        var fragments: [String] = []
-        var sourceNodeIds = Set<UUID>()
-        let previousNodeIds = read.capsulePresentationState.lastSoundEchoNodeIds
-        var seen = Set<String>()
-        var usedTokens = wornFragmentTokens
-        for entry in fragged {
-            guard fragments.count < dyn.soundEchoCount else { break }
-            guard !previousNodeIds.contains(entry.nodeId) else { continue }
-            guard entry.tokens.isDisjoint(with: usedTokens) else {
-                dampedFragments = true
+    package static let soundCountPrefix = "My last "
+
+    func soundLines(_ sound: Sound?, state: inout CognitiveCapsulePresentationState) -> (exchange: String?, habit: String?) {
+        guard let sound else { return (nil, nil) }
+        let notice = sound.notice(shown: &state.shownHabits)
+        guard let pair = sound.exchange,
+              [pair.mine, pair.theirs].allSatisfy({ isUsefulCapsuleSignalText($0) && !isOperationalSubconsciousNoise($0.lowercased()) })
+        else { return (nil, notice) }
+        let date = MemoryDataProvenance.dayKey(pair.at)
+        return ("- Sound: \(date) · I said “\(pair.mine)” · The user said “\(pair.theirs)”", notice)
+    }
+}
+
+extension CognitiveSubstrate.Sound {
+    private struct Sample {
+        let anchor: String
+        let example: String
+        let strength: Int
+        let neighbor: String?
+        var repeated = false
+    }
+
+    private struct Echo: Sendable {
+        let form: String
+        var hits: [Int] = []
+        var examples: [String] = []
+        var strength = 0
+        var repeated = 0
+        var usual = 0
+        var neighbors = Set<String>()
+
+        var shape: Bool { form.hasPrefix("~") }
+        var span: Int { (hits.last ?? 0) + 1 }
+
+        mutating func hear(_ sample: Sample, at index: Int, quotable: Bool) {
+            if let last = hits.last, index - last > 3 { return }
+            hits.append(index)
+            strength += sample.strength
+            if sample.repeated { repeated += 1 }
+            if let neighbor = sample.neighbor { neighbors.insert(neighbor) }
+            if quotable, examples.count < 2, !examples.contains(sample.example) {
+                examples.append(sample.example)
+            }
+        }
+
+        func standsOut(against earlier: Int) -> Bool {
+            guard hits.first == 0, hits.count >= 4, hits[3] < 6, hits.count * 3 >= span * 2,
+                  repeated * 3 < hits.count, !examples.isEmpty else { return false }
+            if shape && examples.count < 2 { return false }
+            if earlier > 0 && usual * 2 * span >= earlier * hits.count { return false }
+            if strength >= hits.count * 3 { return true }
+            guard neighbors.count >= 3 else { return false }
+            return strength >= hits.count * 2 || (earlier >= 12 && usual == 0) || (earlier == 0 && form.utf8.count >= 5)
+        }
+
+        var rank: (Int, Int, String) {
+            (hits.count, strength - usual, form)
+        }
+    }
+
+    private static func strongest(in replies: [Speech], user: [String], context: ContextPreparedTurn?, earlier: [String]) -> Echo? {
+        let breaker = NLTokenizer(unit: .word)
+        var shared = Set<String>(), shapes = Set<String>()
+        for text in user {
+            var moves = Set<String>()
+            Self.forms(in: text, breaker: breaker, quoting: true) { form, sample in
+                shared.insert(sample.anchor)
+                if form.hasPrefix("~") { moves.insert(form) }
+            }
+            shared.formUnion(shapes.intersection(moves))
+            shapes.formUnion(moves)
+        }
+        if let context {
+            for item in context.packet.selectedItems where item.pointer.kind == .correction || item.pointer.kind == .memory {
+                let atoms = context.generation.atoms(id: item.pointer.atomID)
+                guard atoms.contains(where: { ContextCorrectionScope.isStandingAgreement($0.draft) }) else { continue }
+                Self.forms(in: item.text, breaker: breaker, quoting: true) { _, sample in shared.insert(sample.anchor) }
+            }
+        }
+
+        var echoes: [String: Echo] = [:]
+        var starts: Set<Character>?
+        for (index, reply) in replies.enumerated() {
+            var heard: [String: Sample] = [:]
+            Self.forms(in: reply.text, breaker: breaker, starts: starts) { form, sample in
+                guard index == 0 || echoes[form] != nil, !shared.contains(form), !shared.contains(sample.anchor) else { return }
+                if let other = heard[form] {
+                    var strongest = other.strength >= sample.strength ? other : sample
+                    strongest.repeated = true
+                    heard[form] = strongest
+                } else { heard[form] = sample }
+            }
+            for (form, sample) in heard {
+                echoes[form, default: Echo(form: form)].hear(sample, at: index, quotable: reply.quotable)
+            }
+            if index == 5 { echoes = echoes.filter { $0.value.hits.count >= 4 } }
+            if echoes.isEmpty { return nil }
+            if index == 0 || index == 5 { starts = Set(echoes.keys.compactMap(\.first)) }
+        }
+        echoes = echoes.filter { $0.value.hits.count >= 4 && $0.value.hits.count * 3 >= $0.value.span * 2 }
+        guard !echoes.isEmpty else { return nil }
+        for text in earlier {
+            var seen = Set<String>()
+            Self.forms(in: text, breaker: breaker, starts: starts) { form, _ in
+                if echoes[form] != nil, seen.insert(form).inserted { echoes[form]?.usual += 1 }
+            }
+        }
+        return echoes.values.filter { $0.standsOut(against: earlier.count) }.max { $0.rank < $1.rank }
+    }
+
+    fileprivate func notice(shown: inout Set<String>) -> String? {
+        let prefix = String(fnv1a64(scope)) + ":"
+        guard let first = replies.first, let oldest = replies.last else { return nil }
+        shown = shown.filter { entry in
+            guard entry.hasPrefix(prefix) else { return true }
+            guard let stamp = entry.split(separator: ":").last.flatMap({ Double($0) }) else { return false }
+            return stamp >= oldest.at.timeIntervalSince1970 && stamp <= first.at.timeIntervalSince1970
+        }
+        guard let echo, let last = echo.hits.last else { return nil }
+        let key = prefix + String(fnv1a64(echo.form)) + ":"
+        if let previous = shown.first(where: { $0.hasPrefix(key) }) {
+            let parts = previous.dropFirst(key.count).split(separator: ":")
+            if parts.count == 2, let count = Int(parts[0]), let stamp = Double(parts[1]),
+               stamp >= replies[last].at.timeIntervalSince1970 {
+                let fresh = echo.hits.prefix { replies[$0].at.timeIntervalSince1970 > stamp }.count
+                guard echo.hits.count > count, fresh >= max(4, count / 2) else { return nil }
+            }
+        }
+        let examples = echo.examples.prefix(echo.shape ? 2 : 1).map { "“" + $0 + "”" }.joined(separator: " / ")
+        let duration = MacChatTurnCardFormat.duration(first.at.timeIntervalSince(replies[last].at))
+        shown = shown.filter { !$0.hasPrefix(key) }
+        shown.insert(key + String(echo.hits.count) + ":" + String(first.at.timeIntervalSince1970))
+        let pattern = echo.shape ? "like" : "with"
+        return "- Sound: \(CognitiveSubstrate.soundCountPrefix)\(echo.span) replies (\(duration)) · \(echo.hits.count) \(pattern) \(examples)"
+    }
+}
+
+extension CognitiveSubstrate.Sound {
+    private struct Clause {
+        var before: Character?
+        var words: [String] = []
+        var after: Character?
+        var emphasized = false
+
+        func emit(opening: Bool, closing: Bool, starts: Set<Character>?, quoting: Bool, _ take: (String, Sample) -> Void) {
+            let ends = after == nil || after?.unicodeScalars.first?.properties.isSentenceTerminal == true
+            let pause = before?.unicodeScalars.first?.properties.isTerminalPunctuation == true
+                && before?.unicodeScalars.first?.properties.isSentenceTerminal == false
+            let aside = pause && ends && (words.count == 1 || emphasized && words.count == 2)
+            let edge = opening || closing
+            let compact = words.count <= 3 && edge
+            let left = before.map { String($0) + " " } ?? ""
+            let right = after.map(String.init) ?? ""
+            for start in words.indices {
+                let canFrame = start == 0 && (aside || compact)
+                let emoji = Self.emoji(words[start].first)
+                if !canFrame, !emoji, let starts, let first = words[start].first, !starts.contains(first) { continue }
+                var run = "", anchor = ""
+                let limit = quoting && !canFrame ? start + 1 : min(words.count, start + 6)
+                for end in start..<limit {
+                    let word = words[end]
+                    if word.utf8.count > anchor.utf8.count { anchor = word }
+                    if !run.isEmpty { run += TextBoundary.space(run.last, word.first) }
+                    run += word
+                    guard run.utf8.count <= 72, run.count <= 24 else { break }
+                    let whole = start == 0 && end == words.count - 1
+                    let anchored = (start == 0 && opening) || (end == words.count - 1 && closing)
+                    let strength: Int
+                    if whole && aside { strength = 10 }
+                    else if emoji && start == end { strength = 7 }
+                    else if whole && (compact || emphasized) { strength = 6 }
+                    else if start != end { strength = min(5, 1 + end - start) }
+                    else if anchored && run.utf8.count >= 3 { strength = 3 }
+                    else { strength = 1 }
+                    let example = whole && aside ? left + run + right : run
+                    let neighbor = end + 1 < words.count ? words[end + 1] : start > 0 ? words[start - 1] : nil
+                    take(run, Sample(anchor: anchor, example: example, strength: strength, neighbor: neighbor))
+                    if whole && (aside || (compact && opening != closing)) && run.count <= 12 {
+                        let frame: String
+                        if aside { frame = "~pause." }
+                        else if opening { frame = "~^" + right }
+                        else { frame = "~" + left + right + "$" }
+                        let example = aside ? left + run + right : opening ? run + right + "…" : "…" + run + right
+                        take(frame, Sample(anchor: anchor, example: example, strength: aside ? 8 : 3, neighbor: nil))
+                    }
+                    if emoji && anchored && start == end && words.count > 1 {
+                        take(opening && start == 0 ? "~^emoji" : "~emoji$", Sample(anchor: anchor, example: run, strength: 5, neighbor: nil))
+                    }
+                }
+            }
+        }
+
+        static func emoji(_ character: Character?) -> Bool {
+            guard let character, let properties = character.unicodeScalars.first?.properties else { return false }
+            return properties.isEmojiPresentation || (properties.isEmoji && character.unicodeScalars.contains("\u{FE0F}"))
+        }
+    }
+
+    private static func forms(in text: String, breaker: NLTokenizer, starts: Set<Character>? = nil,
+                              quoting: Bool = false, _ take: (String, Sample) -> Void) {
+        var clause = Clause(), pending: Clause?
+        var opening = true, quoted = false, code = false, block = false, newLine = true
+        var word = ""
+        func finishWord() {
+            guard !word.isEmpty else { return }
+            clause.words.append(contentsOf: TextBoundary.parted(word.lowercased(), by: breaker))
+            word = ""
+        }
+        func pause(_ mark: Character?) {
+            finishWord()
+            guard !clause.words.isEmpty else { return }
+            if let pending {
+                pending.emit(opening: opening, closing: false, starts: starts, quoting: quoting, take)
+                opening = false
+            }
+            clause.after = mark
+            pending = clause
+            clause = Clause(before: mark)
+        }
+        for index in text.indices {
+            let ch = text[index]
+            guard let properties = ch.unicodeScalars.first?.properties else { continue }
+            if ch.isNewline {
+                pause(nil)
+                newLine = true
+                block = false
+                quoted = false
                 continue
             }
-            if seen.insert(entry.fragment.lowercased()).inserted {
-                fragments.append("\u{201C}\(entry.fragment)\u{201D}")
-                sourceNodeIds.insert(entry.nodeId)
-                usedTokens.formUnion(entry.tokens)
+            if newLine, ch == ">" { block = true }
+            if !ch.isWhitespace { newLine = false }
+            if block && !quoting { continue }
+            if ch == "`" {
+                pause(nil)
+                code.toggle()
+                continue
             }
-        }
-        guard !fragments.isEmpty else {
-            return quiet()
-        }
-        let line = "- Sound: lately you've sounded like \(fragments.joined(separator: " · "))"
-        return SoundEchoSelection(
-            line: line,
-            wornSignature: rutSignature,
-            sourceNodeIds: sourceNodeIds,
-            rutLine: rutLine,
-            rutFedAgain: rutFedAgain
-        )
-    }
-
-    struct VerbalRut: Sendable, Equatable {
-        enum Kind: Int, Sendable {
-            case address, opener, closer
-            var name: String { ["address", "opener", "closer"][rawValue] }
-        }
-        var kind: Kind
-        var phrase: String
-        var inNewest = false
-        var signature: String { "\(kind.name):\(phrase)" }
-    }
-
-    static let verbalRutMinimumReplies = 4
-
-    static func verbalRut(
-        in replies: [(text: String, tail: String?, complete: Bool)],
-        minimum: Int
-    ) -> [VerbalRut] {
-        struct Form: Hashable { var kind: Int; var phrase: String }
-        var counts: [Form: Int] = [:]
-        var newestForms = Set<Form>()
-        for (index, reply) in replies.enumerated() {
-            let head = soundRutSentences(reply.text)
-            guard let first = head.first else { continue }
-            var sentences = reply.complete ? head : Array(head.dropLast())
-            var hasEnd = reply.complete
-            if !reply.complete, let tail = reply.tail {
-                sentences += soundRutSentences(tail).dropFirst()
-                hasEnd = true
-            }
-            var forms = Set<Form>()
-            for sentence in sentences {
-                if let word = trailingVocative(sentence) {
-                    forms.insert(Form(kind: VerbalRut.Kind.address.rawValue, phrase: word))
+            if code && !quoting { continue }
+            if properties.isQuotationMark {
+                let next = text.index(after: index)
+                if ch == "'" || ch == "’", !word.isEmpty, next < text.endIndex, text[next].isLetter {
+                    word.append("’")
+                    continue
                 }
+                pause(nil)
+                quoted.toggle()
+                continue
             }
-            let clause = first.prefix { !",.!?:;—–、，。！？".contains($0) }
-            let openerWords = rutWords(String(clause))
-            if (1...3).contains(openerWords.count) {
-                forms.insert(Form(
-                    kind: VerbalRut.Kind.opener.rawValue,
-                    phrase: openerWords.joined(separator: " ")))
+            if quoted && !quoting { continue }
+            if Clause.emoji(ch) {
+                finishWord()
+                clause.words.append(String(ch))
+            } else if ch.isLetter || ch.isNumber {
+                word.append(ch)
+            } else if ch == "*" || ch == "_" {
+                finishWord()
+                clause.emphasized = true
+            } else if ch.isWhitespace {
+                finishWord()
+            } else {
+                pause(ch)
             }
-            if hasEnd, sentences.count > 1, let last = sentences.last {
-                let closerWords = rutWords(last)
-                if (1...4).contains(closerWords.count) {
-                    forms.insert(Form(
-                        kind: VerbalRut.Kind.closer.rawValue,
-                        phrase: closerWords.joined(separator: " ")))
-                }
-            }
-            for form in forms { counts[form, default: 0] += 1 }
-            if index == 0 { newestForms = forms }
         }
-        return counts
-            .filter({ $0.value >= minimum })
-            .sorted(by: { lhs, rhs in
-                if lhs.value != rhs.value { return lhs.value > rhs.value }
-                if lhs.key.kind != rhs.key.kind { return lhs.key.kind < rhs.key.kind }
-                return lhs.key.phrase < rhs.key.phrase
-            })
-            .prefix(2)
-            .compactMap { entry in
-                VerbalRut.Kind(rawValue: entry.key.kind).map {
-                    VerbalRut(kind: $0, phrase: entry.key.phrase,
-                              inNewest: newestForms.contains(entry.key))
-                }
-            }
+        pause(nil)
+        pending?.emit(opening: opening, closing: true, starts: starts, quoting: quoting, take)
     }
-
-    static func verbalRutSignature(_ ruts: [VerbalRut]) -> String? {
-        ruts.isEmpty ? nil : ruts.map(\.signature).sorted().joined(separator: "|")
-    }
-
-    package static let verbalRutLineEnding = "repeatedly among replies still vivid to you"
-
-    func verbalRutLine(_ ruts: [VerbalRut]) -> String? {
-        guard !ruts.isEmpty else { return nil }
-        let named = ruts.map { rut in
-            let phrase = rut.phrase.prefix(1).uppercased() + rut.phrase.dropFirst()
-            switch rut.kind {
-            case .address: return "\u{201C}, \(rut.phrase).\u{201D}"
-            case .opener: return "\u{201C}\(phrase)\u{2026}\u{201D}"
-            case .closer: return "\u{201C}\u{2026}\(rut.phrase)\u{201D}"
-            }
-        }.joined(separator: " and ")
-        return "- Sound: You've used \(named) \(Self.verbalRutLineEnding)"
-    }
-
-    static func trailingVocative(_ sentence: String) -> String? {
-        guard let comma = sentence.lastIndex(where: { ",、，".contains($0) }) else { return nil }
-        let after = String(sentence[sentence.index(after: comma)...])
-        let words = rutWords(after)
-        return words.count == 1 && words[0].count >= 2 ? words[0] : nil
-    }
-
-    static func rutWords(_ text: String) -> [String] {
-        text.lowercased()
-            .replacingOccurrences(of: "\u{2019}", with: "'")
-            .split { !($0.isLetter || $0 == "'") }
-            .map { $0.trimmingCharacters(in: CharacterSet(charactersIn: "'")) }
-            .filter { !$0.isEmpty }
-    }
-
-    static func containsRutPhrase(_ text: String, _ phrase: String) -> Bool {
-        let needle = phrase.split(separator: " ").map(String.init)
-        let hay = rutWords(text)
-        guard !needle.isEmpty, hay.count >= needle.count else { return false }
-        return (0...(hay.count - needle.count)).contains {
-            hay[$0..<($0 + needle.count)].elementsEqual(needle)
-        }
-    }
-
-    nonisolated func soundRutAwarenessShouldSpeak(
-        signature: String?,
-        at now: Date,
-        dynamics dyn: PersonalityDynamicsConfiguration,
-        presentationState: inout CognitiveCapsulePresentationState,
-        fedAgain: Bool = false
-    ) -> Bool {
-        guard let signature else {
-            presentationState.soundRutSignature = nil
-            presentationState.soundRutEarlyRepeatSpent = false
-            return false
-        }
-        let previous = presentationState.soundRutSignature
-        let turnsSince = presentationState.soundRutTurnsSinceSurfaced
-        let elapsed = presentationState.soundRutLastSurfacedAt
-            .map { now.timeIntervalSince($0) }
-        let speak: Bool
-        var earlyRepeat = false
-        if previous == nil {
-            speak = true
-        } else if previous != signature {
-            speak = turnsSince >= dyn.soundRutMinimumTurnGap
-        } else {
-            let due = turnsSince >= dyn.soundRutRepeatTurnGap
-                || (elapsed.map { $0 >= dyn.soundRutRepeatWindow } ?? false)
-            earlyRepeat = !due && fedAgain
-                && !presentationState.soundRutEarlyRepeatSpent
-                && turnsSince >= dyn.soundRutMinimumTurnGap
-            speak = due || earlyRepeat
-        }
-        if speak {
-            presentationState.soundRutEarlyRepeatSpent =
-                previous == signature && (earlyRepeat || presentationState.soundRutEarlyRepeatSpent)
-            presentationState.soundRutSignature = signature
-            presentationState.soundRutLastSurfacedAt = now
-            presentationState.soundRutTurnsSinceSurfaced = 0
-        }
-        return speak
-    }
-
-    static func soundRutSentences(_ summary: String) -> [String] {
-        var cleaned = summary
-        if let quoted = cleaned.range(of: "User message:", options: [.caseInsensitive]) {
-            cleaned = String(cleaned[..<quoted.lowerBound])
-        }
-        cleaned = cleaned
-            .replacingOccurrences(
-                of: #"[“\"][^\"“”]{1,800}[\"”]"#,
-                with: " ",
-                options: [.regularExpression]
-            )
-            .replacingOccurrences(of: "\\s+", with: " ", options: [.regularExpression])
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !cleaned.isEmpty else { return [] }
-
-        func sentences(in text: String) -> [String] {
-            var out: [String] = []
-            var current = ""
-            current.reserveCapacity(min(text.count, 240))
-            for character in text {
-                current.append(character)
-                if ".!?。！？".contains(character) {
-                    let sentence = current.trimmingCharacters(in: .whitespacesAndNewlines)
-                    if sentence.contains(where: \.isLetter) { out.append(sentence) }
-                    current = ""
-                }
-            }
-            let remainder = current.trimmingCharacters(in: .whitespacesAndNewlines)
-            if remainder.contains(where: \.isLetter) { out.append(remainder) }
-            return out
-        }
-
-        return sentences(in: String(cleaned.prefix(1_600)))
-    }
-
-    private func soundEchoFragment(_ summary: String, maxCharacters: Int) -> String? {
-        var cleaned = summary
-        if let quoted = cleaned.range(of: "User message:", options: [.caseInsensitive]) {
-            cleaned = String(cleaned[..<quoted.lowerBound])
-        }
-        cleaned = cleaned
-            .replacingOccurrences(of: "\\s+", with: " ", options: [.regularExpression])
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        cleaned = String(cleaned.prefix(400))
-        guard isUsefulCapsuleSignalText(cleaned), !isOperationalSubconsciousNoise(cleaned.lowercased()) else { return nil }
-        let lower = cleaned.lowercased()
-        let neverAgentVoice = ["system:", "assistant:", "[from:", "```", "http://", "https://"]
-        guard !neverAgentVoice.contains(where: { lower.contains($0) }) else { return nil }
-        var sentence = ""
-        for index in cleaned.indices {
-            let character = cleaned[index]
-            sentence.append(character)
-            let next = cleaned.index(after: index)
-            if ".!?".contains(character), sentence.count >= 20, next == cleaned.endIndex || cleaned[next].isWhitespace { break }
-        }
-        let fragment = sentence.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard fragment.count >= 15 else { return nil }
-        guard fragment.count <= maxCharacters else { return nil }
-        guard fragment.filter({ $0 == "\u{201C}" }).count == fragment.filter({ $0 == "\u{201D}" }).count,
-              fragment.filter({ $0 == "\"" }).count % 2 == 0 else { return nil }
-        return fragment
-    }
-
 }

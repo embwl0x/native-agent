@@ -18,11 +18,11 @@ enum TurnInspectorPresentation {
 }
 
 @MainActor private struct PhoneTurnsFaceOwner: MobileLocalFaceOwner {
-    var waitingOn: String { "this iPhone's received turn summaries" }
+    var waitingOn: String { "this \(PhoneDevice.name)'s received turn summaries" }
 
     func readFace(_ request: FaceReadRequest) async throws -> PartFace {
         guard let file = iCloudSyncEngine.shared.turnSummaries else {
-            throw PartCallError(code: "turns_not_received", message: "Waiting for a published turn summary on this iPhone.")
+            throw PartCallError(code: "turns_not_received", message: "Waiting for a published turn summary on this \(PhoneDevice.name).")
         }
         return try await Self.project(file, request: request)
     }
@@ -155,7 +155,7 @@ struct TurnInspectorView: View {
         guard let reading, reading.file == sync.turnSummaries else {
             return .init(sections: [.init(id: "waiting", style: .waiting,
                 rows: [.init(id: "waiting", title: sync.turnSummaries == nil
-                    ? "Waiting for a published turn summary on this iPhone." : "Reading this iPhone's turn summaries…", tone: .quiet)])])
+                    ? "Waiting for a published turn summary on this \(PhoneDevice.name)." : "Reading this \(PhoneDevice.name)'s turn summaries…", tone: .quiet)])])
         }
         switch reading.result {
         case .success(let face): return face

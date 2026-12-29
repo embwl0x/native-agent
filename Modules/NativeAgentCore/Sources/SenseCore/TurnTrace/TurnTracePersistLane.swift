@@ -149,19 +149,19 @@ public struct TurnTracePersistLane: Sendable {
         let key = resolvedDataRoot().standardizedFileURL.path
         let snapshot = Self.done.withLock { $0[key] ?? Done() }
         if snapshot.read && snapshot.pending.isEmpty { return snapshot.habits }
-        var recorded: [String: Set<String>] = [:], wrappers = Set<Deed.Key>(), children: [Deed] = [], uses: [String: Int] = [:]
-        try store.readDeeds(of: snapshot.read ? Array(snapshot.pending.keys) : nil) { turn, fields in
+        var recorded: [String: Set<Int>] = [:], wrappers = Set<Deed.Key>(), children: [(deed: Deed, day: Int)] = [], uses: [String: Int] = [:]
+        try store.readDeeds(of: snapshot.read ? Array(snapshot.pending.keys) : nil) { turn, at, fields in
             guard let deed = Deed(turn: turn, fields: fields), deed.succeeded else { return }
             if !snapshot.read, !deed.wrapper, deed.action != "app" { uses[deed.action, default: 0] += 1 }
             if deed.parent == nil {
-                recorded[deed.action, default: []].insert(turn)
+                recorded[deed.action, default: []].insert(Done.day(at))
                 if deed.wrapper { wrappers.insert(deed.key) }
-            } else { children.append(deed) }
+            } else { children.append((deed, Done.day(at))) }
         }
-        for child in children where child.included(in: wrappers) { recorded[child.action, default: []].insert(child.key.turn) }
+        for child in children where child.deed.included(in: wrappers) { recorded[child.deed.action, default: []].insert(child.day) }
         return Self.done.withLock { state in
             var known = state[key] ?? Done()
-            known.turns.merge(recorded) { $0.union($1) }
+            known.days.merge(recorded) { $0.union($1) }
             for (turn, seq) in snapshot.pending where known.pending[turn] == seq { known.pending[turn] = nil }
             if !snapshot.read { known.uses = uses }
             known.read = true
@@ -180,17 +180,19 @@ public struct TurnTracePersistLane: Sendable {
               let deed = Deed(turn: event.turnId, fields: fields), deed.succeeded else { return }
         let key = resolvedDataRoot().standardizedFileURL.path
         Self.done.withLock { state in
-            if deed.parent == nil { _ = state[key, default: Done()].turns[deed.action, default: []].insert(event.turnId) }
+            if deed.parent == nil { _ = state[key, default: Done()].days[deed.action, default: []].insert(Done.day(event.ts)) }
             if deed.wrapper || deed.parent != nil { state[key, default: Done()].pending[event.turnId] = seq }
         }
     }
 
     private struct Done: Sendable {
         var read = false
-        var turns: [String: Set<String>] = [:]
-        var habits: Set<String> { Set(turns.lazy.filter { $0.value.count >= 3 }.map(\.key)) }
+        var days: [String: Set<Int>] = [:]
+        var habits: Set<String> { Set(days.lazy.filter { $0.value.count >= 3 }.map(\.key)) }
         var uses: [String: Int] = [:]
         var pending: [String: Int64] = [:]
+
+        static func day(_ at: Date) -> Int { Int((at.timeIntervalSince1970 + Double(TimeZone.current.secondsFromGMT(for: at))) / 86_400) }
     }
     private static let done = Mutex<[String: Done]>([:])
 
@@ -221,29 +223,55 @@ public struct TurnTracePersistLane: Sendable {
         package var errorDescription: String? { "What this turn did is no longer in the record, so it is not finished again." }
     }
 
-    package func terminalEvidence(forTurn turnID: String, acceptedAt: Date?) async throws
+    private static func terminals(_ next: ExperienceStore.NextDetail, turnID: String) throws
+        -> (verdicts: [TurnTraceEvent.TerminalVerdict], hasTrace: Bool) {
+        var verdicts: [TurnTraceEvent.TerminalVerdict] = [], hasTrace = false
+        while let detail = try next() {
+            hasTrace = true
+            guard let row = try? JSONValue.parse(detail.row), let identity = TurnTraceEvent.identity(row),
+                  identity.kind == detail.kind, TurnTraceEvent.boundEnvelopeString(identity.turn) == turnID else {
+                throw CocoaError(.fileReadCorruptFile)
+            }
+            guard TurnTraceEvent.isTerminalKind(TurnTraceEvent.boundEnvelopeString(identity.kind)) else { continue }
+            guard let event = TurnTraceEvent(persistedJSONRow: row, physicalByteCount: detail.row.count + 1, at: detail.at) else {
+                throw CocoaError(.fileReadCorruptFile)
+            }
+            if let verdict = try event.checkedTerminalVerdict() { verdicts.append(verdict) }
+        }
+        return (verdicts, hasTrace)
+    }
+
+    @concurrent package func terminalEvidence(forTurn turnID: String, acceptedAt: Date?) async throws
         -> (hasTerminal: Bool, hasReplyTerminal: Bool, confirmsCheckpointProse: Bool, hasTrace: Bool, state: TurnTraceEvent.TerminalState?) {
-        let details = try await store.recordedDetails(.init(sources: [Self.source], subjects: [turnID])).items
-        let events = details.compactMap(TurnTraceEvent.init(detail:))
-        guard events.count == details.count, events.allSatisfy({ $0.turnId == turnID }) else { throw CocoaError(.fileReadCorruptFile) }
-        let terminals = try events.compactMap { try $0.checkedTerminalVerdict() }
-        if terminals.isEmpty, let acceptedAt, events.isEmpty || Date().timeIntervalSince(acceptedAt) >= ExperienceStore.detailHorizon {
+        let (terminals, hasTrace) = try store.readRecorded { db in
+            try ExperienceStore.withDetails(db, subject: turnID, source: Self.source, historical: true) {
+                try Self.terminals($0, turnID: turnID)
+            }
+        }
+        if terminals.isEmpty, let acceptedAt, !hasTrace || Date().timeIntervalSince(acceptedAt) >= ExperienceStore.detailHorizon {
             throw TraceExpired()
         }
         return (!terminals.isEmpty, terminals.contains(where: \.isReply),
-            terminals.contains(where: \.confirmsCheckpointProse), !events.isEmpty, terminals.first?.state)
+            terminals.contains(where: \.confirmsCheckpointProse), hasTrace, terminals.first?.state)
     }
 
     @discardableResult
     @concurrent public func appendGuarded(_ event: TurnTraceEvent,
-        unless already: @escaping @Sendable ([TurnTraceEvent]) throws -> Bool = { _ in false }) async throws -> Bool {
+        unless already: (@Sendable ([TurnTraceEvent]) throws -> Bool)? = nil) async throws -> Bool {
         let terminal = TurnTraceEvent.isTerminalKind(event.kind)
         if terminal, try event.checkedTerminalVerdict() == nil { throw CocoaError(.fileWriteUnknown) }
         let detail = try event.detail()
-        let seq = try await store.noteGuarded(detail, durable: true) { existing in
-            let events = existing.compactMap(TurnTraceEvent.init(detail:))
+        let seq = try await store.noteGuarded(detail, durable: true) { next in
+            guard let already else {
+                return terminal ? try !Self.terminals(next, turnID: event.turnId).verdicts.isEmpty : false
+            }
+            var events: [TurnTraceEvent] = []
+            while let detail = try next() {
+                if let prior = TurnTraceEvent(detail: detail) { events.append(prior) }
+                else if terminal { throw CocoaError(.fileReadCorruptFile) }
+            }
             if terminal {
-                guard events.count == existing.count, events.allSatisfy({ $0.turnId == event.turnId }) else {
+                guard events.allSatisfy({ $0.turnId == event.turnId }) else {
                     throw CocoaError(.fileReadCorruptFile)
                 }
                 if !(try events.compactMap { try $0.checkedTerminalVerdict() }).isEmpty { return true }
@@ -254,6 +282,20 @@ public struct TurnTracePersistLane: Sendable {
         noteDeed(event, seq: seq)
         postCompletionIfNeeded(event, seq: seq)
         return true
+    }
+
+    package static let sheetsShown = "context.sheets.shown"
+
+    static func needsSight(_ value: JSONValue) -> Bool {
+        guard let row = value.objectValue else { return false }
+        return row["pictureSheet"] != nil || row["steps"]?.arrayValue?.contains(where: needsSight) == true
+    }
+
+    static func witnessed(_ value: JSONValue, shown: Set<String>) -> JSONValue {
+        guard var row = value.objectValue else { return value }
+        if let sheet = row.removeValue(forKey: "pictureSheet"), sheet.stringValue.map(shown.contains) != true { row["about"] = nil }
+        if let steps = row["steps"]?.arrayValue { row["steps"] = .array(steps.map { witnessed($0, shown: shown) }) }
+        return .object(row)
     }
 
     public func events(_ query: ExperienceStore.DetailQuery) async throws -> TraceRead {

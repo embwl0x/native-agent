@@ -467,7 +467,7 @@ public final class ClaudeBridgeRuntime: Sendable, BridgeHTTPServer, ClaudeBridge
                 writeJSON(conn, status: 405, obj: ["error": "method_not_allowed"])
                 return
             }
-            handleTool(conn: conn, body: body, principal: principal)
+            handleTool(conn: conn, body: body, lane: lane, principal: principal)
         case "/reply":
             guard method == "POST",
                   let json = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
@@ -486,13 +486,13 @@ public final class ClaudeBridgeRuntime: Sendable, BridgeHTTPServer, ClaudeBridge
             }
             let tasks = self.tasks
             Task {
+                let held: AgentContactHeldResponse
+                do { held = try AgentContactHeldResponse(principal: principal, dataRoot: host.dataRoot, via: "/" + lane + "/reply", reading: request) }
+                catch { writeJSON(conn, status: 503, obj: AgentContactHeldResponse.failure(error, dataRoot: host.dataRoot)); return }
                 let reply = await AgentContactRoutes.retainedReply(requestID: request, sessionID: session,
                     taskID: AgentContactRoutes.taskID(requestID: request, sessionID: session, principal: principal),
-                        offset: offset, maxChars: maxChars,
+                        offset: offset, maxChars: maxChars, door: "/" + lane + "/reply", held: held,
                     principal: principal, tasks: tasks)
-                let held: AgentContactHeldResponse
-                do { held = try AgentContactHeldResponse(principal: principal, dataRoot: host.dataRoot, via: "/" + lane + "/reply") }
-                catch { writeJSON(conn, status: 503, obj: AgentContactHeldResponse.failure(error, dataRoot: host.dataRoot)); return }
                 let fetched = AgentContactRoutes.fetched(reply.receipt, task: reply.task, tasks: tasks)
                 func respond(_ status: Int, _ object: [String: Any]) {
                     writeJSON(conn, status: status, obj: held.adding(to: object),
@@ -584,7 +584,7 @@ public final class ClaudeBridgeRuntime: Sendable, BridgeHTTPServer, ClaudeBridge
 
 extension ClaudeBridgeRuntime {
     func installAgentLivePublisher() {
-        Task {
+        Task { [weak self] in
             await AgentConversationLiveHub.shared.setPublisher { [weak self] live in
                 self?.publishEvent(kind: "agent_live", payload: Self.agentLivePayload(live), retain: false)
             }

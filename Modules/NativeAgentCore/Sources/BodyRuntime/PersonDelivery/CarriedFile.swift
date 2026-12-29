@@ -1,5 +1,6 @@
 import NativeAgentShared
 import PersistenceCore
+import SenseCore
 // Blueprint: | `CarriedFile.swift` | `CarriedFile`: the picture or file a matter takes with its words, and what a door that took the words did with it, kept as that delivery's evidence and on each file of a reply; whether it went, went as a smaller copy, stands in the conversation, was not sent or is unconfirmed is said from here alone |
 
 public enum CarriedFile: Sendable, Equatable, Codable {
@@ -10,6 +11,8 @@ public enum CarriedFile: Sendable, Equatable, Codable {
     case unconfirmed(String)
 
     static let changed = CarriedFile.withheld("the kept copy is gone or no longer holds what was shown")
+    private static let unreadable = CarriedFile.withheld("the kept copy could not be prepared for sending")
+    static func unavailable(_ error: any Error) -> CarriedFile { error is KeptCopy.Changed ? .changed : .unreadable }
     static let source = "carried"
     private static let smallerSource = "carried.smaller"
     private static let withheldSource = "carried.withheld"
@@ -75,6 +78,7 @@ public enum CarriedFile: Sendable, Equatable, Codable {
         case .went, .stays: nil
         case .smaller: "`\(name)` is too big for \(door), so this is a smaller copy. The full size is on your Mac."
         case .changed: "`\(name)` is gone or changed since I attached it, so I didn't send it."
+        case .unreadable: "I couldn't prepare `\(name)` for \(door), so I didn't send it."
         case .withheld: "\(door) wouldn't take `\(name)`, so it isn't here. It's kept on your Mac."
         case .unconfirmed: "\(door) didn't confirm `\(name)`, so it may not have arrived. It's kept on your Mac."
         }

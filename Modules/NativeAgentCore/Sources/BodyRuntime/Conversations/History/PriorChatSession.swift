@@ -93,7 +93,7 @@ package enum PriorChatSession {
             let source = row["source"]?.stringValue
             let scope = row["continuityScope"]?.stringValue
             guard NativeAgentChatSessionID.normalizedPathComponent(id) == id else { throw CocoaError(.fileReadInvalidFileName) }
-            guard let saved = try StandingTranscripts.whole(id, at: SessionHistoryReader.liveTranscript(id, in: dataRoot), keeping: false) else {
+            guard let saved = try StandingTranscripts.whole(id, at: DataRootPaths.liveTranscript(id, in: dataRoot), keeping: false) else {
                 throw CocoaError(.fileReadNoSuchFile)
             }
             guard !saved.lines.contains(where: \.isUnread) else { throw CocoaError(.coderReadCorrupt) }

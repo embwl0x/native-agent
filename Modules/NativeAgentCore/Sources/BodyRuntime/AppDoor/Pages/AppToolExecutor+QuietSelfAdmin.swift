@@ -480,12 +480,12 @@ extension AppToolExecutor {
                 entry.ownerOnly = catalog["owner_only"]?.boolValue
                 entry.refusal = catalog["refusal"]?.stringValue
             }
-            if !setting.independentOfTrust, let posture {
+            if setting.write != nil, !setting.independentOfTrust, let posture {
                 if !posture.changesAllowed {
                     entry.writable = false
                     entry.refusal = "\(posture.name) permits reads only. The user changes this in Trust."
                 }
-            } else if !setting.independentOfTrust {
+            } else if setting.write != nil, !setting.independentOfTrust {
                 entry.writable = false
                 entry.refusal = "The saved Trust policy is unreadable; no setting change is authorized."
             }
@@ -507,6 +507,9 @@ extension AppToolExecutor {
         do { before = try await setting.readBeforeWrite(appModel, repairing: execution.undoReceipt == nil) }
         catch { return Self.settingReadFailure(error, setting: setting) }
         let writeDetail = QuietWriteDetail()
+        writeDetail.restoring = execution.undoReceipt?.objectValue?["saved_before"]?.objectValue
+        writeDetail.expectedAccess = execution.undoReceipt?.objectValue?["chat_access_after"]?.stringValue
+        writeDetail.expecting = execution.undoReceipt?.objectValue?["saved_after"]?.objectValue
         var keptAside: String?
         do {
             if case .object(let receipt) = execution.undoReceipt,
@@ -525,7 +528,7 @@ extension AppToolExecutor {
         let detail = writeDetail.take()
         let after: JSONValue
         do {
-            if let change = writeDetail.phoneChange {
+            if let change = writeDetail.readback {
                 before = change.before
                 after = change.after
             } else {
@@ -546,7 +549,7 @@ extension AppToolExecutor {
         }
 
         var entry = SettingEntry(setting)
-        entry.changed = before != after
+        entry.changed = writeDetail.changed ?? (before != after)
         entry.newValue = after
         entry.oldValue = before
         entry.shownOn = setting.shownOn
@@ -555,7 +558,7 @@ extension AppToolExecutor {
         }
         entry.take(detail)
         entry.userRequest = gated.request
-        var receipt: [String: JSONValue] = [:]
+        var receipt = writeDetail.saved
         if gated.request != nil { receipt["decided_by"] = .string("agent") }
         if gated.decided {
             receipt["decided_by"] = .string("person")

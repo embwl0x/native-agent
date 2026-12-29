@@ -2,7 +2,7 @@ import Foundation
 import NativeAgentShared
 import NativeAgentCore
 import PersistenceCore
-// Blueprint: | `AfterTurnInterpretation.swift` | Saved after-turn judgments, which recalled memories the reply stood on, and the sections still owed |
+// Blueprint: | `AfterTurnInterpretation.swift` | Saved after-turn judgments, recall use and the difference between an owed section and one dropped after correction |
 
 public struct AfterTurnInterpretation: Codable, Sendable {
     public package(set) var memories: [MemoryManagerDecision]?
@@ -11,7 +11,7 @@ public struct AfterTurnInterpretation: Codable, Sendable {
     public package(set) var cares: [CognitiveCareJudgment]?
     public package(set) var careFaults: [String]?
     public package(set) var promises: [MemoryManagerPromise]?
-    public package(set) var manners: [String]?
+    package var manners: [MemoryManagerPromise.Manner]?
     public package(set) var settled: [MemoryManagerSettlement]?
     public package(set) var recalled: RecalledUse?
     public let appAuthored: Bool
@@ -20,8 +20,21 @@ public struct AfterTurnInterpretation: Codable, Sendable {
     public let redactedQuotes: Bool?
     public private(set) var rejections: [AfterTurnPart: String]?
 
+    package private(set) var dropped: Set<AfterTurnPart>?
+
+    package mutating func finishCorrection(_ request: MemoryManagerRequest) {
+        guard !request.judgmentRejections.isEmpty else { return }
+        for part in AfterTurnPart.judged where request.judges(part) {
+            guard let complaint = rejections?.removeValue(forKey: part) else { continue }
+            dropped = (dropped ?? []).union([part])
+            careFaults = (careFaults ?? []) + ["\(part.rawValue) was left out after correction: \(complaint)"]
+        }
+        if rejections?.isEmpty == true { rejections = nil }
+    }
+
     package func accepted(_ part: AfterTurnPart) -> Bool {
-        part == .leaned ? recalled != nil || rejections?.isEmpty != false : rejections?[part] == nil
+        guard dropped?.contains(part) != true else { return false }
+        return part == .leaned ? recalled != nil || rejections?.isEmpty != false : rejections?[part] == nil
     }
 
     package mutating func reject(_ part: AfterTurnPart, detail: String) {
@@ -53,6 +66,7 @@ public struct AfterTurnInterpretation: Codable, Sendable {
         guard var owed = rejections else { return self }
         for part in AfterTurnPart.allCases where owed[part] != nil {
             owed[part] = judgment.rejections?[part]
+            if judgment.dropped?.contains(part) == true { combined.dropped = (combined.dropped ?? []).union([part]) }
             guard judgment.accepted(part) else { continue }
             switch part {
             case .memories: combined.memories = judgment.memories
@@ -99,14 +113,19 @@ public struct AfterTurnInterpretation: Codable, Sendable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case memories, affect, caring, cares, careFaults, promises, manners, settled, recalled, appAuthored, model, surface, redactedQuotes, rejections
+        case memories, affect, caring, cares, careFaults, promises, manners, settled, recalled, appAuthored, model, surface, redactedQuotes, rejections, dropped
     }
 
     public init(from decoder: Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
         let rejected = try values.decodeIfPresent([AfterTurnPart: String].self, forKey: .rejections)
+        let omitted = try values.decodeIfPresent(Set<AfterTurnPart>.self, forKey: .dropped)
+        if let omitted, omitted.contains(.leaned) || omitted.contains(where: { rejected?[$0] != nil }) {
+            throw DecodingError.dataCorruptedError(forKey: .dropped, in: values, debugDescription: "Invalid dropped judgment parts.")
+        }
+        dropped = omitted
         func part<T: Decodable>(_ type: T.Type, _ part: AfterTurnPart, _ key: CodingKeys) throws -> T? {
-            if rejected?[part] != nil { return nil }
+            if rejected?[part] != nil || omitted?.contains(part) == true { return nil }
             return try values.decode(type, forKey: key)
         }
         memories = try part([MemoryManagerDecision].self, .memories, .memories)
@@ -115,7 +134,7 @@ public struct AfterTurnInterpretation: Codable, Sendable {
         cares = try part([CognitiveCareJudgment].self, .cares, .cares)
         careFaults = try values.decodeIfPresent([String].self, forKey: .careFaults)
         promises = try part([MemoryManagerPromise].self, .promises, .promises)
-        manners = try rejected?[.promises] == nil ? values.decodeIfPresent([String].self, forKey: .manners) : nil
+        manners = try rejected?[.promises] == nil ? values.decodeIfPresent([MemoryManagerPromise.Manner].self, forKey: .manners) : nil
         settled = try part([MemoryManagerSettlement].self, .settled, .settled)
         recalled = try values.decodeIfPresent(RecalledUse.self, forKey: .recalled)
         appAuthored = try values.decode(Bool.self, forKey: .appAuthored)

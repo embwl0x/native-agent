@@ -178,8 +178,9 @@ extension ChatToolInvocation {
         set { self[DeadlinesInvocationPart.self] = newValue }
     }
 
-    package var expired: Bool { waitDeadline.map { ContinuousClock.now >= $0 } ?? false }
-    package var cancellationError: any Error { expired ? OperationWaitBudget.Exceeded() : CancellationError() }
+    private var waitBudget: OperationWaitBudget { .init(deadline: waitDeadline) }
+    package var expired: Bool { waitBudget.expired }
+    package var cancellationError: any Error { waitBudget.cancellationError }
     package func with<Value>(_ path: WritableKeyPath<Self, Value>, _ value: Value) -> Self {
         var invocation = self
         invocation[keyPath: path] = value

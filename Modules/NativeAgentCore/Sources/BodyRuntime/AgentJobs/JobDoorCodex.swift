@@ -11,6 +11,26 @@ actor JobRPC {
     nonisolated let inbound: AsyncThrowingStream<JSONValue, Error>
     private let incoming: AsyncThrowingStream<JSONValue, Error>.Continuation
     private let notificationFilter: (@Sendable ([String: JSONValue]) -> Bool)?
+    private var watching: (threads: Set<String>, signal: AsyncStream<Void>.Continuation)?
+    private var ended = Set<[String]>()
+    private var completions: [[String]: CodexSessions.Fields] = [:]
+
+    func completion(thread: String, turn: String, item: String) -> CodexSessions.Fields? {
+        completions[[thread, turn, item]]
+    }
+
+    private func remember(_ method: String, _ params: CodexSessions.Fields) {
+        guard let thread = params["threadId"]?.nonblankString else { return }
+        if method == "turn/completed", let turn = params["turn"]?.objectValue?["id"]?.nonblankString {
+            ended.insert([thread, turn])
+        }
+        guard method == "item/completed", let turn = params["turnId"]?.nonblankString,
+              watching?.threads.contains(thread) == true || ended.contains([thread, turn]),
+              let item = params["item"]?.objectValue, item["type"] == .string("commandExecution"),
+              let id = item["id"]?.nonblankString else { return }
+        completions[[thread, turn, id]] = item
+    }
+
     private var next: Int64 = 0
     private var pending: [Int64: ContinuationOnce<Result<JSONValue, Error>>] = [:]
     private var closed: (any Error)?
@@ -27,12 +47,29 @@ actor JobRPC {
 
     nonisolated func requestTurnObservation() { incoming.yield(.null) }
 
+    func follow(_ threads: Set<String>, on signal: AsyncStream<Void>.Continuation?) {
+        watching = signal.map { (threads, $0) }
+        if closed != nil { signal?.finish() }
+    }
+
     func pump() async {
         var ending: any Error = JobDoorFailure("its app-server closed its output")
         do {
             for try await message in process.lines {
                 guard let fields = message.objectValue else { throw JobDoorFailure("its app-server wrote a message that is not an object") }
-                if fields["method"]?.stringValue != nil {
+                if let method = fields["method"]?.stringValue {
+                    if fields["id"] == nil, let params = fields["params"]?.objectValue { remember(method, params) }
+                    if let watching, let thread = fields["params"]?.objectValue?["threadId"]?.stringValue,
+                       watching.threads.contains(thread) {
+                        if fields["id"] == nil {
+                            if method == "turn/completed" || method == "thread/status/changed" || method == "item/completed" {
+                                watching.signal.yield()
+                            }
+                        } else if notificationFilter == nil, let id = fields["id"] {
+                            try await respond(id, .failure(JobDoorFailure("This helper cannot ask outside its commissioned turn.")))
+                        }
+                        continue
+                    }
                     if notificationFilter?(fields) != false, case .dropped = incoming.yield(message) {
                         throw JobDoorFailure("The app-server sent more session events than could be held.")
                     }
@@ -42,12 +79,14 @@ actor JobRPC {
                 if let error = fields["error"]?.objectValue {
                     if turnStartID == id { turnStartID = nil }
                     let code: String = if case .int(let code)? = error["code"] { " (\(code))" } else { "" }
-                    waiting.resume(.failure(JobDoorFailure((error["message"]?.stringValue ?? "an error with no message") + code)))
+                    waiting.resume(.failure(JobDoorFailure((error["message"]?.stringValue ?? "an error with no message") + code,
+                        isRefusedRequest: error["code"] == .int(-32600) || error["code"] == .int(-32601))))
                 } else if let result = fields["result"] { waiting.resume(.success(result)) }
                 else { waiting.resume(.failure(JobDoorFailure("App-server response \(id) has neither result nor error. The outcome is unconfirmed."))) }
             }
         } catch { ending = error }
         closed = ending
+        watching?.signal.finish()
         let unanswered = JobDoorFailure("\(ending.localizedDescription). The remote request outcome is unconfirmed.")
         for waiting in pending.values { waiting.resume(.failure(unanswered)) }
         pending.removeAll()
@@ -105,7 +144,8 @@ struct CodexJobDoor: JobRunner {
     }
 
     func start(_ job: JobStart) async throws -> JobRun {
-        try await JobDoors.openProcess(job, dataRoot: dataRoot, arguments: ["app-server"], startFailure: "'s app-server could not start") {
+        if job.attempt.earlier?.interrupted == false { return JobDoors.recorded(job) }
+        return try await JobDoors.openProcess(job, dataRoot: dataRoot, arguments: ["app-server"], startFailure: "'s app-server could not start") {
             await drive(job, process: $0, folder: $1, out: $2, run: $3)
         }
     }
@@ -114,6 +154,7 @@ struct CodexJobDoor: JobRunner {
         let name = job.contact.name
         let rpc = JobRPC(process)
         let pump = Task { await rpc.pump() }
+        var children = CodexSessions.Children()
         var changes: [String: [String]] = [:]
         var model: String?, report: String?, said: [CodexSessions.Fields] = []
         var outcome: JobOutcome?, theirs = false, turning: String?
@@ -121,29 +162,14 @@ struct CodexJobDoor: JobRunner {
         do {
             let target = job.session ?? job.codexThread
             try await rpc.initialize()
-            var running: String?
-            if let earlier = job.attempt.earlier, !earlier.interrupted, let target {
-                switch try await CodexSessions.earlier(earlier, thread: target, rpc: rpc) {
-                case .ended(let found):
-                    report = found.answer
-                    if let turn = found.called {
-                        AgentJobs.keep(job.job, store: job.attempt.store) { $0.sawCodexTurn(turn, thread: target) }
-                    }
-                    throw Read(ending: found.outcome)
-                case .running(let turn): running = turn
-                }
-            }
             var selectedFolder = defaultFolder
             var after = "start"
             if let requested = job.codexThread {
                 guard target == requested else { throw JobDoorFailure("The saved Codex thread changed. No message sent.") }
-                let saved: CodexSessions.Fields
-                if running == nil {
-                    let found = try await CodexSessions.available(requested, rpc: rpc)
-                    if job.attempt.earlier == nil { try CodexSessions.unmoved(found.latest, since: job.expects) }
-                    saved = found.thread
-                    after = found.latest ?? after
-                } else { saved = try await CodexSessions.thread(requested, archived: false, rpc: rpc) }
+                let found = try await CodexSessions.available(requested, rpc: rpc)
+                if job.attempt.earlier == nil { try CodexSessions.unmoved(found.latest, since: job.expects) }
+                let saved = found.thread
+                after = found.latest ?? after
                 let oldBridge = dataRoot.standardizedFileURL.resolvingSymlinksInPath().appendingPathComponent("workspace/agent-bridge-runs/codex")
                 let fromBridge = saved["source"] == .string("exec") && saved["cwd"] == .string(oldBridge.path)
                 if job.folder == nil, !fromBridge {
@@ -166,25 +192,22 @@ struct CodexJobDoor: JobRunner {
                 throw JobDoorFailure("Codex did not open the requested thread. No message sent.")
             }
             model = opened.objectValue?["model"]?.stringValue
-            let turnID: String
-            if let running { turnID = running; turning = running } else {
-                try run.leaving { try job.attempt.claim(after: after, session: id) }
-                let begun = try await rpc.request("turn/start", ["threadId": .string(id), "clientUserMessageId": .string(job.attempt.id),
-                    "input": .array([.object(["type": .string("text"), "text": .string(job.attempt.words)])]),
-                    "sandboxPolicy": Self.sandbox(job.envelope, folder: folder), "approvalPolicy": .string("on-request"),
-                    "approvalsReviewer": .string("user")])
-                guard let made = begun.objectValue?["turn"]?.objectValue?["id"]?.stringValue, !made.isEmpty else {
-                    throw JobDoorFailure("The app-server returned no turn ID.")
-                }
-                turnID = made
-                turning = made
+            try run.leaving { try job.attempt.claim(after: after, session: id) }
+            let begun = try await rpc.request("turn/start", ["threadId": .string(id), "clientUserMessageId": .string(job.attempt.id),
+                "input": .array([.object(["type": .string("text"), "text": .string(job.attempt.words)])]),
+                "sandboxPolicy": Self.sandbox(job.envelope, folder: folder), "approvalPolicy": .string("on-request"),
+                "approvalsReviewer": .string("user")])
+            guard let made = begun.objectValue?["turn"]?.objectValue?["id"]?.stringValue, !made.isEmpty else {
+                throw JobDoorFailure("The app-server returned no turn ID.")
             }
+            let turnID = made
+            turning = made
             run.begun {
                 _ = try? await rpc.request("turn/interrupt", ["threadId": .string(id), "turnId": .string(turnID)])
             }
             AgentJobs.keep(job.job, store: job.attempt.store) { held in
                 held.codexThread = id
-                held.attempt?.called = turnID
+                held.sawCodexTurn(turnID, thread: id, at: Date())
             }
             out.send(.accepted)
             out.send(.working(note: "Working in \(folder.path)."))
@@ -210,6 +233,7 @@ struct CodexJobDoor: JobRunner {
                 let item = params["item"]?.objectValue ?? [:]
                 switch method {
                 case "item/started", "item/completed":
+                    if params["turnId"] == .string(turnID) { children.observe([item]) }
                     if item["type"]?.stringValue == "fileChange", let itemID = item["id"]?.stringValue {
                         changes[itemID] = (item["changes"]?.arrayValue ?? []).compactMap { $0.objectValue?["path"]?.stringValue }
                     }
@@ -224,21 +248,28 @@ struct CodexJobDoor: JobRunner {
                 case "turn/completed":
                     let ended = params["turn"]?.objectValue ?? [:]
                     guard ended["id"]?.stringValue == turnID else { continue }
+                    let items = JSONValue.objectArray(ended["items"])
+                    children.observe(items)
+                    report = items.reversed().lazy.compactMap(CodexSessions.finalAnswer).first ?? report
+                    let parent: JobOutcome
                     switch ended["status"]?.stringValue {
-                    case "completed"?: outcome = .finished
+                    case "completed"?: parent = .finished
                     case "interrupted"?:
-                        outcome = run.halted ? .interrupted("\(name) confirmed its turn was interrupted.") : .stopped("\(name) interrupted its turn")
-                    default:
+                        parent = run.halted ? .interrupted("\(name) confirmed its turn was interrupted.") : .stopped("\(name) interrupted its turn")
+                    case "failed"?:
                         let said = ended["error"]?.objectValue?["message"]?.stringValue
-                        outcome = .failed(said ?? "its turn ended \(ended["status"]?.stringValue ?? "with no status")")
+                        parent = .failed(said ?? "its turn ended \(ended["status"]?.stringValue ?? "with no status")")
                         theirs = said != nil
+                    default: throw LostSight(why: .unreadable)
                     }
+                    let ending = AgentJobs.SendEnding(parent, answer: report, called: turnID)
+                    let joined = try await children.joined(ending, thread: id, rpc: rpc, job: job.job, root: dataRoot)
+                    outcome = joined.outcome
+                    if parent == .finished, joined.partial { said.removeAll() }
                 default: break
                 }
                 if outcome != nil { break }
             }
-        } catch let read as Read {
-            outcome = read.ending
         } catch { cause = error.localizedDescription }
         let starting = await rpc.turnStartID != nil
         await run.cancelAndJoinAsks()
@@ -246,8 +277,6 @@ struct CodexJobDoor: JobRunner {
             outcome: outcome ?? JobDoors.unended(cause, job: job, run: run, refused: turning == nil && !starting),
             theirs: theirs, report: report, said: CodexSessions.said(said) ?? report, model: model, out: out, pump: pump)
     }
-
-    private struct Read: Error { let ending: JobOutcome }
 
     static func sandbox(_ envelope: AgentJob.Envelope, folder: URL) -> JSONValue {
         guard envelope.writes else { return .object(["type": .string("readOnly"), "networkAccess": .bool(envelope.network)]) }

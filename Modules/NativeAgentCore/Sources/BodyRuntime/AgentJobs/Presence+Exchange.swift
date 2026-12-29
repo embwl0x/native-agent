@@ -9,6 +9,7 @@ extension Presence {
         var id: String?
         var reply: String?
         var askedAt: Date?
+        var writtenAt: Date?
         var endedAt: Date?
         var by: String?
         var client: String?
@@ -37,6 +38,7 @@ extension Presence {
         let session: String?
         let attempt: String?
         let called: String?
+        let reporting: [String: String]?
         let relay: String?
         let digest: String?
         let after: String?
@@ -46,6 +48,7 @@ extension Presence {
             session = value.send?.session ?? value.codexThread ?? value.session
             attempt = value.attempt?.id
             called = value.attempt?.called
+            reporting = value.attempt?.background?.reportingTurns
             after = value.attempt?.after
             if case .claude(_, let boundary)? = value.send {
                 relay = value.transcriptRelay
@@ -56,12 +59,11 @@ extension Presence {
             }
         }
 
-        func sameSession(_ here: Presence) -> Bool {
-            agent == here.agent && (session == here.session || (session == nil && attempt == here.session))
-        }
+        var sessionKey: String? { session ?? attempt }
 
         func holds(_ here: Presence) -> Bool {
-            guard sameSession(here) else { return false }
+            if agent == here.agent, let id = here.exchange.id, reporting?[here.session] == id { return true }
+            guard agent == here.agent, sessionKey == here.session else { return false }
             let turn = here.exchange
             switch here.known {
             case .recorded(.codex):

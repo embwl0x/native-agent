@@ -17,8 +17,8 @@ extension ApprovalExecution {
             guard !Task.isCancelled else { return }
             await Self.takeBackUnfinished(dataRoot: dataRoot)
             guard let record = try? await ApprovalInbox(root: dataRoot).get(event.record.id) else { continue }
-            _ = await Self.reconcileUnappliedApprovalExecutions(kinds: approvalExecutors(turn: nil), records: [record])
-            _ = await reconcileUnappliedConnectorActionApprovals(dataRoot: dataRoot, records: [record])
+            await Self.reconcileUnappliedApprovalExecutions(kinds: approvalExecutors(turn: nil), records: [record])
+            await reconcileUnappliedConnectorActionApprovals(dataRoot: dataRoot, records: [record])
         }
     }
 

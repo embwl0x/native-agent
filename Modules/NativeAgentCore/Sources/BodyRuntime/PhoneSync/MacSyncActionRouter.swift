@@ -80,6 +80,11 @@ struct MacSyncActionRouter {
     func dispatch(_ action: InboxAction) async -> [String: String] {
         let pairingAcceptance: String?
         switch await sync.pairedPhones.authorize(action) {
+        case .status(let phone):
+            let paired = phone?.status == .paired
+            var result = ["status": "ok", "ok": "true", "paired": paired ? "true" : "false"]
+            if paired { result[NAPairingConfirmation.acceptanceField] = phone?.acceptance }
+            return result
         case .authorized(let acceptance):
             pairingAcceptance = acceptance
         case .pending(let message, let phone):
@@ -234,6 +239,9 @@ extension MacSyncActionRouter {
                 ]
             }
             let runIDs = Self.cancelChatRunIDs(from: payload)
+            if payload["runId"] != nil && runIDs.isEmpty {
+                return ["status": "error", "ok": "false", "message": "Stop needs the name of the work to stop."]
+            }
             let targets: [String]
             var stopsHere = runIDs.isEmpty
             if runIDs.isEmpty {
@@ -251,10 +259,11 @@ extension MacSyncActionRouter {
             let cancelOutcome = targets.isEmpty ? .noActiveTask : cancelChatTask(safeSessionId, targets)
             guard stopsHere || cancelOutcome == .cancelled || runIDs.isEmpty else {
                 return [
-                    "status": "pending",
-                    "ok": "false",
+                    "status": "ok",
+                    "ok": "true",
+                    "stopStored": "true",
                     "sessionId": safeSessionId,
-                    "message": "The Mac has not received that request yet; it stops the moment it arrives.",
+                    "message": "I’ve saved Stop for that request if it arrives.",
                 ]
             }
             return [

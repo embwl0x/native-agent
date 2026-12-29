@@ -24,6 +24,7 @@ extension ZoneHand {
         var taken: Set<String> = []
         var clearing: Set<String> = []
         var photo: String?
+        var withdrawals: [String: BridgeMessage]?
 
         mutating func clearLetter() {
             if let letter { clearing.insert(ZoneName.letter(letter.id)) }
@@ -32,16 +33,20 @@ extension ZoneHand {
         }
 
         mutating func address(_ request: PhoneRequest, secret: Data) throws {
+            letter = try Self.signed(request, to: devices.keys.sorted(), secret: secret)
+        }
+
+        static func signed(_ request: PhoneRequest, to devices: [String], secret: Data) throws -> BridgeMessage {
             var addressed = request
             let sent = Date()
-            addressed.address(devices.keys.sorted(), at: sent)
+            addressed.address(devices, at: sent)
             let text = TurnSecretRedactor.redactText(try Asked.text(addressed))
-            letter = try BridgeMessage.make(id: request.id, sender: "mac", text: text,
+            return try BridgeMessage.make(id: request.id, sender: "mac", text: text,
                 metadata: ["kind": PhoneRequest.messageKind], timestamp: sent).signed(with: secret)
         }
 
         func save(_ store: Asked, state: String, answer: String? = nil) throws {
-            let open = state == "waiting" || state == "returning" || letter != nil || !clearing.isEmpty
+            let open = state == "waiting" || state == "returning" || letter != nil || withdrawals?.isEmpty == false || !clearing.isEmpty
             try store.save(.phoneRequest, .init(key: id, state: state, at: Date(), open: open,
                 ages: !open, facts: try Asked.text(self), answer: answer))
         }
@@ -76,8 +81,7 @@ extension ZoneHand {
                 if row.state == "withdrawn" { return }
                 throw DeviceSyncError.underlying(message: "That ask already has an answer.")
             }
-            record.devices = record.devices.filter { devices[$0.key] == $0.value }
-            guard !record.devices.isEmpty else { throw DeviceSyncError.notConfigured }
+            guard record.devices.contains(where: { devices[$0.key] == $0.value }) else { throw DeviceSyncError.notConfigured }
             record.clearLetter()
             try record.address(request, secret: road.secret)
             try record.save(store, state: "withdrawn")
@@ -113,11 +117,11 @@ extension ZoneHand {
             try record.address(request, secret: road.secret)
             try record.save(store, state: "waiting")
         }
-        try await sendLetter(record, road)
+        if let letter = record.letter { try await sendLetter(letter, for: record.id, road) }
     }
 
-    private func sendLetter(_ record: Request, _ road: Road) async throws {
-        guard let letter = record.letter, sendingRequests.insert(letter.id).inserted else { return }
+    private func sendLetter(_ letter: BridgeMessage, for request: String, _ road: Road) async throws {
+        guard sendingRequests.insert(letter.id).inserted else { return }
         defer {
             sendingRequests.remove(letter.id)
             requestsChanged = true
@@ -130,7 +134,7 @@ extension ZoneHand {
                 status: .acceptedByTransport, secret: road.secret, dataRoot: sync.dataRoot) else { throw CocoaError(.fileWriteUnknown) }
         } catch {
             await sync.bridge.recordSendResult(operation: operation, error: error)
-            throw DeviceSyncSendOutcomeUnknown(message: "Phone request \(record.id) is unconfirmed. Its answer still comes back. Do not repeat it.", cause: error as? DeviceSyncError)
+            throw DeviceSyncSendOutcomeUnknown(message: "Phone request \(request) is unconfirmed. Its answer still comes back. Do not repeat it.", cause: error as? DeviceSyncError)
         }
     }
 
@@ -190,6 +194,7 @@ extension ZoneHand {
                 if record.zone != road.zone {
                     record.clearLetter()
                     record.clearing.removeAll()
+                    record.withdrawals = nil
                     if state != "answered" { state = "removed" }
                 } else if left.isEmpty {
                     if state == "waiting" {
@@ -199,7 +204,23 @@ extension ZoneHand {
                         }
                     }
                     if state != "answered" { state = "removed" }
-                } else { record.devices = left }
+                } else if state == "waiting", left.count != record.devices.count {
+                    if record.kind.isAsk {
+                        var withdrawals = record.withdrawals ?? [:]
+                        for device in record.devices.keys where left[device] == nil {
+                            withdrawals[device] = try Request.signed(PhoneRequest(withdrawing: id), to: [device], secret: road.secret)
+                        }
+                        record.withdrawals = withdrawals
+                    }
+                    record.devices = left
+                }
+                for (device, letter) in record.withdrawals ?? [:] {
+                    let name = ZoneName.letter(letter.id)
+                    if words.contains(where: { $0.id == device && $0.takenRequests?.contains(name) == true }) {
+                        record.withdrawals?[device] = nil
+                        record.clearing.insert(name)
+                    }
+                }
                 if let letter = record.letter {
                     let name = ZoneName.letter(letter.id)
                     for word in words where word.takenRequests?.contains(name) == true { record.taken.insert(word.id) }
@@ -209,11 +230,19 @@ extension ZoneHand {
                     try record.save(store, state: state, answer: row.answer)
                 }
                 if state == "removed", row.state != state { await sync.bridge.phoneRequests.retire(id) }
-                if let letter = record.letter, !sendingRequests.contains(letter.id),
-                   try road.store.thing(ZoneName.letter(letter.id)) == nil {
-                    guard try await MacIntegrationPermissionStore(dataRoot: sync.dataRoot).allows(MacIntegrationID.notifyMobile, mode: .write),
-                          try store.row(.phoneRequest, id)?.state == state else { continue }
-                    try await sendLetter(record, road)
+                var letters = Array((record.withdrawals ?? [:]).values)
+                if let letter = record.letter { letters.append(letter) }
+                for letter in letters where !sendingRequests.contains(letter.id) {
+                    guard try road.store.thing(ZoneName.letter(letter.id)) == nil,
+                          try await MacIntegrationPermissionStore(dataRoot: sync.dataRoot).allows(MacIntegrationID.notifyMobile, mode: .write),
+                          self.road === road, let latest = try store.row(.phoneRequest, id) else { continue }
+                    let saved: Request = try Asked.value(latest.facts)
+                    guard saved.letter?.id == letter.id || saved.withdrawals?.values.contains(where: { $0.id == letter.id }) == true else { continue }
+                    do { try await sendLetter(letter, for: id, road) }
+                    catch {
+                        requestsChanged = true
+                        nativeLog("[PhoneRequest] %@ waits: %@", letter.id, error.localizedDescription)
+                    }
                 }
                 guard record.letter == nil, !record.clearing.isEmpty,
                       !sendingRequests.contains(id) else { continue }

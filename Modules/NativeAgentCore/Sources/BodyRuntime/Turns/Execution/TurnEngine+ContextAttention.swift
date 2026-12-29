@@ -2,7 +2,7 @@ import Dispatch
 import Foundation
 import NativeAgentCore
 import MindCore
-// Blueprint: | `TurnEngine+ContextAttention.swift` | Admit recall, ask the memories for the message's words (a message that points back at the last exchange is asked with it, once the conversation is read) and read attention evidence for the context build |
+// Blueprint: | `TurnEngine+ContextAttention.swift` | Admit recall, ask the memories for the message's own words and read attention evidence for the context build |
 
 extension TurnEngine {
     func admitRecall(_ gathering: ContextGathering, turn: Turn) throws -> Bool {
@@ -12,17 +12,12 @@ extension TurnEngine {
         return crossSessionRecall
     }
 
-    func askMemories(_ gathering: ContextGathering, after recentTurns: [String], crossSessionRecall: Bool, turn: Turn) async
+    func askMemories(_ gathering: ContextGathering, crossSessionRecall: Bool, turn: Turn) async
         -> (query: String, ticket: ContextQueryEmbeddingTicket?) {
         let embeddingStartNs = DispatchTime.now().uptimeNanoseconds
-        let recallWords = gathering.recallSubject ?? gathering.queryMessage
-        let semanticQuery = SessionHistoryPromptRenderer.semanticRecallQuery(
-            userMessage: recallWords, recentTurns: gathering.recallSubject == nil ? recentTurns : []
-        )
+        let semanticQuery = gathering.recallSubject ?? gathering.queryMessage
         gathering.trace.setCount("contextFlow.semanticQueryChars", semanticQuery.count)
-        let ticket = !crossSessionRecall ? nil : await contextFlow?.beginQueryEmbedding(
-            semanticQuery, incoming: (turn: turn, ownWords: semanticQuery == recallWords ? nil : recallWords)
-        )
+        let ticket = !crossSessionRecall ? nil : await contextFlow?.beginQueryEmbedding(semanticQuery, incoming: turn)
         gathering.trace.record(.queryEmbeddingStart, since: embeddingStartNs, of: .contextBase)
         return (semanticQuery, ticket)
     }
@@ -50,8 +45,8 @@ extension TurnEngine {
         var activeTask: String?
         var goal: String?
         var residentWorkIntent = false
-        var cognitiveActivation: [ContextAtomID: Double] = [:]
-        var suppressedAtomIDs: Set<ContextAtomID> = []
+        var sourceActivation: [ContextSourceID: Double] = [:]
+        var suppressedSourceIDs: Set<ContextSourceID> = []
     }
     private func resolvedAttentionInputs(now: Date, sessionID: String?, message: String,
                                          trace: inout ContextStageTrace) throws -> AttentionInputs {
@@ -73,20 +68,12 @@ extension TurnEngine {
         inputs.goal = Self.nonEmpty(signals.goal)
         inputs.residentWorkIntent = signals.residentWorkIntent
 
-        if let memoryAtomTranslator {
-            for (recordID, weight) in signals.memoryActivation {
-                guard let atomID = memoryAtomTranslator(recordID) else { continue }
-                inputs.cognitiveActivation[atomID] = max(
-                    inputs.cognitiveActivation[atomID] ?? 0, weight
-                )
-            }
-            for recordID in signals.suppressedMemoryRecordIDs(for: message) {
-                if let atomID = memoryAtomTranslator(recordID) {
-                    inputs.suppressedAtomIDs.insert(atomID)
-                }
-            }
+        for (recordID, weight) in signals.memoryActivation {
+            let source = MemoryContext.source(ofRecord: recordID)
+            inputs.sourceActivation[source] = max(inputs.sourceActivation[source] ?? 0, weight)
         }
-        trace.setCount("contextFlow.attentionActivation", inputs.cognitiveActivation.count)
+        inputs.suppressedSourceIDs = Set(signals.suppressedMemoryRecordIDs(for: message).map(MemoryContext.source(ofRecord:)))
+        trace.setCount("contextFlow.attentionActivation", inputs.sourceActivation.count)
         return inputs
     }
     private static func nonEmpty(_ text: String?) -> String? {

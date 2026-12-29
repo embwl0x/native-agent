@@ -133,32 +133,38 @@ public final class DeskNotifyRunner: EventDeadlineLoopRunner {
         let store = DeskStore(dataRoot: dataRoot)
         let read: DeskNotificationRead
         let proposal: DeskNotificationProposal
+        var deferred = Set<String>()
+        let nagCount: Int
         do {
-            try Task.checkCancellation()
-            read = try await DeskNotificationRead.read(dataRoot: dataRoot, now: Date())
-            guard let decision = try await propose(read) else {
-                schedule.withLock { $0.policyDeadline = nil }
-                return deliveryOutcome(released, failures)
+            while true {
+                try Task.checkCancellation()
+                let current = try await DeskNotificationRead.read(dataRoot: dataRoot, now: Date())
+                guard let decision = try await propose(current) else {
+                    schedule.withLock { $0.policyDeadline = nil }
+                    return deliveryOutcome(released, failures)
+                }
+                let recorded: Int
+                do {
+                    _ = try await current.commit(decision, dataRoot: dataRoot)
+                    recorded = try await publishNags(decision, read: current, failures: &failures, deferred: &deferred)
+                } catch is DeskNotificationRead.ChangedRead { continue }
+                nagCount = recorded
+                read = current
+                proposal = decision
+                break
             }
-            proposal = decision
-            _ = try await read.commit(proposal, dataRoot: dataRoot)
             try Task.checkCancellation()
             schedule.withLock { $0.policyDeadline = proposal.deadline.map { Date(timeIntervalSince1970: $0) } }
         } catch {
             if error is CancellationError || (error as? PartCallError)?.code == "cancelled" {
                 return cancelledOutcome(failures: failures)
             }
-            if error is DeskNotificationRead.ChangedRead, released == 0, failures.isEmpty { return .skipped(reason: "the Desk changed during this pass") }
             return .failed(error: "Desk notification proposal/commit: \(error)"
                 + (released > 0 ? "; released \(released) held notification(s)" : "")
                 + (failures.isEmpty ? "" : "; " + failures.joined(separator: "; ")))
         }
         let decisions = proposal.notifications
         var notified = 0
-        var deferred = Set<String>()
-        let nagCount: Int
-        do { nagCount = try await publishNags(proposal, read: read, failures: &failures, deferred: &deferred) }
-        catch { return cancelledOutcome(failures: failures) }
         if proposal.openWindow ? !proposal.digest.isEmpty && nagCount == 0 : nagCount < proposal.nags.count {
             schedule.withLock { $0.pending = .policy }
         }
@@ -231,7 +237,8 @@ public final class DeskNotifyRunner: EventDeadlineLoopRunner {
         }
         if Task.isCancelled { return cancelledOutcome(failures: failures) }
         return .completed(result: "notified \(notified) of \(decisions.count) Desk decision(s)"
-            + (nagCount > 0 ? " + \(nagCount) recorded nag(s)" : "") + held)
+            + (nagCount > 0 ? " + \(nagCount) recorded nag(s)" : "")
+            + (released > 0 ? " + released \(released) held notification(s)" : "") + held)
     }
 
     private func publishNags(_ proposal: DeskNotificationProposal, read: DeskNotificationRead,
@@ -242,13 +249,10 @@ public final class DeskNotifyRunner: EventDeadlineLoopRunner {
                 let digest = try await deliverNag(title: proposal.digestTitle, body: proposal.digestBody,
                     label: "unmute digest:\(read.config.windowId)", failures: &failures, deferred: &deferred)
                 if digest?.deliveryProjection == .accepted || digest?.filedQuietly == true || digest?.alreadyKnown == true {
-                    let error: String? = await settle {
-                        do {
-                            _ = try await read.commit(proposal, dataRoot: self.dataRoot, digestAccepted: true)
-                            return nil
-                        } catch { return "unmute digest stamp: \(error)" }
-                    }
-                    if let error { failures.append(error) }
+                    do {
+                        _ = try await settle { try await read.commit(proposal, dataRoot: self.dataRoot, digestAccepted: true) }
+                    } catch let changed as DeskNotificationRead.ChangedRead { throw changed }
+                    catch { failures.append("unmute digest stamp: \(error)") }
                     return 1
                 }
             }
@@ -261,11 +265,9 @@ public final class DeskNotifyRunner: EventDeadlineLoopRunner {
                 deskHandle: nag.handle, failures: &failures, deferred: &deferred),
                outcome.deliveryProjection == .accepted || outcome.deliveryProjection == .deferred || outcome.filedQuietly || outcome.alreadyKnown {
                 delivered += 1
-                let error: String? = await settle {
-                    do { try await read.recordNagDelivery(nag, dataRoot: self.dataRoot); return nil }
-                    catch { return "\(nag.handle) nag stamp: \(error)" }
-                }
-                if let error { failures.append(error) }
+                do { try await settle { try await read.recordNagDelivery(nag, dataRoot: self.dataRoot) } }
+                catch let changed as DeskNotificationRead.ChangedRead { throw changed }
+                catch { failures.append("\(nag.handle) nag stamp: \(error)") }
             }
         }
         return delivered

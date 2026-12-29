@@ -14,7 +14,7 @@ for cards, Trust, and action receipts.
 | Boundary | Owner and contract |
 | --- | --- |
 | Local agent bridge | `ClaudeBridgeRuntime` publishes the operator discovery material separately from peer discovery. The listener uses loopback and protected routes check credentials. |
-| Phone | `CloudKitDeviceTransport` carries signed device messages. `MacSyncActionRouter` uses `PairedPhoneStore` for device approval authority. |
+| Phone | [Chat sync can start before Pair](docs/ios-device-pairing.md#connect). `MacSyncActionRouter` checks device authority separately for signed Inbox actions. |
 | Mac apps and files | `SecurityCenter` and the domain owners check admission. `FileSystemActions` fences sensitive data paths. macOS grants remain a separate decision. |
 
 See the [threat model](docs/threat-model.md#trust-boundaries) for browser and
@@ -35,5 +35,7 @@ kind backfill.
 `ProviderAPIKeyStore` uses Keychain references for provider API keys.
 `DeviceSecretKeychain` holds device pairing material. Credential owners
 with file-backed storage have their own boundaries. Treat diagnostics,
-exports, and backups as sensitive when sharing them.
+exports, and backups as sensitive when sharing them. Keep the [shared Codex
+sign-in](docs/threat-model.md#credential-ownership) and any [direct APNS key and cached
+token](docs/apns-push.md#optional-direct-apns-configuration) out of reports. Both can live outside the data folder.
 [Secret storage](docs/threat-model.md#credential-ownership) · [Privacy](PRIVACY.md)

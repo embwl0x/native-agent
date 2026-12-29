@@ -14,78 +14,80 @@ import Darwin
 extension FileSystemActions {
 
     static func systemInfo(_ input: [String: JSONValue], turn: Turn?) -> JSONValue {
-        let busy = input["busy"] == .bool(true) || (input["process"] ?? .null) != .null
-        let front = input["front"] == .bool(true)
-        if busy || front {
-            let separate = ["person", "app", "listening", "port", "check_updates", "speed_test"]
-            guard !(busy && front), separate.allSatisfy({ (input[$0] ?? .null) == .null || input[$0] == .bool(false) }) else {
-                return errResult("Ask for front or busy/process separately from other system reads.", code: "bad_input")
-            }
-            if front { return MachineActivity.front() }
-            let query = input["process"]?.trimmedString
-            guard (input["process"] ?? .null) == .null || query != nil else {
-                return errResult("Give a process or app name, a PID as text or * for all processes.", code: "bad_input")
-            }
-            return MachineActivity.sample(matching: query, turn: turn)
-        }
-        if input["person"] == .bool(true) {
+        func asked(_ name: String) -> Bool { (input[name] ?? .null) != .null && input[name] != .bool(false) }
+        var parts: [JSONValue] = []
+        if asked("front") { parts.append(MachineActivity.front()) }
+        if asked("person") {
             let person = MacPersonInput.personNow
-            return told(SystemInfo(here: person.here, idleSeconds: person.idleSeconds))
+            parts.append(told(SystemInfo(here: person.here, idleSeconds: person.idleSeconds)))
         }
-        if input["listening"] == .bool(true) || (input["port"] ?? .null) != .null {
-            guard ["app", "check_updates", "speed_test"].allSatisfy({ (input[$0] ?? .null) == .null || input[$0] == .bool(false) }) else {
-                return errResult("listening and port read local listeners only; ask for app, check_updates or speed_test separately.", code: "bad_input")
-            }
-            guard (input["port"] ?? .null) != .null else { return localListeners(port: nil) }
-            guard let port = safeInt(input["port"], default: 0), (1...65_535).contains(port) else {
-                return errResult("port must be a whole number from 1 through 65535.", code: "bad_input")
-            }
-            return localListeners(port: port)
+        if asked("app") { parts.append(installedVersion(input["app"]?.trimmedString ?? "")) }
+        if asked("port") {
+            let port = safeInt(input["port"], default: 0)
+            parts.append(port.flatMap { (1...65_535).contains($0) ? localListeners(port: $0) : nil }
+                ?? errResult("port must be a whole number from 1 through 65535.", code: "bad_input"))
+        } else if asked("listening") { parts.append(localListeners(port: nil)) }
+        if asked("busy") || asked("process") {
+            let query = input["process"]?.trimmedString
+            parts.append(asked("process") && query == nil
+                ? errResult("Give a process or app name, a PID as text or * for all processes.", code: "bad_input")
+                : MachineActivity.sample(matching: query, turn: turn))
         }
-        if let speed = input["speed_test"], speed != .null {
-            guard case .bool = speed else { return errResult("speed_test must be true or false.", code: "bad_input") }
-            guard speed != .bool(true) || ((input["app"] == nil || input["app"] == .null) && input["check_updates"] != .bool(true)) else {
-                return errResult("speed_test must be true or false and cannot combine with app or check_updates.", code: "bad_input")
-            }
+        if asked("check_updates") { parts.append(softwareUpdates()) }
+        if parts.isEmpty || asked("speed_test") { parts.append(wholeMac(speedTest: asked("speed_test"))) }
+        return together(parts)
+    }
+
+    private static func together(_ parts: [JSONValue]) -> JSONValue {
+        let answers = parts.compactMap(\.objectValue)
+        let read = answers.filter { $0["ok"] != .bool(false) }
+        guard parts.count > 1, let first = read.first else { return parts[0] }
+        var whole = read.dropFirst().reduce(first) { $0.merging($1) { kept, _ in kept } }
+        let gaps = read.flatMap { $0["partial_failures"]?.arrayValue ?? [] } + answers.filter { $0["ok"] == .bool(false) }.compactMap { $0["error"] }
+        if !gaps.isEmpty { whole["partial_failures"] = .array(gaps) }
+        if !gaps.isEmpty || read.contains(where: { $0["status"] == .string("partial") }) { whole["status"] = .string("partial") }
+        let notes = read.compactMap { $0["note"]?.stringValue }
+        if !notes.isEmpty { whole["note"] = .string(notes.joined(separator: " ")) }
+        return .object(whole)
+    }
+
+    private static func installedVersion(_ app: String) -> JSONValue {
+        let installedURL: URL?
+        do { installedURL = try MacApplications.versionURL(named: app) }
+        catch { return errResult(error.localizedDescription, code: "app_index_unavailable") }
+        guard !app.isEmpty, let url = installedURL else {
+            return errResult("No installed app matched. Supply its exact name or full .app path.", code: "app_name_unmatched")
         }
-        if case .string(let name)? = input["app"] {
-            let app = name.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard input["check_updates"] != .bool(true) else {
-                return errResult("Use app for an installed app version or check_updates for macOS updates, separately.", code: "bad_input")
-            }
-            let installedURL: URL?
-            do { installedURL = try MacApplications.versionURL(named: app) }
-            catch { return errResult(error.localizedDescription, code: "app_index_unavailable") }
-            guard !app.isEmpty, let url = installedURL else {
-                return errResult("No installed app matched. Supply its exact name or full .app path.", code: "app_name_unmatched")
-            }
-            guard let info = CFBundleCopyInfoDictionaryInDirectory(url as CFURL) as NSDictionary?,
-                  let version = info["CFBundleShortVersionString"] as? String, !version.isEmpty else {
-                return errResult("No readable version at \(url.path).", code: "app_version_unavailable")
-            }
-            return told(SystemInfo(app: url.deletingPathExtension().lastPathComponent, version: version,
-                build: info["CFBundleVersion"] as? String, path: url.path))
+        guard let info = CFBundleCopyInfoDictionaryInDirectory(url as CFURL) as NSDictionary?,
+              let version = info["CFBundleShortVersionString"] as? String, !version.isEmpty else {
+            return errResult("No readable version at \(url.path).", code: "app_version_unavailable")
         }
-        if input["check_updates"] == .bool(true) {
-            let run = runProcess("/usr/sbin/softwareupdate", ["--list"], timeout: 30, captureByteLimit: 64 * 1024)
-            guard run.launched, !run.timedOut, run.status == 0, !run.captureReadFailed,
-                  !run.stdoutTruncated, !run.stderrTruncated else {
-                return errResult(
-                    run.timedOut ? "macOS update check exceeded 30 seconds; no update status is known. Check System Settings → General → Software Update."
-                    : "macOS update check failed: \(run.stderr). Check System Settings → General → Software Update.", code: "software_update_unavailable")
-            }
-            return told(SystemInfo(updates: run.stdout + run.stderr, note: """
-                macOS and software offered by Software Update. NativeAgent and App Store app updates are separate; check App Store → Updates \
-                for App Store apps.
-                """))
+        return told(SystemInfo(app: url.deletingPathExtension().lastPathComponent, version: version,
+            build: info["CFBundleVersion"] as? String, path: url.path))
+    }
+
+    private static func softwareUpdates() -> JSONValue {
+        let run = runProcess("/usr/sbin/softwareupdate", ["--list"], timeout: 30, captureByteLimit: 64 * 1024)
+        guard run.launched, !run.timedOut, run.status == 0, !run.captureReadFailed,
+              !run.stdoutTruncated, !run.stderrTruncated else {
+            return errResult(
+                run.timedOut ? "macOS update check exceeded 30 seconds; no update status is known. Check System Settings → General → Software Update."
+                : "macOS update check failed: \(run.stderr). Check System Settings → General → Software Update.", code: "software_update_unavailable")
         }
+        return told(SystemInfo(updates: run.stdout + run.stderr, note: """
+            macOS and software offered by Software Update. NativeAgent and App Store app updates are separate; check App Store → Updates \
+            for App Store apps.
+            """))
+    }
+
+    private static func wholeMac(speedTest: Bool) -> JSONValue {
         let version = ProcessInfo.processInfo.operatingSystemVersion
         var info = SystemInfo(macosVersion: "\(version.majorVersion).\(version.minorVersion).\(version.patchVersion)")
         var failures: [String] = []
 
         for (key, path, name) in [(\SystemInfo.disk, "/System/Volumes/Data", "Data"), (\SystemInfo.systemDisk, "/", "System")] {
             var st = statfs()
-            if statfs(path, &st) == 0 {
+            if unsafe statfs(path, &st) == 0 {
                 let blockSize = UInt64(st.f_bsize)
                 let total = UInt64(st.f_blocks) * blockSize
                 let free = UInt64(st.f_bavail) * blockSize
@@ -140,7 +142,7 @@ extension FileSystemActions {
                 all traffic uses a VPN.
                 """)
         } else { failures.append("vpn: macOS network connection services could not be read") }
-        if input["speed_test"] == .bool(true) {
+        if speedTest {
             let speed = runProcess("/usr/bin/networkQuality", ["-s", "-c", "-M", "20"], timeout: 25, captureByteLimit: 64 * 1024)
             if speed.launched, speed.status == 0, !speed.timedOut, !speed.stdoutTruncated, !speed.captureReadFailed,
                let measured = try? JSONValue.parse(Data(speed.stdout.utf8)), case .object = measured {
@@ -183,7 +185,7 @@ private func round2(_ v: Double) -> Double { (v * 100).rounded() / 100 }
 private func memorySnapshot(failures: inout [String]) -> SystemInfo.Memory {
     var memory = SystemInfo.Memory(totalMb: Int64(ProcessInfo.processInfo.physicalMemory / 1_048_576))
     let host = mach_host_self()
-    defer { mach_port_deallocate(mach_task_self_, host) }
+    defer { unsafe mach_port_deallocate(mach_task_self_, host) }
     var stats = vm_statistics64()
     let capacity = MemoryLayout<vm_statistics64>.size / MemoryLayout<integer_t>.size
     var count = mach_msg_type_number_t(capacity)
@@ -195,7 +197,7 @@ private func memorySnapshot(failures: inout [String]) -> SystemInfo.Memory {
     var pageSize: vm_size_t = 0
     guard result == KERN_SUCCESS, let offset = MemoryLayout<vm_statistics64>.offset(of: \.compressor_page_count),
           Int(count) * MemoryLayout<integer_t>.size >= offset + MemoryLayout<natural_t>.size,
-          host_page_size(host, &pageSize) == KERN_SUCCESS, pageSize > 0 else {
+          unsafe host_page_size(host, &pageSize) == KERN_SUCCESS, pageSize > 0 else {
         failures.append("memory: macOS page counters unavailable")
         return memory
     }

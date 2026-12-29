@@ -39,7 +39,7 @@ extension NativeAgentEngine {
         invocation.senseReads = operation.sense.senseReads
         invocation.senseRead = operation.sense
         let work = ChatTurnWork(admissionOnly: admissionOnly, toolInvocation: invocation)
-        var execution = AppActionExecution(invocation: invocation, deadlines: invocation.deadlines, turnWork: work)
+        var execution = AppActionExecution(turnWork: work)
         execution.admissionOnly = admissionOnly
         let tools = toolDispatchClient(enforceAppAutonomy: false)
         let dispatcher = makeGatedToolDispatchClient(tools: tools, jobStore: agentJobs.store, fileAccess: turn.fileAccess ?? "read_only",
@@ -71,9 +71,7 @@ extension NativeAgentEngine {
                 work: .init(handsBack: execution.handsBack, admissionOnly: execution.admissionOnly, toolInvocation: invocation))
             return try await gated.dispatch(tool: name, input: arguments, surface: surface, turn: turn, invocation: invocation)
         }
-        let invocation = ChatToolInvocation()
-        var execution = suppliedExecution ?? AppActionExecution(invocation: invocation, deadlines: invocation.deadlines,
-            turnWork: .init(toolInvocation: invocation))
+        var execution = suppliedExecution ?? AppActionExecution()
         execution.perform = perform
         execution.wake = wake
         execution.invocation.deskContinuation = continuation

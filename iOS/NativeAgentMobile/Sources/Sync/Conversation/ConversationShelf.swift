@@ -13,6 +13,7 @@ final class ConversationShelf {
     private(set) var sessions: [ChatSession] = []
     private(set) var navigation: ChatSessionNavigation?
     private(set) var isToldNoneExists = false
+    @ObservationIgnored private var pieces: [String: [String: ConversationReader.Verified]] = [:]
     @ObservationIgnored private var kept: [String: ConversationRoom] = [:]
     @ObservationIgnored private var place: (session: String, page: ConversationReader.Place)?
     @ObservationIgnored private var looking: (session: String, page: ConversationReader.Place)?
@@ -21,6 +22,7 @@ final class ConversationShelf {
     @ObservationIgnored private var endings: [String: Set<String>] = [:]
     @ObservationIgnored private var reads: [String: String] = [:]
     @ObservationIgnored private var dirty: Set<String> = []
+    @ObservationIgnored private var warming: [UUID: Set<String>] = [:]
     @ObservationIgnored private var owesIndex = false
     @ObservationIgnored private var refreshing: Task<Void, Never>?
     @ObservationIgnored private var held: PhoneHand.Hold?
@@ -32,10 +34,11 @@ final class ConversationShelf {
         PhoneHand.shared.standing == .here && isToldNoneExists
     }
 
-    func hold(_ next: PhoneHand.Hold?) {
+    func hold(_ opening: ConversationDatabase.Opening?) {
         refreshing?.cancel()
         refreshing = nil
         dirty = []
+        warming = [:]
         owesIndex = false
         place = nil
         looking = nil
@@ -43,22 +46,21 @@ final class ConversationShelf {
         reads = [:]
         endings = [:]
         appeared = [:]
-        held = next
-        near = nil
-        reader = nil
-        if let next {
-            do {
-                near = try ZoneStore(next.store.url)
-                reader = try ConversationReader(url: next.store.url, secret: next.secret)
-                for drawn in try near?.drawn() ?? [] {
-                    guard let session = drawn.session else { continue }
-                    appeared[session, default: []].insert(drawn.message)
-                    if drawn.ended == true { endings[session, default: []].insert(drawn.message) }
-                }
-            } catch { NSLog("[ConversationShelf] the conversation could not be opened for reading: %@", error.localizedDescription) }
+        held = opening?.hold
+        near = opening?.near
+        reader = opening?.reader
+        for drawn in opening?.drawn ?? [] {
+            guard let session = drawn.session else { continue }
+            appeared[session, default: []].insert(drawn.message)
+            if drawn.ended == true { endings[session, default: []].insert(drawn.message) }
         }
         for conversation in Array(kept.keys) { put(nil, as: conversation) }
-        adopt(next.flatMap { held in near.map { ConversationReader.index(in: $0, secret: held.secret) } } ?? .init())
+        pieces = [:]
+        if let (session, pages) = opening?.first {
+            pieces[session] = pages.pieces
+            put(pages.live, as: session)
+        }
+        adopt(opening?.index ?? .init())
     }
 
     private func adopt(_ index: ConversationReader.Index) {
@@ -90,18 +92,50 @@ final class ConversationShelf {
 
     private func load(_ conversation: String) -> ConversationRoom {
         if let room = kept[conversation] { return room }
-        let room = if let held, let near {
-            ConversationReader.pages(conversation, last: Self.page, around: nil, in: near) {
-                try ConversationPiece(reading: $0, secret: held.secret)
-            }.live
-        } else { ConversationRoom() }
+        let room: ConversationRoom
+        if let held, let near {
+            let pages = ConversationReader.pages(conversation, last: Self.page, around: nil, in: near, secret: held.secret)
+            pieces[conversation] = pages.pieces
+            room = pages.live
+        } else { room = ConversationRoom() }
         kept[conversation] = room
         return room
+    }
+
+    func terminalAnswer(to id: UUID, in session: String) async throws -> ConversationReader.Exchange? {
+        guard let reader else { throw BridgeError.containerUnavailable }
+        let result = try await reader.terminalAnswer(to: id.uuidString, in: session, pageSize: Self.page)
+        guard reader === self.reader else { throw CancellationError() }
+        return result
     }
 
     func window(_ conversation: String) -> [ChatMessage] {
         let room = room(conversation)
         return room.messages + room.untaken
+    }
+
+    func loadedRoom(_ session: String) -> ConversationRoom? {
+        access(keyPath: \.[room: session])
+        return kept[session]
+    }
+
+    func warm(_ sessions: Set<String>, isCurrent: () -> Bool) async {
+        guard let reader else { return }
+        for session in sessions where kept[session] == nil {
+            let request = UUID()
+            defer { warming[request] = nil }
+            var known: [String: ConversationReader.Verified] = [:]
+            while kept[session] == nil {
+                warming[request] = []
+                let pages = await reader.pages(session, last: Self.page, around: nil, keeping: nil, known: known, question: nil)
+                guard !Task.isCancelled, self.reader === reader, isCurrent() else { return }
+                guard kept[session] == nil else { break }
+                known = pages.pieces
+                guard let changes = warming[request], !changes.contains(session), changes.isDisjoint(with: pages.live.askSessions) else { continue }
+                pieces[session] = known
+                put(pages.live, as: session)
+            }
+        }
     }
 
     func page(in session: String) -> ConversationRoom {
@@ -155,7 +189,7 @@ final class ConversationShelf {
 
     func search(_ words: String, before place: ZoneStore.SearchPlace?) async throws -> ShelfPage {
         guard let query = FindWords(words) else { return ShelfPage() }
-        guard let reader else { throw SyncError.persistence("I couldn’t open the messages on this iPhone.") }
+        guard let reader else { throw SyncError.persistence("I couldn’t open the messages on this \(PhoneDevice.name).") }
         let page = try await reader.search(query, before: place, inbox: iCloudSyncEngine.shared.faces["inbox"]?.drawnFace)
         guard reader === self.reader else { throw CancellationError() }
         return page
@@ -193,8 +227,11 @@ final class ConversationShelf {
         return (TranscriptLastRead(message: row.mobileMessageID.uuidString, at: NativeTimestampFormat.parseISO8601FractionalFirst(row.createdAt)), first)
     }
 
-    func drew(_ replies: Set<String>, ended: Set<String>, in session: String) {
-        guard !replies.isEmpty, let reader else { return }
+    func hasAppeared(_ id: String, in session: String) -> Bool { appeared[session]?.contains(id) == true }
+
+    func drew(_ replies: Set<String>, ended: Set<String>, in session: String, unsaved: @escaping @MainActor () -> Void) {
+        guard !replies.isEmpty else { return }
+        guard let reader else { return unsaved() }
         let fresh = replies.subtracting(appeared[session] ?? [])
         let finished = ended.subtracting(endings[session] ?? [])
         guard !fresh.isEmpty || !finished.isEmpty else { return }
@@ -211,6 +248,7 @@ final class ConversationShelf {
                 guard self.reader === reader else { return }
                 appeared[session]?.subtract(fresh)
                 endings[session]?.subtract(finished)
+                unsaved()
                 if reads[session] == note { reads[session] = nil }
                 NSLog("[ConversationShelf] I couldn't save which replies appeared: %@", error.localizedDescription)
             }
@@ -224,7 +262,7 @@ final class ConversationShelf {
 
     @discardableResult func bring(_ attachment: String, of message: String, in conversation: String, to place: URL, source: ConversationFile.Source = .current,
                progress: (@Sendable (Double) -> Void)? = nil) async throws -> String {
-        guard let held else { throw SyncError.persistence("I couldn’t open the conversation on this iPhone.") }
+        guard let held else { throw SyncError.persistence("I couldn’t open the conversation on this \(PhoneDevice.name).") }
         let file: ConversationFile?
         switch source {
         case .current: file = await reader?.file(attachment, of: message, in: conversation)
@@ -241,6 +279,7 @@ final class ConversationShelf {
         guard news.hasIndex || !news.sessions.isEmpty else { return }
         if news.hasIndex { owesIndex = true }
         if !news.sessions.isEmpty {
+            for request in warming.keys { warming[request]?.formUnion(news.sessions) }
             dirty.formUnion(news.sessions)
             if let place, let history, !history.askSessions.isDisjoint(with: news.sessions) { dirty.insert(place.session) }
             for (session, room) in kept where !room.askSessions.isDisjoint(with: news.sessions) { dirty.insert(session) }
@@ -249,12 +288,14 @@ final class ConversationShelf {
     }
 
     func changedEverywhere() {
+        warming.removeAll()
         dirty.formUnion(kept.keys)
         owesIndex = true
         refresh()
     }
 
     func changed(in conversation: String) {
+        for request in warming.keys { warming[request]?.insert(conversation) }
         dirty.insert(conversation)
         refresh()
     }
@@ -284,8 +325,9 @@ final class ConversationShelf {
                 let question = session == shown ? chat.voiceLine?.question : nil
                 let following: (id: String, reader: String)? = question.flatMap { $0.ended ? nil : ($0.id, $0.reader) }
                 let pages = await reader.pages(session, last: Self.page, around: requested,
-                                               keeping: looking == nil ? history : nil, question: following)
+                                               keeping: looking == nil ? history : nil, known: pieces[session] ?? [:], question: following)
                 guard self.reader === reader, let old = kept[session] else { return }
+                pieces[session] = pages.pieces
                 let current = looking ?? place
                 var next = pages.live
                 if let error = next.readError, next.firstName == nil {

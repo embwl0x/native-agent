@@ -26,7 +26,7 @@ public actor CountsFeedProjection {
         await publish()
     }
 
-    func updateNews(_ news: String?) async {
+    func updateNews(_ news: NewsFace?) async {
         value.news = news
         await publish()
     }

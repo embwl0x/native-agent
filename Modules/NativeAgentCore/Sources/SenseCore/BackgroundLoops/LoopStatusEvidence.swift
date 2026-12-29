@@ -52,6 +52,7 @@ public struct LoopState: Sendable, Equatable {
     public var lastTickAt: Date?
     public var nextTickAt: Date?
     public var lastOutcome: LoopTickOutcome?
+    public var lastDuration: Duration?
     public var lastError: String?
     public var tickCount: Int
 
@@ -119,6 +120,7 @@ public struct LoopStatus: Sendable, Equatable {
     public static func overdueTolerance(period: TimeInterval) -> TimeInterval { max(period / 2, 60) }
 
     public let lastOutcome: LoopTickOutcome?
+    public let lastDuration: Duration?
     public var lastResult: String? { lastOutcome?.statusText }
 
     public let lastSuccessfulWorkAt: Date?
@@ -138,6 +140,7 @@ public struct LoopStatus: Sendable, Equatable {
         waitingOn: String? = nil,
         eventListener: LoopEventListenerHealth? = nil,
         lastOutcome: LoopTickOutcome? = nil,
+        lastDuration: Duration? = nil,
         lastSuccessfulWorkAt: Date? = nil,
         firstSeenAt: Date? = nil
     ) {
@@ -154,6 +157,7 @@ public struct LoopStatus: Sendable, Equatable {
         self.waitingOn = waitingOn
         self.eventListener = eventListener
         self.lastOutcome = lastOutcome
+        self.lastDuration = lastDuration
         self.lastSuccessfulWorkAt = lastSuccessfulWorkAt
         self.firstSeenAt = firstSeenAt
     }

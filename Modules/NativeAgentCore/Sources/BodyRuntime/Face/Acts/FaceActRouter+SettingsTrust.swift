@@ -21,7 +21,7 @@ extension FaceActRouter {
         let saved = try await preset.save(dataRoot: engine.dataRoot, fullMacConfirmed: request.confirmed,
             guardedByLockedPolicy: { locked in try TrustPolicy.requireEditRevision(request.expectedRevision, policyObject: locked, dataRoot: root) })
         try await engine.settingsFeed.setPreference(.string(preset.plan.agentAccessMode), key: "chatFileAccess")
-        return await trustReply(saved)
+        return await trustReply(saved.policy)
     }
 
     func trustReply(_ policy: TrustPolicy) async -> FaceActReply {

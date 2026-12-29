@@ -24,7 +24,7 @@ public struct TrustCenterMacControlPolicyProvider: MacControlPolicyProvider {
 
     public func currentPolicy(turn: Turn) async throws -> MacControlPolicy {
         if let admittedPolicy { return admittedPolicy }
-        let snapshot = try await TrustCenter(dataRoot: dataRoot).loadAuthorizationSnapshotChecked()
+        let snapshot = try TrustCenter(dataRoot: dataRoot).loadAuthorizationSnapshotChecked()
         let policy = MacControlPolicy.fromTrustPolicyObject(snapshot.policy, dataRoot: dataRoot)
         guard let operatorOrigin else { return policy }
         let authority = await SecurityCenter(dataRoot: dataRoot).fullMacYoloAuthority(
@@ -38,7 +38,7 @@ public struct TrustCenterMacControlPolicyProvider: MacControlPolicyProvider {
         -> (level: PermissionLaw.Verdict, reason: String, remedy: JSONValue?)? {
         guard admittedPolicy == nil, operatorOrigin == nil else { return nil }
         do {
-            let snapshot = try await TrustCenter(dataRoot: dataRoot).loadAuthorizationSnapshotChecked()
+            let snapshot = try TrustCenter(dataRoot: dataRoot).loadAuthorizationSnapshotChecked()
             if let paused = PermissionLaw.workRefusal(policy: snapshot.policy, for: .effectAuthority) {
                 return (.blocked, paused.detail, paused.remedy)
             }

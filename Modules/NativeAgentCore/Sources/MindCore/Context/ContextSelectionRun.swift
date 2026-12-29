@@ -19,10 +19,8 @@ final class ContextSelectionRun {
     var rankedRows: [Int] = []
     var touch: ContextSelector.MemoryTouch
     var flooredCount = 0
-    var cleared: Set<Int> = []
     var memoryRecall: [ContextMemoryRecallScore] = []
     var memoryPicks: [Int] = []
-    var effectiveMemoryRowLimit: Int?
     var selectedItems: [ContextPacketItem] = []
     var selectedIDs = Set<ContextAtomID>()
     var selectionOrdinals: [ContextAtomID: Int] = [:]

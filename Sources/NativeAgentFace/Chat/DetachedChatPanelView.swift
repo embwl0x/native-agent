@@ -12,6 +12,7 @@ struct DetachedChatPanelView: View {
     let transcriptHandle: TranscriptDocumentHandle
     @Environment(AppModel.self) private var appModel
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.faceDrawing) private var drawing
     @Environment(\.hudInk) private var hud
     @Environment(\.chatStage) private var chatStage
     private var visible: Bool { chatStage.shown }
@@ -47,13 +48,14 @@ struct DetachedChatPanelView: View {
     var body: some View {
         VStack(spacing: 0) {
             if hud {
-                Color.clear.frame(height: HUDController.shared.chatDrawn != .full ? NativeAgentSpacing.md : 0).accessibilityHidden(true)
+                Color.clear.frame(height: HUDController.shared.chatDrawn == .small ? HUDChatPane.spacer : 0).accessibilityHidden(true)
                 messageScrollback
-                    .onGeometryChange(for: HUDChatTop.self, of: { [drawn = HUDController.shared.chatDrawn] in
-                        HUDChatTop(size: drawn, y: $0.frame(in: .named(HUDGlass.space)).minY)
-                    }) { HUDController.shared.chatTop = HUDChatTop(size: $0.size, y: $0.y - HUDPanel.margin) }
                     .overlay(alignment: .bottom) {
-                        composer.onGeometryChange(for: CGFloat.self, of: { $0.size.height }) { HUDController.shared.chatComposer = $0 }
+                        composer
+                            .fixedSize(horizontal: false, vertical: true)
+                            .onGeometryChange(for: CGFloat?.self, of: { [drawing = drawing.shown] in drawing ? $0.size.height : nil }) {
+                                if let height = $0 { HUDController.shared.chatComposer = height }
+                            }
                     }
             } else {
                 WaitingCapsule()
@@ -67,6 +69,7 @@ struct DetachedChatPanelView: View {
                 composer
             }
         }
+        .onChange(of: hud && drawing.shown) { _, shown in if shown { HUDController.shared.hugChatSoon() } }
         .transcriptFind(transcriptHandle.find)
         .environment(\.layoutDirection, TranscriptDirection.layout)
         .frame(minWidth: hud ? nil : 380, minHeight: hud ? nil : 280)
@@ -92,7 +95,6 @@ struct DetachedChatPanelView: View {
                 title: title
             )
         }
-        .inlineCardSetup(inlineCards, sessionID: sessionId)
         .onChange(of: sessionId, initial: true) { previous, now in
             guard previous != now else { return }
             composerCards.dismiss()
@@ -118,6 +120,7 @@ struct DetachedChatPanelView: View {
             session: sessionId,
             transcript: transcriptHandle
         ))
+        .inlineCardSetup(inlineCards, sessionID: sessionId)
     }
 
 
@@ -139,17 +142,6 @@ struct DetachedChatPanelView: View {
             handle: transcriptHandle,
             openSettings: { [inlineCards] in inlineCards.openPage(.settings) }
         )
-        .overlay(alignment: .bottom) {
-            if visible {
-                ChatLatestPillGate(handle: transcriptHandle, animation: Animation.respecting(NativeAgentMotion.spring, reduceMotion: reduceMotion)) {
-                    ChatLatestPill(sessionID: sessionId) { transcriptHandle.goToLatest() }
-                        .padding(.bottom, hud ? composerClearance.clearance(floor: NativeAgentSpacing.lg) + composerClearance.growth
-                                 : NativeAgentSpacing.lg)
-                        .frame(maxWidth: .infinity, alignment: .bottom)
-                        .transition(NativeAgentMotion.pop(reduceMotion: reduceMotion, anchor: .bottom))
-                }
-            }
-        }
     }
 
     private var composer: some View {
@@ -162,7 +154,9 @@ struct DetachedChatPanelView: View {
 
     @ViewBuilder
     private var emptyState: some View {
-        if !hud, case let .available(title) = sessionPresentation {
+        if hud {
+            Color.clear
+        } else if case let .available(title) = sessionPresentation {
             NativeEmptyState(
                 title: "Detached conversation",
                 detail: "Messages you send here go to “\(title)”. This window stays open until you close it."
@@ -192,8 +186,8 @@ struct DetachedChatPanelView: View {
         ChatComposerInput(
             draft: panelDraft, session: sessionId, isActive: visible, showsSettings: hud, inputFocused: $inputFocused,
             acts: ChatComposerActs(toggleVoice: toggleVoice, captureScreen: captureScreen, attach: pickFileToAttach,
-                                   send: send, goTo: { transcriptHandle.goTo($0) }),
-            measured: hud ? { [composerClearance] resting, growth in
+                                   send: send, transcript: transcriptHandle),
+            measured: hud && drawing.shown ? { [composerClearance] resting, growth in
                 composerClearance.measuredComposerHeight = resting
                 composerClearance.growth = growth
             } : nil
@@ -206,11 +200,17 @@ struct DetachedChatPanelView: View {
         let session = sessionId
         var command: (@MainActor (String) -> Void)?
         if hud { command = { runSlashCommand($0, in: session) } }
-        let handle = transcriptHandle
-        appModel.submitComposer(in: session, owner: voiceOwner, command: command, sent: {
-            if handle.controller?.sessionID == session { handle.goToLatest() }
-            if hud { HUDController.shared.sentWhatWasHanded() }
-        })
+        appModel.submitComposer(in: session, owner: voiceOwner, command: command, sent: afterSend(in: session))
+    }
+
+    private func afterSend(in session: String) -> @MainActor () -> Void {
+        let show = transcriptHandle.afterSend(in: session)
+        let arrival = hud ? HUDController.shared.handedOver : nil
+        let returning = arrival?.matches(session, in: appModel) == true
+        return {
+            show()
+            if let arrival { HUDController.shared.sentFromChat(arrival.id, returning: returning) }
+        }
     }
 
     private func runSlashCommand(_ command: String, in session: String) {
@@ -229,9 +229,8 @@ struct DetachedChatPanelView: View {
     private func captureScreen() {
         if panelDraft.settleDictation(owner: voiceOwner, then: captureScreen) { return }
         let session = sessionId
-        appModel.showScreen(in: session, while: { [composerCards] in composerCards.session == $0 }) { [transcriptHandle] in
-            if transcriptHandle.controller?.sessionID == session { transcriptHandle.goToLatest() }
-        }
+        appModel.showScreen(in: session, while: { [composerCards] in composerCards.session == $0 },
+                            sent: afterSend(in: session))
     }
 
     private func pickFileToAttach() {

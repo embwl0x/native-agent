@@ -28,7 +28,7 @@ extension NativeCognitionRuntime {
         }
         guard let latest else { return CognitiveCueRead([]) }
         let more = count > 1 ? " (+\(count - 1) more)" : ""
-        return CognitiveCueRead(["Desk \"\(clipped(latest.title, 70))\" done" + more])
+        return CognitiveCueRead(["Desk \"\(PartFace.oneLine(latest.title, limit: 70))\" done" + more])
     }
 
     nonisolated static func deskProvenanceTrusted(_ item: DeskItem, trusts: (String) -> Bool) -> Bool {
@@ -44,10 +44,4 @@ extension NativeCognitionRuntime {
                            options: [.regularExpression, .caseInsensitive]) == nil
     }
 
-
-    nonisolated static func clipped(_ text: String, _ limit: Int) -> String {
-        let flat = text.split(whereSeparator: \.isWhitespace).joined(separator: " ")
-        guard flat.count > limit else { return flat }
-        return String(TextBoundary.words(flat.prefix(limit - 1))) + "…"
-    }
 }

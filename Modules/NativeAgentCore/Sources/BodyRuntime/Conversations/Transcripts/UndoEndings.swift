@@ -9,7 +9,7 @@ enum UndoEndings {
     @discardableResult
     @concurrent static func set(_ ending: UndoEnding?, of step: UndoStep, session: String, dataRoot: URL, turn: Turn, publishes: Bool) async throws -> UndoEnding? {
         guard NativeAgentChatSessionID.normalizedPathComponent(session) == session else { throw CocoaError(.fileWriteInvalidFileName) }
-        let receipt = step.id, file = file(session, dataRoot)
+        let receipt = step.id, file = DataRootPaths.liveTranscript(session, in: dataRoot)
         let saved = try await DurableFiles.withFileLock(file) { () async throws -> (found: Bool, was: UndoEnding?) in
             let read = try await StandingTranscripts.saved(at: file)
             for row in read.rows.reversed() where row.role == "tool" {
@@ -56,10 +56,6 @@ enum UndoEndings {
         turn?[TurnUndo.self]?.pending.withLock { held in
             held[path.path]?.removeAll { holds($0.step.id, metadata) }
         }
-    }
-
-    static func file(_ session: String, _ dataRoot: URL) -> URL {
-        dataRoot.appendingPathComponent("chat/messages", isDirectory: true).appendingPathComponent(session + ".jsonl")
     }
 
     private static func json(_ ending: UndoEnding) throws -> JSONValue { try JSONValue.parse(JSONEncoder().encode(ending)) }

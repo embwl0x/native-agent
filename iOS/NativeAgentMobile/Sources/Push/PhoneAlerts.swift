@@ -1,7 +1,6 @@
 import Foundation
 import NativeAgentShared
 import Observation
-import UIKit
 import UserNotifications
 // Blueprint: | `PhoneAlerts.swift` | The three dated facts an alert needs on this iPhone: this iPhone's permission and iCloud's two registrations, each missing one named with its remedy |
 
@@ -20,7 +19,7 @@ final class PhoneAlerts {
         registrations.merge(readings) { _, new in new }
         for (kind, reading) in readings {
             guard let failure = reading.failure else { continue }
-            _ = PhoneNoticeCauses.shared.noted("iCloud didn\u{2019}t set up \(kind.rawValue) on this iPhone.", cause: failure)
+            _ = PhoneNoticeCauses.shared.noted("iCloud didn\u{2019}t set up \(kind.rawValue) on this \(PhoneDevice.name).", cause: failure)
         }
     }
 
@@ -40,18 +39,18 @@ final class PhoneAlerts {
 
     var section: PartFace.Section {
         PartFace.Section(id: "alerts", title: "Alerts",
-            footer: "Ready means an alert can reach this iPhone. It doesn\u{2019}t say one was shown or seen, and Focus can hold one back.",
+            footer: "Ready means an alert can reach this \(PhoneDevice.name). It doesn\u{2019}t say one was shown or seen, and Focus can hold one back.",
             rows: [permissionRow] + DevicePushRegistration.allCases.map(row))
     }
 
     private var permissionRow: PartFace.Row {
-        guard let permission else { return .init(id: "permission", title: "Alerts on this iPhone", value: "Not checked yet") }
+        guard let permission else { return .init(id: "permission", title: "Alerts on this \(PhoneDevice.name)", value: "Not checked yet") }
         guard !permission.isOn else {
-            return .init(id: "permission", title: "Alerts on this iPhone", detail: Self.checked(permission.at), value: "On")
+            return .init(id: "permission", title: "Alerts on this \(PhoneDevice.name)", detail: Self.checked(permission.at), value: "On")
         }
-        return .init(id: "permission", title: "Alerts on this iPhone",
-                     detail: "Requests still reach your Inbox. Tap to turn alerts on in Settings. \(Self.checked(permission.at))",
-                     value: "Off", tone: .attention, open: "url:" + UIApplication.openNotificationSettingsURLString)
+        return .init(id: "permission", title: "Alerts on this \(PhoneDevice.name)",
+                     detail: "Requests still reach your Inbox. \(Self.checked(permission.at))",
+                     value: "Off", tone: .attention, actions: [.init(id: "settings", label: "Open Settings", call: .init("phone.alerts.settings"))])
     }
 
     private func row(_ kind: DevicePushRegistration) -> PartFace.Row {

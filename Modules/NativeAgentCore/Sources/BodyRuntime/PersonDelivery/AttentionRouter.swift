@@ -1,6 +1,5 @@
 import DeskCore
 import MindCore
-import CryptoKit
 import Foundation
 import NativeAgentCore
 import NativeAgentShared
@@ -330,6 +329,11 @@ public actor AttentionRouter {
         return info
     }
 
+    static func answerID(_ matter: Experience, in session: String) -> String? {
+        guard written.contains(matter.face?.from ?? "") else { return nil }
+        return matter.evidence.first { $0.source == Matter.messages(session) }?.id
+    }
+
     private static func notificationInfo(_ matter: Experience, payload: PersonPayload, door: Door, digest: Bool) -> [String: String] {
         var info = ["eventId": ForPerson.phoneEvent(matter.id), "source": payload.from, "screen": "inbox"]
         if digest { info["source"] = "inbox_digest"; return info }
@@ -343,9 +347,7 @@ public actor AttentionRouter {
         switch payload.open.flatMap(FaceLink.init) {
         case .chat(let session):
             (info["screen"], info["sessionId"]) = ("chat", session)
-            if Self.written.contains(payload.from) {
-                info["messageId"] = matter.evidence.first { $0.source == Matter.messages(session) }?.id
-            }
+            info["messageId"] = answerID(matter, in: session)
         case .page("desk", let handle?): (info["screen"], info["taskId"]) = ("desk", handle)
         default: break
         }
@@ -410,6 +412,6 @@ public actor AttentionRouter {
     }
 
     public nonisolated static func stableDigest(_ value: String) -> String {
-        SHA256Hex.encode(SHA256.hash(data: Data(value.utf8)).prefix(12))
+        SHA256Hex.of(utf8: value, prefixBytes: 12)
     }
 }

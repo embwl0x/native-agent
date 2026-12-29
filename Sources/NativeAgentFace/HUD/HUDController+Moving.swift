@@ -1,4 +1,4 @@
-// Blueprint: | `HUDController+Moving.swift` | The one place that decides where a pane goes: a hand's drop or resize, a key or menu, and the agent all come through `move`, which asks once whether the pane is held (a locked layout holds it against everyone, the user's hand against the agent) and says why, fits size and origin to the display it lands on, writes the pane's standing and saves it once; what the drawing's height, a display that went or a smaller room makes of it is worked out from that standing (`drawn`) and never written back, so a display that returns brings its panes home; a small chat let go beside its card is the card's again, one sized where it is bound to the card or an orb takes the size there at once; a view out of the card is drawn beside it until the user's hand moves or sizes it, which takes it out for good; and the panes' depth, the user's: raised by a press, a first showing or a new place, kept in the layout and put back in that order (`seat`) |
+// Blueprint: | `HUDController+Moving.swift` | The one place that decides where a pane goes: a hand's drop or resize, a key or menu, and the agent all come through `move`, which asks once whether the pane is held (a locked layout holds it against everyone, the user's hand against the agent) and says why, fits size and origin to the display it lands on, writes the pane's standing and saves it once; what the drawing's height, a display that went or a smaller room makes of it is worked out from that standing (`drawn`, folded panes together in `settleOrbs`) and never written back, so a display that returns brings its panes home; a small chat let go beside its card is the card's again, one sized where it is bound to the card or an orb takes the size there at once; a view out of the card is drawn beside it until the user's hand moves or sizes it, which takes it out for good; and the panes' depth, the user's: raised by a press, a first showing or a new place, kept in the layout and put back in that order (`seat`) |
 
 import AppKit
 import NativeAgentShared
@@ -65,7 +65,8 @@ extension HUDController {
     }
 
     private func liked(_ panel: HUDPanel) -> NSSize? {
-        guard HUDPanel.resizable(panel.pane), panel.pane != .chat || chat == .full, let standing = standing(panel.pane) else { return nil }
+        guard HUDPanel.resizable(panel.pane), let standing = standing(panel.pane) else { return nil }
+        if panel.pane == .chat, chat == .small, standing.sized != true { return nil }
         if case .own = panel.pane, standing.sized != true { return nil }
         return standing.spot.frame.size
     }
@@ -84,18 +85,16 @@ extension HUDController {
     }
 
     func settle(_ panel: HUDPanel, curve: HUDFrameAnimator.Curve = .glide) {
+        if folded(panel) { return settleOrbs(moving: panel, curve: curve) }
         let target = drawn(panel)
         var stage: NSRect?
-        if !folded(panel) {
-            if case .own = panel.pane { stage = reach(target, panel: panel) }
-            if panel.pane == .chat, chat == .small { stage = smallReach(target) }
-        }
+        if case .own = panel.pane { stage = reach(target, panel: panel) }
+        if panel.pane == .chat, chat == .small { stage = smallReach(target) }
         HUDMotion.settle(panel, to: target, curve: curve, stage: stage)
     }
 
     func drawn(_ panel: HUDPanel) -> NSRect {
         let pane = panel.pane
-        if folded(panel), let orb = standing(pane)?.orb { return orb.placed(HUDPanel.orb) }
         if pane == .chat { return key(.chat) == Self.smallChat ? smallFrame() : fullFrame() }
         if visits(pane) { return visitFrame(panel) }
         if pane == .page, peek != nil, !panel.handled { return besidePresence(pageSize()) }
@@ -132,12 +131,12 @@ extension HUDController {
         guard isOn else { return }
         smallPath = nil
         for panel in visiblePanels { panel.endHand() }
-        for panel in visiblePanels.sorted(by: { $0.pane == .presence && $1.pane != .presence }) { settle(panel) }
+        settleOrbs()
+        let open = visiblePanels.filter { !folded($0) }
+        for panel in open.sorted(by: { $0.pane == .presence && $1.pane != .presence }) { settle(panel) }
         hugChatSoon()
         placesMoved()
         judgeCover()
-        HUDTouch.shared.reordered()
-        HUDTouch.shared.follow()
     }
 
     func raised(_ pane: HUDPane) {

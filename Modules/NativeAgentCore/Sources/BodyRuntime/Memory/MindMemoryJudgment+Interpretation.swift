@@ -113,7 +113,7 @@ extension MindMemoryJudgment {
             return try Self.parseInterpretation(object, request: request, context: context,
                 evidence: evidence, review: review, personWords: personWords, factsEnabled: factsEnabled, route: route)
         }
-        let digest = DigestPart(parse: parse) { prompt in
+        let digest = DigestPart(request: request, parse: parse) { prompt in
             let framed = [evidence.incoming, evidence.reply, evidence.openMoments, evidence.beliefTarget ?? ""]
                 .map { usesEvidenceArgument ? $0 : EvidenceFrame.quoted($0, mark: evidence.mark) }
             let required = framed + [evidence.settlement] + evidence.memoryLines
@@ -123,13 +123,13 @@ extension MindMemoryJudgment {
             }
             let repair = try Self.repairInstruction(request.judgmentRejections.filter { request.judges($0.key) })
             let omitted = AfterTurnPart.judged.filter { request.blockedJudgments[$0] != nil }.map(\.rawValue)
-            let unavailable = omitted.isEmpty ? "" : "\n\nEvidence is unavailable for these parts. Omit them: " + omitted.joined(separator: ", ")
+            let unavailable = omitted.isEmpty || !repair.isEmpty ? "" : "\n\nEvidence is unavailable for these parts. Omit them: " + omitted.joined(separator: ", ")
             let unshown = evidence.omitted.isEmpty ? ""
                 : "\n\nNot shown, for lack of room: \(evidence.omitted). Treat what depends on them as uncertain."
             let judged = try await judgedText(prompt: prompt + unshown + repair + unavailable + review.prompt + (subject?.evidence ?? ""), system: system,
                 purpose: call.purpose == "memory_held" ? "memory_held" : "memory_interpret",
-                policyScope: .interpretation, route: route, call: call)
-            let text = !factsEnabled || !request.judges(.memories) ? judged : await Self.fittingLongMemories(in: judged, route: route, call: call) { statement in
+                policyScope: .interpretation, route: route, call: call, correction: !repair.isEmpty)
+            let text = !repair.isEmpty || !factsEnabled || !request.judges(.memories) ? judged : await Self.fittingLongMemories(in: judged, route: route, call: call) { statement in
                 try await self.judgedText(
                     prompt: statement,
                     system: SystemPromptSegments(stable: "You are given one statement. Say it as one plain sentence of at most "
@@ -154,29 +154,40 @@ extension MindMemoryJudgment {
                     within: .init(actions: [], capabilities: [.model]), invocation: door.invocation, as: JSONValue.self)
             }
         }
+        let kept = await digest.judgment
         switch result {
-        case .success:
-            guard let judgment = await digest.judgment else {
-                throw PartCallError(code: "bad_digest_policy", message: "The digest did not settle a verified judgment.")
-            }
-            if let subject { await ConversationSubject.take(digest.subject, for: subject, dataRoot: root) }
-            return judgment
+        case .success: break
         case .failure(let error) where error.code == "cancelled":
-            if let judgment = await digest.judgment { return judgment }
+            if let kept { return kept }
             throw CancellationError()
         case .failure(let error) where error.code == "digest_parts_owed":
-            if let judgment = await digest.judgment { return judgment }
-            throw error
+            guard kept != nil else { throw error }
         case .failure(let error):
-            if let failure = await digest.modelFailure { throw failure }
+            if let failure = await digest.modelFailure {
+                guard !request.judgmentRejections.isEmpty, failure.reason.isJudgmentRejection || failure.reason == .refused else { throw failure }
+                var refused = AfterTurnInterpretation(memories: [], affect: .init(), caring: .none,
+                    appAuthored: request.appAuthored, model: failure.model, surface: failure.surface, redactedQuotes: true)
+                let reason = String(TurnSecretRedactor.redactText(failure.validationDetail ?? failure.recovery).prefix(480))
+                for part in request.judgmentRejections.keys {
+                    refused.reject(part, detail: request.blockedJudgments[part] ?? reason)
+                }
+                refused.finishCorrection(request)
+                return refused
+            }
             throw error
         }
+        guard let judgment = kept else {
+            throw PartCallError(code: "bad_digest_policy", message: "The digest did not settle a verified judgment.")
+        }
+        if let subject, !Task.isCancelled { await ConversationSubject.take(digest.subject, for: subject, dataRoot: root) }
+        return judgment
     }
 
 
     actor DigestPart {
         enum Key: NativeAgentCore.TurnPart { static let unset: DigestPart? = nil }
         static let id = AbilityStore.turnDigestID
+        private let request: MemoryManagerRequest
         private let parse: @Sendable (JSONValue) throws -> AfterTurnInterpretation
         struct Answer: Sendable {
             let value: JSONValue
@@ -189,8 +200,9 @@ extension MindMemoryJudgment {
         private(set) var modelFailure: AfterTurnMemoryFailure?
         private(set) var judgment: AfterTurnInterpretation?
 
-        init(parse: @escaping @Sendable (JSONValue) throws -> AfterTurnInterpretation,
+        init(request: MemoryManagerRequest, parse: @escaping @Sendable (JSONValue) throws -> AfterTurnInterpretation,
              model: @escaping @Sendable (String) async throws -> Answer) {
+            self.request = request
             self.parse = parse
             self.model = model
         }
@@ -227,6 +239,11 @@ extension MindMemoryJudgment {
             for (part, detail) in answer.judgment.rejections ?? [:] {
                 verified.reject(part, detail: detail)
             }
+            if !request.judgmentRejections.isEmpty, let faults = answer.judgment.careFaults {
+                let kept = verified.careFaults ?? []
+                verified.careFaults = kept + faults.filter { !kept.contains($0) }
+            }
+            verified.finishCorrection(request)
             return verified
         }
 

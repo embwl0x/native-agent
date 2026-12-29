@@ -1,5 +1,8 @@
 import Foundation
 import MindCore
+import NativeAgentCore
+import SenseCore
+import PersistenceCore
 import NativeAgentShared
 // Blueprint: | `MacChatRetrySnapshot.swift` | `MacChatRetrySnapshot` struct; `capture`, `stillMatchesLocal` |
 
@@ -7,6 +10,9 @@ public protocol MacChatRetryMessage {
     var id: String { get }
     var role: String { get }
     var content: String { get }
+    var runId: String? { get }
+    var sessionId: String? { get }
+    var retryFacts: [String: JSONValue] { get }
     var retryAttachments: [PersistedAttachment] { get }
     var retryUserRowPersisted: Bool? { get }
     var retryInputHadAttachments: Bool? { get }
@@ -35,15 +41,27 @@ public struct MacChatRetrySnapshot: Equatable, Sendable {
               messages.last(where: { $0.role == "assistant" })?.id == target.id,
               !messages[(targetIndex + 1)...].contains(where: {
                   $0.role == "user" || $0.role == "assistant"
-              }),
-              let priorUserIndex = messages[..<targetIndex].lastIndex(where: { $0.role == "user" })
-        else { return nil }
+              }) else { return nil }
+        let indices: [Int]
+        if isSyntheticNotice {
+            guard let user = messages[..<targetIndex].lastIndex(where: { $0.role == "user" }) else { return nil }
+            indices = [user]
+        } else {
+            let retry = ExchangeRuns.retry(count: messages.count) { index in
+                let row = messages[index]
+                let here = row.sessionId == nil || row.sessionId == sessionId
+                return .init(role: row.role, run: here ? row.runId : nil, facts: row.retryFacts)
+            }
+            guard let retry, retry.answer == targetIndex else { return nil }
+            indices = retry.questions
+        }
+        guard let priorUserIndex = indices.first else { return nil }
         let priorUser = messages[priorUserIndex]
-        let priorText = priorUser.content.trimmingCharacters(in: .whitespacesAndNewlines)
-        let attachments = priorUser.retryAttachments
+        let priorText = indices.map { messages[$0].content }.joined(separator: "\n\n").trimmingCharacters(in: .whitespacesAndNewlines)
+        let attachments = indices.flatMap { messages[$0].retryAttachments }
         guard !priorText.isEmpty || !attachments.isEmpty,
               !attachments.isEmpty || target.retryInputHadAttachments != true else { return nil }
-        let predecessor = messages[..<priorUserIndex]
+        let predecessor = !isSyntheticNotice || target.retryUserRowPersisted != false ? nil : messages[..<priorUserIndex]
             .last(where: { $0.role == "user" || $0.role == "assistant" })?.id
         return Self(
             sessionId: sessionId,
@@ -73,8 +91,8 @@ public struct MacChatRetrySnapshot: Equatable, Sendable {
     }
 
     public func matchesCanonical<Message: MacChatRetryMessage>(_ messages: [Message]) -> Bool {
-        let relevant = messages.filter { $0.role == "user" || $0.role == "assistant" }
         if isSyntheticNotice {
+            let relevant = messages.filter { $0.role == "user" || $0.role == "assistant" }
             guard !relevant.contains(where: { $0.id == assistantMessageId }) else { return false }
             if userRowPersisted {
                 guard let user = relevant.last,
@@ -88,11 +106,28 @@ public struct MacChatRetrySnapshot: Equatable, Sendable {
                 || (relevant.isEmpty && predecessorRelevantMessageId == nil)
         }
 
-        guard let assistantIndex = relevant.firstIndex(where: { $0.id == assistantMessageId }),
-              assistantIndex == relevant.indices.last,
-              let user = relevant[..<assistantIndex].last(where: { $0.role == "user" }),
-              user.id == priorUserMessageId else { return false }
-        return user.content.trimmingCharacters(in: .whitespacesAndNewlines) == priorUserText
-            && user.retryOrigin == priorUserOrigin && user.retryAttachments == attachments
+        return stillMatchesLocal(messages)
+    }
+}
+
+extension MacChatRetrySnapshot {
+    static func phone(_ intent: ICloudChatReplacementIntent, question: String?, session: String, root: URL) async throws -> Self {
+        let failed = ChatOrchestrationError.underlying("That answer no longer matches the question at the end of this chat.")
+        guard let read = try await StandingTranscripts.now(session, at: DataRootPaths.liveTranscript(session, in: root)).value?.replay,
+              let retry = read.retry(in: session),
+              let id = read.messages[retry.answer].savedMessageID,
+              UUID(uuidString: NativeAgentEngine.phoneMessageID(id))?.uuidString == intent.assistantMessageID,
+              read.messages.lazy.filter({ $0.savedMessageID == id }).prefix(2).count == 1 else { throw failed }
+        let messages = try (retry.questions + [retry.answer]).map { index in
+            let row = read.messages[index]
+            return try TranscriptsFacade.shown(row, from: row.extras, in: session)
+        }
+        guard let target = messages.last,
+              let snapshot = capture(target: target, messages: messages, sessionId: session, isSyntheticNotice: false) else { throw failed }
+        if let question {
+            guard let sent = UUID(uuidString: question),
+                  sent == UUID(uuidString: NativeAgentEngine.phoneMessageID(snapshot.priorUserMessageId)) else { throw failed }
+        }
+        return snapshot
     }
 }

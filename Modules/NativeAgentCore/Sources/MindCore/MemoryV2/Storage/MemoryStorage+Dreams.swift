@@ -24,13 +24,41 @@ extension MemoryStorage {
         WHERE memories_through IS NULL
         """
 
+    package func heldGoals(at now: Date) async throws -> [StoredMemory] {
+        try await dbPool.read { db in
+            let rows = try Row.fetchCursor(db, sql: """
+                SELECT \(Self.memoryProjectionColumns), last_used_at FROM memories
+                WHERE status = 'active' AND lifecycle NOT IN \(MemoryLifecycle.recallExcludedSQL)
+                ORDER BY created_at DESC
+                """)
+            var goals: [StoredMemory] = []
+            while let row = try rows.next() {
+                var memory = try Self.decodeMemoryProjection(row)
+                memory.lastUsedAt = try row.decode(forColumn: "last_used_at")
+                if MemoryKindStamp.kind(of: memory.metadata) == "goal", memory.isHeld(at: now) { goals.append(memory) }
+            }
+            return goals
+        }
+    }
+
     package func dreamMemories(after seq: Int64) async throws -> [(seq: Int64, memory: MemoryRecord)] {
         try await dbPool.read { db in
             try Row.fetchAll(db, sql: """
-                SELECT d.seq AS dream_seq, m.* FROM dream_memories d JOIN memories m ON m.id = d.memory_id WHERE d.seq > ? ORDER BY d.seq
+                SELECT d.seq AS dream_seq, \(Self.memoryProjectionColumns)
+                FROM dream_memories d JOIN memories m ON m.id = d.memory_id WHERE d.seq > ? ORDER BY d.seq
                 """, arguments: [seq]).map { row -> (seq: Int64, memory: MemoryRecord) in
-                    (try row.decode(forColumn: "dream_seq"), MemoryRecord(stored: try Self.decodeMemory(row)))
+                    (try row.decode(forColumn: "dream_seq"), MemoryRecord(stored: try Self.decodeMemoryProjection(row)))
                 }
+        }
+    }
+
+    package func latestDreamPublication() async throws -> Date? {
+        try await dbPool.read { db in
+            guard let stamp = try String.fetchOne(db, sql: "SELECT MAX(changed_at) FROM dreams") else { return nil }
+            guard let date = NativeTimestampFormat.parseTrimmedISO8601FractionalFirst(stamp) else {
+                throw PersistenceCoreError.ioFailure("The latest dream publication time is unreadable.")
+            }
+            return date
         }
     }
 
@@ -46,11 +74,12 @@ extension MemoryStorage {
         }
     }
 
+    @discardableResult
     public func publishDream(
         name: String, day: String, text: String, previous: String?, identity: String,
         consumedThrough: Date, materialThrough: Date?, memoriesThrough: Int64?,
         exchangesSince: Double? = nil, exchanges: [String: String]? = nil
-    ) async throws {
+    ) async throws -> Bool {
         let written = try await dbPool.write { db -> Bool in
             let published = try String.fetchAll(db, sql: "SELECT text FROM dreams WHERE day = ?", arguments: [day])
                 .contains { $0.components(separatedBy: "\n").contains(identity) }
@@ -90,6 +119,7 @@ extension MemoryStorage {
             return !published
         }
         if written { await Self.publishDreams(name, reason: "dream_published") }
+        return written
     }
 
     public func dreams(day: String? = nil, rested: Bool? = nil, limit: Int? = nil) async throws -> [Dream] {
@@ -146,9 +176,9 @@ extension MemoryStorage {
     }
 
     @discardableResult
-    public func restDreams(through day: String, where restful: @escaping @Sendable (String) -> Bool) async throws -> Int {
+    public func restDreams(before day: String, where restful: @escaping @Sendable (String) -> Bool) async throws -> Int {
         let rested = try await dbPool.write { db -> [String] in
-            let names = try Row.fetchAll(db, sql: "SELECT name, text FROM dreams WHERE rested = 0 AND day <= ?", arguments: [day])
+            let names = try Row.fetchAll(db, sql: "SELECT name, text FROM dreams WHERE rested = 0 AND day < ?", arguments: [day])
                 .filter { restful($0["text"]) }.map { $0["name"] as String }
             for name in names {
                 try db.execute(sql: "UPDATE dreams SET rested = 1 WHERE name = ?", arguments: [name])

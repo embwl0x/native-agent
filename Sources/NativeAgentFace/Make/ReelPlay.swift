@@ -45,7 +45,7 @@ final class ReelPlay {
         do {
             let film = try await ReelFilm.made(reel, takes: takes.files)
             try Task.checkCancellation()
-            let plays = isPlaying && start == nil, at = start ?? (self.film == nil ? now : moment(in: reel))
+            let plays = isPlaying && start == nil, at = start ?? (self.film == nil ? now : moment(in: film))
             player.replaceCurrentItem(with: film.item())
             self.film = film
             self.version = version
@@ -53,7 +53,6 @@ final class ReelPlay {
             issue = nil
             go(to: at)
             if plays { player.play() }
-            listen()
         } catch is CancellationError { return } catch {
             guard !Task.isCancelled else { return }
             player.replaceCurrentItem(with: nil)
@@ -70,8 +69,7 @@ final class ReelPlay {
     }
 
     func end() {
-        if let ticks { player.removeTimeObserver(ticks) }
-        ticks = nil
+        listen(false)
         player.pause()
         player.replaceCurrentItem(with: nil)
         film = nil
@@ -82,14 +80,14 @@ final class ReelPlay {
         (sound.take?.address).flatMap { takes?.stamps[$0] }.flatMap { waves[$0] }
     }
 
-    private func moment(in reel: Reel) -> Double {
+    private func moment(in next: ReelFilm) -> Double {
         let at = max(0, player.currentTime().seconds)
-        guard let was = film?.reel.place(at: at), let same = reel.places.first(where: { $0.id == was.id }) else { return at }
+        guard let was = film?.place(at: at), let same = next.places.first(where: { $0.id == was.id }) else { return at }
         return same.at + min(at - was.at, same.seconds)
     }
 
     private func go(to moment: Double) {
-        let at = min(max(0, moment), max(0, (film?.reel.seconds ?? 0) - 0.05))
+        let at = min(max(0, moment), max(0, (film?.seconds ?? 0) - 0.05))
         player.seek(to: CMTime(seconds: at, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
         stands(at: at)
     }
@@ -97,12 +95,18 @@ final class ReelPlay {
     private func stands(at moment: Double) {
         guard moment.isFinite else { return }
         if now != moment { now = moment }
-        let place = film?.reel.place(at: moment)?.id
+        let place = film?.place(at: moment)?.id
         if self.place != place { self.place = place }
     }
 
-    private func listen() {
+    func listen(_ drawing: Bool) {
+        guard drawing else {
+            if let ticks { player.removeTimeObserver(ticks) }
+            ticks = nil
+            return
+        }
         guard ticks == nil else { return }
+        stands(at: player.currentTime().seconds)
         ticks = player.addPeriodicTimeObserver(forInterval: CMTime(value: 1, timescale: 10), queue: .main) { [weak self] time in
             MainActor.assumeIsolated { self?.stands(at: time.seconds) }
         }
@@ -110,7 +114,7 @@ final class ReelPlay {
 
     private func look() async {
         guard let film, let takes else { return }
-        for place in film.reel.places {
+        for place in film.places {
             let look = Look(words: place.words, take: place.take.map { takes.stamps[$0.address] ?? $0.address }, begins: place.begins,
                             at: min(0.5, place.seconds / 2), note: film.notes[place.id], size: film.size)
             guard looks[place.id] != look else { continue }

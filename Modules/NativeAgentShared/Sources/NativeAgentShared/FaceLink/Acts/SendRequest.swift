@@ -11,8 +11,10 @@ public struct SendRequest: Codable, Sendable, Equatable {
     public var submittedAt: Date?
     public var inHand: InHand?
     public var cardShown: String?
+    public var viewpoint: MessageViewpoint?
     public init(session: String?, text: String, attachments: [FaceAttachment], expectedSelection: String?,
-                options: FaceSendOptions, messageID: String? = nil, submittedAt: Date? = nil, inHand: InHand? = nil, cardShown: String? = nil) {
+                options: FaceSendOptions, messageID: String? = nil, submittedAt: Date? = nil, inHand: InHand? = nil, cardShown: String? = nil,
+                viewpoint: MessageViewpoint? = nil) {
         self.session = session
         self.text = text
         self.attachments = attachments
@@ -22,5 +24,6 @@ public struct SendRequest: Codable, Sendable, Equatable {
         self.submittedAt = submittedAt
         self.inHand = inHand
         self.cardShown = cardShown
+        self.viewpoint = viewpoint
     }
 }

@@ -11,16 +11,16 @@ import UIKit
 final class PhonePlaces: NSObject, @preconcurrency CLLocationManagerDelegate {
     static let shared = PhonePlaces()
     var settingControls: [PhoneLocalSetting] {
-        let inventory = PhoneLocalSetting(id: "phone.places", label: "Saved iPhone places", type: "list", read: {
+        let inventory = PhoneLocalSetting(id: "phone.places", label: "Saved \(PhoneDevice.name) places", type: "list", read: {
             try self.requireSettingsAvailable()
             return self.state.places.map { "\($0.id.lowercased()): \($0.name)" }.joined(separator: "\n")
         }, ownsChildSettings: true)
         return [inventory] + state.places.flatMap { place in
-            [PhoneLocalSetting(id: "phone.places.\(place.id.lowercased()).enabled", label: "iPhone place: \(place.name)", type: "boolean",
+            [PhoneLocalSetting(id: "phone.places.\(place.id.lowercased()).enabled", label: "\(PhoneDevice.name) place: \(place.name)", type: "boolean",
                 read: {
                     try self.requireSettingsAvailable()
                     guard let saved = self.state.places.first(where: { $0.id == place.id }) else {
-                        throw PhoneLocalSetting.failure("This saved place is unavailable. Open iPhone NativeAgent Settings → Places.")
+                        throw PhoneLocalSetting.failure("This saved place is unavailable. Open \(PhoneDevice.name) NativeAgent Settings → Places.")
                     }
                     return saved.enabled ? "true" : "false"
                 }, write: { value, authority in
@@ -34,7 +34,7 @@ final class PhonePlaces: NSObject, @preconcurrency CLLocationManagerDelegate {
                     let wanted = try PhoneLocalSetting.boolean(value)
                     try self.requireSettingsAvailable()
                     guard let saved = self.state.places.first(where: { $0.id == place.id }) else {
-                        throw PhoneLocalSetting.failure("The place is unavailable. Open iPhone NativeAgent Settings → Places and read phone.settings again.")
+                        throw PhoneLocalSetting.failure("The place is unavailable. Open \(PhoneDevice.name) NativeAgent Settings → Places and read phone.settings again.")
                     }
                     return wanted && !saved.enabled
                 })]
@@ -42,8 +42,7 @@ final class PhonePlaces: NSObject, @preconcurrency CLLocationManagerDelegate {
     }
     private func requireSettingsAvailable() throws {
         guard available else {
-            throw PhoneLocalSetting.failure((errorMessage ?? "Places storage is not ready.")
-                + " Repair phone-places.json in the iPhone app data, then reopen NativeAgent Settings → Places.")
+            throw PhoneLocalSetting.failure(errorMessage ?? "I can’t read your places yet. Unlock this \(PhoneDevice.name) and try again.")
         }
     }
     struct Place: Codable, Identifiable, Sendable, Equatable {
@@ -54,6 +53,16 @@ final class PhonePlaces: NSObject, @preconcurrency CLLocationManagerDelegate {
         var enabled = false
         var inside: Bool?
         var pairing: String?
+        var monitoredSince: Date?
+        var observedAt: Date?
+        var issue: String?
+
+        mutating func reset(since: Date? = nil) {
+            inside = nil
+            monitoredSince = since
+            observedAt = nil
+            issue = nil
+        }
     }
     private struct Pending: Codable, Sendable, Equatable {
         let event: PhonePlaceEvent
@@ -68,12 +77,12 @@ final class PhonePlaces: NSObject, @preconcurrency CLLocationManagerDelegate {
     private(set) var places: [Place] = []
     var errorMessage: String?
     private(set) var locating = false
-    private(set) var alwaysAllowed = false
+    private(set) var canMonitor = false
     private var state = State()
     private let storage = MobileLocalStorage()
     @ObservationIgnored private var mutationTask: Task<Void, Error>?
     private var available = false
-    @ObservationIgnored private(set) var restorationTask: Task<Void, Never>?
+    @ObservationIgnored private var restoring: Task<Void, Never>?
     private let file = URL.applicationSupportDirectory.appendingPathComponent("phone-places.json")
     private let location = CLLocationManager()
     @ObservationIgnored private var newName: String?
@@ -102,9 +111,9 @@ final class PhonePlaces: NSObject, @preconcurrency CLLocationManagerDelegate {
         if !available { missing.append("Places storage not ready; open NativeAgent and check Places") }
         else if state.places.isEmpty { missing.append("no place added yet") }
         else if !state.places.contains(where: \.enabled) { missing.append("enable a saved place in NativeAgent Settings → Places") }
-        if status != .authorizedAlways { missing.append("choose Always location in iPhone Settings") }
-        if !precise { missing.append("turn on Precise Location in iPhone Settings") }
-        if !CLLocationManager.locationServicesEnabled() { missing.append("turn on Location Services in iPhone Settings → Privacy & Security") }
+        if status != .authorizedAlways { missing.append("choose Always location in \(PhoneDevice.name) Settings") }
+        if !precise { missing.append("turn on Precise Location in \(PhoneDevice.name) Settings") }
+        if !CLLocationManager.locationServicesEnabled() { missing.append("turn on Location Services in \(PhoneDevice.name) Settings → Privacy & Security") }
         return .init(enabled: available ? state.places.contains(where: \.enabled) : nil,
             required: "Location: Always and Precise Location", permission: "\(permission); precise \(precise ? "on" : "off")",
             missing: missing, detail: available ? "\(state.places.count) saved; \(state.places.filter(\.enabled).count) enabled"
@@ -115,9 +124,15 @@ final class PhonePlaces: NSObject, @preconcurrency CLLocationManagerDelegate {
         super.init()
         location.delegate = self
         location.desiredAccuracy = kCLLocationAccuracyHundredMeters
-        alwaysAllowed = location.authorizationStatus == .authorizedAlways
+        canMonitor = location.authorizationStatus == .authorizedAlways && location.accuracyAuthorization == .fullAccuracy
+    }
+
+    var restorationTask: Task<Void, Never>? {
+        guard !available else { return nil }
+        if let restoring { return restoring }
         let file = file
-        restorationTask = Task {
+        let task = Task {
+            defer { restoring = nil }
             do {
                 let restored = try await Task.detached(priority: .utility) {
                     let data: Data
@@ -128,12 +143,19 @@ final class PhonePlaces: NSObject, @preconcurrency CLLocationManagerDelegate {
                 state = restored
                 places = restored.places
                 available = true
-                if reconcileAgain { resume() }
-            } catch { errorMessage = "Places could not be read: \(error.localizedDescription)" }
+                errorMessage = nil
+                resume()
+            } catch {
+                errorMessage = "I couldn’t read your saved places. Unlock this \(PhoneDevice.name) and try again."
+                PhoneSenses.shared.wake()
+            }
         }
+        restoring = task
+        return task
     }
 
     private func save(_ change: @escaping (inout State) throws -> Void) async throws {
+        await restorationTask?.value
         guard available else { throw DeviceSyncError.underlying(message: "Places storage is unavailable.") }
         let previous = mutationTask
         let task = Task {
@@ -203,9 +225,9 @@ final class PhonePlaces: NSObject, @preconcurrency CLLocationManagerDelegate {
         switch location.authorizationStatus {
         case .authorizedAlways, .authorizedWhenInUse: location.requestLocation()
         case .denied, .restricted:
-            errorMessage = "Allow location in iPhone Settings to save this place."
+            errorMessage = "Allow location in \(PhoneDevice.name) Settings to save this place."
             finishLocation(.failure(Self.locationFailure(PhoneLocalSetting.failure(
-                "Allow location in iPhone Settings to save this place."))))
+                "Allow location in \(PhoneDevice.name) Settings to save this place."))))
         default: break
         }
     }
@@ -213,7 +235,7 @@ final class PhonePlaces: NSObject, @preconcurrency CLLocationManagerDelegate {
     func setEnabled(_ id: String, _ enabled: Bool, authority: PhoneSettingWrite) async {
         let pairing = AgentNameCache.fingerprint(iCloudBridge.shared.pairingSecretForPhoneRequests)
         guard !enabled || pairing != nil else {
-            errorMessage = "Pair this phone with your Mac before enabling a place."; return
+            errorMessage = "Pair this \(PhoneDevice.name) with your Mac before enabling a place."; return
         }
         guard !enabled || iCloudBridge.shared.usesCloudKitDeviceTransport else {
             errorMessage = "Places need the paired CloudKit connection to your Mac."; return
@@ -223,7 +245,7 @@ final class PhonePlaces: NSObject, @preconcurrency CLLocationManagerDelegate {
                 guard let index = state.places.firstIndex(where: { $0.id == id }) else { throw PhoneLocalSetting.failure("This place is no longer saved.") }
                 try authority.checkMutation(String(state.places[index].enabled), raising: enabled && !state.places[index].enabled)
                 state.places[index].enabled = enabled
-                state.places[index].inside = nil
+                state.places[index].reset()
                 state.places[index].pairing = enabled ? pairing : nil
                 if !enabled { state.pending.removeAll { $0.event.placeID == id } }
             }
@@ -244,9 +266,8 @@ final class PhonePlaces: NSObject, @preconcurrency CLLocationManagerDelegate {
     }
 
     func resume() {
-        PhoneSenses.shared.wake()
+        if !available { _ = restorationTask; return }
         reconcileAgain = true
-        guard available else { return }
         guard reconcileTask == nil else { return }
         reconcileTask = Task {
             while reconcileAgain {
@@ -266,23 +287,43 @@ final class PhonePlaces: NSObject, @preconcurrency CLLocationManagerDelegate {
             try await save { state in
                 for index in state.places.indices where state.places[index].enabled && state.places[index].pairing != pairing {
                     state.places[index].enabled = false
-                    state.places[index].inside = nil
+                    state.places[index].reset()
                 }
                 state.pending.removeAll { $0.pairing != pairing }
             }
         } catch { errorMessage = error.localizedDescription; return }
-        alwaysAllowed = location.authorizationStatus == .authorizedAlways
-        let enabled = state.places.filter { $0.enabled && alwaysAllowed }
-        if enabled.isEmpty { service?.invalidate(); service = nil }
-        else if service == nil { service = CLServiceSession(authorization: .always) }
+        canMonitor = location.authorizationStatus == .authorizedAlways && location.accuracyAuthorization == .fullAccuracy
         if monitor == nil { monitor = await CLMonitor("NativeAgentPlaces") }
         guard let monitor else { return }
         let identifiers = await monitor.identifiers
-        for id in identifiers where !enabled.contains(where: { $0.id == id }) { await monitor.remove(id) }
-        for place in enabled where !identifiers.contains(place.id) {
+        guard !reconcileAgain else { return }
+        let since = Date()
+        do {
+            try await save { state in
+                for index in state.places.indices {
+                    let place = state.places[index]
+                    if !self.canMonitor || !place.enabled { state.places[index].reset() }
+                    else if !identifiers.contains(place.id) || place.monitoredSince == nil {
+                        state.places[index].reset(since: since)
+                    }
+                }
+            }
+        } catch { errorMessage = error.localizedDescription; return }
+        let enabled = state.places.filter { $0.enabled && canMonitor && $0.monitoredSince != nil }
+        if enabled.isEmpty { service?.invalidate(); service = nil }
+        else if service == nil { service = CLServiceSession(authorization: .always) }
+        for id in identifiers where !enabled.contains(where: { $0.id == id && $0.monitoredSince != since }) {
+            await monitor.remove(id)
+        }
+        for place in enabled where place.monitoredSince == since {
             await monitor.add(CLMonitor.CircularGeographicCondition(
                 center: CLLocationCoordinate2D(latitude: place.latitude, longitude: place.longitude), radius: 200),
                 identifier: place.id)
+        }
+        for place in enabled {
+            guard let last = await monitor.record(for: place.id)?.lastEvent else { continue }
+            do { try await observed(last) }
+            catch { errorMessage = error.localizedDescription }
         }
         guard !enabled.isEmpty else {
             eventsGeneration = UUID()
@@ -302,37 +343,65 @@ final class PhonePlaces: NSObject, @preconcurrency CLLocationManagerDelegate {
                     PhoneSenses.shared.wake()
                     await publish()
                 }
-            } catch { errorMessage = "Place monitoring stopped: \(error.localizedDescription)" }
+            } catch {
+                guard !Task.isCancelled, eventsGeneration == generation else { return }
+                errorMessage = "Place monitoring stopped: \(error.localizedDescription)"
+            }
+            guard !Task.isCancelled, eventsGeneration == generation else { return }
+            do {
+                try await save { state in
+                    for index in state.places.indices { state.places[index].reset() }
+                }
+            } catch { errorMessage = error.localizedDescription }
         }
     }
 
+    private static func issue(_ event: CLMonitor.Event) -> String? {
+        if event.authorizationDeniedGlobally { return "Location Services are off." }
+        if event.authorizationDenied || event.authorizationRestricted { return "Location access is off." }
+        if event.accuracyLimited { return "I need Precise Location here." }
+        if event.conditionLimitExceeded { return "This \(PhoneDevice.name) has reached its place limit." }
+        if event.conditionUnsupported { return "This \(PhoneDevice.name) can’t monitor this place." }
+        if event.persistenceUnavailable { return "This \(PhoneDevice.name) can’t save this monitor." }
+        if event.serviceSessionRequired || event.insufficientlyInUse { return "Open the app to resume monitoring." }
+        if event.authorizationRequestInProgress { return "Waiting for location access." }
+        return event.state == .satisfied || event.state == .unsatisfied ? nil : "I can’t tell if you’re here yet."
+    }
+
     private func observed(_ event: CLMonitor.Event) async throws {
-        guard event.state == .satisfied || event.state == .unsatisfied else {
-            errorMessage = "A place could not be monitored. Check Always location and Precise Location in iPhone Settings."
-            return
-        }
-        guard let index = state.places.firstIndex(where: { $0.id == event.identifier && $0.enabled }),
-              let pairing = state.places[index].pairing,
-              pairing == AgentNameCache.fingerprint(iCloudBridge.shared.pairingSecretForPhoneRequests) else { return }
-        let place = state.places[index], inside = event.state == .satisfied
-        guard place.inside != inside else { return }
-        guard state.pending.count < 128 else { throw DeviceSyncError.underlying(message: "Place events are waiting to sync. Open the app when connected.") }
         try await save { state in
-            guard let index = state.places.firstIndex(where: { $0.id == place.id && $0.enabled && $0.pairing == pairing }),
-                  state.places[index].inside != inside else { return }
-            let previousInside = state.places[index].inside
-            state.places[index].inside = inside
-            if previousInside != nil || inside {
-                let event = PhonePlaceEvent(id: "place-\(place.id)-\(event.date.timeIntervalSince1970)-\(inside)",
-                    placeID: place.id, name: place.name,
-                    transition: previousInside == nil ? .at : inside ? .arrived : .left, timestamp: event.date)
-                state.pending.append(Pending(event: event, pairing: pairing))
+            guard self.canMonitor,
+                  let index = state.places.firstIndex(where: { $0.id == event.identifier && $0.enabled }),
+                  let pairing = state.places[index].pairing,
+                  pairing == AgentNameCache.fingerprint(iCloudBridge.shared.pairingSecretForPhoneRequests),
+                  let since = state.places[index].monitoredSince, event.date >= since,
+                  event.date > (state.places[index].observedAt ?? .distantPast), event.date <= Date() else { return }
+            let place = state.places[index]
+            state.places[index].observedAt = event.date
+            state.places[index].issue = Self.issue(event)
+            guard state.places[index].issue == nil else {
+                state.places[index].inside = nil
+                return
             }
+            let inside = event.state == .satisfied
+            state.places[index].inside = inside
+            guard place.inside != inside, place.inside != nil || inside else { return }
+            guard state.pending.count < 128 else {
+                state.places[index].inside = nil
+                state.places[index].observedAt = place.observedAt
+                state.places[index].issue = "I’m waiting to sync earlier visits."
+                return
+            }
+            let reading = PhonePlaceEvent(id: "place-\(place.id)-\(event.date.timeIntervalSince1970)-\(inside)",
+                placeID: place.id, name: place.name,
+                transition: place.inside == nil ? .at : inside ? .arrived : .left, timestamp: event.date)
+            state.pending.append(Pending(event: reading, pairing: pairing))
         }
     }
 
     func publish() async {
-        guard available, !publishing else { return }
+        if !available { _ = restorationTask; return }
+        guard reconcileTask == nil, !publishing else { return }
         guard iCloudBridge.shared.usesCloudKitDeviceTransport else {
             if !state.pending.isEmpty { errorMessage = "Place events are waiting for the paired CloudKit connection." }
             return
@@ -347,9 +416,11 @@ final class PhonePlaces: NSObject, @preconcurrency CLLocationManagerDelegate {
                 continue
             }
             do {
+                let key = try await PhoneSigningIdentity.shared.key()
+                let device = DeviceApprovalSignature.deviceID(publicKey: key.publicKey.rawRepresentation)
                 _ = try await iCloudBridge.shared.sendChatMessage(id: pending.event.id,
                     text: String(decoding: try JSONEncoder().encode(pending.event), as: UTF8.self),
-                    metadata: ["kind": PhonePlaceEvent.messageKind], preparedMessage: pending.envelope,
+                    metadata: ["kind": PhonePlaceEvent.messageKind, "device": device], preparedMessage: pending.envelope,
                     expectedPairing: pending.pairing,
                     onPrepared: { message in
                         guard self.state.pending.contains(where: { $0.event.id == pending.event.id }),
@@ -381,7 +452,9 @@ final class PhonePlaces: NSObject, @preconcurrency CLLocationManagerDelegate {
                 return try held.store.thing(ZoneName.letter(pending.event.id)) == nil
             }.map(\.event.id))
             guard !taken.isEmpty else { return }
+            let wasFull = state.pending.count >= 128
             try await save { $0.pending.removeAll { taken.contains($0.event.id) } }
+            if wasFull { resume() }
         } catch { errorMessage = "What the Mac took could not be saved: \(error.localizedDescription)" }
     }
 
@@ -392,7 +465,7 @@ final class PhonePlaces: NSObject, @preconcurrency CLLocationManagerDelegate {
     }
 
     func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
-        alwaysAllowed = manager.authorizationStatus == .authorizedAlways
+        canMonitor = manager.authorizationStatus == .authorizedAlways && manager.accuracyAuthorization == .fullAccuracy
         if locating { requestFix() }
         if monitor != nil { resume() }
         else if available { PhoneSenses.shared.wake() }
@@ -440,16 +513,16 @@ struct PhonePlacesSettings: View {
     private var face: PartFace {
         var sections: [PartFace.Section] = [.init(id: "places", title: "Places", footer: """
             Enabled place names and arrival/departure times travel through your paired iCloud connection to the Mac and its selected AI provider. \
-            Saved names and switches are shared when requested, including disabled places; coordinates stay on this phone. Places cover about 200 metres. \
+            Saved names and switches are shared when requested, including disabled places; coordinates stay on this \(PhoneDevice.name). Places cover about 200 metres. \
             iOS may delay updates. Save a location, then enable its place.
             """, rows: places.places.map { place in
-                .init(id: place.id, title: place.name, actions: [.init(id: "delete", label: "Delete", role: .destructive,
+                .init(id: place.id, title: place.name, detail: place.issue, actions: [.init(id: "delete", label: "Delete", role: .destructive,
                     call: .init("phone.place.remove", ["id": .string(place.id)]))],
                     control: .init(on: place.enabled, call: .init("phone.place.enable", ["id": .string(place.id)])))
             })]
-        if places.places.contains(where: \.enabled), !places.alwaysAllowed {
-            sections.append(.init(id: "permission", rows: [.init(id: "settings", title: "Enabled places need Always location access.",
-                actions: [.init(id: "open", label: "Open iPhone Settings", call: .init("phone.settings.open"))])]))
+        if places.places.contains(where: \.enabled), !places.canMonitor {
+            sections.append(.init(id: "permission", rows: [.init(id: "settings", title: "Enabled places need Always and Precise Location.",
+                actions: [.init(id: "open", label: "Open \(PhoneDevice.name) Settings", call: .init("phone.settings.open"))])]))
         }
         sections.append(.init(id: "new-place", title: "Save this location", rows: [], block: .init(kind: "form", key: "new-place",
             fields: [.init(id: "name", label: "Place name", value: .string("Home"), placeholder: "Home, Work, or another name", required: true)],
@@ -460,7 +533,7 @@ struct PhonePlacesSettings: View {
     }
 
     private var door: ClosureFaceDoor {
-        ClosureFaceDoor(open: { _ in }, waitingOn: "this iPhone's location and saved places") { submission in
+        ClosureFaceDoor(open: { _ in }, waitingOn: "this \(PhoneDevice.name)'s location and saved places") { submission in
             if submission.checking {
                 do {
                     if submission.expectedCall.action == "phone.place.add" {
@@ -511,8 +584,7 @@ struct PhonePlacesSettings: View {
                     if let error = places.errorMessage { throw PhoneLocalSetting.failure(error) }
                     return .init(words: "Place deleted.", effects: .known, accepted: true)
                 case "phone.settings.open":
-                    guard let url = URL(string: UIApplication.openSettingsURLString) else { throw PhoneLocalSetting.refusal("iPhone Settings has no URL.") }
-                    guard await UIApplication.shared.open(url) else { throw PhoneLocalSetting.failure("iPhone Settings could not be opened.") }
+                    try await PhoneLocalSetting.openSettings()
                     return .init(effects: .none, accepted: true)
                 default: throw PhoneLocalSetting.refusal("This Places action is unavailable.")
                 }

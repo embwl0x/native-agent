@@ -52,7 +52,7 @@ extension TranscriptDocumentController {
     private func turnLineReported(_ report: TranscriptTurnLine.Report) {
         guard report != turnLineReport else { return }
         turnLineReport = report
-        refreshTurnLine()
+        didMove()
     }
 
     func refreshTurnLine() {
@@ -113,7 +113,6 @@ extension TranscriptDocumentController {
         if let handle, handle.controller === self, handle.turnLineRides != rides { handle.turnLineRides = rides }
         guard ride != turnLineRide else { return }
         turnLineRide = ride
-        noteSight()
         if let ride, let reach = hoverReach, ride.overlaps(reach) { setHover(nil, code: model.codeCopy) }
         if model.hover != nil || model.codeCopy != nil { rehover() }
     }

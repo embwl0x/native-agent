@@ -46,18 +46,19 @@ without a zone gives no exact local time.
 
 ## When a night is due
 
-While **An inner life** is off, automatic nights, dreams, weekly consolidation and overnight revision
-are suspended. Old night invitations expire. Switching it back on brings the current absence
-up for consideration again. Nothing is posted until the user has been away 30 minutes. The night considers the hour's active share,
-observed absence and elapsed time since the latest checked completion in its
-[attention path](SUBCONSCIOUS.md#attention). One night happening is posted per absence and
-local hour, whichever process notices it: the minute the user's absence began and the hour's start
-identify it, so a relaunch or a Mac wake inside the same absence and hour posts nothing new. The
-user's return begins a new absence. The kind is part of that identity. Under 48 hours since the
-latest checked completion the happening is `world` ("the user is away"); at 48 hours, or with no
-completed night on record, it is `body` ("my body needs a night"). The night's next reading falls
-due at the 48-hour mark, so crossing it inside the same absence and hour posts the `body`
-happening once as a real escalation. The latest completed
+[Inner life](SETTINGS.md#my-inner-life) suspends automatic nights when off.
+Reconsider the current absence when enabled. `NativeCognitionRuntime.senseNight`
+waits for 30 minutes away. Deduplicate by departure minute, local hour start and
+kind across relaunch and wake.
+
+- Before 48 hours since the latest completed night, post `world`. The shipped
+  [`weigh`](../Resources/abilities/turn.js) votes for rest after 30 hours,
+  or after 16 with a known active share below half.
+- At 48 hours or without a completed night, post an owed `body` invitation.
+  Crossing that boundary inside the hour can therefore escalate once.
+  [Attention](SUBCONSCIOUS.md#attention) owns delivery.
+
+The latest completed
 night is the newest accounting row whose `since` comes before its `through`; equal ones record unfinished accounting. The next accounting, an
 explicit sleep's included, starts where the newest row ended, or at that row's own time when its cursors do not read.
 When the record itself cannot be read, no night is asked for and the failure [is a fault](EXPERIENCE.md#a-fault-is-read).

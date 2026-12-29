@@ -1,3 +1,4 @@
+// Blueprint: | `canvas-accessibility.js` | Figma canvas from accessibility and recognized window text |
 // Canvas example: exposed AX plus independently recognized window text.
 function read(request) {
     const K = NativeKit, material = sense.source.read();

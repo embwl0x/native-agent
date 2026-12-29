@@ -24,9 +24,9 @@ final class Met: Sendable {
                                 door: turn.arrivalSurface(authorizing: surface), steeredBy: turn.steeringStamp())
     }
 
-    @concurrent static func open(_ reading: ContextQueryEmbeddingValue?, pointsBack: Bool, surface: String, session: String?,
+    @concurrent static func open(_ reading: ContextQueryEmbeddingValue?, saysLittle: Bool, surface: String, session: String?,
                                  turn: Turn) async -> Met? {
-        guard !pointsBack, !turn.looksFresh, let reading, let vector = reading.ask, let session,
+        guard !saysLittle, !turn.looksFresh, let reading, let vector = reading.ask, let session,
               let audience = Self.audience(of: turn, surface: surface) else { return nil }
         do {
             var beside = try await ExperienceStore.at(turn.dataRoot).beside(vector, epoch: reading.modelFingerprint, audience: audience, besides: turn.id)

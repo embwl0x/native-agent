@@ -11,11 +11,12 @@ actor Presences {
     struct Reading: Sendable, Equatable {
         var presences: [Presence] = []
         var unread: [String: String] = [:]
+        var writing: [String: Presence] = [:]
     }
 
     enum Stand: Sendable { case running(Date?), stopped(Date) }
 
-    private enum Source: CaseIterable, Sendable { case claude, codex, openRollouts }
+    private enum Source: CaseIterable, Sendable { case claude, codex, openRollouts, written }
 
     private struct Arrival: Sendable {
         let peer: String
@@ -51,6 +52,7 @@ actor Presences {
     private(set) var claudeLook = ClaudeLook()
     var claudeSummaries: [String: Summary] = [:]
     private var codexLook = CodexLook()
+    private var codexHome: (contact: AgentPeerContact, folder: URL)?
     private var arrivals: [String: Arrival] = [:]
     private var published = Reading()
     private var unread: [String: String] = [:]
@@ -132,8 +134,7 @@ actor Presences {
 
     private func removeObserver(_ id: UUID) { observers.removeValue(forKey: id) }
 
-    func arrived(peer: String, caller: ContactCaller, client: String?) async {
-        let session = caller.conversation(peer: peer)
+    func arrived(peer: String, caller: ContactCaller, session: String, client: String?) async {
         guard var arrival = arrivals[session] else {
             arrivals[session] = Arrival(peer: peer, caller: caller, at: Date(), client: client)
             await look([])
@@ -159,6 +160,9 @@ actor Presences {
             pending = []
             if sources.contains(.claude) { await readClaude() }
             if !sources.isDisjoint(with: [.codex, .openRollouts]) { await readCodex(moved: sources.contains(.codex)) }
+            else if sources.contains(.written), let codexHome {
+                codexLook = await codexLook.reading(for: codexHome.contact, in: codexHome.folder)
+            }
             looked = true
             publish()
         } while !pending.isEmpty
@@ -186,6 +190,7 @@ actor Presences {
     private func readCodex(moved: Bool) async {
         let contact = JobDoors.SessionContact.codex
         unread[contact.rawValue] = nil
+        codexHome = nil
         guard let peer = try? contact.select(nil, root: root) else {
             codexLook = CodexLook()
             follow([], .codex)
@@ -198,6 +203,7 @@ actor Presences {
             codexLook = try await codexLook.holding(in: home, moved: moved)
             follow(codexLook.followed.union([CodexLook.index(home).path]))
             codexLook = await codexLook.reading(for: peer, in: home)
+            codexHome = (peer, home)
         } catch {
             codexLook = CodexLook()
             unread[contact.rawValue] = error.localizedDescription
@@ -213,10 +219,16 @@ actor Presences {
         if codexLook.sessions != nil, !codexLook.isWhole {
             gaps[JobDoors.SessionContact.codex.rawValue] = "Which Codex threads are open, or where one of them stands, could not be read whole."
         }
-        let next = Reading(presences: (recorded + told(beside: claudeLook.presences + codexLook.presences)).sorted {
+        var next = Reading(presences: (recorded + told(beside: claudeLook.presences + codexLook.presences)).sorted {
             let first = $0.since ?? .distantPast, second = $1.since ?? .distantPast
             return first == second ? $0.session < $1.session : first > second
         }, unread: gaps)
+        if let since = recorded.compactMap(\.questionAt).min() {
+            for here in claudeLook.writing(after: since) { next.writing[here.address] = here }
+            for here in codexLook.presences + codexLook.saved where here.launcher == nil {
+                if let at = here.exchange.writtenAt, at > since { next.writing[here.address] = here }
+            }
+        }
         followProcesses(next.presences)
         guard next != published else { return }
         Self.tellEndings(from: published.presences, to: next.presences, dataRoot: root)
@@ -225,13 +237,14 @@ actor Presences {
     }
 
     private func told(beside recorded: [Presence]) -> [Presence] {
-        guard !arrivals.isEmpty else { return [] }
         let peers = Set(recorded.map(\.peer))
+        let missing = arrivals.filter { _, arrival in
+            arrival.left == nil ? !recorded.contains { $0.peer == arrival.peer && $0.process == arrival.caller } : !peers.contains(arrival.peer)
+        }
+        guard !missing.isEmpty else { return [] }
         let names = Dictionary(((try? AgentPeerStore(dataRoot: root).list()) ?? []).map { ($0.id, $0.name) }, uniquingKeysWith: { first, _ in first })
-        return arrivals.compactMap { session, arrival in
+        return missing.compactMap { session, arrival in
             guard let name = names[arrival.peer] else { return nil }
-            if arrival.left == nil ? recorded.contains(where: { $0.peer == arrival.peer && $0.process == arrival.caller })
-                : peers.contains(arrival.peer) { return nil }
             return Presence(peer: arrival.peer, name: name, session: session, title: Presence.kept(arrival.client, 120),
                             standing: arrival.left == nil ? .unknown : .closed, since: arrival.left ?? arrival.at, known: .told,
                             process: arrival.left == nil ? arrival.caller : nil)
@@ -276,7 +289,7 @@ actor Presences {
         let changes = paths.isEmpty ? nil : EventDeadlinePhysiology.storeAndFileEvents(paths: paths.map { URL(fileURLWithPath: $0) })
         let task = changes.map { changes in
             Task { [weak self] in
-                for await _ in changes { await self?.look([.openRollouts]) }
+                for await _ in changes { await self?.look([.written]) }
             }
         }
         files.task?.cancel()

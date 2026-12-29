@@ -10,7 +10,14 @@ struct SelfDocument: DoorThing {
         let why: String
     }
 
+    struct Undertaking: Codable, Sendable {
+        let paragraph: Int
+        let occasion: String
+        let clause: String
+    }
+
     let kind: String
+    var undertakings: [Undertaking]?
     var content: String?
     var truncated: Bool?
     var sizeBytes: Int?

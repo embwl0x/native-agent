@@ -26,7 +26,7 @@ public struct TelegramRestartBridge: Sendable {
                 reply: "NativeAgent restart is pending. The replacement launch settles receipt \(receipt).",
                 afterReplySent: armTerminate)
         case .cooldown(let duration, let retryAfterSeconds, _, _):
-            let retry = String(format: "%.0f", retryAfterSeconds)
+            let retry = unsafe String(format: "%.0f", retryAfterSeconds)
             let window = duration.truncatingRemainder(dividingBy: 60) == 0
                 ? "\(Int(duration / 60)) minutes" : "\(Int(duration)) seconds"
             return TelegramSlashDispatchOutcome(

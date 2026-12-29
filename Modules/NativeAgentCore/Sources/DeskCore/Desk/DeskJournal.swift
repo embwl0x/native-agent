@@ -19,8 +19,25 @@ extension DeskStore {
             }).ops[0]
         }
     }
+    public struct Edit: Sendable {
+        public let item: DeskItem
+        public let op: DeskOp
+    }
+
+    func commitEdit(_ ops: [DeskOp], feed: DeskFeed, index: Int = 0) async throws -> Edit {
+        let op = ops[index], state = feed.state
+        guard let item = feed.reduction.item(op.handle) else { throw DeskError.unknownHandle(op.handle) }
+        switch op.body {
+        case .markNotified: break
+        default: try checkHoldsUnlocked([item], in: state)
+        }
+        let written = try await commitUnlocked(ops, feed: feed, requestedIndex: index)
+        guard let saved = written.state.items.first(where: { $0.handle == op.handle }) else { throw DeskError.unknownHandle(op.handle) }
+        return Edit(item: saved, op: written.ops[index])
+    }
+
     @discardableResult
-    func appendValidated(_ op: DeskOp, note: String? = nil, sources: [String] = []) async throws -> DeskOp {
+    func appendValidated(_ op: DeskOp, note: String? = nil, sources: [String] = []) async throws -> Edit {
         try await DurableFiles.withFileLock(opsPath) {
             let feed = try await readFeedUnlocked()
             let state = feed.state
@@ -60,7 +77,7 @@ extension DeskStore {
                 stamped.endingSources = sources
             }
             ops.append(stamped)
-            return try await commitUnlocked(ops, feed: feed, requestedIndex: index).ops[index]
+            return try await commitEdit(ops, feed: feed, index: index)
         }
     }
     @discardableResult
@@ -68,7 +85,6 @@ extension DeskStore {
         _ ops: [DeskOp],
         feed: DeskFeed,
         requestedIndex: Int? = nil,
-        atomicBatch: Bool = false,
         didAppend: @Sendable () -> Void = {},
         validateStamped: @Sendable (DeskOp) throws -> Void = { _ in }
     ) async throws -> (state: DeskState, ops: [DeskOp]) {
@@ -115,9 +131,9 @@ extension DeskStore {
         let stamped = try DeskOp.asSaved(rows)
         let isAsLeft = held.value.map { $0.journal == SnapshotTailOpLog.fileStamp(opsPath) } == true
         held.takeOut()
-        try await appendOpsUnlocked(stamped, atomicBatch: atomicBatch, fileOpCount: next.fileOpCount)
+        try await appendOpsUnlocked(stamped, fileOpCount: next.fileOpCount)
         next.append(stamped)
-        holdFolded(next, life: life, journal: isAsLeft ? SnapshotTailOpLog.fileStamp(opsPath) : nil)
+        let published = holdFolded(next, life: life, journal: isAsLeft ? SnapshotTailOpLog.fileStamp(opsPath) : nil)
         didAppend()
         changeBus.emit(StoreChange(store: .desk, path: opsPath))
         do {
@@ -127,13 +143,13 @@ extension DeskStore {
                 "Desk append committed. Compaction did not finish at \(opsPath.path, privacy: .private): \(error.localizedDescription, privacy: .private)"
             )
         }
-        return (next.state, stamped)
+        return (published.now, stamped)
     }
-    private func appendOpsUnlocked(_ ops: [DeskOp], atomicBatch: Bool, fileOpCount: Int) async throws {
+    private func appendOpsUnlocked(_ ops: [DeskOp], fileOpCount: Int) async throws {
         Self.truthRevision.withLock { $0 += 1 }
         defer { Self.truthRevision.withLock { $0 += 1 } }
         let rows = ops.map { $0.toJSON() }
-        guard atomicBatch else { return try await DurableFiles.appendJSONLDurable(rows, to: opsPath) }
+        guard ops.count > 1 else { return try await DurableFiles.appendJSONLDurable(rows, to: opsPath) }
         var tail: Data
         do { tail = try Data(contentsOf: opsPath) }
         catch CocoaError.fileReadNoSuchFile where fileOpCount == 0 { tail = Data() }

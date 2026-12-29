@@ -161,13 +161,15 @@ extension HUDController {
 
     func judgeLines() {
         judgeVisit()
-        for watch in watches { rest(.line(watch.page)) }
+        var waiting = Set(readings.keys)
+        defer { for thing in waiting { rest(thing) } }
         guard isOn, !watches.isEmpty, let card = panels[.presence] else { return }
         cardCovered = covered(card)
         guard shows(card), !cardCovered, !card.lift.away, placesHolds.isEmpty, let visible = cardScreen?.visibleFrame else { return }
         guard visible.contains(glass(card)) else { return }
         for (page, line) in linesDrawn where visit?.page != page {
             guard line == lines[page], line.host == .card, line.readable, line.line.tone == .done || line.line.calm && !calmRead.contains(page) else { continue }
+            waiting.remove(.line(page))
             guard reads(.line(page), line) else { continue }
             if line.line.calm { calmRead.insert(page) }
             say(.read(line.line), of: page, showing: line.showing)

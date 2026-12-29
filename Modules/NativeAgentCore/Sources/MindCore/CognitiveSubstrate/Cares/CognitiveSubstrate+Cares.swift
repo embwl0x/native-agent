@@ -3,7 +3,7 @@ import NativeAgentCore
 import PersistenceCore
 import SenseCore
 import NativeAgentShared
-// Blueprint: | `CognitiveSubstrate+Cares.swift` | Presented cares, embedding sources, provenance-gated care judgments and durable merges; a settled change is published only once it is saved, and made again on a care that moved meanwhile; a movement of the agent's own is worked out aside and held once it is saved |
+// Blueprint: | `CognitiveSubstrate+Cares.swift` | Presented cares, the nearest ones let go among them so the same matter is never held again as new, embedding sources, provenance-gated care judgments and durable merges; a settled change is published only once it is saved, and made again on a care that moved meanwhile; a movement of the agent's own is worked out aside and held once it is saved |
 
 struct CognitiveCareMoved: Error {}
 
@@ -15,7 +15,7 @@ extension CognitiveSubstrate {
         let seedOrder = Self.careSeedDefinitions.map { careSeedID($0.key) }
         let seeds = cares.values.filter { $0.origin == .seed }
             .sorted { (seedOrder.firstIndex(of: $0.id) ?? .max) < (seedOrder.firstIndex(of: $1.id) ?? .max) }
-        let others = cares.values.filter { $0.origin != .seed && $0.fadedAt == nil }
+        let others = cares.values.filter { $0.origin != .seed && ($0.fadedAt == nil || $0.letGo != nil) }
         let cosines = try await careCosines(to: text, among: others, turn: nil)
         var ranked: [(care: CognitiveCare, cosine: Double)] = []
         for care in others {
@@ -26,7 +26,9 @@ extension CognitiveSubstrate {
             if $0.care.updatedAt != $1.care.updatedAt { return $0.care.updatedAt > $1.care.updatedAt }
             return $0.care.id.uuidString < $1.care.id.uuidString
         }
-        let detailed = seeds + ranked.prefix(Self.detailedGrownCares).map(\.care)
+        let dropped = ranked.prefix(Self.detailedGrownCares).map(\.care).filter { $0.letGo != nil }
+        ranked.removeAll { $0.care.letGo != nil }
+        let detailed = seeds + ranked.prefix(Self.detailedGrownCares).map(\.care) + dropped
         var remaining = seeds.reduce(0) { $0 + Self.careUnderstanding($1).count }
         var titles: [CognitiveCareLine] = []
         for (care, _) in ranked.dropFirst(Self.detailedGrownCares) {
@@ -73,11 +75,14 @@ extension CognitiveSubstrate {
     }
 
     private static func careUnderstanding(_ care: CognitiveCare) -> String {
-        care.story.last { $0.understood != nil }.flatMap(\.understood).map { " | understood: \($0)" } ?? ""
+        care.story.last { $0.understood != nil }?.gist.map { " | understood: \($0)" } ?? ""
     }
 
     static func careLineText(_ care: CognitiveCare, understanding: Bool = true) -> String {
-        "(\(care.depth.rawValue)) \(care.about)"
+        if let gone = care.letGo {
+            return "(let go \(MemoryDataProvenance.dayKey(gone.at))) \(care.about) | \(gone.note)"
+        }
+        return "(\(care.depth.rawValue)) \(care.about)"
             + (care.stance.map { " | stance: \($0.text)" } ?? "")
             + careOpenText(care)
             + (understanding ? careUnderstanding(care) : "")
@@ -145,13 +150,9 @@ extension CognitiveSubstrate {
         }
         let work = try careWork(judgments, provenance: provenance, stamp: stamp, momentID: momentID,
             joinReflectionTakeaway: joinReflectionTakeaway)
-        if !aside { publishCareWork(work) }
+        if !aside { cares.merge(work.moved) { _, moved in moved } }
         return try await persistCareJudgments(work, provenance: provenance, generation: generation,
             stamp: stamp, momentID: momentID, reflectionReceipt: reflectionReceipt, aside: aside)
-    }
-
-    private func publishCareWork(_ work: CareWork) {
-        cares.merge(work.moved) { _, moved in moved }
     }
 
     private typealias CareWork = (moved: [UUID: CognitiveCare], touched: [UUID], relived: [UUID], created: Int, refused: Int)
@@ -189,13 +190,18 @@ extension CognitiveSubstrate {
             case .new(let about, let between):
                 guard provenance.trusted else { refused += 1; continue }
                 let with = between && !provenance.appAuthored ? [provenance.speaker] : []
-                let newID = momentID.map { Self.momentCareID($0, ordinal: ordinal) } ?? dependencies.makeUUID()
+                let newID = momentID.map { Self.momentCareID($0, ordinal: ordinal) }
+                    ?? (judgment.again == true ? judgment.move : nil) ?? dependencies.makeUUID()
+                let name = MemoryStorage.sameWordsKey(String(about.prefix(CognitiveCare.aboutCharacters)))
                 let original = moved[newID] ?? cares[newID] ?? cares.values.first(where: { $0.birthIDs?.contains(newID) == true })
                 if let original {
                     guard let mine = workingCare(original.id) else {
                         throw CognitiveCareNotSaved(detail: "a merged care's survivor is missing or cyclic")
                     }
                     guard !alreadyLived(mine.id) else { relived.append(mine.id); continue }
+                    care = mine
+                } else if let gone = cares.values.first(where: { $0.letGo != nil && MemoryStorage.sameWordsKey($0.about) == name }),
+                          let mine = workingCare(gone.id) {
                     care = mine
                 } else {
                     care = CognitiveCare(
@@ -204,8 +210,9 @@ extension CognitiveSubstrate {
                     created += 1
                 }
             }
+            guard care.letGo == nil || judgment.move != nil || judgment.by.current == .agent && judgment.acted == true else { refused += 1; continue }
             let current = care.story.last.map { provenance.at >= $0.at } ?? true
-            let asks = provenance.trusted && current && holdsQuestions(care) ? judgment.open : nil
+            let asks = provenance.trusted && current ? judgment.open : nil
             let closed = provenance.trusted && current ? Self.careQuestionsClosed(by: judgment, on: care, asking: asks) : []
             let closesGap = !closed.isEmpty && judgment.closes && judgment.open == nil
             var movement = CognitiveCare.Moment(at: provenance.at, moved: judgment.moved, by: judgment.by, who: who,
@@ -217,11 +224,14 @@ extension CognitiveSubstrate {
                 movement.sharedAt = judgment.shared?.at
             }
             if provenance.trusted, current {
-                movement.understood = judgment.understood.map { String($0.prefix(CognitiveCare.understoodCharacters)) }
+                movement.understood = judgment.understood
             }
             care.record(movement) { care in
                 care.questions.removeAll { closed.contains($0) }
                 if let asks { care.ask(asks, outside: judgment.outside, at: provenance.at) }
+            }
+            if judgment.again == true, asks != nil, let question = care.questions.first, let move = judgment.move {
+                care.again = .init(question: question.id, move: move)
             }
             if provenance.trusted, current, let stance = judgment.stance {
                 Self.settleCareStance(stance, source: provenance.source, at: provenance.at, care: &care)
@@ -239,14 +249,24 @@ extension CognitiveSubstrate {
         let (touched, relived) = (work.touched, work.relived)
         let now = dependencies.now()
         if aside {
-            let before = touched.map { cares[$0] }
-            try await saveCares(touched, at: now, as: work.moved)
+            var saving = work.moved
+            let choosing = saving.values.contains { $0.again != nil && $0.again != cares[$0.id]?.again }
+            if choosing {
+                for var old in cares.values where old.again != nil && saving[old.id] == nil {
+                    old.again = nil
+                    saving[old.id] = old
+                }
+            }
+            let ids = Array(saving.keys)
+            let before = ids.map { cares[$0] }
+            try await saveCares(ids, at: now, as: saving)
             guard generation == caringAppraisalGeneration else { throw CognitiveWriteDiscarded() }
-            guard touched.map({ cares[$0] }) == before else {
-                try await saveCares(touched, at: now)
+            guard ids.map({ cares[$0] }) == before,
+                  !choosing || !cares.values.contains(where: { $0.again != nil && saving[$0.id] == nil }) else {
+                try await saveCares(ids, at: now)
                 throw CognitiveCareMoved()
             }
-            publishCareWork(work)
+            cares.merge(saving) { _, moved in moved }
         }
         var fields: [String: JSONValue] = [
             "cares": .array(touched.map { .string($0.uuidString) }),
@@ -347,8 +367,7 @@ extension CognitiveSubstrate {
             var effects = artifacts + receipts
             if let nights { effects.append(try careNightsArtifact(nights)) }
             if companions.contains(where: { reflectionDispositionClaims.contains($0.id) }) {
-                effects.append(CognitiveArtifactWrite(kind: "disposition", id: stableArtifactID("disposition"),
-                    status: "current", score: (disposition.valence + 1) / 2, payload: dispositionArtifactPayload()))
+                effects += dispositionArtifacts(at: now)
             }
             try await persistArtifactTransition(epoch: epoch, artifacts: effects, at: now)
         } catch let discarded as CognitiveWriteDiscarded { throw discarded }

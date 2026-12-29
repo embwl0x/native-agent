@@ -105,7 +105,8 @@ extension ChatActions {
                     try await context.client.traceCalls(turn: context.turn, args: input)
                 }, toolClass: .read, capabilities: [.toolCall],
                 description: """
-                    My kept arguments for one action, such as shell.run commands. Filter by turn or receipt. Excludes secrets, redactions and over 16 KiB.
+                    My kept arguments for one action that worked, such as shell.run commands. Filter by turn or receipt. Excludes secrets, redactions and over 16 KiB. \
+                    For ones that did not, trace.receipts {name, status:"refused"} or "failed" lists theirs.
                     """
             ),
         ]

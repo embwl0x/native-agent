@@ -32,10 +32,10 @@ extension TranscriptDocumentController {
             switch try await client.act(.findInTranscript(TranscriptFindAsk(session: sessionID, reader: readerID, words: words, known: known))) {
             case .transcriptFind(let answer):
                 if let whole = answer.completed(by: held) { return whole }
-                guard known != nil else { throw TranscriptFaceReply.unexpected }
+                guard known != nil else { throw FaceActReply.unexpectedTranscript }
                 known = nil
             case .failed(let failure), .refused(let failure): throw failure
-            default: throw TranscriptFaceReply.unexpected
+            default: throw FaceActReply.unexpectedTranscript
             }
         }
     }
@@ -60,7 +60,7 @@ extension TranscriptDocumentController {
 
     func stand(again place: TranscriptPlace?) {
         guard let place else { return goToLatest() }
-        pendingReveal = nil
+        chooseDestination()
         pendingPlace = place
         restorePlace()
     }
@@ -70,11 +70,6 @@ extension TranscriptDocumentController {
         guard pendingReveal?.spot != nil else { return false }
         forgetReveal()
         return true
-    }
-
-    func forgetReveal() {
-        pendingReveal = nil
-        model.waitingForCompleteDocument = asksForHistory
     }
 
     func readerTookOver() {
@@ -197,6 +192,7 @@ extension TranscriptDocumentController {
             scroll(toOriginY: stood)
         }
         scrollView.updateFade()
+        noteSight()
     }
 
     func endOrigin(_ end: CGFloat) -> CGFloat {
@@ -205,7 +201,7 @@ extension TranscriptDocumentController {
     }
 
     private var findBand: ClosedRange<CGFloat> {
-        let top = readingTop + finding.room
+        let top = sightTop
         return top...max(top, readingBottom - NativeAgentSpacing.xl)
     }
 

@@ -10,6 +10,11 @@ struct RecordReading: DoorAnswer {
         let last: String
     }
 
+    struct Looks: Codable, Sendable {
+        let count: Int
+        let readWith: ActionCall
+    }
+
     let of: String
     let matchedTotal: Int
     var first: String?
@@ -17,6 +22,7 @@ struct RecordReading: DoorAnswer {
     var by: String?
     var groups: [Group]?
     var groupsOmitted: Int?
+    var looks: Looks?
     var items: [JSONValue]?
     var returned: Int?
     var selected: Int?

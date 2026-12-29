@@ -11,10 +11,10 @@ public enum NativeAppSecretRedactor {
 
     private static let home = NSHomeDirectory()
 
-    private static let memo = TextMemo<String>(byteBound: 16 << 20)
+    private static let memo = TextMemo<String?>(byteBound: 2 << 20)
 
     public static func redactText(_ value: String) -> String {
-        memo.value(for: value) { text in
+        memo.redacted(value) { text in
             TurnSecretRedactor.redactText(
                 NativeAgentSecretRedactor.redactText(text), patterns: appOnlyPatterns
             ) { kind, value in value == home ? "~" : NativeAgentSecretRedactor.digestReplacement(kind, value) }

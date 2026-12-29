@@ -111,6 +111,7 @@ public actor GrantedSenses {
     }
 
     private func follow(dataRoot root: URL) async {
+        guard !Task.isCancelled else { return }
         var wanted = Source.allCases.filter { $0 != .files }.map { Sense(source: $0) }
         do {
             let shared = try ConnectorRegistryActions.listWorkspaces(root: root)
@@ -120,6 +121,7 @@ public actor GrantedSenses {
                 close(ear.sense.key)
                 try await lose(ear.sense, dataRoot: root)
             }
+            guard !Task.isCancelled else { return }
             try Self.forgetFolders(besides: shared, dataRoot: root)
             unreadable[Source.files.rawValue] = nil
         } catch { say("Shared folders could not be read: " + error.localizedDescription, about: Source.files.rawValue) }
@@ -128,6 +130,7 @@ public actor GrantedSenses {
         for key in Array(ears.keys) where !keys.contains(key) { close(key) }
         failing = failing.filter { keys.contains($0.key) }
         for sense in wanted {
+            guard !Task.isCancelled else { return }
             switch Self.gate(sense, dataRoot: root) {
             case .open:
                 unreadable[sense.key] = nil
@@ -147,10 +150,12 @@ public actor GrantedSenses {
     }
 
     private func lose(_ sense: Sense, dataRoot root: URL) async throws {
-        guard var held = try Self.held(sense, dataRoot: root), held.resting != true else { return }
+        guard !Task.isCancelled, Self.gate(sense, dataRoot: root) == .off,
+              var held = try Self.held(sense, dataRoot: root), held.resting != true else { return }
         try await Attention.postChecked(Happening(.body, subject: "sense:" + sense.key, door: sense.source.rawValue, who: "self",
             words: "I no longer hear \(sense.name): what let me read it was taken away.",
             once: "granted:\(sense.key):\(held.generation):lost"), dataRoot: root)
+        guard try Self.held(sense, dataRoot: root) == held else { return }
         held.resting = true
         held.supplements = nil
         held.telling = nil
@@ -251,10 +256,13 @@ public actor GrantedSenses {
         do {
             guard try await tell(sense, dataRoot: root) else { return }
             let held = try Self.held(sense, dataRoot: root)
-            let written = OwnPIMWrites.noted(in: sense.source)
             guard let reading = try await Self.read(sense, held: held, dataRoot: root) else { return }
-            var news = Self.compare(reading, held: held, sense: sense, mine: OwnPIMWrites.noted(in: sense.source))
-            news.mine += written
+            var news = Self.compare(reading, held: held, sense: sense)
+            if let held, !news.changes.isEmpty {
+                let observed = Set(news.changes.compactMap(\.effect))
+                let own = try await ActConsequences.recognize(observed, since: reading.actsSince ?? held.readAt, dataRoot: root)
+                news.changes.removeAll { $0.effect.map(own.contains) == true }
+            }
             _ = try await settle(news, of: sense, dataRoot: root)
         } catch { failed(error, sense: sense, dataRoot: root) }
     }
@@ -267,7 +275,6 @@ public actor GrantedSenses {
             next.telling = telling.isEmpty ? nil : telling
             try Self.keep(next, of: sense, dataRoot: root)
         }
-        OwnPIMWrites.settle(news.mine, in: sense.source)
         if !news.heard.isEmpty {
             told += 1
             for name in news.heard { heard[sense.source, default: [:]][name] = told }

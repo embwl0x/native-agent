@@ -12,7 +12,7 @@ extension PartFaceSnapshot {
         if let drawn {
             var header = PartFace(title: drawn.title, line: drawn.line, sections: [], opened: drawn.opened)
             if door, let opened = drawn.opened, let heading = drawn.sections.first?.title,
-               PartFace.oneLine(heading, limit: 0) == opened.title { header.opened = nil }
+               PartFace.oneLine(heading) == opened.title { header.opened = nil }
             var words = header.text(lineLimit: lineLimit, door: door)
             if let opened = drawn.opened, header.opened == nil {
                 if !words.isEmpty { words += "\n" }

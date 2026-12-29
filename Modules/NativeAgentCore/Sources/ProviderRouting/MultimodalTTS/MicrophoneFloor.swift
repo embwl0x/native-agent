@@ -24,7 +24,9 @@ public final class MicrophoneFloor {
         earlier?.yield()
     }
 
-    public func release(_ taker: AnyObject) {
-        if holder?.id == ObjectIdentifier(taker) { holder = nil }
+    public func release(_ taker: AnyObject) -> Bool {
+        guard holder?.id == ObjectIdentifier(taker) else { return false }
+        holder = nil
+        return true
     }
 }

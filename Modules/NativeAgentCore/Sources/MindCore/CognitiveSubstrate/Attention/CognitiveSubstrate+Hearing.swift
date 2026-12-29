@@ -56,7 +56,7 @@ extension CognitiveSubstrate {
         return cares.values.filter { !isSuppressed("care:" + $0.id.uuidString, messageTerms: terms) }.flatMap { care -> [Counted] in
             var open: [Counted] = []
             if care.fadedAt == nil, let stance = care.stance, stance.wouldChangeMind.contains(where: { !$0.isWhitespace }) {
-                open.append(Counted(owner: .stance(care: care.id), words: stance.text, ends: stance.wouldChangeMind))
+                open.append(Counted(owner: .stance(care: care.id, view: stance), words: stance.text, ends: stance.wouldChangeMind))
             }
             guard questions, care.listens, care.isHeldAlone else { return open }
             return open + care.questions.filter { !content.contains($0.text) }.map {
@@ -85,7 +85,7 @@ extension CognitiveSubstrate {
             for one in open {
                 switch one.owner {
                 case .question(_, let id): own[id] = one.ends
-                case .stance(let care): own[care] = one.ends
+                case .stance(let care, _): own[care] = one.ends
                 case .plan, .step: asked.append(one.ends)
                 }
             }
@@ -100,7 +100,7 @@ extension CognitiveSubstrate {
                 let listeners = open.compactMap { one -> (id: String, vector: [Float])? in
                     let vector: [Float]? = switch one.owner {
                     case .question(_, let id): found.falsifiers[id]
-                    case .stance(let care): found.falsifiers[care]
+                    case .stance(let care, _): found.falsifiers[care]
                     case .plan, .step: found.queries[one.ends]
                     }
                     return vector.map { (id: one.key, vector: $0) }
@@ -150,8 +150,8 @@ extension CognitiveSubstrate {
         for near in touched.sorted(by: { $0.standout > $1.standout }) {
             switch near.counted.owner {
             case .plan, .step: continue
-            case .stance(let id):
-                guard crossed == nil, let care = cares[id] else { continue }
+            case .stance(let id, let view):
+                guard crossed == nil, let care = cares[id], care.fadedAt == nil, care.stance == view else { continue }
                 crossed = (.init(care: care, standout: near.standout, bar: near.bar), near.passage)
             case .question(let id, let question):
                 guard let care = cares[id] else { continue }

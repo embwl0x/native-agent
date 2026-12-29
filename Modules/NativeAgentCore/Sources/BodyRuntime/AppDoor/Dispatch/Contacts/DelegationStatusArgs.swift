@@ -8,7 +8,7 @@ struct DelegationStatusArgs: DoorArgs {
         One contact or self. Omit for all.
         """)
     static let projectField = DoorFieldDescriptor.string("project", "Project name or path for now.")
-    static let detailField = DoorFieldDescriptor.string("detail", "now for asks and whose move, compact or full for receipts.")
+    static let detailField = DoorFieldDescriptor.string("detail", "now for asks, compact or full to add judged jobs and settled replies, or a job ID. Left out: jobs open or not yet judged, and replies still owed or unconfirmed.")
     static let doorFields = [limitField, offsetField, agentField, detailField, projectField]
 
     let limit: Int?

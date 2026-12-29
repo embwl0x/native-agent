@@ -25,15 +25,20 @@ extension TurnRunner {
             let id = envelope?.verifiedUserId {
             (try? AgentPeerStore(dataRoot: dataRoot).list())?.first(where: { $0.id == id })?.name
         } else { nil }
-        let callerName = contactName.flatMap { name in
-            envelope?.verifiedUserId.flatMap { id -> String? in
-                let prefix = ChatSessionRetention.contactSessionPrefix(owner: id)
-                guard sessionId.hasPrefix(prefix) else { return nil }
-                return ContactCaller(conversation: String(sessionId.dropFirst(prefix.count)), peer: id)?.name(contact: name)
+        let conversation = envelope?.verifiedUserId.flatMap { id -> (peer: String, id: String)? in
+            let prefix = ChatSessionRetention.contactSessionPrefix(owner: id)
+            return contactName != nil && sessionId.hasPrefix(prefix) ? (id, String(sessionId.dropFirst(prefix.count))) : nil
+        }
+        let takenName = conversation.flatMap { held in
+            (try? AgentConversationStore(dataRoot: dataRoot).records()).flatMap {
+                AgentConversationStore.takenName(held.id, agent: "peer:" + held.peer, in: $0)
             }
         }
+        let callerName = contactName.flatMap { name in
+            conversation.flatMap { ContactCaller(conversation: $0.id, peer: $0.peer)?.name(contact: name) }
+        }
         let title: String? = if normalizedRole == "user" {
-            callerName ?? contactName ?? Self.peerBridgeTitle(content: content, source: source, metadata: metadata)
+            takenName ?? callerName ?? contactName ?? Self.peerBridgeTitle(content: content, source: source, metadata: metadata)
                 ?? Self.titleText(preview: Self.previewText(content))
         } else { nil }
         let sourceKey = Self.sessionSourceKey(source: source, turn: turn)
@@ -50,7 +55,7 @@ extension TurnRunner {
             sessionId: sessionId, role: normalizedRole, source: source, sourceKey: sourceKey, kind: turn.rows.threadKind,
             ownedSessionID: turn.rows.ownedSessionID,
             timestamp: timestamp, syncedAt: NativeTimestampFormat.fractionalZulu(clock()),
-            title: title, continuityParticipant: continuityParticipant, continuityScope: continuityScope,
+            title: title, titleNamed: takenName != nil, continuityParticipant: continuityParticipant, continuityScope: continuityScope,
             dataRoot: dataRoot, messagesPath: messagesPath
         ) { path in
             let saved = try await StandingTranscripts.saved(at: path), written = saved.transcript?.written ?? 0
@@ -90,7 +95,7 @@ extension TurnRunner {
     }
 
     nonisolated static func titleText(preview: String) -> String {
-        guard !preview.isEmpty else { return "New Chat" }
+        guard !preview.isEmpty else { return ChatSession.placeholderTitle }
         return String(preview.prefix(60))
     }
 

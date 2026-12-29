@@ -9,7 +9,7 @@ struct MobileFaceRows: View {
     private let sync = iCloudSyncEngine.shared
     private var session: FacePageSession { sync.pageSessions.page(page) }
 
-    private var title: String { QuietToolPage.page(named: page)?.title ?? page }
+    private var title: String { QuietToolPage.title(of: page) }
 
     var body: some View {
         Group {

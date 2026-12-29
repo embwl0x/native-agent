@@ -108,13 +108,15 @@ public struct TelegramUpdateInbox: Sendable {
             let loaded = index.entries
             var found: [TelegramUpdateClaim] = []
             var complete = true
-            for entry in loaded.values.sorted(by: { $0.updateId < $1.updateId }) {
+            let candidates = loaded.values.filter { entry in
+                if entry.damaged == true { return entry.couldMatch(conversation: conversation, runs: runs, chat: chat) }
+                return entry.runs == nil || entry.matches(conversation: conversation, runs: runs, chat: chat)
+            }
+            for entry in candidates.sorted(by: { $0.updateId < $1.updateId }) {
                 if entry.damaged == true {
-                    if entry.couldMatch(conversation: conversation, runs: runs, chat: chat),
-                       FileManager.default.fileExists(atPath: claimPath(updateId: entry.updateId).path) { complete = false }
+                    if FileManager.default.fileExists(atPath: claimPath(updateId: entry.updateId).path) { complete = false }
                     continue
                 }
-                guard entry.runs == nil || entry.matches(conversation: conversation, runs: runs, chat: chat) else { continue }
                 guard let claim = try readClaim(entry, settingAsideIn: &index) else { complete = false; continue }
                 if InboxClaimIndex.Entry(claim).matches(conversation: conversation, runs: runs, chat: chat) { found.append(claim) }
             }
@@ -270,12 +272,12 @@ public struct TelegramUpdateInbox: Sendable {
             let previous = current
             if failedBeforeAnswer { current.failedBeforeAnswer = true }
             if recovering, var retained = current.assistantDelivery {
-                if retained.previewPending == true, delivery?.previewPending == false {
-                    retained.reply = delivery?.reply ?? retained.reply
-                    retained.runs = delivery?.runs
+                if retained.isPreview, let delivery, !delivery.isPreview {
+                    retained.reply = delivery.reply
+                    retained.runs = delivery.runs
+                    retained.imagePaths = delivery.imagePaths
                     retained.previewPending = false
-                }
-                if retained.imagePaths == nil { retained.imagePaths = delivery?.imagePaths }
+                } else if retained.imagePaths == nil { retained.imagePaths = delivery?.imagePaths }
                 current.assistantDelivery = retained
             } else {
                 current.assistantDelivery = delivery
@@ -283,7 +285,7 @@ public struct TelegramUpdateInbox: Sendable {
             }
             if let saved = current.assistantDelivery,
                [.completed, .sentUnconfirmed, .failedBeforeAnswer].contains(current.phase),
-               !saved.isDelivered, !saved.isUnconfirmed, saved.rejectionReason == nil {
+               saved.rejectionReason == nil, !saved.settled {
                 current.phase = .outcomeUnknown
             }
             if current != previous {
@@ -308,10 +310,14 @@ public struct TelegramUpdateInbox: Sendable {
             var claim = try decodeClaim(at: path)
             guard claim.assistantRunId != runId else { return }
             guard claim.settledAssistantRuns[runId] == nil,
-                  let priorRun = claim.assistantRunId, let prior = claim.assistantDelivery,
-                  prior.isDelivered || prior.isUnconfirmed else { throw TelegramUpdateInboxError.malformedClaim(path.lastPathComponent) }
-            claim.settledAssistantRuns[priorRun] = prior.isDelivered
-                ? (claim.failedBeforeAnswer ? "failed_before_answer" : "completed") : "sent_unconfirmed"
+                  let priorRun = claim.assistantRunId, let prior = claim.assistantDelivery else {
+                throw TelegramUpdateInboxError.malformedClaim(path.lastPathComponent)
+            }
+            switch prior.status {
+            case .delivered: claim.settledAssistantRuns[priorRun] = claim.failedBeforeAnswer ? "failed_before_answer" : "completed"
+            case .unconfirmed: claim.settledAssistantRuns[priorRun] = "sent_unconfirmed"
+            case .pending, .preview, .uncertainPreview: throw TelegramUpdateInboxError.malformedClaim(path.lastPathComponent)
+            }
             claim.assistantOriginRunId = claim.assistantOriginRunId ?? claim.assistantRunId
             claim.assistantRunId = runId
             claim.assistantSessionId = sessionId
@@ -339,11 +345,10 @@ public struct TelegramUpdateInbox: Sendable {
         var index = try await loadIndex()
         let loaded = index.entries
         var recovered: [TelegramUpdateClaim] = [], unread = false
-        for entry in loaded.values.sorted(by: { $0.updateId < $1.updateId }) where entry.damaged != true {
-            let recoverable = [.pending, .processing, .awaitingSpeechPermission, .outcomeUnknown].contains(entry.phase)
-            guard recoverable || entry.runs == nil else { continue }
+        let candidates = loaded.values.filter { $0.damaged != true && ($0.recoverable || $0.runs == nil) }
+        for entry in candidates.sorted(by: { $0.updateId < $1.updateId }) {
             guard let claim = try readClaim(entry, settingAsideIn: &index) else { unread = true; continue }
-            if recoverable, claim.phase != .stopped { recovered.append(claim) }
+            if entry.recoverable, claim.phase != .stopped { recovered.append(claim) }
             let current = InboxClaimIndex.Entry(claim)
             if current != entry { index.entries[entry.updateId] = current }
         }
@@ -404,7 +409,7 @@ public struct TelegramUpdateInbox: Sendable {
         }
         if let delivery = claim.assistantDelivery {
             guard !delivery.reply.isEmpty || !(delivery.imagePaths ?? []).isEmpty || delivery.previewPending == true,
-                  delivery.confirmedMessageIds.count <= delivery.packets.joined().count,
+                  delivery.confirmedMessageIds.count <= delivery.packets().joined().count,
                   (0...(delivery.imagePaths?.count ?? 0)).contains(delivery.confirmedImageCount ?? 0) else {
                 throw TelegramUpdateInboxError.malformedClaim(path.lastPathComponent)
             }
@@ -480,6 +485,8 @@ struct InboxClaimIndex: Codable, Sendable {
         var runs: [String]? = nil
         var conversation: String? = nil
         var chat: Int? = nil
+
+        var recoverable: Bool { [.pending, .processing, .awaitingSpeechPermission, .outcomeUnknown].contains(phase) }
 
         func isValid(for id: Int) -> Bool {
             id == updateId && (damaged != true || phase == .quarantined)

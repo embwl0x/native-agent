@@ -167,6 +167,23 @@ final class ScriptObservations: NativeAgentCore.TurnPart, Sendable {
         return .object(fields)
     }
 
+    static func checking(_ action: String, args: JSONValue?, turn: Turn, surface: String) -> (@Sendable (JSONValue) -> JSONValue?)? {
+        guard turn.partID == nil, turn.abilityID == nil, TurnTraceContext.automaticOrigin == nil,
+              let store = current(turn) else { return nil }
+        let observe = store.begin(turn: turn, surface: surface)
+        let call: [String: JSONValue] = ["action": .string(action), "args": args ?? .object([:])]
+        return { receipt in
+            guard ToolResult(receipt).outcome == .succeeded else { return nil }
+            let value = ToolResult.stepAnswer(receipt)
+            guard let fields = value.objectValue,
+                  let suffix = MakeStudio.Evidence.checkedSuffix(call, answer: fields, coverage: coverage(receipt, value: value)),
+                  let note = observe(call, receipt, value), note["not_held"] == nil,
+                  let name = note["result_handle"]?.stringValue,
+                  let read = Lookup(surface: surface).read(name, turn: turn), !read.masked else { return nil }
+            return .array([.string(name + suffix)])
+        }
+    }
+
     fileprivate static func bringingReads(_ ran: JSONValue, script: String, turn: Turn, surface: String) -> JSONValue {
         guard case .object(var fields) = ran, case .array(var notes)? = fields["observations"], !notes.isEmpty,
               let store = current(turn), let kept = store.available(turn: turn, surface: surface) else { return ran }

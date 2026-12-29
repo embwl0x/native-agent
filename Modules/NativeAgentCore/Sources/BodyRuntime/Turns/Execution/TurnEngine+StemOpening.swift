@@ -75,6 +75,10 @@ extension TurnEngine {
                 case .happening: "happening"
                 case .desk: "desk"
                 case .row: "row"
+                case .first: "first"
+                case .settled: "settled"
+                case .signal: "signal"
+                case .news: "news"
                 }
                 wake["trigger"] = .string(reason)
             }
@@ -168,15 +172,20 @@ extension TurnEngine {
         return (name, invocationID, result.isError, record)
     }
 
-    func replayRestart(_ stem: TurnStem, _ restarted: TurnCheckpoint, inFlight: Bool) async throws {
-        guard restarted.hiddenInput != nil || stem.work.resumed.asked else {
-            throw ChatOrchestrationError.underlying("The resumed turn's saved user message is missing; repair its transcript.")
+    private func replayConversation(_ stem: TurnStem, receipts: [SavedDispatch]) async throws {
+        var byID: [String: Int] = [:]
+        for (index, receipt) in receipts.enumerated() {
+            if let id = receipt.invocationID { byID[id] = index }
         }
+        var positions: [Int: Int] = [:]
+        for (index, row) in stem.part.log.enumerated() {
+            if let id = row.objectValue?["start"]?.objectValue?["invocationID"]?.nonblankString {
+                positions[index] = byID.removeValue(forKey: id)
+            }
+        }
+        let matched = Set(positions.values)
         var replay: [LLMMessage] = []
-        var invocationIDs: [String?] = []
-        stem.tally.dispatches = try stem.work.resumed.dispatches.map { receipt in
-            let saved = try receipt.get()
-            invocationIDs.append(saved.invocationID)
+        func append(_ saved: SavedDispatch) throws {
             let id = saved.record.id ?? ""
             let providerName = stem.wire.providerTools.providerName(forInternalName: saved.name) ?? ProviderToolNameMap.providerName(for: saved.name)
             replay.append(try stem.toolCallCodec.replayedCall(id: id, name: providerName, input: saved.record.input))
@@ -185,25 +194,44 @@ extension TurnEngine {
             replay.append(contentsOf: LocalToolImage.continuation([
                 .toolResult(toolUseId: id, content: body, isError: saved.isError),
             ]))
-            return saved.record
         }
-        for choice in restarted.replyChoices ?? [] {
-            let root = remPinsDataRoot ?? defaultDataRoot()
-            if await ChatGeneratedImageArtifacts.replyCopyStands(choice, dataRoot: root) {
-                stem.turn.replyChoices?.restore(choice)
-                continue
+        for index in receipts.indices where !matched.contains(index) { try append(receipts[index]) }
+        let prose = stem.voice.retainedProse
+        var rest = prose[...], through = 0
+        for (index, row) in stem.part.log.enumerated() {
+            if let cut = row.objectValue?["keptEnd"] {
+                guard let end = cut.exactIntegerValue, end > through,
+                      let stop = rest.index(rest.startIndex, offsetBy: end - through, limitedBy: rest.endIndex) else {
+                    throw TurnEngineError.turnPartFailed("The saved speech doesn’t match its turn checkpoint.")
+                }
+                replay.append(.assistantText(String(rest[..<stop]).trimmingCharacters(in: .whitespacesAndNewlines)))
+                rest = rest[stop...]
+                through = end
+            } else if let slot = positions[index] {
+                try append(receipts[slot])
+            } else if let arrival = row.objectValue?["arrival"] {
+                guard arrival.objectValue?["run"]?.stringValue != nil, arrival.objectValue?["words"]?.stringValue != nil else {
+                    throw TurnEngineError.turnPartFailed("The saved arrival reading is incomplete; repair its turn checkpoint.")
+                }
+                let reading = try arrival.decoded(as: ChatTurnSteering.Reading.self)
+                let blocks = try await reading.blocks(for: stem.turn)
+                ConversationPrefixSeeding.appendUser(blocks, to: &replay)
             }
-            guard case .success(let file) = await SecurityCenter.fencedAttachment(choice.path, dataRoot: root, turn: stem.turn),
-                  let copy = try? await ChatGeneratedImageArtifacts.replyCopy(of: file, dataRoot: root) else { continue }
-            stem.turn.replyChoices?.restore(.init(path: copy.path, fromTurnImage: false, wordsBefore: choice.wordsBefore, shape: choice.shape, made: choice.made))
         }
-        stem.voice.visibleText = restarted.keptProse
-        stem.voice.retainedProse = restarted.keptProse
-        stem.voice.workingCommentaryCharacters = min(max(0, restarted.workingCommentaryCharacters), stem.voice.retainedProse.count)
-        let logged = stem.part.log.reduce(0) { count, row in
+        if !rest.isEmpty {
+            guard through == 0 else { throw TurnEngineError.turnPartFailed("The saved speech has no final position.") }
+            replay.append(.assistantText(prose))
+            stem.part.kept(through: prose.count)
+        }
+        stem.wire.conversation.append(contentsOf: replay)
+    }
+
+    private func unresolvedCalls(_ stem: TurnStem, invocationIDs: [String?]) -> ([TurnProgram.StartedCall], Int?) {
+        let log = stem.part.log
+        let logged = log.reduce(0) { count, row in
             guard let event = row.objectValue?["event"]?.objectValue else { return count }
             if event["type"] == .string("resumed"), case .int(let steps)? = event["steps"] { return max(count, Int(steps)) }
-            guard event["type"] == .string("result"),
+            guard row.objectValue?["transcript"] != .bool(false), event["type"] == .string("result"),
                   event["transcript"] != .bool(false), case .string(let name)? = event["name"],
                   !ToolCallParser.isIgnorableToolName(name) else { return count }
             return count + 1
@@ -216,13 +244,6 @@ extension TurnEngine {
             return .object(["name": .string(name), "input": .object(input)])
         }
         let records = stem.tally.dispatches
-        let refusedInvocationIDs = Set<String>(zip(invocationIDs, records).compactMap { id, record in
-            PersistedToolReceipt.isNerveRefusal(record.result) ? id : nil
-        })
-        let unsettledHolds = stem.part.heldStarts.compactMap { call -> (call: ParsedToolCall, invocationID: String, words: String)? in
-            guard let words = call.held, let id = call.invocationID, !refusedInvocationIDs.contains(id) else { return nil }
-            return (ParsedToolCall(id: call.id ?? "", name: call.name, input: call.input), id, words)
-        }
         var remaining = Array(records.indices.dropFirst(logged))
         var uncertain: [TurnProgram.StartedCall] = []
         var unknownReceipt: Int?
@@ -252,6 +273,43 @@ extension TurnEngine {
             }
             uncertain.append(call)
         }
+        return (Array(uncertain.reversed()), unknownReceipt)
+    }
+
+    func replayRestart(_ stem: TurnStem, _ restarted: TurnCheckpoint, inFlight: Bool) async throws {
+        guard restarted.hiddenInput != nil || stem.work.resumed.asked else {
+            throw ChatOrchestrationError.underlying("The resumed turn's saved user message is missing; repair its transcript.")
+        }
+        let receipts = try stem.work.resumed.dispatches.map { try $0.get() }
+        let invocationIDs = receipts.map(\.invocationID)
+        stem.tally.dispatches = receipts.map(\.record)
+        stem.tally.hasToolWork = !receipts.isEmpty || stem.part.log.contains {
+            $0.objectValue?["start"]?.objectValue?["id"]?.stringValue?.hasPrefix("app:") == true
+        }
+        for choice in restarted.replyChoices ?? [] {
+            let root = remPinsDataRoot ?? defaultDataRoot()
+            if await ChatGeneratedImageArtifacts.replyCopyStands(choice, dataRoot: root) {
+                stem.turn.replyChoices?.restore(choice)
+                continue
+            }
+            guard case .success(let file) = await SecurityCenter.fencedAttachment(choice.path, dataRoot: root, turn: stem.turn),
+                  let copy = try? await ChatGeneratedImageArtifacts.replyCopy(of: file, dataRoot: root) else { continue }
+            stem.turn.replyChoices?.restore(.init(path: copy.path, fromTurnImage: false, wordsBefore: choice.wordsBefore, shape: choice.shape, made: choice.made))
+        }
+        stem.voice.visibleText = restarted.keptProse
+        stem.voice.retainedProse = restarted.keptProse
+        stem.voice.workingCommentaryCharacters = min(max(0, restarted.workingCommentaryCharacters), stem.voice.retainedProse.count)
+        let records = stem.tally.dispatches
+        let refusedInvocationIDs = Set<String>(zip(invocationIDs, records).compactMap { id, record in
+            PersistedToolReceipt.isNerveRefusal(record.result) ? id : nil
+        })
+        let unsettledHolds = stem.part.heldStarts.compactMap { call -> (call: ParsedToolCall, invocationID: String, words: String)? in
+            guard let words = call.held, let id = call.invocationID, !refusedInvocationIDs.contains(id) else { return nil }
+            return (ParsedToolCall(id: call.id ?? "", name: call.name, input: call.input), id, words)
+        }
+        let (uncertain, unknownReceipt) = unresolvedCalls(stem, invocationIDs: invocationIDs)
+        let pending = Set(uncertain.compactMap(\.invocationID)).subtracting(invocationIDs.compactMap { $0 })
+        await stem.work.checkpoint?.restorePending(pending)
         let catalog = try? await AppActions.inventory(dataRoot: stem.turn.dataRoot, turn: stem.turn)
         let names = TurnObservation.ActionNames(actions: catalog?.actions ?? [])
         let landedNames = records.compactMap { record -> String? in
@@ -274,14 +332,13 @@ extension TurnEngine {
             if !steps.isEmpty { return steps.joined(separator: " + ") }
             return names.tool(record.ranCall.tool)
         }
-        uncertain.reverse()
         let started = await TurnObservation.interruptions(uncertain, names: names, turn: stem.turn)
         let runningLanded = !stem.part.uncertain.isEmpty && uncertain.isEmpty
-        stem.wire.conversation.append(contentsOf: replay)
+        try await replayConversation(stem, receipts: receipts)
         if !unsettledHolds.isEmpty {
-            try await capture(stem)
             stem.turn.replyChoices?.wrote(Self.joinedProse(stem.voice.retainedProse, stem.part.answered))
             try await runToolDispatchRound(
+                stem: stem,
                 providerCalls: unsettledHolds.map(\.call), invocationIDs: unsettledHolds.map(\.invocationID), holds: unsettledHolds.map(\.words),
                 iterationRawText: "", ctx: stem.wire.ctx, surface: stem.surface, sessionId: stem.toolSessionId ?? stem.sessionId,
                 arrivalSessionId: nil, tools: stem.tools, progress: stem.progress, conversation: &stem.wire.conversation,
@@ -304,22 +361,22 @@ extension TurnEngine {
         let resumed = TurnObservation.Kind.restarted(moved: moved, stepsDone: settled,
             unknownStep: restarted.runningStep == nil || runningLanded ? unknownReceipt : settled + 1,
             landed: landedNames, started: started)
-        TurnObservation.apply(resumed, kept: restarted.keptProse, to: &stem.wire.conversation, surface: stem.surface, turn: stem.turn)
-        if TurnObservation.correctedDraft(in: stem.part.log) {
-            Self.appendStructuredUserNudge("This turn already dropped an oversized draft. Keep each new tool input under \(ModelRoundKernel.DraftLimit.bytes) bytes.",
-                                           to: &stem.wire.conversation)
-        }
-        for reading in try stem.part.arrivalReadings() {
-            let blocks = try await reading.blocks(for: stem.turn)
-            ConversationPrefixSeeding.appendUser(blocks, to: &stem.wire.conversation)
-        }
+        let draft = TurnObservation.correctedDraft(in: stem.part.log)
+            ? "This turn already dropped an oversized draft. Keep each new tool input under \(ModelRoundKernel.DraftLimit.bytes) bytes." : nil
+        let observed = [draft, TurnObservation.text(resumed)].compactMap { $0 }
+        if stem.wire.conversation.isEmpty { stem.wire.restart = observed.joined(separator: "\n\n") }
+        else { for line in observed { Self.appendStructuredUserNudge(line, to: &stem.wire.conversation) } }
+        TurnObservation.record(resumed, kept: restarted.keptProse, surface: stem.surface, turn: stem.turn)
         if !moved, !stem.voice.visibleText.isEmpty { await live(stem, stem.voice.visibleText) }
         if !stem.part.answered.isEmpty {
             stem.voice.liveBreakOwed = true
             if !moved { await live(stem, stem.part.answered) }
         }
         await stem.turn.replyChoices?.show(for: stem.turn)
-        stem.voice.awaitAnswer()
+        let asked = stem.part.log.last { row in
+            row.objectValue?["answerAsked"] != nil || row.objectValue?["arrival"] != nil
+        }?.objectValue?["answerAsked"] == .bool(true)
+        stem.voice.awaitAnswer(asked: asked)
         if inFlight {
             var event: [String: JSONValue] = ["type": .string("resumed"),
                 "text": .string(TurnObservation.text(resumed)), "steps": .int(Int64(settled))]
@@ -348,6 +405,14 @@ extension TurnEngine {
             try await commitReadings(delivered, in: stem)
         }
         if stem.tally.providerCallCount > 0 {
+            if let round, !round.sheetsShown.isEmpty {
+                let turn = stem.turn
+                let event = TurnTraceEvent(turnId: turn.id, kind: TurnTracePersistLane.sheetsShown, sessionId: stem.sessionId,
+                    surface: stem.surface, payload: .object(["sheets": .array(round.sheetsShown.sorted().map(JSONValue.string))]), turn: turn)
+                try await TurnTracePersistLane(dataRootOverride: turn.dataRoot).appendChecked(event)
+                turn.execution?.delivered(round.sheetsShown)
+                round.sheetsShown.removeAll()
+            }
             if let round, !round.workShown.isEmpty {
                 stem.turn[AgentScreen.WorkDelivery.self]?.commit(round.workShown, root: stem.turn.dataRoot)
                 round.workShown.removeAll()

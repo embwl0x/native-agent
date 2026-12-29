@@ -11,7 +11,7 @@ import AppKit
 import Carbon
 import OSAKit
 import os
-// Blueprint: | `ProcessExecution.swift` | `ProcessExecution`, `ProcessRunResult`, `ProcessRunCancellation`, `ProcessRunIOFailure`: Process lifecycle |
+// Blueprint: | `ProcessExecution.swift` | Process group launch and cancellation, TERM grace, input delivery and pipe settlement |
 
 public struct ProcessRunResult: Sendable, Equatable {
     public let exitCode: Int32
@@ -130,155 +130,93 @@ public final class ProcessExecution: Sendable {
             }
         }
     }
-    final class _Buffer: Sendable {
-        private struct State {
+
+    struct Output: Sendable {
+        struct Bytes: Sendable {
             var data = Data()
-            var droppedBytes = 0
+            var truncated = false
         }
-        private let state = Mutex(State())
-        private let byteLimit: Int
-
-        init(byteLimit: Int?) {
-            self.byteLimit = max(0, byteLimit ?? ProcessExecution.defaultOutputByteLimit)
+        private final class Buffer: Sendable {
+            let bytes = Mutex(Bytes())
         }
 
-        func append(_ chunk: Data) {
-            guard !chunk.isEmpty else { return }
-            state.withLock { state in
-                let room = max(0, byteLimit - state.data.count)
-                if room > 0 { state.data.append(chunk.prefix(room)) }
-                state.droppedBytes += max(0, chunk.count - room)
+        let drain: ProcessPipeDrain
+        private let buffer: Buffer
+        var bytes: Bytes { buffer.bytes.withLock { $0 } }
+
+        init(_ pipe: Pipe, limit: Int?, life: TurnDeadline? = nil) throws {
+            let buffer = Buffer()
+            self.buffer = buffer
+            let capacity = max(0, limit ?? Int.max)
+            drain = try ProcessPipeDrain(handle: pipe.fileHandleForReading) { chunk in
+                buffer.bytes.withLock { bytes in
+                    let retained = min(chunk.count, max(0, capacity - bytes.data.count))
+                    bytes.data.append(chunk.prefix(retained))
+                    if retained < chunk.count { bytes.truncated = true }
+                }
+                life?.moved()
             }
-        }
-
-        func snapshot() -> Data {
-            state.withLock { $0.data }
-        }
-
-        var truncated: Bool {
-            state.withLock { $0.droppedBytes > 0 }
         }
     }
 
-    private final class _ProcessTermination: Sendable {
+    final class Launch: Sendable {
+        private enum Phase { case ready, running, expired, stopped, settled }
         private struct State {
-            var requested = false
-            var timeoutRequested = false
-            var finished = false
-            var waiters: [CheckedContinuation<Void, Never>] = []
+            var phase = Phase.ready
+            var timedOut = false
         }
         private let state = Mutex(State())
+        private let wake = DispatchSemaphore(value: 0)
         private let process: ManagedProcess
-        private let onSettled: @Sendable () -> Void
-        private let escalation = DispatchSemaphore(value: 0)
 
-        init(process: ManagedProcess, onSettled: @escaping @Sendable () -> Void) {
-            self.process = process; self.onSettled = onSettled
-        }
+        init(_ process: ManagedProcess) { self.process = process }
 
-        func request(timedOut: Bool) {
-            let escalate = state.withLock { state -> Bool? in
-                if state.requested { return !timedOut && state.timeoutRequested && !state.finished }
-                state.requested = true
-                state.timeoutRequested = timedOut
-                return nil
-            }
-            if let escalate {
-                if escalate {
-                    escalation.signal()
-                    _ = ProcessTreeReaper.quiesceAndKill(process.groupSnapshot)
-                }
-                return
-            }
-            let worker = Thread { [self] in
-                let snapshot = process.groupSnapshot
-                if timedOut {
-                    ProcessTreeReaper.signal(snapshot, signal: SIGTERM)
-                    if process.terminationError == nil {
-                        _ = escalation.wait(timeout: .now() + .seconds(2))
-                    }
-                }
-                if process.isRunning && process.terminationError == nil {
-                    _ = ProcessTreeReaper.quiesceAndKill(snapshot)
-                }
-                process.waitForSettlement()
-                finish()
-            }
-            worker.qualityOfService = .userInitiated
-            worker.start()
-        }
-
-        func waitIfRequested() async {
-            await withCheckedContinuation { continuation in
-                let waiting = state.withLock { state in
-                    guard state.requested, !state.finished else { return false }
-                    state.waiters.append(continuation)
-                    return true
-                }
-                if !waiting { continuation.resume() }
-            }
-        }
-
-        private func finish() {
-            let pending = state.withLock { state -> [CheckedContinuation<Void, Never>]? in
-                guard !state.finished else { return nil }
-                state.finished = true
-                defer { state.waiters.removeAll() }
-                return state.waiters
-            }
-            guard let pending else { return }
-            pending.forEach { $0.resume() }
-            onSettled()
-        }
-
-        var didTimeOut: Bool { state.withLock { $0.timeoutRequested } }
-    }
-
-    private final class _ProcessLaunch: Sendable {
-        private struct State {
-            var cancelled = false
-            var termination: _ProcessTermination?
-        }
-        private let state = Mutex(State())
-
-        func start(_ body: () throws -> _ProcessTermination) throws -> _ProcessTermination {
-            return try state.withLock { state in
+        func start(timeout: TimeInterval? = nil) throws {
+            try state.withLock { state in
                 try Task.checkCancellation()
-                guard !state.cancelled else { throw CancellationError() }
-                let owner = try body()
-                state.termination = owner
-                return owner
+                guard state.phase == .ready else { throw CancellationError() }
+                try process.run(timeout: timeout)
+                state.phase = .running
             }
         }
 
         func cancel() {
-            let owner = state.withLock { state in
-                state.cancelled = true
-                return state.termination
+            let kill = state.withLock { state in
+                guard state.phase != .settled, state.phase != .stopped else { return false }
+                defer { state.phase = .stopped }
+                return state.phase != .ready
             }
-            owner?.request(timedOut: false)
+            wake.signal()
+            if kill { ProcessTreeReaper.quiesceAndKill(process.groupSnapshot) }
         }
-    }
 
-    private final class _ProcessDeadline: Sendable {
-        private let wake = DispatchSemaphore(value: 0)
-        private let cancelled = Atomic(false)
+        func settled() {
+            state.withLock { $0.phase = .settled }
+            wake.signal()
+        }
 
-        func start(deadline: DispatchTime, action: @escaping @Sendable () -> Void) {
-            let thread = Thread { [weak self] in
-                guard let self else { return }
-                let result = wake.wait(timeout: deadline)
-                let shouldFire = result == .timedOut && !cancelled.load(ordering: .acquiring)
-                if shouldFire { action() }
+        func watch(until deadline: DispatchTime) {
+            let thread = Thread { [self] in
+                guard wake.wait(timeout: deadline) == .timedOut else { return }
+                let expired = state.withLock { state in
+                    guard state.phase == .running, process.isRunning, process.terminationError == nil else { return false }
+                    state.phase = .expired
+                    state.timedOut = true
+                    return true
+                }
+                guard expired else { return }
+                let snapshot = process.groupSnapshot
+                ProcessTreeReaper.signal(snapshot, signal: SIGTERM)
+                if wake.wait(timeout: .now() + .seconds(2)) == .timedOut,
+                   state.withLock({ $0.phase == .expired }), process.isRunning, process.terminationError == nil {
+                    ProcessTreeReaper.quiesceAndKill(snapshot)
+                }
             }
             thread.qualityOfService = .userInitiated
             thread.start()
         }
 
-        func cancel() {
-            cancelled.store(true, ordering: .releasing)
-            wake.signal()
-        }
+        var didTimeOut: Bool { state.withLock { $0.timedOut } }
     }
 
     public func run(executable: String, arguments: [String], timeoutSeconds: Int) async throws -> ProcessRunResult {
@@ -334,90 +272,59 @@ public final class ProcessExecution: Sendable {
             inputDelivery = try _InputDelivery(handle: inputPipe.fileHandleForWriting, data: standardInput)
         } else { inputDelivery = nil }
 
-        let outBuf = _Buffer(byteLimit: outputByteLimit)
-        let errBuf = _Buffer(byteLimit: outputByteLimit)
-        let outDrain: ProcessPipeDrain
+        let limit = outputByteLimit ?? Self.defaultOutputByteLimit
+        let out: Output, err: Output
         do {
-            outDrain = try ProcessPipeDrain(handle: outPipe.fileHandleForReading) { outBuf.append($0); life?.moved() }
+            out = try Output(outPipe, limit: limit, life: life)
+            do { err = try Output(errPipe, limit: limit, life: life) }
+            catch { out.drain.stop(); throw error }
         } catch {
             inputDelivery?.stop()
-            throw MacControlError.ioFailure(error.localizedDescription)
-        }
-        let errDrain: ProcessPipeDrain
-        do {
-            errDrain = try ProcessPipeDrain(handle: errPipe.fileHandleForReading) { errBuf.append($0); life?.moved() }
-        } catch {
-            inputDelivery?.stop()
-            outDrain.stop()
             throw MacControlError.ioFailure(error.localizedDescription)
         }
 
         let completion = ContinuationOnce<Void>()
-        proc.terminationHandler = { _ in
+        let launch = Launch(proc)
+        let finish: @Sendable () -> Void = {
+            launch.settled()
             inputDelivery?.stop()
-            outDrain.stop()
-            errDrain.stop()
+            out.drain.stop()
+            err.drain.stop()
             completion.resume(())
         }
-        let launch = _ProcessLaunch()
-        let termination: _ProcessTermination
-        do {
-            termination = try await withTaskCancellationHandler {
-                try launch.start {
-                    try proc.run()
-                    return _ProcessTermination(process: proc, onSettled: {
-                        inputDelivery?.stop()
-                        outDrain.stop()
-                        errDrain.stop()
-                        completion.resume(())
-                    })
-                }
-            } onCancel: { launch.cancel() }
-        } catch {
-            inputDelivery?.stop()
-            proc.terminationHandler = nil
-            outDrain.stop()
-            errDrain.stop()
-            if error is CancellationError { throw error }
-            throw launchFailure(error)
-        }
-        let deadline = _ProcessDeadline()
-        if let timeoutDeadline {
-            deadline.start(deadline: timeoutDeadline) {
-                termination.request(timedOut: true)
+        proc.terminationHandler = { _ in finish() }
+        defer { proc.terminationHandler = nil }
+        try await withTaskCancellationHandler {
+            do { try launch.start() }
+            catch {
+                finish()
+                if error is CancellationError { throw error }
+                throw launchFailure(error)
             }
-        }
-        await withTaskCancellationHandler {
+            if let timeoutDeadline { launch.watch(until: timeoutDeadline) }
             await completion.wait()
-            await outDrain.wait()
-            await errDrain.wait()
-            await termination.waitIfRequested()
-            deadline.cancel()
-        } onCancel: {
-            termination.request(timedOut: false)
-        }
-        proc.terminationHandler = nil
+            await out.drain.wait()
+            await err.drain.wait()
+        } onCancel: { launch.cancel() }
         let inputFailure = await inputDelivery?.wait()
-        let outData = outBuf.snapshot()
-        let errData = errBuf.snapshot()
+        let stdout = out.bytes, stderr = err.bytes
         let result = ProcessRunResult(
             exitCode: proc.terminationStatus,
-            stdout: String(decoding: outData, as: UTF8.self),
-            stderr: String(decoding: errData, as: UTF8.self),
-            timedOut: termination.didTimeOut,
-            stdoutTruncated: outBuf.truncated,
-            stderrTruncated: errBuf.truncated
+            stdout: String(decoding: stdout.data, as: UTF8.self),
+            stderr: String(decoding: stderr.data, as: UTF8.self),
+            timedOut: launch.didTimeOut,
+            stdoutTruncated: stdout.truncated,
+            stderrTruncated: stderr.truncated
         )
         var channelFailures: [String] = []
         if let terminationError = proc.terminationError { channelFailures.append(terminationError) }
         if let inputFailure { channelFailures.append(inputFailure) }
-        if outDrain.captureIncomplete { channelFailures.append("stdout capture incomplete") }
-        if errDrain.captureIncomplete { channelFailures.append("stderr capture incomplete") }
+        if out.drain.captureIncomplete { channelFailures.append("stdout capture incomplete") }
+        if err.drain.captureIncomplete { channelFailures.append("stderr capture incomplete") }
         if Task.isCancelled { throw ProcessRunCancellation(result: result, channels: channelFailures) }
         if !channelFailures.isEmpty {
             throw ProcessRunIOFailure(result: result, channels: channelFailures)
         }
         return result
     }
-
 }

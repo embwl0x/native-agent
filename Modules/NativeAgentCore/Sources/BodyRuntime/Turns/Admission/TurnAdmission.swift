@@ -15,6 +15,7 @@ public actor TurnAdmission {
         public let turnID: String
         public let runID: String
         public let requestID: String?
+        public let context: String?
     }
 
     public enum Admitted<Value> {

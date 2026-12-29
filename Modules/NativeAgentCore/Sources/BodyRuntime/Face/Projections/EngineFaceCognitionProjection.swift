@@ -28,14 +28,14 @@ public enum EngineFaceCognitionProjection {
                 detail: state.failureStage)
         ])
         let workspace = PartFace.Section(id: "workspace", title: "Workspace", rows: detail.workspace.items.map { item in
-            value(item.id.uuidString, item.node.summary, String(format: "%.2f", item.score),
+            unsafe value(item.id.uuidString, item.node.summary, String(format: "%.2f", item.score),
                 detail: ([item.node.kind.rawValue] + item.reasons).joined(separator: " · "))
         }, folded: true)
         let labels = detail.substrate.nodes.reduce(into: [UUID: String]()) { $0[$1.id] = $1.summary }
         let associations = PartFace.Section(id: "associations", title: "Associations", rows: detail.associations.map { edge in
             let from = labels[edge.fromNodeId].map(safe) ?? "Endpoint unavailable"
             let to = labels[edge.toNodeId].map(safe) ?? "Endpoint unavailable"
-            return value(edge.id, from + " → " + to, String(format: "%.2f", edge.weight), detail: edge.reasons.joined(separator: " · "))
+            return unsafe value(edge.id, from + " → " + to, String(format: "%.2f", edge.weight), detail: edge.reasons.joined(separator: " · "))
         }, folded: true)
         let affect = summary.affect
         let affectRows: [PartFace.Row]
@@ -43,7 +43,7 @@ public enum EngineFaceCognitionProjection {
         else if !affect.observatoryValuesAreValid {
             affectRows = [value("invalid", "Affect unavailable", "The sample contains an invalid value and is withheld.")]
         } else {
-            affectRows = [value("arousal", "Activation", String(format: "%.2f", affect.arousal)),
+            affectRows = unsafe [value("arousal", "Activation", String(format: "%.2f", affect.arousal)),
                 value("uncertainty", "Uncertainty", String(format: "%.2f", affect.uncertainty)),
                 value("pressure", "Task pressure", String(format: "%.2f", affect.taskPressure)),
                 value("warmth", "Recent warmth", String(format: "%.2f", affect.socialWarmth),
@@ -75,7 +75,7 @@ public enum EngineFaceCognitionProjection {
             ])]))
         }
         let proposals = detail.schemaProposals.map { proposal in
-            row(proposal.id.uuidString, proposal.title,
+            unsafe row(proposal.id.uuidString, proposal.title,
                 [proposal.body, proposal.replacementDescription, proposal.target, String(format: "Confidence %.2f", proposal.confidence)]
                     .compactMap(\.self).joined(separator: "\n"), state: proposal.status.rawValue, date: proposal.createdAt)
         }
@@ -162,7 +162,7 @@ public enum EngineFaceCognitionProjection {
     }
 
     private static func decimal(_ title: String, _ value: Double) -> PartFace.Row {
-        row(title, title, String(format: "%.2f", value))
+        unsafe row(title, title, String(format: "%.2f", value))
     }
 
     private static func text(_ value: JSONValue) throws -> String {

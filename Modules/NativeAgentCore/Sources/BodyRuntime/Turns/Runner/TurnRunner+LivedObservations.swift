@@ -47,7 +47,7 @@ extension TurnRunner {
 
     public static func savedUserRowEvent(dataRoot: URL, sessionId: String, messageId: String) async -> CognitiveEvent? {
         guard let safeSession = NativeAgentChatSessionID.normalizedPathComponent(sessionId) else { return nil }
-        let path = dataRoot.appendingPathComponent("chat/messages/\(safeSession).jsonl")
+        let path = DataRootPaths.liveTranscript(safeSession, in: dataRoot)
         let found = try? await DurableFiles.withFileLock(path) { () -> [String: JSONValue]? in
             let matches = try await StandingTranscripts.saved(at: path).rows.filter { $0.savedMessageID == messageId }
             return matches.count == 1 ? try matches[0].opened() : nil
@@ -105,7 +105,7 @@ extension TurnRunner {
         providerLifecycleObserverInstalled: Bool
     ) -> CognitiveEvent? {
         let normalizedRole = role.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let author = normalizedRole == "user" ? MessageAttribution.recorded(in: messageMetadata) : nil
+        let author = MessageAttribution.recorded(in: messageMetadata)
         let sender = normalizedRole == "user" && author == nil ? TurnEnvelope.fromPersistedMetadata(messageMetadata["envelope"])?.otherSender : nil
         let kind: CognitiveEventKind
         let sourceClass: CognitiveSourceClass
@@ -116,6 +116,7 @@ extension TurnRunner {
             sourceClass = author?.observationSource ?? (origin == nil && sender == nil ? .userStated : .imported)
             importance = 0.65
         case "assistant":
+            guard messageMetadata["byPerson"] != .bool(true), author?.speaker != .owner else { return nil }
             if mechanicalRow == .systemRow {
                 kind = .providerFailure
                 sourceClass = .observed
@@ -161,14 +162,6 @@ extension TurnRunner {
         if normalizedRole == "assistant", kind == .assistantTurnCompleted, !recalledMemoryIds.isEmpty {
             let bounded = Array(Set(recalledMemoryIds)).sorted().prefix(32)
             metadata["memoryRecordIds"] = .array(bounded.map { .string($0) })
-        }
-        if normalizedRole == "assistant", kind == .assistantTurnCompleted {
-            metadata[CognitiveSubstrate.replyCharacterCountMetadataKey] =
-                .int(Int64(redactedSummary.count))
-            if redactedSummary.count > 500 {
-                metadata[CognitiveSubstrate.replyTailMetadataKey] =
-                    .string(String(redactedSummary.suffix(300)))
-            }
         }
         if let mechanicalRow {
             metadata[CognitiveMechanicalRowKind.metadataKey] = .string(mechanicalRow.rawValue)

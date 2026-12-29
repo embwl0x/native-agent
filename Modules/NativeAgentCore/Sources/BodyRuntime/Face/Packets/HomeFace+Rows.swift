@@ -251,10 +251,12 @@ extension HomeFace {
 
     private static func waitWords(_ entry: MyQueue.Entry, now: Date, checked: Bool) -> String? {
         if let summary = entry.step.timeSummary { return summary }
-        if let wait = entry.step.causalWait { return "Waits for " + wait.trigger.words }
+        if let wait = entry.step.causalWait {
+            return "Waits for " + (wait.trigger.userWords ?? wait.trigger.words)
+        }
         guard let condition = entry.item.nextMove.when else { return "Condition unavailable" }
         switch condition {
-        case .userWrites(let door): return "Waits for your message" + (door.map { " on " + $0.rawValue } ?? "")
+        case .userWrites: return condition.row?.userWords.map { "Waits for " + $0 }
         case _ where !checked: return nil
         case .every:
             return IntentionClock.next(entry.step, after: now).map { "Next " + MyQueue.shown($0) } ?? "No next scheduled time"
@@ -263,7 +265,7 @@ extension HomeFace {
         case .ownTurn: return "Under way"
         case .userHere: return "Waits until you're here"
         case .userAway: return "Waits until you step away"
-        case .news(let words): return "Waits on news about " + words
+        case .news(let words): return "Waits on " + MyQueue.news(words)
         case .signal(let name): return "Waits on " + name
         }
     }

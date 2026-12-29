@@ -22,111 +22,7 @@ extension ToolPrimitiveBroker {
         execution: OwnedProgramExecution) async throws -> JSONValue {
         let onActivity = execution.onActivity
         if operation == "program.start" {
-            let command = try text(args, "command")
-            let lookupEnvironment: [String: String]?
-            if command.contains("/") {
-                lookupEnvironment = nil
-            } else {
-                _ = try await host.performReach("program.access", arguments: .object([:]), execution: execution)
-                try Task.checkCancellation()
-                guard !closed else { throw CancellationError() }
-                lookupEnvironment = try Self.programEnvironment()
-            }
-            guard let path = AgentHostCommandLines.resolveCommand(command, environment: lookupEnvironment) else {
-                throw SenseFailure(code: "program_not_found", message: """
-                    \(command) is not an executable path or a program on the login PATH. Set program.start command to the installed executable's absolute \
-                    path, or install the required program first.
-                    """)
-            }
-            guard let identity = AgentHostCommandLines.identity(ofExecutable: path) else {
-                throw SenseFailure(code: "program_unreadable", message: """
-                    Executable \(path) could not be read. Inspect that file's existence and permissions; repair them or select the intended installed \
-                    executable in program.start command.
-                    """)
-            }
-            let given = try await inserting(args, ["args", "env"], to: .program(path: path, identity: identity))
-            guard case .array(let rows) = given["args"] ?? .array([]), case .object(let env) = given["env"] ?? .object([:]),
-                  JSONValue.stringArray(.array(rows)).count == rows.count, JSONValue.object(env).stringFields.count == env.count else {
-                throw Self.inputFailure("invalid_program_arguments", field: "args/env", accepted: "args: [string], env: {name: string}")
-            }
-            var launching: [String: JSONValue] = ["executable": .string(path), "args": .array(rows)]
-            launching["cwd"] = args["cwd"]
-            let launch = Parts.fields(try await host.performReach("program.launch", arguments: .object(launching), execution: execution))
-            guard let executable = launch["executable"]?.stringValue, let cwd = launch["cwd"]?.stringValue else {
-                throw SenseFailure(code: "program_launch_plan_missing", message: """
-                    program.launch returned no executable or cwd for \(path). Inspect the shell admission failure; repair that launch plan before \
-                    starting the program.
-                    """)
-            }
-            try Task.checkCancellation()
-            guard !closed else { throw CancellationError() }
-            var environment = try (lookupEnvironment ?? Self.programEnvironment()).merging(JSONValue.object(env).stringFields) { $1 }
-            if let prefix = launch["path_prefix"]?.stringValue, let path = environment["PATH"] {
-                environment["PATH"] = prefix + ":" + path
-            }
-            try Task.checkCancellation()
-            guard !closed else { throw CancellationError() }
-            guard AgentHostCommandLines.identity(ofExecutable: path) == identity else {
-                throw SenseFailure(code: "program_changed", message: """
-                    \(path) changed before launch; this program did not start. Inspect the executable now at that path before deciding whether to start \
-                    it.
-                    """)
-            }
-            let process = ManagedProcess(), input = Pipe(), output = Pipe(), errors = Pipe()
-            process.executableURL = URL(fileURLWithPath: executable)
-            process.arguments = JSONValue.stringArray(launch["arguments"])
-            process.environment = environment
-            process.currentDirectoryURL = URL(fileURLWithPath: cwd)
-            process.standardInput = input; process.standardOutput = output; process.standardError = errors
-            let writing = input.fileHandleForWriting.fileDescriptor
-            _ = fcntl(writing, F_SETNOSIGPIPE, 1)
-            _ = fcntl(writing, F_SETFL, fcntl(writing, F_GETFL) | O_NONBLOCK)
-            let arrivals = AsyncStream<Arrival>.makeStream(), backlog = Program.Backlog()
-            let bound = Self.byteLimit
-            func kept(_ stream: String) -> @Sendable (Data) -> Void {
-                { data in
-                    let kept = backlog.keep(data.count, bound: bound)
-                    if kept.keep { arrivals.continuation.yield(.bytes(data, stream: stream, eof: false)) }
-                    else if kept.crossed {
-                        arrivals.continuation.yield(.failed(SenseFailure(code: "output_limit",
-                            message: "The program wrote more than 4 MiB that was not read yet, so it was ended. "
-                            + "Read its output as it comes (program.receive), or have it write less.")))
-                    }
-                }
-            }
-            let partID = abilityID, id = UUID().uuidString
-            @Sendable func terminated(_ process: ManagedProcess, drains: [ProcessPipeDrain]) {
-                for drain in drains { drain.stopAndWait() }
-                if let failure = process.terminationError {
-                    arrivals.continuation.yield(.failed(SenseFailure(code: "termination_incomplete", message: failure)))
-                    let pid = process.processIdentifier
-                    if let group = OwnedProcessGroup.owner(pid) {
-                        Self.unended.withLock { $0.append((partID, pid, group.identity, Date())) }
-                        NotificationCenter.default.post(name: AbilityStore.lastRunDidChange, object: nil)
-                        group.whenReaped { NotificationCenter.default.post(name: AbilityStore.lastRunDidChange, object: nil) }
-                    }
-                }
-                arrivals.continuation.yield(.exit(process.terminationStatus)); arrivals.continuation.finish()
-            }
-            let readers = [output.fileHandleForReading, errors.fileHandleForReading]
-            var drains: [ProcessPipeDrain] = []
-            do {
-                for (handle, stream) in zip(readers, ["stdout", "stderr"]) {
-                    drains.append(try ProcessPipeDrain(handle: handle, onData: kept(stream)))
-                }
-                process.terminationHandler = { [drains] in terminated($0, drains: drains) }
-                try process.run()
-            } catch {
-                let owned = [input.fileHandleForWriting, input.fileHandleForReading, output.fileHandleForWriting, errors.fileHandleForWriting]
-                for handle in owned + readers.dropFirst(drains.count) { try? handle.close() }
-                for drain in drains { drain.stop() }
-                for drain in drains { await drain.wait() }
-                throw error
-            }
-            let launched = ProcessTreeReaper.snapshot(rootPID: process.processIdentifier)
-            programs[id] = Program(process: process, input: input.fileHandleForWriting, path: path, identity: identity, launched: launched, backlog: backlog)
-            Task.detached { for await arrival in arrivals.stream { await self.arrive(id, arrival) } }
-            return .object(["id": .string(id), "pid": .int(Int64(process.processIdentifier))])
+            return try await startProgram(args, host: host, execution: execution)
         }
         let id = try text(args, "id")
         guard let program = programs[id] else { throw Self.inputFailure("invalid_handle", field: "id",
@@ -171,6 +67,114 @@ extension ToolPrimitiveBroker {
             if let failure = process.terminationError { throw SenseFailure(code: "termination_incomplete", message: failure) }
             return .object(["id": .string(id)])
         }
+    }
+
+    private func startProgram(_ args: [String: JSONValue], host: any OwnedProgramToolHost, execution: OwnedProgramExecution) async throws -> JSONValue {
+        let command = try text(args, "command")
+        let lookupEnvironment: [String: String]?
+        if command.contains("/") {
+            lookupEnvironment = nil
+        } else {
+            _ = try await host.performReach("program.access", arguments: .object([:]), execution: execution)
+            try Task.checkCancellation()
+            guard !closed else { throw CancellationError() }
+            lookupEnvironment = try Self.programEnvironment()
+        }
+        guard let path = AgentHostCommandLines.resolveCommand(command, environment: lookupEnvironment) else {
+            throw SenseFailure(code: "program_not_found", message: """
+                \(command) is not an executable path or a program on the login PATH. Set program.start command to the installed executable's absolute \
+                path, or install the required program first.
+                """)
+        }
+        guard let identity = AgentHostCommandLines.identity(ofExecutable: path) else {
+            throw SenseFailure(code: "program_unreadable", message: """
+                Executable \(path) could not be read. Inspect that file's existence and permissions; repair them or select the intended installed \
+                executable in program.start command.
+                """)
+        }
+        let given = try await inserting(args, ["args", "env"], to: .program(path: path, identity: identity))
+        guard case .array(let rows) = given["args"] ?? .array([]), case .object(let env) = given["env"] ?? .object([:]),
+              JSONValue.stringArray(.array(rows)).count == rows.count, JSONValue.object(env).stringFields.count == env.count else {
+            throw Self.inputFailure("invalid_program_arguments", field: "args/env", accepted: "args: [string], env: {name: string}")
+        }
+        var launching: [String: JSONValue] = ["executable": .string(path), "args": .array(rows)]
+        launching["cwd"] = args["cwd"]
+        let launch = Parts.fields(try await host.performReach("program.launch", arguments: .object(launching), execution: execution))
+        guard let executable = launch["executable"]?.stringValue, let cwd = launch["cwd"]?.stringValue else {
+            throw SenseFailure(code: "program_launch_plan_missing", message: """
+                program.launch returned no executable or cwd for \(path). Inspect the shell admission failure; repair that launch plan before \
+                starting the program.
+                """)
+        }
+        try Task.checkCancellation()
+        guard !closed else { throw CancellationError() }
+        var environment = try (lookupEnvironment ?? Self.programEnvironment()).merging(JSONValue.object(env).stringFields) { $1 }
+        if let prefix = launch["path_prefix"]?.stringValue, let path = environment["PATH"] {
+            environment["PATH"] = prefix + ":" + path
+        }
+        try Task.checkCancellation()
+        guard !closed else { throw CancellationError() }
+        guard AgentHostCommandLines.identity(ofExecutable: path) == identity else {
+            throw SenseFailure(code: "program_changed", message: """
+                \(path) changed before launch; this program did not start. Inspect the executable now at that path before deciding whether to start \
+                it.
+                """)
+        }
+        let process = ManagedProcess(), input = Pipe(), output = Pipe(), errors = Pipe()
+        process.executableURL = URL(fileURLWithPath: executable)
+        process.arguments = JSONValue.stringArray(launch["arguments"])
+        process.environment = environment
+        process.currentDirectoryURL = URL(fileURLWithPath: cwd)
+        process.standardInput = input; process.standardOutput = output; process.standardError = errors
+        let writing = input.fileHandleForWriting.fileDescriptor
+        _ = fcntl(writing, F_SETNOSIGPIPE, 1)
+        _ = fcntl(writing, F_SETFL, fcntl(writing, F_GETFL) | O_NONBLOCK)
+        let arrivals = AsyncStream<Arrival>.makeStream(), backlog = Program.Backlog()
+        let bound = Self.byteLimit
+        func kept(_ stream: String) -> @Sendable (Data) -> Void {
+            { data in
+                let kept = backlog.keep(data.count, bound: bound)
+                if kept.keep { arrivals.continuation.yield(.bytes(data, stream: stream, eof: false)) }
+                else if kept.crossed {
+                    arrivals.continuation.yield(.failed(SenseFailure(code: "output_limit",
+                        message: "The program wrote more than 4 MiB that was not read yet, so it was ended. "
+                        + "Read its output as it comes (program.receive), or have it write less.")))
+                }
+            }
+        }
+        let partID = abilityID, id = UUID().uuidString
+        @Sendable func terminated(_ process: ManagedProcess, drains: [ProcessPipeDrain]) {
+            for drain in drains { drain.stopAndWait() }
+            if let failure = process.terminationError {
+                arrivals.continuation.yield(.failed(SenseFailure(code: "termination_incomplete", message: failure)))
+                let pid = process.processIdentifier
+                if let group = OwnedProcessGroup.owner(pid) {
+                    Self.unended.withLock { $0.append((partID, pid, group.identity, Date())) }
+                    NotificationCenter.default.post(name: AbilityStore.lastRunDidChange, object: nil)
+                    group.whenReaped { NotificationCenter.default.post(name: AbilityStore.lastRunDidChange, object: nil) }
+                }
+            }
+            arrivals.continuation.yield(.exit(process.terminationStatus)); arrivals.continuation.finish()
+        }
+        let readers = [output.fileHandleForReading, errors.fileHandleForReading]
+        var drains: [ProcessPipeDrain] = []
+        do {
+            for (handle, stream) in zip(readers, ["stdout", "stderr"]) {
+                drains.append(try ProcessPipeDrain(handle: handle, onData: kept(stream)))
+            }
+            process.terminationHandler = { [drains] in terminated($0, drains: drains) }
+            try process.run()
+        } catch {
+            let owned = [input.fileHandleForWriting, input.fileHandleForReading, output.fileHandleForWriting, errors.fileHandleForWriting]
+            for handle in owned + readers.dropFirst(drains.count) { try? handle.close() }
+            for drain in drains { drain.stop() }
+            for drain in drains { await drain.wait() }
+            throw error
+        }
+        let launched = ProcessTreeReaper.snapshot(rootPID: process.processIdentifier)
+        programs[id] = Program(process: process, input: input.fileHandleForWriting, path: path, identity: identity, launched: launched, backlog: backlog)
+        Task.detached { for await arrival in arrivals.stream { await self.arrive(id, arrival) } }
+        return .object(["id": .string(id), "pid": .int(Int64(process.processIdentifier))])
     }
 
     private static func programEnvironment() throws(SenseFailure) -> [String: String] {

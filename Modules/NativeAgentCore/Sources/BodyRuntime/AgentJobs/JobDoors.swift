@@ -59,6 +59,10 @@ public enum JobDoors {
         if let unconfirmed {
             AgentJobs.keep(job.job, store: job.attempt.store) { $0.attempt?.unclosed = unconfirmed }
         }
+        if case .unknown = outcome, !Task.isCancelled, job.attempt.earlier == nil || job.attempt.earlier?.interrupted == true {
+            if let partial = JobDeliverable.partial(said, model: model) { out.send(.deliverable(partial)) }
+            return await finishRecord(job, out: out)
+        }
         guard outcome == .finished else {
             if let partial = JobDeliverable.partial(said, model: model) { out.send(.deliverable(partial)) }
             return out.send(.ended(outcome, theirs: theirs))
@@ -183,6 +187,10 @@ public enum JobDoors {
 
 struct JobDoorFailure: Error, LocalizedError {
     let message: String
-    init(_ message: String) { self.message = message }
+    let isRefusedRequest: Bool
+    init(_ message: String, isRefusedRequest: Bool = false) {
+        self.message = message
+        self.isRefusedRequest = isRefusedRequest
+    }
     var errorDescription: String? { message }
 }

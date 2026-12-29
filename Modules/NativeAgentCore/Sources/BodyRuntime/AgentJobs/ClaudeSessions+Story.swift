@@ -32,13 +32,13 @@ extension ClaudeSessions.Sources {
             exchange.question = Presence.kept(story.question?.text)
             if story.ended == .answered { exchange.lastWords(story.answer?.text) }
             guard let row else { return }
-            exchange.id = CodexSessions.identifier(row["uuid"])
-            exchange.after = CodexSessions.identifier(row["parentUuid"])
+            exchange.id = SessionStory.identifier(row["uuid"])
+            exchange.after = SessionStory.identifier(row["parentUuid"])
             exchange.askedAt = NativeTimestampFormat.parseOptionalISO8601FractionalFirst(row["timestamp"]?.nonblankString)
             exchange.by = story.by
             if let peer {
                 exchange.client = peer.message
-                exchange.sender = CodexSessions.identifier(peer.origin["fromSession"])
+                exchange.sender = SessionStory.identifier(peer.origin["fromSession"])
                 if let relay = peer.relay {
                     exchange.relay = relay
                     exchange.digest = peer.body.map { SHA256Hex.of(utf8: $0) }
@@ -109,6 +109,7 @@ extension ClaudeSessions.Sources {
         case "assistant":
             return row["message"]?.objectValue.map(Heard.said) ?? .nothing
         case "attachment":
+            if ClaudeSessions.TaskNotice(row) != nil { return .woken(SessionWords.task) }
             guard let queued = row["attachment"]?.objectValue, queued["type"] == .string("queued_command") else { return .nothing }
             if let told = notice(queued["origin"]?.objectValue, mode: queued["commandMode"]?.stringValue) { return .notice(told) }
             let words = SessionWords(content: queued["prompt"])
@@ -123,6 +124,7 @@ extension ClaudeSessions.Sources {
             if words.notices.contains(SessionWords.schedule), words.text.isEmpty || origin?["kind"] == .string("task-notification") {
                 return .asked(SessionWords(), by: SessionWords.schedule)
             }
+            if ClaudeSessions.TaskNotice(row) != nil { return .woken(SessionWords.task) }
             if let told = notice(origin, mode: nil) { return .woken(told) }
             if row["isMeta"] == .bool(true) { return .nothing }
             if ClaudeSessions.interruption(content) { return .interrupted }
@@ -206,7 +208,8 @@ extension ClaudeSessions.Sources {
                 let opener: (SessionWords?, String?)?
                 switch heard {
                 case .asked(let words, let by): opener = (words, by)
-                case .woken(let label) where label == SessionWords.peer: opener = (nil, label)
+                case .woken(SessionWords.task), .notice(SessionWords.task): opener = (nil, SessionWords.task)
+                case .woken(SessionWords.peer): opener = (nil, SessionWords.peer)
                 case .notice(SessionWords.peer) where peer != nil: opener = (nil, SessionWords.peer)
                 default: opener = nil
                 }
@@ -261,11 +264,12 @@ extension ClaudeSessions.Sources {
         var exchange = SessionStory.Exchange()
         let folder: String?
         let detailed: Bool
+        let remarks: Bool
         private var settled = false
         private(set) var spoke = false
         private var closing: String?
         private var texts: [String] = []
-        private var added: [SessionStory.Said] = []
+        private var added = false
         private(set) var sealed = false
         private var results = Set<String>()
         private(set) var endedAt: String?
@@ -273,12 +277,13 @@ extension ClaudeSessions.Sources {
         private var deliveries: [String: String] = [:]
         private var oldest: String?
 
-        init(folder: String?, detailed: Bool) {
+        init(folder: String?, detailed: Bool, remarks: Bool = false) {
+            self.remarks = remarks
             self.folder = folder
             self.detailed = detailed
         }
 
-        var isEmpty: Bool { !spoke && added.isEmpty }
+        var isEmpty: Bool { !spoke && !added }
 
         var hasNews: Bool { exchange.changed.told != nil || exchange.ended == .stopped || !exchange.notices.isEmpty }
 
@@ -294,17 +299,17 @@ extension ClaudeSessions.Sources {
             if exchange.ended == .unrecorded { results.insert(id) }
         }
 
-        mutating func hear(_ heard: Heard, row: Fields) {
+        mutating func hear(_ heard: Heard, row: Fields, before: String? = nil) {
             let at = row["timestamp"]?.nonblankString
             if let at { oldest = at }
             if detailed {
                 exchange.changed.claude(row, folder: folder)
-                if let result = row["toolUseResult"]?.objectValue, let message = CodexSessions.identifier(result["msg_id"]),
+                if let result = row["toolUseResult"]?.objectValue, let message = SessionStory.identifier(result["msg_id"]),
                    result["success"] == .bool(true), case .results(let tools) = heard, tools.count == 1 {
                     deliveries[tools[0]] = message
                 }
                 if case .said(let message) = heard, row["isApiErrorMessage"] != .bool(true), message["model"] != .string("<synthetic>") {
-                    if turn.reply == nil { turn.reply = CodexSessions.identifier(row["uuid"]) }
+                    if turn.reply == nil { turn.reply = SessionStory.identifier(row["uuid"]) }
                     for block in JSONValue.objectArray(message["content"]) where block["name"] == .string("SendMessage") {
                         guard let key = block["id"]?.nonblankString, let input = block["input"]?.objectValue,
                               let target = (input["to"] ?? input["recipient"])?.nonblankString else { continue }
@@ -317,14 +322,15 @@ extension ClaudeSessions.Sources {
             case .interrupted: settle(.stopped, at: at)
             case .added(let words):
                 settle(.unrecorded)
-                added.append(.init(at: at, words: words))
+                added = true
+                exchange.trail.asked(words, at: at, before: before)
             case .notice(let label), .woken(let label): exchange.notices[label, default: 0] += 1
-            case .said(let message): say(message, row: row, at: at)
+            case .said(let message): say(message, row: row, at: at, before: before)
             case .asked, .nothing: break
             }
         }
 
-        private mutating func say(_ message: Fields, row: Fields, at: String?) {
+        private mutating func say(_ message: Fields, row: Fields, at: String?, before: String?) {
             if row["isApiErrorMessage"] == .bool(true) {
                 spoke = true
                 if !settled { exchange.why = row["error"]?.nonblankString.map(Told.init) }
@@ -334,24 +340,28 @@ extension ClaudeSessions.Sources {
             guard message["model"] != .string("<synthetic>") else { return }
             spoke = true
             let id = message["id"]?.nonblankString ?? row["uuid"]?.nonblankString ?? ""
-            let words = ClaudeSessions.Sources.words(message["content"]).flatMap {
-                $0.contains { !$0.isWhitespace } ? $0.trimmingCharacters(in: .whitespacesAndNewlines) : nil
+            func trimmed(_ words: String?) -> String? {
+                words.flatMap { $0.contains { !$0.isWhitespace } ? $0.trimmingCharacters(in: .whitespacesAndNewlines) : nil }
             }
+            func remark(_ words: String) {
+                if texts.isEmpty, exchange.lastSaid == nil { exchange.lastSaid = Told(words) }
+                else if remarks { exchange.trail.said(words, at: at, before: before) }
+            }
+            let words = trimmed(ClaudeSessions.Sources.words(message["content"]))
+            let narrated = trimmed(ClaudeSessions.Sources.narrated(message["content"]))
             if closing == nil, ["end_turn", "stop_sequence"].contains(message["stop_reason"]?.stringValue) {
                 closing = id
                 settle(.answered, at: at)
             }
             if let closing {
-                if closing == id {
-                    if let words { texts.append(words) }
-                } else {
-                    if texts.isEmpty, exchange.lastSaid == nil { exchange.lastSaid = words.map(Told.init) }
-                    sealed = !texts.isEmpty || exchange.lastSaid != nil
-                }
+                if let words { if closing == id { texts.append(words) } else { remark(words) } }
+                if let narrated { remark(narrated) }
+                if closing != id { sealed = !texts.isEmpty || exchange.lastSaid != nil }
                 return
             }
             settle(.unrecorded)
-            if exchange.lastSaid == nil { exchange.lastSaid = words.map(Told.init) }
+            if let words { remark(words) }
+            if let narrated { remark(narrated) }
             guard exchange.ended == .unrecorded, exchange.question == nil else { return }
             for block in JSONValue.objectArray(message["content"]) where block["type"] == .string("tool_use") {
                 guard let tool = block["id"]?.stringValue, !results.contains(tool) else { continue }
@@ -371,7 +381,6 @@ extension ClaudeSessions.Sources {
         mutating func close(asked: SessionWords?, by: String?, at: String?, standing: SessionStory.Standing?) -> SessionStory.Exchange {
             exchange.asked = asked
             exchange.by = by
-            exchange.also = added.reversed()
             exchange.at = at ?? oldest
             exchange.answer = texts.isEmpty ? nil : Told(texts.reversed().joined(separator: "\n\n"))
             if exchange.answer != nil { exchange.lastSaid = nil }
@@ -380,7 +389,10 @@ extension ClaudeSessions.Sources {
             } else if standing == .waiting, exchange.ended == .unrecorded {
                 exchange.ended = .waiting
             }
-            if [.answered, .stopped, .failed].contains(exchange.ended) { exchange.seconds = SessionStory.since(exchange.at, endedAt) }
+            if [.answered, .stopped, .failed].contains(exchange.ended) {
+                exchange.seconds = SessionStory.since(exchange.at, endedAt)
+                exchange.endedAt = endedAt
+            }
             return exchange
         }
     }
@@ -436,15 +448,15 @@ extension ClaudeSessions.Sources {
         return (floor, through)
     }
 
-    @concurrent func read(_ id: String, input: Fields, local: ClaudeSessions.Local, jobs held: [AgentJob]? = nil, beside: Int = 0) async throws
+    @concurrent func read(_ id: String, input: Fields, local: ClaudeSessions.Local, reading: SessionStory.Reading? = nil, jobs held: [AgentJob]? = nil, beside: Int = 0) async throws
         -> (session: ClaudeSession, whole: Bool) {
         let room = SessionStory.room(turn, beside: beside), limit = try SessionStory.limit(input, room)
         let file = try open(local.transcripts[id] ?? transcript(id))
         defer { try? file.close() }
         let size = try file.seekToEnd()
         let start = try input["cursor"].map { try Cursor($0, session: id, file: file, size: size) }
-        let since = input["since"]
-        if since != nil && input["after"] != nil { throw JobRefusal("Use since for news or after for a sent message.") }
+        let (since, from) = try SessionStory.Position.since(input["since"], session: id)
+        if input["since"] != nil && input["after"] != nil { throw JobRefusal("Use since for news or after for a sent message.") }
         var mark: (floor: UInt64?, through: String?) = (nil, nil)
         if since != nil || (start == nil && input["after"] == nil) {
             mark = try Self.boundary(file, size: size, session: id, since: since)
@@ -461,7 +473,12 @@ extension ClaudeSessions.Sources {
         var about = head(saved: saved, tail: last, name: live?.name, cwd: live?.cwd, startedAt: live?.startedAt, standing: standing)
         if since == nil, about.began == nil { about.began = try? Self.began(file) }
 
-        var page = SessionStory.Page(room: room, limit: limit, updates: since != nil)
+        var previous = reading?.previous
+        if since == nil, let ask = previous {
+            do { _ = try Self.boundary(file, size: size, session: id, since: .string(ask.through)) }
+            catch is JobRefusal { previous = nil }
+        }
+        var page = SessionStory.Page(room: room, limit: limit, updates: since != nil, previous: previous, from: from)
         var next: Cursor?
         var skipped = 0, unavailable = 0
         if evidence?.found != false, mark.floor != size {
@@ -470,6 +487,7 @@ extension ClaudeSessions.Sources {
             }
             (next, skipped) = try exchanges(file, before: start?.offset ?? size, opening: start, session: id, floor: mark.floor ?? evidence?.anchor,
                                             folder: about.folder, standing: standing, briefs: briefs, assigned: assigned, unavailable: &unavailable, page: &page)
+            if page.past { next = nil }
         }
         skipped = max(skipped, evidence?.skipped ?? 0)
         var entry = ClaudeSession(id, about)
@@ -481,12 +499,28 @@ extension ClaudeSessions.Sources {
         Self.waits(live: live, saved: saved, presence: local.presences[id], into: &entry)
         (entry.exchanges, entry.clipped, entry.nextCursor) = (page.rows, page.clipped, next?.text(id))
         if skipped > 0 { entry.skippedRows = skipped }
+        if skipped == 0, mark.through != nil { entry.earlierAsk = page.earlierAsk }
+        if let prior = reading?.previous, entry.earlierAsk == nil, mark.floor != size,
+           previous == nil || page.head?.id != prior.id || page.head?.offset != prior.offset || skipped > 0 {
+            entry.detail = [entry.detail, "I couldn’t verify the earlier ask."].compactMap { $0 }.joined(separator: " ")
+        }
+        if entry.detail == nil || since == nil { reading?.reached(page, through: entry.through) }
         if live == nil, local.unreadRecords > 0 {
             entry.standingUnavailable = "\(local.unreadRecords) of Claude Code's running-session records could not be read."
         }
         if jobs == nil { entry.jobsUnavailable = true }
         if saved == nil, index.unavailable > 0 { entry.unavailableIndexFolders = index.unavailable }
         evidence?.tell(&entry)
+        if let after = input["after"]?.nonblankString, let scope = turn.verifiedSessionID {
+            let sends = (jobs ?? []).filter { $0.matchesClaudeSend(id, after: after, scope: scope) }
+            if sends.count == 1, let saved = sends.first {
+                let current = await observedSend(saved)
+                entry.messageFacts = current.messageFacts
+                entry.answered = current.messageStanding?.answer == .came ? true : nil
+            } else if sends.count > 1 || jobs == nil {
+                entry.answered = nil
+            }
+        }
         if unavailable > 0 { entry.unavailableRelayEvidence = (entry.unavailableRelayEvidence ?? 0) + unavailable }
         return (entry, skipped == 0 && unavailable == 0 && evidence?.complete != false)
     }
@@ -498,6 +532,7 @@ extension ClaudeSessions.Sources {
     }
 
     private struct Opener {
+        let id: String?
         let label: String
         let at: String?
         let offset: UInt64
@@ -509,12 +544,14 @@ extension ClaudeSessions.Sources {
         var skipped = 0
         var edge = opening
         var full = false
+        var resume: Cursor?
+        var unchanged = false
         var unfinished = opening == nil
         var opener: Opener?
-        var draft = Draft(folder: folder, detailed: true)
+        var draft = Draft(folder: folder, detailed: true, remarks: page.hears)
         var walk = Walk(from: before)
 
-        func finish(_ asked: SessionWords?, by: String?, at: String?, earlier: Bool = false) -> Bool {
+        func finish(_ asked: SessionWords?, by: String?, at: String?, earlier: Bool = false, ask: String? = nil, offset: UInt64? = nil) -> Bool {
             let newest = page.rows.isEmpty && edge == nil
             var exchange = draft.close(asked: asked, by: by, at: at, standing: newest ? standing : nil)
             exchange.beganEarlier = earlier
@@ -523,34 +560,40 @@ extension ClaudeSessions.Sources {
                 exchange.ended = .later
                 exchange.seconds = nil
             }
-            return page.take(exchange)
+            return page.take(exchange, id: ask, offset: offset, unchanged: full || (unchanged && page.previous?.id == ask))
         }
 
-        func close(_ asked: SessionWords?, by: String?, at: String?, offset: UInt64) -> Bool {
+        func close(_ asked: SessionWords?, by: String?, at: String?, offset: UInt64, ask: String?) -> Bool {
             let waits = edge == nil && standing == .working
             let answersNothing = asked?.command != false && draft.isEmpty && !waits
-            guard answersNothing || finish(asked, by: by, at: at) else {
+            let taken = answersNothing || finish(asked, by: by, at: at, ask: ask, offset: offset)
+            if !full, !taken || page.full {
                 full = true
-                return false
+                resume = taken ? Cursor(offset, opens: true) : edge
             }
             edge = Cursor(offset, opens: true)
-            draft = Draft(folder: folder, detailed: page.opensWhole)
-            if page.full { full = offset != floor }
-            return !page.full
+            unchanged = false
+            draft = Draft(folder: folder, detailed: !full && page.opensWhole, remarks: page.seeking || (!full && page.hears))
+            if full { return page.seeking && offset > (page.previous?.offset ?? 0) }
+            return true
         }
 
         func waken(settled: Bool, compacted: Bool) -> Bool {
             guard let woke = opener, !compacted else { return true }
             opener = nil
-            if settled { return close(nil, by: woke.label, at: woke.at, offset: woke.offset) }
+            if settled { return close(nil, by: woke.label, at: woke.at, offset: woke.offset, ask: woke.id) }
             draft.hear(.notice(woke.label), row: [:])
             return true
         }
 
-        let span = page.updates ? Self.span(before, from: floor) : before
+        let lower = page.updates ? page.previous?.offset ?? floor : floor
+        let span = page.updates ? Self.span(before, from: lower) : before
         let scanned = try Self.rows(file, before: before, budget: span, limit: Self.storyRow) { piece, offset in
             defer { unfinished = false }
-            if let floor, offset < floor { return false }
+            if let lower, offset < lower { return false }
+            if page.updates, let floor, walk.reached >= floor, offset < floor {
+                unchanged = draft.isEmpty && !draft.hasNews && opener == nil
+            }
             guard walk.goes(piece, to: offset, within: UInt64(page.rows.isEmpty ? 256 : 48) * 1024 * 1024) else { return false }
             let bytes: Data
             let entire: Bool
@@ -558,7 +601,7 @@ extension ClaudeSessions.Sources {
             case .whole(let held): (bytes, entire) = (held, true)
             case .head(let held): (bytes, entire) = (held, false)
             }
-            switch Self.glance(bytes, sealed: draft.sealed && opener == nil, changed: entire && draft.detailed) {
+            switch Self.glance(bytes, sealed: draft.sealed && !draft.remarks && opener == nil, changed: entire && draft.detailed) {
             case .pass: return true
             case .result(let tool):
                 guard waken(settled: false, compacted: false) else { return false }
@@ -584,29 +627,33 @@ extension ClaudeSessions.Sources {
                 }
             }
             let heard = Self.heard(row, briefs: briefs, relay: peer?.relay != nil || !matches.isEmpty)
+            func identity() -> String? {
+                guard row["sessionId"] == nil || SessionStory.identifier(row["sessionId"]) == id else { return nil }
+                return SessionStory.identifier(row["uuid"])
+            }
             let anchored = offset == floor && !page.updates
             if anchored, !heard.asks { return false }
             switch heard {
             case .asked(let words, by: let by):
                 guard waken(settled: false, compacted: false) else { return false }
                 draft.exchange.evidence.trace(matches)
-                return close(words, by: by, at: row["timestamp"]?.nonblankString, offset: offset) && !anchored
+                return close(words, by: by, at: row["timestamp"]?.nonblankString, offset: offset, ask: identity()) && !anchored
             case .woken(let label):
                 guard waken(settled: false, compacted: false) else { return false }
-                opener = Opener(label: label, at: row["timestamp"]?.nonblankString, offset: offset)
+                opener = Opener(id: identity(), label: label, at: row["timestamp"]?.nonblankString, offset: offset)
             case .nothing: draft.hear(heard, row: row)
             default:
                 guard waken(settled: heard.settles(row), compacted: heard.compacts) else { return false }
-                draft.hear(heard, row: row)
+                draft.hear(heard, row: row, before: offset > 0 ? Cursor(offset, opens: false).text(id) : nil)
             }
             return !anchored
         }
         func older(_ cursor: Cursor?) -> Cursor? { cursor.flatMap { $0.offset > 0 ? $0 : nil } }
-        if full { return (older(edge), skipped) }
+        if full { return (older(resume).flatMap { $0.offset > (floor ?? 0) ? $0 : nil }, skipped) }
         let whole = scanned.before == 0 && !scanned.stopped
-        let bounded = whole || floor.map { !page.updates || scanned.before <= $0 } == true
+        let bounded = whole || lower.map { !page.updates || scanned.before <= $0 } == true
         if bounded {
-            if let woke = opener, !close(nil, by: woke.label, at: woke.at, offset: woke.offset) { return (full ? older(edge) : nil, skipped) }
+            if let woke = opener, !close(nil, by: woke.label, at: woke.at, offset: woke.offset, ask: woke.id) { return (full ? older(resume) : nil, skipped) }
             if (!draft.isEmpty || page.updates && draft.hasNews), !finish(nil, by: nil, at: nil, earlier: !whole) { return (older(edge), skipped) }
             return (nil, skipped)
         }

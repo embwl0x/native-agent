@@ -45,7 +45,10 @@ public struct ChatMessageMetadata: Codable, Hashable, Sendable {
     public var terminalState: String?
     public var views: [ShownView]?
     public var inHand: InHand?
+    public var answerEdge: AnswerEdge.Saved?
+    public var readOn: HeardTo.Return?
     public var heardTo: HeardTo?
+    public var crossedOutcome: TranscriptQuietLine?
     public var joinedAfter: SpokenPosition?
     public var draftRevision: DraftRevision?
     public var receiptActs: [ReceiptAct]?
@@ -72,7 +75,7 @@ public struct ChatMessageMetadata: Codable, Hashable, Sendable {
         case attachments, shown
         case origin, attribution
         case workingCommentaryChars
-        case turnTraceId, views, inHand, heardTo, joinedAfter
+        case turnTraceId, views, inHand, heardTo, readOn, joinedAfter, answerEdge
     }
 
     public init() {}
@@ -85,7 +88,7 @@ public struct ChatMessageMetadata: Codable, Hashable, Sendable {
     private enum RetainedKeys: String, CodingKey {
         case toolName, resultSummary, resultStatus, approvalId, inputJSON
         case interaction, interactionId, interactionSessionId, envelope, mechanicalKind, awaitingConsumption, receivedBy
-        case receiptEvidence, codexCompletion, answerFor, undone, undoSteps, draftRevision, replyBody
+        case crossedOutcome, receiptEvidence, codexCompletion, answerFor, undone, undoSteps, draftRevision, replyBody
     }
     private struct Receiver: Decodable { let run: String }
     private struct Evidence: Decodable { let ops: [ReceiptAct]? }
@@ -149,6 +152,9 @@ public struct ChatMessageMetadata: Codable, Hashable, Sendable {
         turnTraceId = try read(fields, .turnTraceId)
         views = try read(fields, .views)
         inHand = try? fields.decodeIfPresent(InHand.self, forKey: .inHand)
+        answerEdge = try? fields.decodeIfPresent(AnswerEdge.Saved.self, forKey: .answerEdge)
+        crossedOutcome = try? retained.decodeIfPresent(TranscriptQuietLine.self, forKey: .crossedOutcome)
+        readOn = try? fields.decodeIfPresent(HeardTo.Return.self, forKey: .readOn)
         heardTo = try? fields.decodeIfPresent(HeardTo.self, forKey: .heardTo)
         joinedAfter = try? fields.decodeIfPresent(SpokenPosition.self, forKey: .joinedAfter)
         draftRevision = try? retained.decodeIfPresent(DraftRevision.self, forKey: .draftRevision)

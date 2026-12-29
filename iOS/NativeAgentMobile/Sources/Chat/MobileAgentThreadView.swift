@@ -53,7 +53,7 @@ struct MobileAgentThreadView: View {
         if shown.isEmpty, agent?.unread == nil {
             sections.append(.init(id: "conversation", rows: [
                 .init(id: "waiting", title: thread != nil ? "No exchanges yet."
-                    : busy ? "Reading conversation from the Mac…" : "This conversation has not reached this iPhone.")
+                    : busy ? "Reading conversation from the Mac…" : "This conversation has not reached this \(PhoneDevice.name).")
             ]))
         }
         if thread?.truncated == true {

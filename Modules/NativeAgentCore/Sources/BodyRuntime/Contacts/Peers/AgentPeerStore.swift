@@ -66,15 +66,47 @@ public struct AgentPeerStore: Sendable {
     }
 
     func contacts(named name: String) throws -> [AgentPeerContact] {
-        try list().filter {
-            name.caseInsensitiveCompare("peer:" + $0.id) == .orderedSame || $0.id == name.lowercased()
-                || $0.name.caseInsensitiveCompare(name) == .orderedSame
-                || ($0.handles ?? []).contains { $0.caseInsensitiveCompare(name) == .orderedSame }
-        }
+        try list().filter { $0.isCalled(name) }
     }
 
     public func references(named name: String) throws -> Set<String> {
         Set(try contacts(named: name).map { peer in peer.handles?.first { $0.caseInsensitiveCompare(name) == .orderedSame } ?? "peer:" + peer.id })
+    }
+
+    func readingContact(_ name: String, field: String) throws -> String? {
+        let key = name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !key.isEmpty else { return nil }
+        let roster = try list()
+        let exact = roster.filter { $0.isCalled(key) }
+        let bots = try key.hasPrefix("peer:") ? [] : BotDefinitionStore(dataRoot: dataRoot).list().filter {
+            $0.name.lowercased() == key || $0.id.uuidString.lowercased() == key || "bot:" + $0.id.uuidString.lowercased() == key
+        }
+        var matches = exact
+        if matches.isEmpty, bots.isEmpty, !key.contains(":"), key.contains(where: \.isLetter) {
+            let word = key.hasPrefix("@") ? String(key.dropFirst()) : key
+            let host = AgentHostDirectory.row(named: word)?.id
+            matches = roster.filter { peer in
+                host != nil && peer.recipeID == host || peer.names.contains { label in
+                    let words = label.lowercased().split { !$0.isLetter && !$0.isNumber }
+                    return words.first.map(String.init) == word || words.joined() == word
+                }
+            }
+        }
+        let peers = matches.map { ($0.name, "peer:" + $0.id) }
+        let choices = peers + bots.map { ($0.name, "bot:" + $0.id.uuidString) }
+        guard choices.count <= 1 else {
+            let names = choices.map { "\($0.0) [\($0.1)]" }.sorted().joined(separator: " or ")
+            throw ToolFailureError("Which \(name)? \(names)", argumentPath: field, effects: .none, code: "ambiguous_contact")
+        }
+        return choices.first?.1
+    }
+
+    func names(of sources: [String]) -> [String] {
+        let agents = Set(sources.filter { $0.hasPrefix("peer:") })
+        guard !agents.isEmpty else { return [] }
+        let known = ((try? list()) ?? []).filter { agents.contains("peer:" + $0.id) }.flatMap(\.names)
+        let taken = (try? AgentConversationStore(dataRoot: dataRoot).namedLabels(for: agents)) ?? [:]
+        return known + taken.values.flatMap(\.self).sorted()
     }
 
     struct ContactSummary: Sendable {
@@ -101,8 +133,9 @@ public struct AgentPeerStore: Sendable {
         let sameNames = Dictionary(grouping: peers) { $0.name.lowercased() }
         let summaries = peers.map { peer -> ContactSummary in
             let id = "peer:" + peer.id
-            let name = sameNames[peer.name.lowercased(), default: []].count > 1 ? "\(peer.name) [\(id)]" : peer.name
-            let references = [id, peer.id, peer.name] + (peer.handles ?? [])
+            let name = (sameNames[peer.name.lowercased(), default: []].count > 1 ? "\(peer.name) [\(id)]" : peer.name)
+                + (peer.alsoCalled.map { ", also called " + $0.joined(separator: " and ") } ?? "")
+            let references = [id, peer.id] + peer.names
             let atTable = peer.readsDesk == true || peer.atTable
             let canAnswerBack = peer.canAnswerBack
             let grants = "trusted: " + (peer.elevationAllowed ? "on" : "off")
@@ -142,21 +175,37 @@ public struct AgentPeerStore: Sendable {
         return summaries
     }
 
-    public func rename(_ agent: String, name: String) throws -> JSONValue {
+    public func rename(_ agent: String, name: String?, alsoCalled: [String]?) throws -> JSONValue {
+        guard name != nil || alsoCalled != nil else {
+            throw ToolFailureError("Give the agent a name, also_called, or both. Nothing changed.", argumentPath: "name", effects: .none)
+        }
         try prepareDirectory()
         return try CredentialFileLock.withLock(fileURL) {
             var peers = try read()
-            let owners = Set(peers.filter {
-                "peer:" + $0.id == agent || $0.name.caseInsensitiveCompare(agent) == .orderedSame
-                    || ($0.handles ?? []).contains { $0.caseInsensitiveCompare(agent) == .orderedSame }
-            }.map { peer in peers.first { $0.id == peer.who }?.id ?? peer.id })
+            func owner(_ peer: AgentPeerContact) -> String { peers.first { $0.id == peer.who }?.id ?? peer.id }
+            let owners = Set(peers.filter { $0.isCalled(agent) }.map(owner))
             guard owners.count == 1, let index = peers.firstIndex(where: { owners.contains($0.id) }) else {
                 throw ToolFailureError("Choose one saved agent from agent.contacts to rename.", argumentPath: "agent", effects: .none)
             }
-            peers[index].name = name
+            if let name { peers[index].name = name }
+            if let alsoCalled {
+                let helpers = try BotDefinitionStore(dataRoot: dataRoot).list()
+                peers[index].alsoCalled = nil
+                for word in alsoCalled.compactMap(\.trimmedNonEmpty) where !peers[index].isCalled(word) {
+                    let taken = peers.first { !owners.contains(owner($0)) && $0.isCalled(word) }.map { "\($0.name) (peer:\($0.id))" }
+                        ?? helpers.first { [$0.name, $0.id.uuidString].contains { $0.caseInsensitiveCompare(word) == .orderedSame } }.map { "my helper \($0.name)" }
+                    guard taken == nil, !word.contains(":") else {
+                        throw ToolFailureError((taken.map { "\(word) already names \($0), so it would not tell them apart." }
+                            ?? "\(word) holds a colon, which marks an exact ID and not a name.") + " Nothing changed.",
+                            argumentPath: "also_called", effects: .none)
+                    }
+                    peers[index].alsoCalled = (peers[index].alsoCalled ?? []) + [word]
+                }
+            }
             try Self.validate(peers[index])
             try write(peers)
-            return try AgentRenamed(agent: "peer:" + peers[index].id, name: name).answer(status: "renamed")
+            return try AgentRenamed(agent: "peer:" + peers[index].id, name: peers[index].name, alsoCalled: peers[index].alsoCalled)
+                .answer(status: "updated")
         }
     }
 
@@ -175,6 +224,8 @@ public struct AgentPeerStore: Sendable {
                 merged.readsDesk = peers[index].readsDesk
                 merged.lastRead = peers[index].lastRead
                 merged.ability = peers[index].ability
+                merged.alsoCalled = peers[index].alsoCalled
+                merged.earlierTranscripts = peers[index].earlierTranscripts
                 merged.provenInboundAt = resetProof ? nil : peers[index].provenInboundAt
                 merged.provenOutboundAt = resetProof ? nil : peers[index].provenOutboundAt
                 merged.roundTripProof = resetProof ? nil : peers[index].roundTripProof
@@ -355,11 +406,11 @@ public struct AgentPeerStore: Sendable {
     }
 
     public static func validate(_ contact: AgentPeerContact, hosts: [AgentHostRow] = AgentHostDirectory.rows) throws {
-        guard validID(contact.id), !contact.name.isEmpty,
-              contact.name.count <= maximumNameLength,
-              contact.name.utf8.count <= maximumNameLength * 4,
-              contact.name == contact.name.trimmingCharacters(in: .whitespacesAndNewlines),
-              !contact.name.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) })
+        guard validID(contact.id), ([contact.name] + (contact.alsoCalled ?? [])).allSatisfy({ name in
+                  !name.isEmpty && name.count <= maximumNameLength && name.utf8.count <= maximumNameLength * 4
+                      && name == name.trimmingCharacters(in: .whitespacesAndNewlines)
+                      && !name.unicodeScalars.contains { CharacterSet.controlCharacters.contains($0) }
+              })
         else { throw AgentPeerStoreError.invalidContact.failure() }
         if contact.transport == .desktop || contact.transport == .desktopChat {
             guard desktopBundleID(contact.endpoint) != nil else { throw AgentPeerStoreError.invalidEndpoint.failure() }
@@ -434,7 +485,7 @@ public struct AgentPeerStore: Sendable {
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true,
                                                     attributes: [.posixPermissions: 0o700])
         }
-        guard chmod(directory.path, 0o700) == 0 else { throw AgentPeerStoreError.unreadableConfiguration.failure(file: fileURL) }
+        guard unsafe chmod(directory.path, 0o700) == 0 else { throw AgentPeerStoreError.unreadableConfiguration.failure(file: fileURL) }
     }
 
     func read() throws -> [AgentPeerContact] {
@@ -484,7 +535,7 @@ public struct AgentPeerStore: Sendable {
         var peers = peers
         let relinked = Dictionary(uniqueKeysWithValues: previous.map { ($0.id, Self.linkKey($0)) })
             != Dictionary(uniqueKeysWithValues: peers.map { ($0.id, Self.linkKey($0)) })
-        if relinked { peers = try carryLevers(from: previous, to: peers, retired: retiredLinks.read()) }
+        if relinked { peers = try carryRelinks(from: previous, to: peers, retired: retiredLinks.read()) }
         try DurableFiles.writeDataAtomicDurable(encoded(peers), to: fileURL)
         let healthChanged = previous.map { var p = $0; p.lastRead = nil; return p }
             != peers.map { var p = $0; p.lastRead = nil; return p }

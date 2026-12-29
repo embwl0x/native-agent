@@ -2,6 +2,7 @@ import Foundation
 import MacNerves
 import MindCore
 import NativeAgentCore
+import NativeAgentShared
 import PersistenceCore
 // Blueprint: | `ProviderToolResultRecoveryStore+Pictures.swift` | Each tool picture, seen or unseen, kept by its ID beside the saved results and for as long, so any later turn can send it, and the screens a step showed the user |
 
@@ -25,7 +26,17 @@ extension ProviderToolResultRecoveryStore {
     }
 
     static func isPicture(_ name: String) -> Bool {
-        name.range(of: "^picture-[0-9A-Za-z-]{1,64}\\.(jpg|png)$", options: .regularExpression) != nil
+        name.range(of: "^picture-[0-9A-Za-z-]{1,64}\\.(jpg|png|sheet)$", options: .regularExpression) != nil
+    }
+
+    static func keepMap(_ map: FileSystemActions.PictureSheet.Map, id: String, dataRoot: URL) throws {
+        guard let url = pictureURL(id, "sheet", dataRoot: dataRoot) else { throw CocoaError(.fileWriteUnknown) }
+        try DurableFiles.writeDataAtomicDurable(JSONEncoder().encode(map), to: url)
+    }
+
+    static func sheet(_ id: String, dataRoot: URL) -> FileSystemActions.PictureSheet.Map? {
+        guard let url = pictureURL(id, "sheet", dataRoot: dataRoot), let bytes = try? Data(contentsOf: url) else { return nil }
+        return try? JSONDecoder().decode(FileSystemActions.PictureSheet.Map.self, from: bytes)
     }
 
     static func keepPicture(_ id: String, _ picture: LocalToolImage.Picture, dataRoot: URL) throws {

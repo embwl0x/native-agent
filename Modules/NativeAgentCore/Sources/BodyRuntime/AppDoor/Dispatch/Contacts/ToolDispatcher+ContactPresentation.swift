@@ -147,8 +147,9 @@ extension ToolDispatcher {
         let doors = Dictionary(grouping: peers.filter { owner($0) != $0.id }, by: owner)
         let credentials = AgentPeerCredentials.credentialReads(peers)
         func project(_ peer: AgentPeerContact) -> JSONValue {
-            let contact = peerProjection(peer, credentials: credentials, dot: dot, recipes: recipes)
-            guard view != .summary, case .object(var row) = contact else { return contact }
+            guard case .object(var row) = peerProjection(peer, credentials: credentials, dot: dot, recipes: recipes) else { return .null }
+            row["also_called"] = peer.alsoCalled.map { .array($0.map(JSONValue.string)) }
+            guard view != .summary else { return .object(row) }
             row["trust_enabled"] = .bool(peer.elevationAllowed)
             row["at_table"] = .bool(peer.atTable)
             row["last_table_activity"] = peer.lastRead.map { .string($0.words(desk: "your Desk")) }
@@ -283,62 +284,7 @@ extension ToolDispatcher {
             return .object(value)
         }
         if peer.transport == .mcpHost {
-            let row = AgentPeerStore.hostRowID(peer.endpoint, recipes: recipes).flatMap { recipes.hostsByID[$0] }
-            let line = row?.commandLine
-            value["kind"] = .string("agent_host")
-            value["transport"] = .string("mcpHost")
-            value["host"] = .string(row?.id ?? "")
-            value["route"] = .string(row?.route.rawValue ?? "mcp-settings-only")
-            value["outbound_route"] = .string(row?.outboundRoute ?? "none")
-            if let presence = AgentContactHealth.checkIn(peer, recipes: recipes) { value["state_detail"] = .string(presence.detail) }
-            value["credential_configured"] = .bool(peer.credentialKey != nil)
-            value["readiness"] = .string("not_checked")
-            let sessions = peer.sessionCapabilities(host: row)
-            value["capabilities"] = .array(sessions.isEmpty ? [.string("message")] : sessions.map(JSONValue.string))
-            value["read_inputs"] = .array(line?.continuesConversations == true ? [.string("conversation_id")] : [])
-            value["setup"] = .string(row?.localChat.map { chat in """
-                A message to this contact goes to the model \(row?.displayName ?? peer.name) has loaded, through its local server at \
-                \(chat.server), with this conversation's earlier exchanges, and its answer streams back into the conversation. When the server \
-                is off the message is not sent: \(chat.start) It also reaches this app any time through its own entry.
-                """ } ?? (line == nil
-                ? hostInboundOnlyDetail
-                : "A message to this contact runs its command line once and brings its reply back in the same call."
-                    + (line?.continuesConversations == true
-                       ? " The app remembers the conversation within your current chat; use conversation to select a named discussion."
-                       : " This connection starts a separate conversation for each message.")
-                    + " It also reaches this app any time through its own entry."))
-            if !sessions.isEmpty, row?.isCodexBridge == true {
-                value["setup"] = .string("""
-                    agent.message exchanges messages with this contact. Find local chats with codex.sessions and read one with codex.read. \
-                    agent.job starts a chat or resumes codex_thread by exact ID and brings back its answer. For a busy chat, codex.queue \
-                    leaves a message for its client. Live sends give job for agent.read; the answer comes back by itself. Queue and stop require Full Mac and contact elevation.
-                    """)
-            }
-            if !sessions.isEmpty, row?.isClaudeCodeLine == true {
-                value["setup"] = .string("""
-                    agent.message exchanges messages with this contact. Find the user's Claude Code sessions with claude.sessions and read \
-                    one with claude.read. claude.send gives job for agent.read when a session receives or holds a message; the answer comes back by itself. \
-                    agent.job starts work and brings back its answer. Sends require Full Mac and contact elevation.
-                    """)
-            }
-            if row?.format == .shellEnvironment {
-                value["state_detail"] = .string(dot.detail)
-                value["outbound_route"] = .string("chatgpt-dot-ipc")
-                value["route"] = .string("chatgpt-dot-ipc")
-                value["readiness"] = dot.readiness
-                value["can_start_turn"] = .bool(dot.available)
-                value["capabilities"] = .array(dot.available ? [.string("message"), .string("read")] : [.string("read")])
-                value["read_inputs"] = .array([.string("conversation_id"), .string("limit"), .string("cursor"), .string("exchange")])
-                value["setup"] = .string(dot.available
-                    ? """
-                        NativeAgent messages Dot in-house after a read-only route check. Unknown delivery is read by its original receipt, never \
-                        resent. Dot's nativeagent-link inbound commands and per-agent Trust remain unchanged.
-                        """
-                    : """
-                        Dot is inbound only: Dot's messages arrive through nativeagent-link on this Mac as ordinary inbound turns, and a read returns \
-                        the retained conversation. There is no way to send Dot a message from here; nothing to repair.
-                        """)
-            }
+            includeHostHistory(peer, dot: dot, recipes: recipes, in: &value)
             return .object(value)
         }
         if peer.transport == .desktopChat {
@@ -378,5 +324,65 @@ extension ToolDispatcher {
         value["read_inputs"] = .array(peer.transport == .a2a
             ? [.string("task_id")] : [.string("message_id"), .string("conversation_id")])
         return .object(value)
+    }
+
+    private static func includeHostHistory(_ peer: AgentPeerContact, dot: ChatGPTDotIPCTransport.Snapshot,
+        recipes: AgentRecipeStore.Snapshot, in value: inout [String: JSONValue]) {
+        let row = AgentPeerStore.hostRowID(peer.endpoint, recipes: recipes).flatMap { recipes.hostsByID[$0] }
+        let line = row?.commandLine
+        value["kind"] = .string("agent_host")
+        value["transport"] = .string("mcpHost")
+        value["host"] = .string(row?.id ?? "")
+        value["route"] = .string(row?.route.rawValue ?? "mcp-settings-only")
+        value["outbound_route"] = .string(row?.outboundRoute ?? "none")
+        if let presence = AgentContactHealth.checkIn(peer, recipes: recipes) { value["state_detail"] = .string(presence.detail) }
+        value["credential_configured"] = .bool(peer.credentialKey != nil)
+        value["readiness"] = .string("not_checked")
+        let sessions = peer.sessionCapabilities(host: row)
+        value["capabilities"] = .array(sessions.isEmpty ? [.string("message")] : sessions.map(JSONValue.string))
+        value["read_inputs"] = .array(line?.continuesConversations == true ? [.string("conversation_id")] : [])
+        value["setup"] = .string(row?.localChat.map { chat in """
+            A message to this contact goes to the model \(row?.displayName ?? peer.name) has loaded, through its local server at \
+            \(chat.server), with this conversation's earlier exchanges, and its answer streams back into the conversation. When the server \
+            is off the message is not sent: \(chat.start) It also reaches this app any time through its own entry.
+            """ } ?? (line == nil
+            ? hostInboundOnlyDetail
+            : "A message to this contact runs its command line once and brings its reply back in the same call."
+                + (line?.continuesConversations == true
+                   ? " The app remembers the conversation within your current chat; use conversation to select a named discussion."
+                   : " This connection starts a separate conversation for each message.")
+                + " It also reaches this app any time through its own entry."))
+        if !sessions.isEmpty, row?.isCodexBridge == true {
+            value["setup"] = .string("""
+                agent.message exchanges messages with this contact. Find local chats with codex.sessions and read one with codex.read. \
+                agent.job starts a chat or resumes codex_thread by exact ID and brings back its answer. For a busy chat, codex.queue \
+                leaves a message for its client. Live sends give job for agent.read; the answer comes back by itself. Queue and stop require Full Mac and contact elevation.
+                """)
+        }
+        if !sessions.isEmpty, row?.isClaudeCodeLine == true {
+            value["setup"] = .string("""
+                agent.message exchanges messages with this contact. Find the user's Claude Code sessions with claude.sessions and read \
+                one with claude.read. claude.send gives job for agent.read when a session receives or holds a message; the answer comes back by itself. \
+                agent.job starts work and brings back its answer. Sends require Full Mac and contact elevation.
+                """)
+        }
+        if row?.format == .shellEnvironment {
+            value["state_detail"] = .string(dot.detail)
+            value["outbound_route"] = .string("chatgpt-dot-ipc")
+            value["route"] = .string("chatgpt-dot-ipc")
+            value["readiness"] = dot.readiness
+            value["can_start_turn"] = .bool(dot.available)
+            value["capabilities"] = .array(dot.available ? [.string("message"), .string("read")] : [.string("read")])
+            value["read_inputs"] = .array([.string("conversation_id"), .string("limit"), .string("cursor"), .string("exchange")])
+            value["setup"] = .string(dot.available
+                ? """
+                    NativeAgent messages Dot in-house after a read-only route check. Unknown delivery is read by its original receipt, never \
+                    resent. Dot's nativeagent-link inbound commands and per-agent Trust remain unchanged.
+                    """
+                : """
+                    Dot is inbound only: Dot's messages arrive through nativeagent-link on this Mac as ordinary inbound turns, and a read returns \
+                    the retained conversation. There is no way to send Dot a message from here; nothing to repair.
+                    """)
+        }
     }
 }

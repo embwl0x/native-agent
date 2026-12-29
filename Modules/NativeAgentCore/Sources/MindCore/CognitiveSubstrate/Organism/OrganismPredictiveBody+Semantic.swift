@@ -175,7 +175,7 @@ extension OrganismPredictiveBody {
         label: String,
         scope: OrganismSemanticScope
     ) -> String {
-        let components = [
+        let components = unsafe [
             signal.sourceOrgan,
             scope.sessionID,
             scope.turnID,

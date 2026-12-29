@@ -3,7 +3,6 @@ import PersistenceCore
 // Blueprint: | `BrowserActionRoutes+IPC.swift` | authenticated IPC route decisions over window effects |
 
 public protocol BrowserIPCWindowEffects: BrowserRouteEffects {
-    @MainActor var navigationInProgress: Bool { get }
     @MainActor func click(selector: String) async throws
     @MainActor func fill(selector: String, text: String) async throws
     @MainActor func showWindow()

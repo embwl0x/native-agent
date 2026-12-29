@@ -21,9 +21,9 @@ extension NativeAgentEngine {
             throw PartCallError(code: "no_conversation", message: "No conversation is open to hold it.")
         }
         var card = InlineInteractionRegistry.connector("iphone",
-            why: "My code for this iPhone is \(phone.code). \(NAPairingConfirmation.compare) Once paired it can chat with me and answer what I ask you.",
-            dataRoot: dataRoot, declineConsequence: "until it is paired I am not on that iPhone.")
-        card.title = "An iPhone wants to pair"
+            why: "My code for this device is \(phone.code). \(NAPairingConfirmation.compare)",
+            dataRoot: dataRoot, declineConsequence: "you can still chat on this device.")
+        card.title = NAPairingConfirmation.purpose
         card.options = [.init(id: phone.id, label: "Pair")]
         card.persistenceNote = "It stays paired until you remove it in Connectors."
         let origin = TurnEnvelope.native("pairing:" + phone.id)

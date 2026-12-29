@@ -74,21 +74,21 @@ extension AgentScreen {
             let changed = changes(since: seen, now: marks, excluding: scope)
             if !baseline { marks.merge(shown) { a, _ in a } }
 
-            let outside: Set<String> = ["people", "helpers", "senses", "elsewhere", "places", "mac"]
             let book = try withNames(workspace: workspace, dataRoot) { $0 }
             let told = tell(changed, limit: 5, width: 70, book: book)
             let showsChanged = layout.contentNames("home", profile: SurfaceLayoutStore.profile).contains("changed")
             var acknowledged: Set<String> = presence.transition == nil ? [] : ["home:presence"]
             if showsChanged { acknowledged.formUnion(told.names) }
-            let compared = PartFace(sections: visible.filter { outside.contains($0.id) }).text(tableReadings: tableReadings)
             var same: String?
-            let outsideUnsettled = visible.filter { outside.contains($0.id) }.flatMap(\.rows).contains {
-                $0.tone == .failed || $0.tone == .attention
-            }
-            if markSeen, changed.isEmpty, !outsideUnsettled, let whole = AgentMemo.shared.shownHome(
-                dataRoot.standardizedFileURL.path + "\u{0}" + scope, rows: compared, now: now.timeIntervalSince1970, within: 120) {
-                visible.removeAll { outside.contains($0.id) }
-                same = "SAME · people, helpers, places and Mac as on the home you saw " + age(now.timeIntervalSince1970 - whole) + " ago"
+            if markSeen, changed.isEmpty {
+                let outside: Set<String> = ["people", "helpers", "senses", "elsewhere", "places", "mac"]
+                let sections = visible.filter { outside.contains($0.id) }
+                if !sections.contains(where: { $0.rows.contains { $0.tone == .failed || $0.tone == .attention } }),
+                   let whole = AgentMemo.shared.shownHome(dataRoot.standardizedFileURL.path + "\u{0}" + scope,
+                       rows: PartFace(sections: sections).text(tableReadings: tableReadings), now: now.timeIntervalSince1970, within: 120) {
+                    visible.removeAll { outside.contains($0.id) }
+                    same = "SAME · people, helpers, places and Mac as on the home you saw " + age(now.timeIntervalSince1970 - whole) + " ago"
+                }
             }
             let drawn = PartFace(sections: visible)
             var lines = drawn.tableBoundaries(tableReadings) + [agent.uppercased() + " · Snapshot as of " + now.formatted(.iso8601)]
@@ -109,16 +109,7 @@ extension AgentScreen {
             if markSeen, !workspace.previewing, workspace.turn?.doorPreview == nil, seen?.problem == nil,
                !world.pending.contains("work"), !world.unread.contains("work"),
                let working = visible.first(where: { $0.id == "working" }) {
-                let bodyLines = body.split(separator: "\n")
-                let rows = working.rows.compactMap { row -> WorkRow? in
-                    guard let job = world.work.first(where: { "job:" + $0.id == row.id && $0.working }),
-                          row.title == job.title, row.value == job.status,
-                          let line = bodyLines.first(where: {
-                              ($0.contains("(row " + row.id + ")") || $0.contains("(row " + row.id + ","))
-                                  && $0.contains(job.title) && $0.contains(job.status)
-                          }) else { return nil }
-                    return WorkRow(key: audience.prefix + row.id, mark: job.mark, text: String(line))
-                }
+                let rows = visibleWork(working, in: body, world: world, audience: audience)
                 workspace.turn?[WorkDelivery.self]?.offer(rows)
             }
             if let same { lines.append(same) }
@@ -128,17 +119,8 @@ extension AgentScreen {
             if let mode = UserDefaults.standard.string(forKey: "nativeagent.viewMode") {
                 lines.append(mode.capitalized + " view")
             }
-            if let tab = webTabCell(workspace: workspace, dataRoot: dataRoot, scope: scope, now: now) {
-                lines.append("This chat's browser · " + tab)
-            } else if !browserPages.isEmpty {
-                let open = Set(browserPages.compactMap(AgentWorkspaceNavigation.placeIdentity))
-                let tabs = try withNames(workspace: workspace, dataRoot) { book in
-                    try browserPages.prefix(3).compactMap { page -> String? in
-                        guard let id = AgentWorkspaceNavigation.placeIdentity(page) else { return nil }
-                        return "browser.tab\(try book.number("browser.tab", id: id, existing: { open })) \"\(clip(page.title, 24))\""
-                    }
-                }
-                lines.append("This chat's browser · " + tabs.joined(separator: ", "))
+            if let tabs = try homeBrowser(browserPages, workspace: workspace, dataRoot: dataRoot, scope: scope, now: now) {
+                lines.append("This chat's browser · " + tabs)
             }
             do {
                 let room = try await BodyField.require(workspace.bodyField).macRoom(dataRoot)
@@ -184,6 +166,36 @@ extension AgentScreen {
                 .text(door: true, tableReadings: tableReadings)
                 + "\nNothing was marked seen.\n" + homeFooter.joined(separator: "\n")
         }
+    }
+
+    private static func visibleWork(_ working: PartFace.Section, in body: String, world: AgentWorld, audience: WorkAudience) -> [WorkRow] {
+        let bodyLines = body.split(separator: "\n")
+        return working.rows.compactMap { row -> WorkRow? in
+            guard let job = world.work.first(where: { "job:" + $0.id == row.id && $0.working }),
+                  row.title == job.title, row.value == job.status,
+                  let line = bodyLines.first(where: {
+                      ($0.contains("(row " + row.id + ")") || $0.contains("(row " + row.id + ","))
+                          && $0.contains(job.title) && $0.contains(job.status)
+                  }) else { return nil }
+            return WorkRow(key: audience.prefix + row.id, mark: job.mark, text: String(line))
+        }
+    }
+
+    private static func homeBrowser(_ browserPages: [AgentWorkspaceLocation], workspace: WorkspaceOperation, dataRoot: URL,
+                                    scope: String, now: Date) throws -> String? {
+        if let tab = webTabCell(workspace: workspace, dataRoot: dataRoot, scope: scope, now: now) {
+            return tab
+        } else if !browserPages.isEmpty {
+            let open = Set(browserPages.compactMap(AgentWorkspaceNavigation.placeIdentity))
+            let tabs = try withNames(workspace: workspace, dataRoot) { book in
+                try browserPages.prefix(3).compactMap { page -> String? in
+                    guard let id = AgentWorkspaceNavigation.placeIdentity(page) else { return nil }
+                    return "browser.tab\(try book.number("browser.tab", id: id, existing: { open })) \"\(clip(page.title, 24))\""
+                }
+            }
+            return tabs.joined(separator: ", ")
+        }
+        return nil
     }
 
     static func section(_ label: String, _ rows: [String]) -> [String] {

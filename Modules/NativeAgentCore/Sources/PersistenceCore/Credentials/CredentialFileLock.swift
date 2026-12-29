@@ -29,9 +29,9 @@ func sidecarIsCurrent(_ fd: Int32, at path: String) throws(FileLockError) -> Boo
 func markHolder(_ fd: Int32) {
     let pid = Array("\(getpid())\n".utf8)
     var named = [UInt8](repeating: 0, count: pid.count + 1)
-    let read = unsafe named.withUnsafeMutableBytes { unsafe pread(fd, $0.baseAddress, $0.count, 0) }
+    let read = named.withUnsafeMutableBytes { unsafe pread(fd, $0.baseAddress, $0.count, 0) }
     if read == pid.count, named.prefix(pid.count).elementsEqual(pid) { return }
-    if ftruncate(fd, 0) == 0 { _ = unsafe pid.withUnsafeBytes { unsafe pwrite(fd, $0.baseAddress, $0.count, 0) } }
+    if ftruncate(fd, 0) == 0 { _ = pid.withUnsafeBytes { unsafe pwrite(fd, $0.baseAddress, $0.count, 0) } }
 }
 
 public enum CredentialFileLock {

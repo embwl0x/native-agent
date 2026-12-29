@@ -15,9 +15,13 @@ extension Sight {
         private let gap: CGFloat
         public var cellSide: Int { Int(max(cell.width, cell.height).rounded(.up)) }
 
+        public static func capacity(within limit: PictureLimit) -> Int {
+            limit.fitted(width: 1800, height: 1392).width >= 1440 ? 24 : Sight.onSheet
+        }
+
         public init(comparing count: Int, within limit: PictureLimit) throws {
-            guard (1...Sight.onSheet).contains(count) else { throw Sight.undrawn }
-            let columns = Int(Double(count * 2).squareRoot())
+            guard (1...Self.capacity(within: limit)).contains(count) else { throw Sight.undrawn }
+            let columns = count > 18 ? 6 : Int(Double(count * 2).squareRoot())
             let rows = (count + columns - 1) / columns
             let pitch = min(640, 1_800 / columns)
             let fitted = limit.fitted(width: columns * pitch, height: rows * (pitch + 48))
@@ -40,6 +44,11 @@ extension Sight {
         }
 
         public func draw(_ pictures: [CGImage?], labels: [String]) throws -> CGImage {
+            try layout(pictures, labels: labels).image
+        }
+
+        public func layout(_ pictures: [CGImage?], labels: [String]) throws -> (image: CGImage, areas: [CGRect?]) {
+            var areas: [CGRect?] = []
             guard pictures.count == labels.count, let context = Sight.canvas(whole, white: 0.12) else { throw Sight.undrawn }
             let font = CTFontCreateUIFontForLanguage(.system, words, nil) ?? CTFontCreateWithName("Helvetica" as CFString, words, nil)
             func line(_ text: String) -> CTLine {
@@ -53,9 +62,12 @@ extension Sight {
                 let top = whole.height - gap - CGFloat(index / columns) * (cell.height + words * 1.6 + gap)
                 if let picture {
                     let size = CGSize(width: picture.width, height: picture.height), scale = min(cell.width / size.width, cell.height / size.height)
-                    context.draw(picture, in: CGRect(x: left + (cell.width - size.width * scale) / 2, y: top - size.height * scale,
-                                                 width: size.width * scale, height: size.height * scale))
-                }
+                    let rect = CGRect(x: left + (cell.width - size.width * scale) / 2, y: top - size.height * scale,
+                                      width: size.width * scale, height: size.height * scale)
+                    context.draw(picture, in: rect)
+                    let width = CGFloat(context.width), height = CGFloat(context.height)
+                    areas.append(CGRect(x: rect.minX / width, y: 1 - rect.maxY / height, width: rect.width / width, height: rect.height / height))
+                } else { areas.append(nil) }
                 var name = line(labels[index])
                 let width = CGFloat(CTLineGetTypographicBounds(name, nil, nil, nil))
                 if comparing, width > cell.width {
@@ -67,7 +79,7 @@ extension Sight {
                 CTLineDraw(name, context)
             }
             guard let image = context.makeImage() else { throw Sight.undrawn }
-            return image
+            return (image, areas)
         }
     }
 }

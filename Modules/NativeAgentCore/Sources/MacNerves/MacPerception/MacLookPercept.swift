@@ -399,7 +399,7 @@ public struct MacLookPercept: Sendable, Equatable {
         guard let readoutLimit, ranked.count > readoutLimit else { return (ranked, 0) }
         return (Array(ranked.prefix(readoutLimit)), ranked.count - readoutLimit)
     }
-    public func glanceLine(leading: MacLookReadout? = nil) -> String {
+    public func glanceLine(leading: MacLookReadout?) -> String {
         var parts: [String] = []
         let appName = app?.name ?? "unknown app"
         if let title = MacPerceptionCompiler.displayText(windowTitle, json: windowTitleJSON) {
@@ -407,7 +407,7 @@ public struct MacLookPercept: Sendable, Equatable {
         } else {
             parts.append(appName)
         }
-        if let reads = (leading ?? displayReadouts().rows.first)?.displayText {
+        if let reads = leading?.displayText {
             parts.append("reads: \"\(MacAccessibilityReader.truncate(reads, to: 40))\"")
         }
         parts.append("\(interactiveCount) controls (\(labeledCount) labeled)")
@@ -428,14 +428,13 @@ public struct MacLookPercept: Sendable, Equatable {
         let line = parts.joined(separator: " · ")
         return MacAccessibilityReader.truncate(line, to: MacPerceptionCompiler.glanceMaxChars)
     }
-    public func lookJSON(
-        byteBudget: Int? = MacPerceptionCompiler.lookByteBudget,
-        valueChars: Int = MacPerceptionCompiler.affordanceValueChars,
+    var controlJSON: [JSONValue] { affordances.map { $0.toJSON() } }
+    func lookJSON(
+        display: (rows: [MacLookReadout], omitted: Int), controls: [JSONValue], byteBudget: Int?,
         envelope: ([String: JSONValue]) -> [String: JSONValue]
     ) throws -> JSONValue {
-        let controls = affordances.map { $0.toJSON(valueChars: valueChars) }
-        let display = displayReadouts()
-        let readings = display.rows.map { $0.toJSON(valueChars: valueChars) }
+        let valueChars = MacPerceptionCompiler.affordanceValueChars
+        let readings = display.rows.map { $0.toJSON() }
         let ambiguousHandles = affordances.count(where: \.handleAmbiguous) + display.rows.count(where: \.handleAmbiguous)
         func render(keeping count: Int) throws -> (json: JSONValue, bytes: Int) {
             let rowCount = min(controls.count, max(count / 2, count - readings.count))
@@ -449,9 +448,9 @@ public struct MacLookPercept: Sendable, Equatable {
                     windowTitleJSON
                         ?? MacScreenViewTextRedaction.redactedLegendString($0, valueChars: valueChars)
                 } ?? .null,
-                "focus": focus?.toJSON(valueChars: valueChars) ?? .null,
-                "modal": modal?.toJSON(valueChars: valueChars) ?? .null,
-                "landmarks": .array(landmarks.map { $0.toJSON(valueChars: valueChars) }),
+                "focus": focus?.toJSON() ?? .null,
+                "modal": modal?.toJSON() ?? .null,
+                "landmarks": .array(landmarks.map { $0.toJSON() }),
                 "affordances": .array(dropped == 0 ? controls : Array(controls.prefix(rowCount))),
                 "affordance_count": .int(Int64(rowCount)),
                 "affordances_truncated": .bool(dropped > 0 || affordancesOmitted > 0),
@@ -485,13 +484,16 @@ public struct MacLookPercept: Sendable, Equatable {
             object["percept_bytes"] = .int(Int64(perceptBytes))
             object["bytes"] = .int(0)
             while true {
-                let bytes = try size(.object(object))
+                let base = try size(.object(object)) - 1
+                var digits = 1
+                while String(base + digits).utf8.count > digits { digits += 1 }
+                let bytes = base + digits
                 if bytes > byteBudget, object["byte_budget_exceeded"] != .bool(true) {
                     object["byte_budget_exceeded"] = .bool(true)
                     continue
                 }
-                if object["bytes"] == .int(Int64(bytes)) { return (.object(object), bytes) }
                 object["bytes"] = .int(Int64(bytes))
+                return (.object(object), bytes)
             }
         }
         func size(_ value: JSONValue) throws -> Int {

@@ -9,7 +9,7 @@ extension AppModel {
     var waitingList: WaitingFace { countPart("waiting") { $0?.waiting ?? WaitingFace() } }
 
     var forYou: String? { countPart("forYou") { $0?.words } }
-    var news: String? { countPart("news") { $0?.news } }
+    var news: NewsFace? { countPart("news") { $0?.news } }
 
     var waitingOnPerson: Bool? {
         countPart("waiting.any") { face in

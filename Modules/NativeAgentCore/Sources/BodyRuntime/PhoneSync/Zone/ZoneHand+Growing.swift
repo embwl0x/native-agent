@@ -20,29 +20,26 @@ extension ZoneHand {
     func grow(_ event: ChatLiveTap.Event) {
         let run = event.runId
         guard isRunning, !ended.contains(run), live[run]?.hasEnded != true else { return }
-        var answer = live[run] ?? LiveAnswer(session: event.sessionId, id: NativeAgentEngine.phoneMessageID(event.answer),
-                                              run: run, source: event.surface)
+        func start() -> LiveAnswer {
+            LiveAnswer(session: event.sessionId, id: NativeAgentEngine.phoneMessageID(event.answer), run: run, source: event.surface)
+        }
+        var answer: LiveAnswer
         switch event.kind {
         case .delta(let text):
             guard !text.isEmpty else { return }
-            if answer.text.isEmpty {
-                answer.times.firstWord = Date()
-                answer.urgent = true
-                growingRest?.cancel()
-            }
-            answer.text += text
-            _ = answer.presence.receive(.delta(text))
-            answer.isOwed = true
+            if live[run, default: start()].append(text) { growingRest?.cancel() }
+            return showGrowing()
         case .progress(.shown(let things)):
+            answer = live[run] ?? start()
             answer.shown = things.map { thing in
                 var shown = PersistedAttachment(thing)
-                shown.preview = answer.shown.first { $0.id == thing.id }?.preview
                 shown.shape = shown.shape?.onPhone
                 return shown
             }
             answer.isReady = false
             answer.isOwed = true
         case .progress(.proseKept(let kept)):
+            answer = live[run] ?? start()
             guard !answer.text.isEmpty, answer.source == "ios" || sync.phonesLooking.isAny else { return }
             let stream = TurnSecretRedactor.redactText(answer.text)
             guard stream.utf8.count <= ZoneThing.contentLimit / 2 else { return }
@@ -53,9 +50,11 @@ extension ZoneHand {
             answer.urgent = true
             growingRest?.cancel()
         case .progress(let progress):
+            answer = live[run] ?? start()
             guard answer.presence.receive(progress) else { live[run] = answer; return }
             answer.isOwed = true
         case .answered, .incomplete, .failed, .cancelled:
+            answer = live[run] ?? start()
             answer.hasEnded = true
             answer.times.finished = Date()
         }
@@ -64,42 +63,62 @@ extension ZoneHand {
     }
 
     func showGrowing() {
-        guard growingSave == nil, sync.phonesLooking.isAny, live.values.contains(where: { $0.isOwed && !$0.hasEnded }) else { return }
+        guard growingSave == nil, sync.phonesLooking.isAny, live.values.contains(where: { $0.isOwed && !$0.hasEnded && !$0.preparing }) else { return }
         growingSave = Task { await saveGrowing() }
     }
 
     private func saveGrowing() async {
         defer { growingSave = nil }
         while isRunning, sync.phonesLooking.isAny, let road {
-            while let answer = live.values.first(where: { $0.isOwed && !$0.hasEnded && !$0.isReady }) { await readShown(answer) }
-            let owed = live.values.filter { $0.isOwed && !$0.hasEnded }
+            let pending = live.values.filter { $0.isOwed && !$0.hasEnded }
+            for answer in pending where !answer.isReady && !answer.preparing {
+                live[answer.run]?.preparing = true
+                Task { await readShown(answer) }
+            }
+            let owed = pending.filter(\.isReady)
             guard !owed.isEmpty else { return }
             var asked: TimeInterval?
             var things: [ZoneThing] = [], leaving: [String] = [], prepared: [LiveAnswer] = [], failed: [LiveAnswer] = []
+            var first: Set<String> = []
             for answer in owed {
                 live[answer.run]?.isOwed = false
                 live[answer.run]?.urgent = false
                 do {
-                    let thing = try growing(answer, road)
+                    let (thing, prose) = try growing(answer, road)
                     leaving += try vacated(answer.files, of: answer.name, road)
                     things.append(thing)
                     prepared.append(answer)
+                    if prose && !answer.sentProse { first.insert(answer.run) }
                 } catch {
                     failed.append(answer)
                     nativeLog("[iCloudBridge] a growing answer could not be written: %@", error.localizedDescription)
                 }
             }
-            let batch = Task { [things, leaving] in _ = try await road.transport.saveZone(things, removing: leaving, in: road.zone) }
-            growingBatch = batch
+            let rings = prepared.contains { answer in
+                guard answer.source == "ios", first.contains(answer.run),
+                      let device = arrivals.first(where: { $0.id == answer.run })?.device else { return false }
+                return sync.phonesLooking.isShowing(answer.session, on: device)
+            }
+            let batch = Task { [things, leaving] in
+                _ = try await road.transport.saveZone(things, removing: leaving, in: road.zone, rings: rings)
+            }
+            growingBatch = (Set(things.map(\.name)), batch)
             do {
                 try await batch.value
-                try road.store.noteLaid([], removed: leaving, in: nil)
+                guard self.road === road else { growingBatch = nil; continue }
+                for run in first { live[run]?.sentProse = true }
+                if !leaving.isEmpty {
+                    try road.store.noteLaid([], removed: leaving, in: nil)
+                    wake("files")
+                }
                 for answer in prepared { try oweFiles(answer, road) }
             } catch {
                 failed += prepared
                 asked = DeviceSyncError.retryAfter(error)
                 nativeLog("[iCloudBridge] a growing answer was not saved: %@", error.localizedDescription)
             }
+            growingBatch = nil
+            guard self.road === road else { continue }
             for answer in failed { live[answer.run]?.isOwed = true }
             if failed.isEmpty { await restGrowing() }
             else { do { try await Task.sleep(for: .seconds(asked ?? 5)) } catch { return } }
@@ -115,22 +134,21 @@ extension ZoneHand {
     }
 
     private func readShown(_ answer: LiveAnswer) async {
-        var shown = answer.shown
-        for index in shown.indices where shown[index].preview == nil && (shown[index].type == "image" || shown[index].shape != nil) {
-            shown[index].preview = await TranscriptAttachmentPreviews.shared.read(shown[index].path)
-        }
-        let files = await Self.manifest(answer.files, shown, keeping: nil)
-        guard let now = live[answer.run], now.shown.map(\.id) == shown.map(\.id) else { return }
-        live[answer.run]?.shown = shown
-        live[answer.run]?.files = files
+        let manifest = await Self.manifest(answer.files, answer.shown, keeping: nil, of: answer.name, in: wholeWords, live: answer.uploads)
+        for (operation, error) in manifest.failures { await note(operation, error) }
+        live[answer.run]?.preparing = false
+        defer { showGrowing() }
+        guard let now = live[answer.run], !now.hasEnded, now.shown == answer.shown else { return }
+        live[answer.run]?.shown = manifest.shown
+        live[answer.run]?.files = manifest.files
+        live[answer.run]?.uploads = manifest.uploads
         live[answer.run]?.isReady = true
     }
 
     private func oweFiles(_ answer: LiveAnswer, _ road: Road) throws {
-        for (index, file) in (answer.files ?? []).enumerated() {
+        for (index, upload) in answer.uploads {
             let name = ZoneName.file(index, of: answer.name)
-            guard let path = answer.shown.first(where: { $0.id == file.attachment })?.path.flatMap(Self.going)?.path, try road.store.laid(name) == nil else { continue }
-            try owe(name, at: path, road)
+            if try road.store.laid(name) == nil { try oweMissing(name, at: upload.path, road) }
         }
         let isWhole = answer.shown.allSatisfy { shown in
             shown.path == nil || answer.files?.contains { $0.attachment == shown.id } == true
@@ -138,7 +156,7 @@ extension ZoneHand {
         if !isWhole { live[answer.run]?.isReady = false }
     }
 
-    private func growing(_ answer: LiveAnswer, _ road: Road) throws -> ZoneThing {
+    private func growing(_ answer: LiveAnswer, _ road: Road) throws -> (ZoneThing, Bool) {
         let known = answer.place == nil || answer.files != nil ? try road.store.laid(answer.name)?.laid : nil
         let place = try answer.place ?? known?.ordinal ?? road.store.lastPlace(in: answer.session) + 1
         if answer.place == nil || known?.extra?.files != answer.files {
@@ -158,14 +176,16 @@ extension ZoneHand {
         let row = try PhoneRow.growing(ChatMessageRecord(id: answer.id,
             sessionId: answer.session, role: "assistant", content: TurnSecretRedactor.redactText(answer.text),
             createdAt: NativeTimestampFormat.plainZulu(answer.times.firstWord ?? Date()), runId: answer.run, source: answer.source, metadata: metadata))
-        let body = ZoneMessage(row: row, place: place, growing: .init(line: answer.presence.line.map(TurnSecretRedactor.redactText), kept: answer.kept),
+        let body = ZoneMessage(row: row, place: place, growing: .init(line: answer.presence.line.map(TurnSecretRedactor.redactText), kept: answer.kept,
+                                                                 invocation: answer.presence.invocation),
                                files: answer.files, times: answer.times)
-        return try ZoneThing(name: answer.name, kind: .message, pen: .agent, session: answer.session, body).sealed(with: road.secret)
+        let thing = try ZoneThing(name: answer.name, kind: .message, pen: .agent, session: answer.session, body).sealed(with: road.secret)
+        return (thing, row.content.contains { !$0.isWhitespace })
     }
 
     func settleGrowing(_ names: Set<String>) async {
         for answer in live.values where names.contains(answer.name) { live[answer.run]?.hasEnded = true }
-        if let growingBatch { _ = try? await growingBatch.value }
+        if let growingBatch, !growingBatch.names.isDisjoint(with: names) { _ = try? await growingBatch.save.value }
     }
 
     func forgetEnded(in session: String, named names: Set<String>) {

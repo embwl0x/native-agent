@@ -1,37 +1,47 @@
 #!/usr/bin/env swift
 import Foundation
 import Darwin
+// Blueprint: | `generate_architecture_blueprint.swift` | Check the architecture policy and place each source row in the public map |
+
+let mapPath = "docs/ARCHITECTURE_BLUEPRINT.md"
+func stop(_ message: String) -> Never {
+    fputs("[blueprint] \(mapPath): \(message)\n", stderr)
+    exit(1)
+}
+func required<T>(_ read: () throws -> T) -> T {
+    do { return try read() } catch { stop(String(describing: error)) }
+}
 
 var arguments = Array(CommandLine.arguments.dropFirst())
 var check = false
 var fill = false
-var words: [String] = []
 var given = FileManager.default.currentDirectoryPath
 while !arguments.isEmpty {
     switch arguments.removeFirst() {
     case "--check": check = true
     case "--fill": fill = true
     case "--repo":
-        guard !arguments.isEmpty else { fatalError("--repo requires a path") }
+        guard !arguments.isEmpty else { stop("--repo requires a path") }
         given = arguments.removeFirst()
     case "--help", "-h":
         print("""
-            Usage: swift script/generate_architecture_blueprint.swift [WORD ...] [--check | --fill] [--repo PATH]
-            Print the source map, or only the rows whose path or responsibility holds every WORD.
+            Usage: swift script/generate_architecture_blueprint.swift --check | --fill [--repo PATH]
+            script/show finds an owner; this keeps the source map true.
             --check  verify that every source file has its row and a table, and the architecture policy
             --fill   write the rows into the document's tables, as the public export does
             """)
         exit(0)
-    case let argument:
-        guard !argument.hasPrefix("-") else { fatalError("unknown argument: \(argument)") }
-        words.append(argument.lowercased())
+    case let argument: stop("unknown argument: \(argument). script/show finds an owner.")
     }
 }
-// realpath, not resolvingSymlinksInPath: Foundation maps /private/tmp back to /tmp, while the enumerator hands back /private/tmp paths.
+guard check != fill else { stop("say --check or --fill") }
 let repo = URL(fileURLWithPath: realpath(given, nil).map { defer { free($0) }; return String(cString: $0) } ?? given)
-let document = repo.appendingPathComponent("docs/ARCHITECTURE_BLUEPRINT.md")
-let original = try String(contentsOf: document, encoding: .utf8)
+let document = repo.appendingPathComponent(mapPath)
+let original = required { try String(contentsOf: document, encoding: .utf8) }
 struct Policy: Decodable {
+    let sourceRoots: [String]
+    let sourceExtensions: [String]
+    let blueprintFiles: [String]
     let blueprintRoots: [String]
     let forbiddenFiles: [String]
     let rules: [Rule]
@@ -52,35 +62,44 @@ struct Rule: Decodable {
 }
 let policy = original.components(separatedBy: "```json architecture-policy\n")
 guard policy.count == 2, policy[1].contains("\n```") else {
-    fatalError("blueprint must contain exactly one closed architecture-policy JSON block")
+    stop("blueprint must contain exactly one closed architecture-policy JSON block")
 }
-let scope = try JSONDecoder().decode(Policy.self, from: Data(policy[1].components(separatedBy: "\n```")[0].utf8))
-var sources = ["docs/ARCHITECTURE_BLUEPRINT.md": original]
-let roots = Set(scope.blueprintRoots + (check ? scope.rules.flatMap { $0.roots ?? [] } : []))
+let scope = required {
+    try JSONDecoder().decode(Policy.self, from: Data(policy[1].components(separatedBy: "\n```")[0].utf8))
+}
+var errors: [String] = []
+var sources = [mapPath: original]
+func readSource(_ path: String) {
+    do { sources[path] = try String(contentsOf: repo.appendingPathComponent(path), encoding: .utf8) }
+    catch { errors.append("\(path): \(error)") }
+}
+for path in scope.blueprintFiles { readSource(path) }
+let mapped = scope.sourceRoots + scope.blueprintRoots
+let roots = Set(mapped + (check ? scope.rules.flatMap { $0.roots ?? [] } : []))
 for root in roots.sorted() {
     let url = repo.appendingPathComponent(root)
-    var enumerationError: Error?
+    var enumerationErrors: [String] = []
     guard FileManager.default.fileExists(atPath: url.path) else {
-        fatalError("cannot enumerate source root: \(url.path)")
+        errors.append("cannot enumerate source root: \(url.path)")
+        continue
     }
     if roots.contains(where: { root.hasPrefix($0 + "/") }) { continue }
     guard let files = FileManager.default.enumerator(at: url, includingPropertiesForKeys: [.isRegularFileKey],
-        errorHandler: { _, error in enumerationError = error; return false }) else {
-        fatalError("cannot enumerate source root: \(url.path)")
+        errorHandler: { url, error in enumerationErrors.append("\(url.path): \(error)"); return true }) else {
+        errors.append("cannot enumerate source root: \(url.path)")
+        continue
     }
     for case let file as URL in files {
         if [".build", "Tests", "tests"].contains(file.lastPathComponent) { files.skipDescendants(); continue }
         let path = String(file.path.dropFirst(repo.path.count + 1))
-        guard file.pathExtension == "swift" || (scope.blueprintRoots.contains { path.hasPrefix($0 + "/") }
-            && ["js", "sh", "rb", "py", "yml", "yaml"].contains(file.pathExtension)) else { continue }
-        sources[path] = try String(contentsOf: file, encoding: .utf8)
+        guard file.pathExtension == "swift" || (mapped.contains { path.hasPrefix($0 + "/") }
+            && scope.sourceExtensions.contains(file.pathExtension)) else { continue }
+        readSource(path)
     }
-    if let enumerationError { throw enumerationError }
+    errors += enumerationErrors
 }
 let sourcePaths = Set(sources.keys)
 var rows: [String: String] = [:]
-var missing: [String] = []
-// Parts must stay byte-identical to their authored digests; read each row from its own header declaration.
 func partRow(_ file: URL, _ text: String) -> String? {
     guard let open = text.range(of: "/*"), let close = text.range(of: "*/", range: open.upperBound..<text.endIndex),
           let brace = text[open.upperBound..<close.lowerBound].firstIndex(of: "{"),
@@ -91,7 +110,6 @@ func partRow(_ file: URL, _ text: String) -> String? {
             .prefix { $0.hasPrefix("// ") }.map { $0.dropFirst(3) }.joined(separator: " ")
     var words = declared.trimmingCharacters(in: .whitespaces)
     guard !words.isEmpty else { return nil }
-    // Skip a name-only sentence so the row explains the part's purpose.
     if let stop = words.range(of: ". ") {
         let rest = words[stop.upperBound...]
         let next = rest.range(of: ". ").map { rest[..<$0.lowerBound] + "." } ?? rest
@@ -100,31 +118,29 @@ func partRow(_ file: URL, _ text: String) -> String? {
     return "| `\(file.lastPathComponent)` | \(json["kind"] as? String ?? "part") `\(id)`: \(words.replacingOccurrences(of: "|", with: "/")) |"
 }
 for path in sources.keys.sorted() {
-    guard let root = scope.blueprintRoots.first(where: { path.hasPrefix($0 + "/") }) else { continue }
+    guard scope.blueprintFiles.contains(path) || mapped.contains(where: { path.hasPrefix($0 + "/") }) else { continue }
     let file = repo.appendingPathComponent(path)
     let text = sources[path]!
-    let prefix = ["sh", "rb", "py", "yml", "yaml"].contains(file.pathExtension) ? "# Blueprint: " : "// Blueprint: "
-    if file.pathExtension == "js", root == "Resources/abilities" {
-        guard !text.contains("// Blueprint: ") else { fatalError("parts carry no Blueprint line: \(path)") }
-        if let row = partRow(file, text) { rows[path] = row } else { missing.append(path) }
+    let prefix = ["", "sh", "rb", "py", "yml", "yaml"].contains(file.pathExtension) ? "# Blueprint: " : "// Blueprint: "
+    if file.pathExtension == "js", path.hasPrefix("Resources/abilities/") {
+        if text.contains("// Blueprint: ") { errors.append("\(path): parts carry no Blueprint line") }
+        if let row = partRow(file, text) { rows[path] = row }
+        else { errors.append("\(path): missing part header or description") }
         continue
     }
     let lines = text.components(separatedBy: "\n")
     let headers = lines.filter { $0.hasPrefix(prefix) }
-    guard headers.count <= 1 else { fatalError("multiple Blueprint lines: \(file.path)") }
+    if headers.count > 1 { errors.append("\(path): multiple Blueprint lines") }
     if let header = headers.first {
         let row = String(header.dropFirst(prefix.count))
         guard row.hasPrefix("| `\(file.lastPathComponent)` | ") || row.hasPrefix("| `\(path)` | "), row.hasSuffix(" |") else {
-            fatalError("Blueprint row must name its own file: \(path)")
+            errors.append("\(path): Blueprint row must name its own file")
+            continue
         }
         rows[path] = row
-    } else if file.pathExtension == "swift" && (path.hasPrefix("Modules/") || path.hasPrefix("Sources/")) {
-        missing.append(path)
+    } else {
+        errors.append("\(path): missing Blueprint row")
     }
-}
-if !missing.isEmpty {
-    fputs("[blueprint] missing source-owned Blueprint headers:\n" + missing.sorted().joined(separator: "\n") + "\n", stderr)
-    exit(1)
 }
 let begin = "<!-- BEGIN GENERATED BLUEPRINT: "
 let end = "<!-- END GENERATED BLUEPRINT -->"
@@ -134,11 +150,12 @@ var selected: Set<String> = []
 var inside = false
 var body: [String] = []
 var generatedRows: [String] = []
+var tableDrift: [(Int, [String], [String])] = []
 let paths = rows.keys.sorted()
 let byDirectory = Dictionary(grouping: paths) { ($0 as NSString).deletingLastPathComponent + "/" }
-for line in original.components(separatedBy: "\n") {
+for (offset, line) in original.components(separatedBy: "\n").enumerated() {
     if line.hasPrefix(begin), line.hasSuffix(" -->") {
-        guard !inside else { fatalError("nested Blueprint region") }
+        if inside { errors.append("\(mapPath):\(offset + 1): nested Blueprint region") }
         inside = true
         output.append(line)
         emptied.append(line)
@@ -154,22 +171,24 @@ for line in original.components(separatedBy: "\n") {
             guard included.contains(where: {
                 ($0 == directory && !row.hasPrefix("| `\(path)` | ")) || fnmatch($0, path, FNM_PATHNAME) == 0
             }), !excluded.contains(where: { fnmatch($0, path, FNM_PATHNAME) == 0 }) else { continue }
-            guard selected.insert(path).inserted else { fatalError("Blueprint file selected twice: \(path)") }
+            if !selected.insert(path).inserted { errors.append("\(path): selected twice at \(mapPath):\(offset + 1)") }
             generatedRows.append(row)
         }
     } else if line == end {
-        guard inside else { fatalError("unmatched Blueprint end marker") }
+        guard inside else { errors.append("\(mapPath):\(offset + 1): unmatched Blueprint end marker"); continue }
         inside = false
-        var inserted = false
+        var existing: [String] = []
         for row in body {
-            if row.range(of: #"^\| `[^`]+\.[^`/]+` \|"#, options: .regularExpression) != nil {
-                if !inserted { output += generatedRows; inserted = true }
+            if row.range(of: #"^\| `[^`]+(?:\.[^`/]+|/pre-commit)` \|"#, options: .regularExpression) != nil {
+                if existing.isEmpty { output += generatedRows }
+                existing.append(row)
             } else {
                 output.append(row)
                 emptied.append(row)
             }
         }
-        if !inserted { output += generatedRows }
+        if existing.isEmpty { output += generatedRows }
+        if existing != generatedRows { tableDrift.append((offset + 1, existing, generatedRows)) }
         output.append(line)
         emptied.append(line)
     } else if inside {
@@ -179,37 +198,37 @@ for line in original.components(separatedBy: "\n") {
         emptied.append(line)
     }
 }
-guard !inside, selected == Set(rows.keys) else { fatalError("unclosed region or unplaced Blueprint lines: \(Set(rows.keys).subtracting(selected).sorted())") }
+if inside { errors.append("\(mapPath): unclosed Blueprint region") }
+for path in Set(rows.keys).subtracting(selected) { errors.append("\(path): missing table") }
 let generated = output.joined(separator: "\n")
 if check {
-    guard original == emptied.joined(separator: "\n") || original == generated else {
-        fputs("[blueprint] the document's tables must be empty, or filled whole with --fill\n", stderr)
-        exit(1)
+    if original != emptied.joined(separator: "\n") && original != generated {
+        errors.append("\(mapPath): tables must be empty or filled whole with --fill")
+        for (number, actual, expected) in tableDrift {
+            errors.append("\(mapPath):\(number): stale or incomplete table")
+            for row in Set(actual).symmetricDifference(expected) {
+                errors.append("\(mapPath):\(number): row differs: \(row)")
+            }
+        }
     }
-    var errors: [String] = []
     for path in scope.forbiddenFiles where FileManager.default.fileExists(atPath: repo.appendingPathComponent(path).path) {
-        errors.append("forbidden architecture file exists: \(path)")
+        errors.append("\(path): forbidden architecture file exists")
     }
-    for rule in scope.rules { try checkPolicy(rule, errors: &errors) }
-    if !errors.isEmpty {
-        fputs("[blueprint] ERROR: architecture blueprint or active-instruction drift detected\n", stderr)
-        for error in errors.sorted() { fputs("  - \(error)\n", stderr) }
-        exit(1)
+    for rule in scope.rules {
+        do { try checkPolicy(rule, errors: &errors) }
+        catch { errors.append("\(mapPath) [\(rule.id)]: \(error)") }
     }
+}
+if !errors.isEmpty {
+    for error in errors.sorted() { fputs("[blueprint] \(error)\n", stderr) }
+    exit(1)
+}
+if check {
     print("[blueprint] complete source-owned tables and \(scope.rules.count) policy rules checked; behavioral prose is not type-checked")
     print("[blueprint] checked \(selected.count) source-owned rows")
-} else if fill {
-    if generated != original { try generated.write(to: document, atomically: true, encoding: .utf8) }
-    print("[blueprint] filled \(selected.count) source-owned rows")
 } else {
-    var folder = ""
-    for path in paths {
-        let row = rows[path]!
-        guard words.allSatisfy({ path.lowercased().contains($0) || row.lowercased().contains($0) }) else { continue }
-        let directory = (path as NSString).deletingLastPathComponent
-        if directory != folder { print("\n" + directory + "/"); folder = directory }
-        print(row)
-    }
+    if generated != original { required { try generated.write(to: document, atomically: true, encoding: .utf8) } }
+    print("[blueprint] filled \(selected.count) source-owned rows")
 }
 
 func matches(_ regex: NSRegularExpression, in text: String) -> Bool {
@@ -249,8 +268,11 @@ func checkPolicy(_ rule: Rule, errors: inout [String]) throws {
             errors.append("[\(rule.id)] required file missing: \(path)")
             continue
         }
-        if sources[path] == nil { sources[path] = try String(contentsOf: url, encoding: .utf8) }
-        let source = sources[path]!
+        if sources[path] == nil {
+            do { sources[path] = try String(contentsOf: url, encoding: .utf8) }
+            catch { errors.append("\(path): \(error)"); continue }
+        }
+        guard let source = sources[path] else { continue }
         let context = "[\(rule.id)] \(path)"
         for marker in rule.required ?? [] where !source.contains(marker) {
             errors.append("\(context): missing required marker: \(marker)")

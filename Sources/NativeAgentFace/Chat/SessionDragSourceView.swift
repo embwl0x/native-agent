@@ -18,6 +18,7 @@ enum SessionDragPresentation {
 let chatSessionDragType = "com.nativeagent.chat-session"
 
 struct SessionDragSource: NSViewRepresentable {
+    @Environment(\.chatStage) private var chatStage
     let sessionId: String
     let sessionTitle: String
 
@@ -29,6 +30,7 @@ struct SessionDragSource: NSViewRepresentable {
     }
 
     func updateNSView(_ nsView: SessionDragSourceNSView, context: Context) {
+        nsView.enabled = chatStage.shown && context.environment.isEnabled && !context.environment.quietOffscreenRead
         nsView.sessionId = sessionId
         nsView.sessionTitle = sessionTitle
     }
@@ -39,7 +41,7 @@ struct SessionDragSource: NSViewRepresentable {
 }
 
 @MainActor
-private enum SessionDragRows {
+enum SessionDragRows {
     private static let rows = NSHashTable<SessionDragSourceNSView>.weakObjects()
     private static var monitor: Any?
     private static weak var pressed: SessionDragSourceNSView?
@@ -55,22 +57,34 @@ private enum SessionDragRows {
 
     static func leave(_ row: SessionDragSourceNSView) {
         rows.remove(row)
-        if pressed === row { pressed = nil; pressStart = nil }
+        cancel(row)
         guard rows.allObjects.isEmpty, let monitor else { return }
         NSEvent.removeMonitor(monitor)
         self.monitor = nil
+    }
+
+    static func cancel(in window: NSWindow) {
+        if pressed?.window === window { pressed = nil; pressStart = nil }
+    }
+
+    static func cancel(_ row: SessionDragSourceNSView) {
+        if pressed === row { pressed = nil; pressStart = nil }
     }
 
     private static func route(_ event: NSEvent) -> NSEvent? {
         switch event.type {
         case .leftMouseDown:
             pressed = rows.allObjects.first { row in
-                guard let window = row.window, event.window === window, !row.dragInFlight else { return false }
-                return row.bounds.contains(row.convert(event.locationInWindow, from: nil))
+                row.accepts(event.locationInWindow, in: event.window)
             }
             pressStart = pressed == nil ? nil : event.locationInWindow
         case .leftMouseDragged:
             guard let row = pressed, let start = pressStart, !row.dragInFlight else { return event }
+            guard row.accepts(start, in: event.window) else {
+                pressed = nil
+                pressStart = nil
+                return event
+            }
             let dx = event.locationInWindow.x - start.x
             let dy = event.locationInWindow.y - start.y
             if hypot(dx, dy) > 4 {
@@ -90,7 +104,18 @@ private enum SessionDragRows {
 }
 
 final class SessionDragSourceNSView: NSView, NSDraggingSource {
-    var sessionId: String = ""
+    var enabled = false {
+        didSet { if !enabled { SessionDragRows.cancel(self) } }
+    }
+    var sessionId: String = "" {
+        didSet { if sessionId != oldValue { SessionDragRows.cancel(self) } }
+    }
+
+    fileprivate func accepts(_ point: NSPoint, in target: NSWindow?) -> Bool {
+        guard enabled, !dragInFlight, let window, target === window, !isHiddenOrHasHiddenAncestor,
+              visibleRect.contains(convert(point, from: nil)) else { return false }
+        return ChatCommandSeat.shared.exposed(in: window) != nil
+    }
     var sessionTitle: String = ""
     fileprivate var dragInFlight = false
 
@@ -158,6 +183,7 @@ final class SessionDragSourceNSView: NSView, NSDraggingSource {
                          endedAt screenPoint: NSPoint,
                          operation: NSDragOperation) {
         dragInFlight = false
+        guard enabled, let window, ChatCommandSeat.shared.exposed(in: window) != nil else { return }
         let visibleFrames = NSApp.windows.compactMap { window -> NSRect? in
             guard window.isVisible, window.frame.width > 1, window.frame.height > 1 else { return nil }
             return window.frame

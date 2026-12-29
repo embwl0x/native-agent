@@ -1,7 +1,7 @@
 import AppKit
 import NativeAgentShared
 import SwiftUI
-// Blueprint: | `AgentMarkLight.swift` | `AgentMarkLight`: the living mark on Core Animation layers (halo, core, motes, the small mark's ring), each frame moving and fading them and drawing nothing, so the mark never holds the window for the screen, and one spring that a key kicks and the voice holds up; its frames run only while it moves |
+// Blueprint: | `AgentMarkLight.swift` | `AgentMarkLight`: the living mark on Core Animation layers (halo, core, motes, the small mark's ring), each frame moving and fading them and drawing nothing, so the mark never holds the window for the screen, and one spring that a key kicks and the voice holds up; its frames run only while it moves, the card and its orb sharing one phase |
 
 struct AgentMarkLight: NSViewRepresentable {
     let target: AgentMarkUniforms
@@ -11,7 +11,10 @@ struct AgentMarkLight: NSViewRepresentable {
     let moves: Bool
     let fades: Bool
 
-    func makeNSView(context: Context) -> Light { Light() }
+    func makeNSView(context: Context) -> Light {
+        let environment = context.environment
+        return Light(environment.hudPane == .presence ? environment.hudFeel?.markPhases : nil)
+    }
     func updateNSView(_ light: Light, context: Context) {
         light.show(target, ink.resolved(in: context.environment), beat: beat, voice: voice, moves: moves, fades: fades)
     }
@@ -33,7 +36,7 @@ struct AgentMarkLight: NSViewRepresentable {
         private var target: AgentMarkUniforms?
         private var current: AgentMarkUniforms?
         private var ink: AgentMarkField.Ink?
-        private var phases = AgentMarkField.Phases()
+        private let phases: AgentMarkField.Phases
         private var beat: Date?
         private var held = 0.0
         private var lift = 0.0
@@ -43,7 +46,8 @@ struct AgentMarkLight: NSViewRepresentable {
         private var link: CADisplayLink?
         private var last: CFTimeInterval?
 
-        init() {
+        init(_ phases: AgentMarkField.Phases?) {
+            self.phases = phases ?? AgentMarkField.Phases()
             super.init(frame: .zero)
             wantsLayer = true
             for gradient in [halo, core] + motes {
@@ -118,7 +122,7 @@ struct AgentMarkLight: NSViewRepresentable {
             let duration = target.isStill && target.hearing == 0 ? AgentMarkField.settleDuration : AgentMarkField.wakeDuration
             let next = from.approaching(target, by: 1 - exp(-3 * dt / duration), snap: AgentMarkField.snap)
             current = next
-            phases.advance(by: dt, under: next)
+            if let last { phases.advance(to: last, by: dt, under: next) }
             NativeAgentMotion.hearing.update(value: &lift, velocity: &speed, target: held, deltaTime: dt)
             if !isUnsettled(target) { (lift, speed) = (held, 0) }
             lay()

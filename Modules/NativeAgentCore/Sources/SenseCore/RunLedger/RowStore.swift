@@ -114,7 +114,7 @@ package final class RowStore: Sendable {
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         let making = folder.appendingPathComponent("." + file.lastPathComponent + ".new")
         for left in [making.path, making.path + "-journal"] {
-            if unlink(left) != 0, errno != ENOENT { throw Self.failure(errno, left) }
+            if unsafe unlink(left) != 0, errno != ENOENT { throw Self.failure(errno, left) }
         }
         guard FileManager.default.createFile(atPath: making.path, contents: nil, attributes: [.posixPermissions: NSNumber(value: Int16(0o600))]) else {
             throw CocoaError(.fileWriteUnknown, userInfo: [NSFilePathErrorKey: making.path])
@@ -125,9 +125,9 @@ package final class RowStore: Sendable {
             try fill?(db)
         }
         try queue.close()
-        if renamex_np(making.path, file.path, UInt32(RENAME_EXCL)) != 0 {
+        if unsafe renamex_np(making.path, file.path, UInt32(RENAME_EXCL)) != 0 {
             let code = errno
-            _ = unlink(making.path)
+            _ = unsafe unlink(making.path)
             guard code == EEXIST else { throw Self.failure(code, file.path) }
         }
         try DurableFiles.syncDirectory(folder)

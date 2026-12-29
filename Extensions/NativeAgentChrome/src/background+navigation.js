@@ -1,11 +1,13 @@
 import { pageActionResult } from "./page-evidence.js";
 import { tabStripLockError } from "./protocol.js";
 import { ProtocolError } from "./protocol-error.js";
-import { activeNavigations, activePageActions, cancelledRequests, activeTabWaits, activeRequestWaits, readyPageFrames, pageReadinessObservers, pageLoads, workspace, requireActiveRequest, recordNativeError } from "./background.js";
+import { activeNavigations, activePageActions, cancelledRequests, registerWait, cancelTabWaits, readyPageFrames, pageReadinessObservers, pageLoads, workspace, requireActiveRequest, recordNativeError } from "./background.js";
 import { readTopDocumentReadiness, readDocumentContentType, invalidateTabSnapshots } from "./background+snapshots.js";
 import { keepRendering, stepTabHistory } from "./background+debugger.js";
 import { drainSiteChanges } from "./background+page-changes.js";
 // Blueprint: | `background+navigation.js` | Owned-tab navigation, arrival, readable content and cancellation |
+
+const MAX_DOCUMENT_REPLACEMENTS = 8;
 
 export async function navigateOwnedTab(payload, actionId) {
   const timingOrigin = pageLoads.now();
@@ -78,16 +80,19 @@ export async function navigateOwnedTab(payload, actionId) {
       await workspace.yieldForTab(ownedTab.tabId, "tab_activated_during_navigation");
       throw new ProtocolError("focus_invariant_failed", "Navigation unexpectedly activated the NativeAgent tab.");
     }
-    let missing = null;
-    const arrival = await waitForTabArrival(ownedTab.tabId, requireCurrentNavigation, actionId, topDocument).catch(error => {
-      if (error.code !== "page_reader_blocked" || !topDocument.committedDocumentId) throw error;
-      missing = error.message;
-      return { by: error.code };
-    });
-    const tab = await chrome.tabs.get(ownedTab.tabId);
-    const frame = topDocument.committedDocumentId
-      ? await chrome.webNavigation.getFrame({ tabId: ownedTab.tabId, frameId: 0 }) : null;
-    await requireCurrentNavigation();
+    let missing, arrival, arrivedDocumentId, tab, frame;
+    do {
+      missing = null;
+      arrival = await waitForTabArrival(ownedTab.tabId, requireCurrentNavigation, actionId, topDocument).catch(error => {
+        if (error.code !== "page_reader_blocked" || !topDocument.committedDocumentId) throw error;
+        missing = error.message;
+        return { by: error.code };
+      });
+      arrivedDocumentId = topDocument.committedDocumentId;
+      tab = await chrome.tabs.get(ownedTab.tabId);
+      frame = arrivedDocumentId ? await chrome.webNavigation.getFrame({ tabId: ownedTab.tabId, frameId: 0 }) : null;
+      await requireCurrentNavigation();
+    } while (!topDocument.replaced && topDocument.committedDocumentId !== arrivedDocumentId);
     if (tab.active === true) {
       await workspace.yieldForTab(ownedTab.tabId, "tab_activated_during_navigation");
       throw new ProtocolError("focus_invariant_failed", "The tab became active before navigation could be confirmed.");
@@ -98,7 +103,7 @@ export async function navigateOwnedTab(payload, actionId) {
     const loaded = tab.status === "complete" && tab.url === topDocument.completedUrl;
     const arrived = frame?.documentId && frame.documentId === topDocument.committedDocumentId && frame.url === tab.url
       && (missing || arrival.by === "non_dom_committed" || arrival.by === "document_loaded" || pageLoads.arrival(ownedTab.tabId, frame.documentId, frame.url)?.by);
-    if (tab.id !== ownedTab.tabId || tab.pendingUrl || typeof tab.url !== "string" || (!loaded && !arrived)) {
+    if (tab.id !== ownedTab.tabId || pageLoads.leaving(tab) || typeof tab.url !== "string" || (!loaded && !arrived)) {
       throw new ProtocolError("navigation_changed", "The exact tab no longer has an observed ready document.");
     }
     const result = pageActionResult({
@@ -141,6 +146,8 @@ export async function navigateOwnedTab(payload, actionId) {
 
 function watchTopDocument(tabId, { requiresSite, timings }) {
   const previous = pageLoads.documents.get(tabId);
+  const stopped = previous?.stopped;
+  let replacements = 0;
   const watch = { completedUrl: null, committedDocumentId: null, error: null, replaced: false };
   const admits = url => {
     if (!requiresSite) return Boolean(url);
@@ -149,11 +156,19 @@ function watchTopDocument(tabId, { requiresSite, timings }) {
   };
   const observed = () => {
     const state = pageLoads.documents.get(tabId);
-    if (!state || state === previous) return;
+    if (!state) return;
+    if (state.stopped && state.stopped !== stopped) watch.error = state.stopped.error;
+    if (state === previous || state.pending) return;
     if (state.error) watch.error = state.error;
-    if (watch.committedDocumentId && state.documentId && watch.committedDocumentId !== state.documentId) watch.replaced = true;
-    if (!admits(state.url) || !state.documentId || !state.transitionQualifiers) return;
-    watch.committedDocumentId ??= state.documentId;
+    if (!state.documentId || !state.transitionQualifiers) return;
+    if (watch.committedDocumentId && watch.committedDocumentId !== state.documentId) {
+      const redirect = state.transitionQualifiers.some(q => q === "client_redirect" || q === "server_redirect");
+      if (!redirect || !admits(state.url) || ++replacements > MAX_DOCUMENT_REPLACEMENTS) { watch.replaced = true; return; }
+      watch.completedUrl = null;
+      timings.committedMs = timings.contentPresentMs = timings.documentLoadedMs = null;
+    }
+    if (!admits(state.url)) return;
+    watch.committedDocumentId = state.documentId;
     for (const [field, at] of [["committedMs", state.committedAt],
       ["contentPresentMs", state.contentAt], ["documentLoadedMs", state.loadedAt]]) {
       if (at !== null && at >= timings.startedAtMs && timings[field] === null) timings[field] = at - timings.startedAtMs;
@@ -165,7 +180,7 @@ function watchTopDocument(tabId, { requiresSite, timings }) {
   const updated = (id, change, tab) => {
     if (id !== tabId) return;
     if (change.status === "loading") watch.completedUrl = null;
-    if ((change.status === "complete" || change.url) && tab.status === "complete" && !tab.pendingUrl && admits(tab.url)) {
+    if ((change.status === "complete" || change.url) && tab.status === "complete" && !pageLoads.leaving(tab) && admits(tab.url)) {
       watch.completedUrl = tab.url;
     }
   };
@@ -186,9 +201,8 @@ export function readIdentityMatches(expected, current) {
 function watchTab(tabId, actionId, requireCurrent, inspect, listen) {
   return new Promise((resolve, reject) => {
     let ended = false, observing = false, pending = false;
-    const waits = activeTabWaits.get(tabId) ?? new Set();
+    const release = registerWait(actionId, error => finish(error), tabId);
     const observers = pageReadinessObservers.get(tabId) ?? new Set();
-    const cancel = error => finish(error);
     const stopListening = listen?.(observe, result => finish(null, result));
     function finish(error, result) {
       if (ended) return;
@@ -197,9 +211,7 @@ function watchTab(tabId, actionId, requireCurrent, inspect, listen) {
       chrome.tabs.onUpdated.removeListener(updated);
       observers.delete(observe);
       if (!observers.size && pageReadinessObservers.get(tabId) === observers) pageReadinessObservers.delete(tabId);
-      waits.delete(cancel);
-      if (!waits.size && activeTabWaits.get(tabId) === waits) activeTabWaits.delete(tabId);
-      if (activeRequestWaits.get(actionId) === cancel) activeRequestWaits.delete(actionId);
+      release();
       if (error) reject(error); else resolve(result);
     }
     async function observe() {
@@ -209,30 +221,39 @@ function watchTab(tabId, actionId, requireCurrent, inspect, listen) {
       try {
         do {
           pending = false;
-          await requireCurrent();
+          const owned = await requireCurrent();
           requireActiveRequest(actionId);
           if (ended) return;
           const tab = await chrome.tabs.get(tabId);
           if (ended) return;
           if (tab.id !== tabId) throw new ProtocolError("tab_identity_changed", "Chrome returned a different tab identity.");
           if (tab.discarded) throw new ProtocolError("page_changed", "Chrome discarded the document.");
-          const result = await inspect(tab, () => ended, observe);
+          const result = await inspect(tab, () => ended, observe, owned);
           if (result) finish(null, result);
         } while (pending && !ended);
       } catch (error) { finish(error); }
       finally { observing = false; }
     }
     function updated(id, change) {
-      if (id === tabId && (change.status || change.url || change.discarded || change.pendingUrl)) void observe();
+      if (id === tabId && (change.status || change.url || "discarded" in change || "pendingUrl" in change)) void observe();
     }
-    activeTabWaits.set(tabId, waits);
     pageReadinessObservers.set(tabId, observers);
     observers.add(observe);
-    waits.add(cancel);
     chrome.tabs.onUpdated.addListener(updated);
-    activeRequestWaits.set(actionId, cancel);
-    if (cancelledRequests.has(actionId)) cancel(new ProtocolError("action_cancelled", "The Chrome action was cancelled."));
-    else void observe();
+    void observe();
+  });
+}
+
+export function waitForDestination(payload, actionId, journey) {
+  let observed;
+  return watchTab(payload.tabId, actionId, () => workspace.requireForPageAction(payload), (tab, _ended, _observe, owned) => {
+    const state = pageLoads.documents.get(tab.id);
+    if (!observed || observed.route !== state) {
+      if (journey.changes++ > MAX_DOCUMENT_REPLACEMENTS) throw new ProtocolError("page_changed", "The page kept replacing itself before I could read it.");
+      observed = { route: state };
+    }
+    if (pageLoads.leaving(tab)) return;
+    return { ...owned, url: tab.url ?? "", title: tab.title ?? "" };
   });
 }
 
@@ -242,7 +263,11 @@ export function waitForReadablePage(tabId, timeoutMs, requireCurrent, actionId, 
   let reason = "The current document's readable content has not arrived.";
   const result = matched => ({ matched, reason, quietMs, documentId });
   return watchTab(tabId, actionId, requireCurrent, async (tab, ended, observe) => {
-    if (tab.pendingUrl) { stamp = null; reason = "Chrome still has a pending URL."; return; }
+    if (pageLoads.leaving(tab)) {
+      stamp = null;
+      reason = "Chrome still has a pending URL.";
+      return;
+    }
     if (expectedURL && !readIdentityMatches({ expectedURL }, tab)) {
       stamp = null; reason = "The navigation has not reached its readable document yet."; return;
     }
@@ -292,12 +317,13 @@ export function waitForReadablePage(tabId, timeoutMs, requireCurrent, actionId, 
 }
 
 export function waitForTabArrival(tabId, requireCurrent, actionId, navigationWatch, readerDocumentId) {
-  let checkedMime = false;
+  let checkedMime;
   return watchTab(tabId, actionId, requireCurrent, async (tab, ended) => {
     if (navigationWatch?.replaced) throw new ProtocolError("page_changed", "The navigation document was replaced.");
     const error = navigationWatch ? navigationWatch.error : pageLoads.documents.get(tabId)?.error;
     if (error) throw new ProtocolError("navigation_failed", error);
-    const complete = navigationWatch && tab.status === "complete" && navigationWatch.completedUrl === tab.url && !tab.pendingUrl;
+    if (navigationWatch && pageLoads.leaving(tab)) return;
+    const complete = navigationWatch && tab.status === "complete" && navigationWatch.completedUrl === tab.url;
     if (navigationWatch && !navigationWatch.committedDocumentId && !complete) return;
     if (complete && !/^https?:/.test(tab.url ?? "")) return { by: "non_dom_complete" };
     const frame = await chrome.webNavigation.getFrame({ tabId, frameId: 0 });
@@ -314,19 +340,21 @@ export function waitForTabArrival(tabId, requireCurrent, actionId, navigationWat
       if (ready) return { by: "reader_ready" };
       return;
     }
-    if (tab.pendingUrl || frame.url !== tab.url) return;
+    if (frame.url !== tab.url) return;
     const arrival = pageLoads.arrival(tabId, frame.documentId, frame.url);
     if (arrival?.error) throw new ProtocolError("navigation_failed", arrival.error);
     if (arrival?.by) return arrival;
     if (complete && !pageLoads.documents.get(tabId)?.sameDocument) return { by: "document_loaded" };
-    if (!checkedMime && /^https?:/.test(frame.url)) {
-      checkedMime = true;
-      const mime = await readDocumentContentType(tabId, frame.documentId);
+    if (checkedMime !== frame.documentId && /^https?:/.test(frame.url)) {
+      checkedMime = frame.documentId;
+      let mime;
+      try { mime = await readDocumentContentType(tabId, frame.documentId); }
+      catch (error) {
+        if (error.code === "page_changed" && navigationWatch.committedDocumentId !== frame.documentId) return;
+        throw error;
+      }
+      if (navigationWatch.committedDocumentId !== frame.documentId) return;
       if (mime === "application/pdf" || mime.startsWith("image/")) return { by: "non_dom_committed" };
     }
   });
-}
-
-export function cancelTabWaits(tabId, error) {
-  for (const cancel of [...(activeTabWaits.get(tabId) ?? [])]) cancel(error);
 }

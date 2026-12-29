@@ -1,39 +1,32 @@
 import Foundation
 import NativeAgentShared
 import UIKit
-// Blueprint: | `PhoneHand+Speaking.swift` | What this phone writes, and what became of it: a message said, changed or taken back through the one pen, laid in the store only where nothing newer was read; letters; and this phone's own record: whether someone is looking and at which conversation, which a message carries with it, the conversation they are speaking in, how long their last talks took and the newest reading of each sense, one save after another, ringing only when someone starts to look or asks for the pages |
+// Blueprint: | `PhoneHand+Speaking.swift` | What this phone writes, and what became of it: a message said, changed or taken back through the one pen, laid in the store only where nothing newer was read; letters; and this phone's own record: whether someone is looking and at which conversation, which a message carries with it, the conversation they are speaking in, how long their last talks took and the newest reading of each sense, one save after another, ringing when someone starts to look, the visible conversation changes or someone asks for pages |
 
 extension PhoneHand {
     func say(_ message: BridgeMessage, during: ZoneMessage.During, pressed: Date,
              progress: (@Sendable (Double) -> Void)? = nil) async throws {
-        let (held, transport) = try road()
+        let (held, transport) = try await road()
         guard standing != .missing else { throw ZoneFailure.missing }
         let start = try held.store.place
         try await writing(held) {
             try await BackgroundTime.hold("NativeAgent message") {
                 let said = try await UserPen(secret: held.secret, through: transport)
-                    .say(message, during: during, pressed: pressed, from: try? await device(held, isLooking: Self.isInFront), progress: progress)
+                    .say(message, during: during, pressed: pressed, from: try? await device(held, isLooking: Self.isInFront).record, progress: progress)
+                iCloudBridge.shared.sendAccepted()
                 try await keep(ZoneRead(changed: [said]), held, from: start)
             }
         }
     }
 
-    func change(_ id: UUID, in session: String, to during: ZoneMessage.During) async throws {
-        let (held, transport) = try road()
-        let name = ZoneName.message(id.uuidString, in: session), start = try held.store.place
-        try await writing(held) {
-            let there = try await UserPen(secret: held.secret, through: transport).change(name, to: .during(during), known: held.store.thing(name))
-            try await keep(there.map { ZoneRead(changed: [$0]) }, held, from: start)
-        }
-    }
-
-    func takeBack(_ id: UUID, sent: BridgeMessage?, in session: String) async throws -> Bool {
-        let (held, transport) = try road()
+    func change(_ id: UUID, in session: String, to wish: UserPen.Wish) async throws -> UserPen.Outcome {
+        let (held, transport) = try await road()
         let name = ZoneName.message(id.uuidString, in: session), start = try held.store.place
         return try await writing(held) {
-            let there = try await UserPen(secret: held.secret, through: transport).takeBack(name, sent: sent, known: held.store.thing(name))
-            try await keep(there.map { ZoneRead(changed: [$0]) }, held, from: start)
-            return there?.pen != .agent
+            let result = try await UserPen(secret: held.secret, through: transport).change(name, to: wish, known: held.store.thing(name))
+            try await keep(result.thing.map { ZoneRead(changed: [$0]) }, held, from: start)
+            guard isCurrent(held) else { throw CancellationError() }
+            return result.outcome
         }
     }
 
@@ -46,27 +39,18 @@ extension PhoneHand {
         for session in Set(said.changed.compactMap(\.session)) { ConversationShelf.shared.changed(in: session) }
     }
 
-    func became(_ id: UUID, in session: String) throws -> ConversationPiece? {
+    enum MessageState { case absent, marked, present(ConversationPiece) }
+
+    func messageState(_ id: UUID, in session: String) throws -> MessageState {
         guard let hold else { throw BridgeError.containerUnavailable }
         let name = ZoneName.message(id.uuidString, in: session)
-        return try hold.store.thing(name).flatMap { try ConversationPiece(reading: $0, secret: hold.secret) }
-    }
-
-    func answer(to run: String, in session: String) throws -> ChatMessage? {
-        guard let hold else { throw BridgeError.containerUnavailable }
-        func reply(_ thing: ZoneThing) -> ChatMessage? {
-            guard let piece = ConversationPiece(thing, secret: hold.secret), piece.record != nil else { return nil }
-            return piece.messages.last { $0.isTerminalReply && $0.runId == run }
-        }
-        if let named = try hold.store.thing(ZoneName.message(ZoneName.answer(to: run).uuidString, in: session)), let answer = reply(named) {
-            return answer
-        }
-        guard let asked = try hold.store.thing(ZoneName.message(run, in: session)) else { return nil }
-        return try hold.store.messages(in: session, from: asked.read(ZoneMessage.self).ordinal).reversed().lazy.compactMap(reply).first
+        guard let thing = try hold.store.thing(name) else { return .absent }
+        guard let piece = try ConversationPiece(reading: thing, secret: hold.secret) else { return .marked }
+        return .present(piece)
     }
 
     func carry(_ message: BridgeMessage) async throws {
-        let (held, transport) = try road()
+        let (held, transport) = try await road()
         let folder = FileManager.default.temporaryDirectory.appending(path: "letter-" + UUID().uuidString, directoryHint: .isDirectory)
         defer { try? FileManager.default.removeItem(at: folder) }
         let letter = try ZoneLetter.things(for: message, pen: .user, secret: held.secret, in: folder)
@@ -81,17 +65,19 @@ extension PhoneHand {
 
     static var isInFront: Bool { UIApplication.shared.applicationState == .active || VoiceLine.shared.phase != .closed }
 
-    private func device(_ held: Hold, isLooking: Bool) async throws -> ZoneDevice {
+    private func device(_ held: Hold, isLooking: Bool) async throws -> (record: ZoneDevice, chat: String?) {
         let key = try await PhoneSigningIdentity.shared.key()
+        let isLooking = isLooking && Self.isInFront
         var facts = PhoneSenses.shared.setupCheck?.metadata ?? [:]
+        let chat = isLooking ? ChatStore.inFront : nil
         if isLooking {
-            facts[KnownWord.conversationKey] = ChatStore.inFront
+            facts[KnownWord.conversationKey] = chat
             facts[NAPhoneForegroundPresence.sessionKey] = PhoneRequests.shared.openSession
         }
-        return ZoneDevice(id: DeviceApprovalSignature.deviceID(publicKey: key.publicKey.rawRepresentation), name: UIDevice.current.name,
+        return (ZoneDevice(id: DeviceApprovalSignature.deviceID(publicKey: key.publicKey.rawRepresentation), name: UIDevice.current.name,
                           looking: isLooking,
                           presence: try NAPhoneForegroundPresence.signedValue(secret: held.secret, facts: facts),
-                          drawn: try held.store.drawn())
+                          drawn: try held.store.drawn()), chat)
     }
 
     private static var speakingIn: String? {
@@ -99,10 +85,23 @@ extension PhoneHand {
         return conversation
     }
 
-    func show(isLooking: Bool, rings: Bool = false) async throws {
+    func visibilityChanged() {
+        guard !tellingVisibility, Self.isInFront, iCloudBridge.shared.usesCloudKitDeviceTransport else { return }
+        tellingVisibility = true
+        Task {
+            defer { tellingVisibility = false }
+            while Self.isInFront, shownChat != ChatStore.inFront {
+                do { try await show(isLooking: true, onlyVisibility: true) }
+                catch { return }
+            }
+        }
+    }
+
+    func show(isLooking: Bool, rings: Bool = false, onlyVisibility: Bool = false) async throws {
         let earlier = showing
         let mine = Task {
             _ = await earlier?.result
+            if onlyVisibility, !Self.isInFront || shownChat == ChatStore.inFront { return }
             try await lay(isLooking: isLooking, rings: rings)
         }
         showing = mine
@@ -110,10 +109,10 @@ extension PhoneHand {
     }
 
     private func lay(isLooking: Bool, rings: Bool) async throws {
-        let (held, transport) = try road()
-        if !isLooking { hasShownLooking = false }
+        let (held, transport) = try await road()
         await PhoneSenses.shared.restorationTask?.value
-        var looking = try await device(held, isLooking: isLooking)
+        let signed = try await device(held, isLooking: isLooking)
+        var looking = signed.record
         let senses = PhoneSenses.shared.standing
         (looking.speakingIn, looking.talks, looking.senses) = (Self.speakingIn, TalkTimings.shared.settled, senses)
         looking.pagesAsked = pagesAsked?.at
@@ -122,15 +121,17 @@ extension PhoneHand {
         if !taken.isEmpty { looking.takenRequests = taken }
         let thing = try ZoneThing(name: ZoneName.device(looking.id), kind: .device, pen: .user, looking).sealed(with: held.secret)
         try await writing(held) {
-            _ = try await transport.saveZone([thing], in: held.zone, rings: rings || isLooking && !hasShownLooking)
+            _ = try await transport.saveZone([thing], in: held.zone, rings: rings || signed.chat != shownChat || looking.looking && !hasShownLooking)
         }
         guard isCurrent(held) else { return }
-        hasShownLooking = isLooking
+        shownChat = signed.chat
+        hasShownLooking = looking.looking
+        if looking.looking, signed.chat != ChatStore.inFront { visibilityChanged() }
         PhoneSenses.shared.told = senses
     }
 
     func askForPages(openingProviders: Bool = false) async throws {
-        let (held, _) = try road()
+        let (held, _) = try await road()
         let me = DeviceApprovalSignature.deviceID(publicKey: try await PhoneSigningIdentity.shared.key().publicKey.rawRepresentation)
         guard isCurrent(held) else { throw CancellationError() }
         let asked = Date()

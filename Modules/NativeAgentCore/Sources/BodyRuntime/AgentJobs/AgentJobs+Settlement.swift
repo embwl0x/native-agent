@@ -11,12 +11,15 @@ import MindCore
 
 extension AgentJobs {
     struct SendEnding: Sendable {
-        let outcome: JobOutcome
+        var outcome: JobOutcome
         var answer: String?
+        var model: String?
         var partial = false
         var seen: Date?
         var called: String?
+        var calledAt: Date?
         var changed: SessionExchange.Changed?
+        var recovered: (attempt: String, work: AgentJob.Background)?
 
         init(_ outcome: JobOutcome, answer: String? = nil, called: String? = nil, changed: SessionExchange.Changed? = nil) {
             self.outcome = outcome
@@ -60,6 +63,10 @@ extension AgentJobs {
                     ending = try await observe()
                 } catch { ending = .lost(to: error, said: nil, seen: nil) }
                 await close()
+                if Task.isCancelled, case .unknown = ending.outcome,
+                   let current = try? AgentJobStore(dataRoot: root).job(id), current.attempt?.stop == nil { return }
+                if case .claude? = job.send, let latest = try? AgentJobStore(dataRoot: root).job(id),
+                   latest.transcriptRelay != job.transcriptRelay { return }
                 await endSend(id, root: root, ending)
             }
             if started { return nil }
@@ -75,6 +82,10 @@ extension AgentJobs {
         await NativeAgentCore.settle {
             let store = AgentJobStore(dataRoot: root)
             var report: AgentJob.Report?
+            if let recovered = ending.recovered {
+                do { try recovered.work.record(id, attempt: recovered.attempt, store: store) }
+                catch { unkept(id, "keep recovered background results", error) }
+            }
             if let answer = ending.answer, !answer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 do {
                     let text = try ProviderToolResultPage.redactedText(answer)
@@ -91,9 +102,10 @@ extension AgentJobs {
         }
     }
 
-    static func claimSend(_ job: AgentJob, after: String?, root: URL) throws {
+    @discardableResult
+    static func claimSend(_ job: AgentJob, after: String?, root: URL) throws -> AgentJob {
         guard let attempt = job.attempt else { throw JobHalted() }
-        try AgentJobStore(dataRoot: root).claim(job.id, attempt, after: after, session: nil, interrupted: false)
+        return try AgentJobStore(dataRoot: root).claim(job.id, attempt, after: after, session: nil, interrupted: false)
     }
 
     static func unstartedSend(_ job: AgentJob, root: URL, refused: Bool) async {
@@ -102,7 +114,9 @@ extension AgentJobs {
             do { try store.withdraw(job.id) }
             catch { unkept(job.id, "withdraw a refused send", error) }
         } else {
-            await endSend(job.id, root: root, SendEnding(.unknown("Delivery was not confirmed. The outcome is unknown. Nothing was resent.")))
+            await watchSend(job, root: root, close: {}) {
+                try await observe(job, watching: true, dataRoot: root)
+            }
         }
     }
 
@@ -118,14 +132,16 @@ extension AgentJobs {
         await NativeAgentCore.settle { await bring(job, store: store, dataRoot: root) }
     }
 
-    static func liveProgress(_ id: String, root: URL, turn: String? = nil, waiting: JobPermissionRequest?, stopUnconfirmed: Bool = false) async throws {
+    static func liveProgress(_ id: String, root: URL, turn: String? = nil, arrived: Date? = nil, waiting: JobPermissionRequest?, stopUnconfirmed: Bool = false) async throws {
         let store = AgentJobStore(dataRoot: root)
         let job = try store.update(id) { job in
-            guard job.send != nil, !job.state.isTerminal, job.attempt?.relay?.asked == nil, job.attempt?.relay?.reported == nil else { return }
+            guard !job.state.isTerminal, job.attempt?.relay?.asked == nil, job.attempt?.relay?.reported == nil else { return }
+            if job.attempt?.sight != nil, job.state == .working { job.returnOwed = nil }
+            job.attempt?.sight = nil
             if let turn {
                 guard job.codexTurn == nil || job.codexTurn == turn else { throw JobDoorFailure("The matched Codex turn changed.") }
                 if job.codexTurn == nil { job.returnOwed = nil }
-                job.attempt?.called = turn
+                job.sawCodexTurn(turn, thread: job.session, at: arrived)
                 job.codexStopUnconfirmed = stopUnconfirmed ? true : nil
             }
             if turn != nil || job.request != waiting { job.say(.note, waiting?.subject, theirs: true) }
@@ -153,7 +169,9 @@ extension AgentJobs {
         do {
             events: for try await event in events {
                 switch event {
-                case .accepted: follow(id, store: store, dataRoot: dataRoot)
+                case .accepted:
+                    keep(id, store: store) { if !$0.isOwn, $0.attempt?.arrivedAt == nil { $0.received(at: Date(), answering: true) } }
+                    follow(id, store: store, dataRoot: dataRoot)
                 case .working(let note, let theirs):
                     keep(id, store: store) {
                         if $0.request == nil { $0.state = .working }
@@ -259,7 +277,7 @@ extension AgentJobs {
         }
         let shaped = deliverable.partial ? nil : job.result.map { Self.answer(deliverable.report ?? "", shape: $0) }
         return keep(id, store: store, deliverables: kept) {
-            if let text = deliverable.report {
+            if let text = deliverable.report, !deliverable.partial || $0.attempt?.background?.told == nil {
                 $0.report = .init(text: String(text.prefix(reportLimit)), truncated: text.count > reportLimit,
                                   model: deliverable.model, sources: job.isOwn ? deliverable.sources : nil, whole: whole,
                                   value: shaped?.value, valueError: shaped?.problem, valueInReport: shaped?.inReport == true ? true : nil,
@@ -284,6 +302,11 @@ extension AgentJobs {
             return
         case (_, nil), (_, .interrupted?):
             if await flights.isLeaving(dataRoot) { return }
+            if case .unknown(_, let lost) = outcome, !job.isOwn, job.attempt?.sent != nil, job.attempt?.stop == nil {
+                do { try await gap(id, root: dataRoot, why: lost ?? .unreadable, seen: seen) }
+                catch { Self.unkept(id, "keep its last sight", error) }
+                return
+            }
             ending = outcome
         case (_, let saved?): ending = saved
         }
@@ -313,7 +336,8 @@ extension AgentJobs {
         }
         let remains: AgentJob.Left? = if ending == .finished { nil } else { await left(by: job) }
         let asked: Bool = switch ending {
-        case .stopped, .unknown: await flights.isStopping(id, dataRoot: dataRoot) && job.attempt?.stopBy != .user
+        case .finished where job.attempt?.stop != nil && job.attempt?.background?.told != nil, .stopped, .unknown:
+            await flights.isStopping(id, dataRoot: dataRoot) && job.attempt?.stopBy != .user
         default: false
         }
         let ended: AgentJob?
@@ -329,7 +353,6 @@ extension AgentJobs {
 
     private static func close(_ job: inout AgentJob, _ ending: JobOutcome, kept: Bool) {
         if job.awaitingRelayReport, job.ending == nil { return }
-        let ending = job.attempt?.relay?.reported != nil ? JobOutcome.finished : ending
         let theirs = job.attempt?.ending?.theirs == true
         let asked = job.attempt?.stop != nil
         if case .unknown = ending {} else { job.request = nil }
@@ -354,11 +377,10 @@ extension AgentJobs {
             job.state = .failed
             job.say(.detail, job.send == nil ? "Its door reported a failure: " + why
                 : job.dispatchEvidence.map { $0 + ". " + why } ?? why, theirs: theirs)
-        case .unknown where asked && job.send != nil:
+        case .unknown where asked && !job.isOwn:
             job.request = nil
-            job.returnOwed = nil
             job.state = .stopped
-            job.say(.detail, TodayWords.capitalizedFirst(job.stopAsker) + " stopped watching the live session.")
+            job.say(.detail, TodayWords.capitalizedFirst(job.stopAsker) + " stopped following this job. Its work may continue there.")
         case .unknown(let why, _):
             job.state = .failed
             job.say(.detail, (asked ? TodayWords.capitalizedFirst(job.stopAsker) + " asked it to stop, and whether it stopped is not confirmed. " : "")

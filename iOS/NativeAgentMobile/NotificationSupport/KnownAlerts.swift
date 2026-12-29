@@ -13,9 +13,4 @@ enum KnownAlerts {
         }.map(\.request.identifier)
         if !known.isEmpty { center.removeDeliveredNotifications(withIdentifiers: known) }
     }
-
-    static func withdraw(in store: ZoneStore) async throws {
-        await withdraw(try store.letters(pen: .agent).compactMap { try? $0.read(ZoneLetter.self) }
-            .flatMap { KnownWord.words(in: $0.message) ?? [] })
-    }
 }

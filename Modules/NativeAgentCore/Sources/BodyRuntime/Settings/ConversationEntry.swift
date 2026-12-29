@@ -25,7 +25,7 @@ struct ConversationEntry: DoorThing {
     }
 
     init(_ row: ChatSession, pinned: Bool, running: Bool, today: String?) {
-        self.init(sessionID: row.id, title: BridgeRoutingPrefix.stripping(row.title))
+        self.init(sessionID: row.id, title: row.commandTitle)
         lastActive = row.updatedAt ?? row.createdAt
         self.today = today
         self.running = running

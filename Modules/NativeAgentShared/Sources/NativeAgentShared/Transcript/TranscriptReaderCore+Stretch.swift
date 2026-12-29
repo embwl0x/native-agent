@@ -10,6 +10,7 @@ extension TranscriptReaderCore {
     public var holdsStart: Bool { stretch?.reachesStart ?? true }
     public var holdsEnd: Bool { stretch?.reachesEnd ?? true }
     public var knownBlocks: [TranscriptBlock] { stretch?.paragraphs.map(\.block) ?? shown.blocks }
+    public var knownMessageIDs: Set<String> { stretch?.messageIDs ?? Set(shown.blocks.lazy.map(\.messageID)) }
     public var oldestKnown: TranscriptBlock? { stretch?.paragraphs.first?.block ?? shown.blocks.first }
     public var newestKnown: TranscriptBlock? { stretch?.paragraphs.last?.block ?? shown.blocks.last }
 

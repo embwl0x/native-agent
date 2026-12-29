@@ -6,9 +6,10 @@ extension MacFourVerbs {
     struct LookCoverage {
         let notes: String
         let partial: Bool
+        let windowTextComplete: Bool
         let detail: JSONValue
 
-        init(seam: [String: JSONValue], truncated: Bool, unreadableEditors: Int64, failedOCRTiles: Int64, menuIncomplete: Bool) {
+        init(seam: [String: JSONValue], truncated: Bool, unreadableEditors: Int64, visualMissing: Bool, failedOCRTiles: Int64, menuIncomplete: Bool) {
             func count(_ key: String) -> Int64? { MacFourVerbs.int(seam[key]).map { max(0, $0) } }
             let actions = count("actions_unreadable_count") ?? 0
             let withholding = count("attribute_gaps_withholding_count") ?? 0
@@ -25,10 +26,12 @@ extension MacFourVerbs {
                 missing.append("editor_values")
                 lines.append("Editor values unreadable (\(unreadableEditors)). Text from their children may be incomplete.")
             }
+            let pixelTextMissing = visualMissing || failedOCRTiles > 0
+            if pixelTextMissing { missing.append("pixel_text") }
             if failedOCRTiles > 0 {
-                missing.append("pixel_text")
                 lines.append("Pixel text may be incomplete. OCR failed on \(failedOCRTiles) tile(s).")
             }
+            windowTextComplete = !truncated && withholding == 0 && unreadableEditors == 0 && !pixelTextMissing
             if menuIncomplete { missing.append("menus") }
             notes = lines.map { $0 + "\n" }.joined()
             partial = !missing.isEmpty

@@ -119,8 +119,6 @@ package actor AgentLineProcess {
         writer.close()
     }
 
-    package nonisolated func failOutput(_ error: any Error) { reader.cancel(throwing: error) }
-
     @discardableResult
     package func stop(grace: Duration = .milliseconds(200)) async -> String? {
         if let stopping { return await stopping.value }

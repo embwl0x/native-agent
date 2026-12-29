@@ -36,6 +36,7 @@ public struct AgentConversationExchange: Codable, Sendable, Equatable {
     var personMessageID: String?
     var left: Bool?
     var heard: Bool?
+    var peerRefused: Bool?
     var why: String?
 
     package init(id: String,

@@ -67,11 +67,13 @@ extension AppToolExecutor {
     func browserSenseRead(snapshot: JSONValue, raw: JSONValue, input: [String: JSONValue],
                                   actionID: String = "browser.chrome_snapshot",
                                   visibleCapture: BrowserVisibleCapture? = nil,
-                                  projection: ChromePageText.VisiblePageText? = nil, turn: Turn, execution: AppActionExecution) async throws -> JSONValue {
+                                  target: ChromePageMirror.Row? = nil, projection: ChromePageText.VisiblePageText? = nil, turn: Turn, execution: AppActionExecution) async throws -> JSONValue {
         guard case .object(let fields) = snapshot else {
             return SenseDoor.signedRaw(raw, line: "raw view · \(actionID) · snapshot unavailable")
         }
         let output: [String: JSONValue] = if case .object(let output)? = fields["output"] { output } else { fields }
+        let url = output["url"]?.scalarText
+        let host = url.flatMap { URL(string: $0)?.host?.lowercased() }
         let visibleBrowser = ["browser.read_text", "browser.read_links"].contains(actionID)
         let servedRaw: JSONValue
         if visibleBrowser { servedRaw = raw }
@@ -85,18 +87,22 @@ extension AppToolExecutor {
             if case .object(let original) = raw, original["nodes"] != nil, case .object(let fields) = receipt {
                 servedRaw = .object(original.merging(fields) { _, new in new })
             } else { servedRaw = receipt }
-            if let wall = ChromePageText.accessWall(fields) {
-                await NativeChromeNews.shared.read(snapshot, chrome: chrome(), context: execution.macOperation(dataRoot: securityCenter.dataRoot),
-                    opensWatch: execution.invocation.readOccasion == nil)
+            let wall = ChromePageText.accessWall(fields)
+            let receiptFields = receipt.objectValue
+            let reason = receiptFields?["reason"]?.stringValue
+            let missed = reason == "find_not_observed"
+            let empty = receiptFields?["ok"] == .bool(false) || reason == "read_window_empty" || missed
+            if let digest = receiptFields?["version"]?.stringValue, wall != nil || missed || (!empty && host != nil) {
+                await NativeChromeNews.shared.read(snapshot, digest: digest, input: input, target: target, chrome: chrome(),
+                    context: execution.macOperation(dataRoot: securityCenter.dataRoot), opensWatch: execution.invocation.readOccasion == nil)
+            }
+            if let wall {
                 return SenseDoor.signedRaw(servedRaw, line: "raw view · builtin-chrome · \(wall.kind) page, not the page asked for")
             }
-            if case .object(let receiptFields) = receipt,
-               receiptFields["ok"] == .bool(false) || ["read_window_empty", "find_not_observed"].contains(receiptFields["reason"]?.stringValue ?? "") {
+            if empty {
                 return SenseDoor.signedRaw(servedRaw, line: "raw view · builtin-chrome · no readable content in this window")
             }
         }
-        let url = output["url"]?.scalarText
-        let host = url.flatMap { URL(string: $0)?.host?.lowercased() }
         guard let host else {
             return SenseDoor.signedRaw(raw, line: "raw view · \(actionID) · snapshot has no site host")
         }
@@ -128,10 +134,6 @@ extension AppToolExecutor {
             }
             retained = .object(document)
         } else { retained = snapshot }
-        if !visibleBrowser {
-            await NativeChromeNews.shared.read(snapshot, chrome: chrome(), context: execution.macOperation(dataRoot: securityCenter.dataRoot),
-                opensWatch: execution.invocation.readOccasion == nil)
-        }
         let view = try await SenseDoor.read(corner: corner, address: url, input: senseInput,
             scope: turn.verifiedSessionID ?? "",
             nativeCorner: visibleBrowser ? .stream(id: "browser") : nil,

@@ -83,7 +83,16 @@ public final class ClaudeBridgeMessageRuntime: Sendable {
         let dataRoot = port.dataRoot
         @Sendable func response(_ status: Int, _ object: [String: Any]) {
             do {
-                let held = try AgentContactHeldResponse(principal: principal, dataRoot: dataRoot, via: "/" + defaultSender + "/message")
+                let request = object["requestId"] as? String
+                let held = try AgentContactHeldResponse(principal: principal, dataRoot: dataRoot,
+                    via: "/" + defaultSender + "/message", reading: request)
+                var object = object
+                if let request, let session = object["sessionId"] as? String, let task = object["task_id"] as? String,
+                   object["turn"] as? String != "suppressed",
+                   object["execution_terminal"] as? Bool == false || object["ack"] as? String == "enqueued" && object["execution_terminal"] == nil {
+                    let read = AgentReplyRead(door: "/" + defaultSender + "/reply", session: session, request: request)
+                    object = read.waiting(object, taskID: task, held: held)
+                }
                 sendResponse(status, held.adding(to: object), held.settle)
             } catch {
                 sendResponse(503, AgentContactHeldResponse.failure(error, dataRoot: dataRoot), { _ in })
@@ -186,7 +195,7 @@ public final class ClaudeBridgeMessageRuntime: Sendable {
             }
             requestIdentity = value
         } else { requestIdentity = requestID }
-        handleRetainedMessage(response: response, request: baseRequest, dataRoot: dataRoot, principal: principal, owner: owner,
+        handleRetainedMessage(response: response, door: "/" + defaultSender + "/reply", request: baseRequest, dataRoot: dataRoot, principal: principal, owner: owner,
             claudeReplyID: claudeReplyID, rawText: rawText, requestID: requestIdentity,
             started: started, digest: SHA256Hex.of(body), ackMode: ackMode)
     }
@@ -232,7 +241,7 @@ public final class ClaudeBridgeMessageRuntime: Sendable {
         return result
     }
 
-    private func handleRetainedMessage(response: @escaping PreparedResponse, request unresolved: TurnRequest, dataRoot: URL,
+    private func handleRetainedMessage(response: @escaping PreparedResponse, door: String, request unresolved: TurnRequest, dataRoot: URL,
         principal: AgentBridgePrincipal, owner: String, claudeReplyID: String?, rawText: String,
         requestID: String, started: Date, digest: String, ackMode: String?) {
         guard let session = unresolved.sessionID,
@@ -322,18 +331,31 @@ public final class ClaudeBridgeMessageRuntime: Sendable {
                 self.eventPublisher("message_settled", ["requestId": requestID, "task_id": task.id,
                     "sessionId": session, "state": task.state.rawValue])
                 guard latch.claim() else { return }
+                if !task.state.terminal {
+                    var waiting: [String: Any] = ["requestId": requestID, "sessionId": session, "task_id": task.id,
+                        "status": "pending", "original_status": task.state.rawValue, "execution_terminal": false,
+                        "execution_result_class": "unknown"]
+                    waiting["detail"] = task.detail
+                    response(200, waiting)
+                    return
+                }
                 var result = task.toolResult?.foundationObject as? [String: Any]
-                    ?? AgentContactRoutes.contactReply(task, requestID: requestID, sessionID: session, offset: 0, maxChars: 8000)
+                    ?? AgentContactRoutes.contactReply(task, requestID: requestID, sessionID: session, offset: 0, maxChars: 8000, door: door)
                 result["requestId"] = requestID; result["sessionId"] = session; result["task_id"] = task.id
-                result["reply"] = task.text
+                result["reply"] = task.state == .completed && !task.steered ? task.text : nil
                 result["runId"] = task.canonicalRunID ?? NSNull()
                 result["execution_terminal"] = task.state.terminal
                 result["execution_result_class"] = task.state == .completed ? "succeeded"
                     : task.state == .failed ? "failed" : task.state.terminal ? "cancelled" : "unknown"
                 result["status"] = task.state == .completed ? "completed" : task.state.rawValue
+                if task.steered {
+                    result["status"] = "steered"
+                    result["read_with"] = task.answeringRead(door: door)?.call
+                }
+                if let detail = task.detail, task.steered || task.state == .failed { result["detail"] = detail }
                 if let recovery = task.replyRecovery {
                     result["retrieval_result_class"] = "failed"
-                    result["detail"] = recovery.detail
+                    result["detail"] = [task.detail, recovery.detail].compactMap { $0 }.joined(separator: "\n")
                 }
                 response(task.state == .failed ? 409 : 200, result)
             } catch {
@@ -350,29 +372,20 @@ public final class ClaudeBridgeMessageRuntime: Sendable {
         let request = steered.requestID.map { " Its answer is the reply to request \($0)." } ?? ""
         return AgentContactOutcome(state: .completed, parts: [], detail: "Read by the agent's turn in progress." + request,
             toolResult: .object(["status": .string("steered"), "turnId": .string(steered.turnID), "runId": .string(steered.runID),
-                "requestId": steered.requestID.map(JSONValue.string) ?? .null]))
+                "requestId": steered.requestID.map(JSONValue.string) ?? .null, "context": steered.context.map(JSONValue.string) ?? .null]))
     }
 
     static func bridgeOutcome(_ response: ChatResponse, taskID: String,
                                       result: [String: Any]) -> AgentContactOutcome {
-        let state: AgentContactTaskState
-        switch response.terminalState {
-        case .completed?: state = .completed
-        case .stopped?: state = .canceled
-        case .waiting?: state = .inputRequired
-        case .interrupted?, .failed?: state = .failed
-        case nil: state = .working
-        }
+        let (state, detail) = AgentContactTaskState.settled(response)
         let answer = ChatResponse.answerOnly(response.output, workingCommentaryCharacters: response.workingCommentaryCharacters)
         let said: [AgentContactPart] = answer.isEmpty ? [] : [.text(answer)]
         let commentary = response.output.prefix(max(0, response.workingCommentaryCharacters ?? 0))
         let (parts, failures) = AgentContactPart.carrying(said, response.attachments ?? [], after: commentary, taskID: taskID, here: true)
-        let recovery = failures.isEmpty ? nil : AgentContactReplyRecovery(source: "chat/messages/\(response.sessionId ?? "").jsonl",
+        let recovery = failures.isEmpty ? nil : AgentContactReplyRecovery(source: DataRootPaths.transcriptSource(response.sessionId ?? ""),
             detail: failures.joined(separator: "; ") + ". Repair the produced files and read this task again; do not repeat the turn.")
         var metadata = result
         for key in ["reply", "runId", "sessionId", "execution_result_class", "execution_terminal"] { metadata.removeValue(forKey: key) }
-        let detail = response.statusDetail ?? (response.terminalState == nil
-            ? "The turn returned without a terminal execution observation. Read its retained run; do not repeat the work." : nil)
         return AgentContactOutcome(state: state, parts: parts, detail: detail,
             replyRecovery: recovery, toolResult: JSONValue(fromFoundation: metadata))
     }
@@ -480,7 +493,7 @@ public final class ClaudeBridgeMessageRuntime: Sendable {
         let identity = try AgentContactIdentity(dataRoot: dataRoot)
         let threadOwner = owner.hasPrefix("peer:") ? String(owner.dropFirst(5)) : owner
         let answer = ChatResponse.answerOnly(response.output, workingCommentaryCharacters: response.workingCommentaryCharacters)
-        guard let turnSession, turnSession == ContactThread.session(owner: threadOwner),
+        guard response.terminalState == .completed, let turnSession, turnSession == ContactThread.session(owner: threadOwner),
               !answer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !(response.attachments ?? []).isEmpty,
               let row = try AgentConversationStore(dataRoot: dataRoot).records().first(where: {
                   identity.canonical($0.agent) == owner && $0.readInput?["message_id"] == .string(messageID)
@@ -491,6 +504,8 @@ public final class ClaudeBridgeMessageRuntime: Sendable {
         let lifecycle = ReplyCompletionLedger.claudeReplies(dataRoot: dataRoot)
         guard try await lifecycle.claim(deliveryId: deliveryId, requestDigest: digest, sessionId: turnSession,
                                          responseRunId: response.runId, route: route) == .start else { return }
+        guard let release = lifecycle.carry(deliveryId) else { throw ReplyCompletionLedger.LifecycleError.requestConflict }
+        defer { release() }
         try await lifecycle.cacheResponse(response, deliveryId: deliveryId, requestDigest: digest)
         let delivery = await AgentBridgeCompletionRouter.deliverAnswer(turn: turn, deliveryId: deliveryId, requestDigest: digest,
             text: answer, attachments: response.attachments ?? [],

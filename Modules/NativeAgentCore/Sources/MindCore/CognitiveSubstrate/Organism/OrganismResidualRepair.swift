@@ -59,6 +59,13 @@ public enum OrganismResidualRepair {
         return (1 - product).clamped01()
     }
 
+    private static func consider<T>(_ value: T, for best: inout [T], before: (T, T) -> Bool) {
+        let index = best.firstIndex { before(value, $0) } ?? best.count
+        guard index < 4 else { return }
+        if best.count == 4 { best.removeLast() }
+        best.insert(value, at: index)
+    }
+
     public static func opportunity(
         ledger: OrganismPredictionLedger,
         field: OrganismField,
@@ -70,9 +77,19 @@ public enum OrganismResidualRepair {
         let lastRepairAt = repairState.lastReceipt?.generatedAt
         let acknowledgedFieldGeneration = repairState.lastReceipt?.sourceFieldGeneration ?? 0
         let hasUnrepairedFieldMutation = field.mutationGeneration > acknowledgedFieldGeneration
-        let unresolvedPredictions = ledger.predictions.values.filter {
-            $0.status == .violated || $0.status == .expired
-        }.sorted { $0.id < $1.id }
+        var unresolvedPredictions: [OrganismPrediction] = []
+        var resolved = false, pendingPredictionDue: Date?
+        var lastEvidence = field.lastUpdatedAt.flatMap { $0 <= now ? $0 : nil }
+        for row in ledger.predictions.values {
+            if row.status != .pending { resolved = true }
+            if row.status == .violated || row.status == .expired {
+                unresolvedPredictions.append(row)
+                if row.lastUpdatedAt <= now { lastEvidence = max(lastEvidence ?? row.lastUpdatedAt, row.lastUpdatedAt) }
+            } else if row.status == .pending, row.horizon?.peerJobID == nil, row.dueAt > now {
+                pendingPredictionDue = min(pendingPredictionDue ?? row.dueAt, row.dueAt)
+            }
+        }
+        unresolvedPredictions.sort { $0.id < $1.id }
         let residuals = unresolvedPredictions.reduce(into: (pressure: 0.0, surprise: 0.0)) { totals, prediction in
             let violated = prediction.status == .violated
             func decayed(_ base: Double) -> Double {
@@ -83,28 +100,27 @@ public enum OrganismResidualRepair {
             totals.surprise += decayed(violated ? max(0.45, prediction.confidence) : max(0.25, prediction.uncertainty))
         }
 
-        let charged = hasUnrepairedFieldMutation ? Array(field.nodes.values.filter(OrganismDreamRepair.hasRepairableCharge)
-            .sorted {
-                if $0.charge != $1.charge { return $0.charge > $1.charge }
-                return $0.id < $1.id
-            }.prefix(4)) : []
-        let noisy = hasUnrepairedFieldMutation ? Array(field.edges.values.filter(OrganismDreamRepair.hasRepairableNoise).sorted {
-            if $0.uncertainty != $1.uncertainty { return $0.uncertainty > $1.uncertainty }
-            return $0.id < $1.id
-        }.prefix(4)) : []
+        var charged: [OrganismNode] = [], noisy: [OrganismEdge] = []
+        var charge = 0.0, maximumCharge = 0.0, high = 0, uncertainty = 0.0
+        for node in field.nodes.values {
+            charge += node.charge
+            maximumCharge = max(maximumCharge, node.charge)
+            if node.activation >= 0.80 { high += 1 }
+            if hasUnrepairedFieldMutation && OrganismDreamRepair.hasRepairableCharge(node) {
+                consider(node, for: &charged) { $0.charge == $1.charge ? $0.id < $1.id : $0.charge > $1.charge }
+            }
+        }
+        for edge in field.edges.values {
+            uncertainty += edge.uncertainty
+            if hasUnrepairedFieldMutation && OrganismDreamRepair.hasRepairableNoise(edge) {
+                consider(edge, for: &noisy) { $0.uncertainty == $1.uncertainty ? $0.id < $1.id : $0.uncertainty > $1.uncertainty }
+            }
+        }
         let hasTargets = !charged.isEmpty || !noisy.isEmpty
-        let allNodes = Array(field.nodes.values)
-        let averageCharge = allNodes.isEmpty
-            ? 0
-            : allNodes.reduce(0.0) { $0 + $1.charge } / Double(allNodes.count)
-        let maximumCharge = allNodes.map(\.charge).max() ?? 0
-        let highActivationRatio = allNodes.isEmpty
-            ? 0
-            : Double(allNodes.filter { $0.activation >= 0.80 }.count) / Double(allNodes.count)
-        let allEdges = Array(field.edges.values)
-        let averageUncertainty = allEdges.isEmpty
-            ? 0
-            : allEdges.reduce(0.0) { $0 + $1.uncertainty } / Double(allEdges.count)
+        let nodeCount = Double(max(1, field.nodes.count))
+        let averageCharge = charge / nodeCount
+        let highActivationRatio = Double(high) / nodeCount
+        let averageUncertainty = uncertainty / Double(max(1, field.edges.count))
         let fieldCharge = min(1,
             0.45 * maximumCharge
                 + 0.25 * averageCharge
@@ -117,9 +133,6 @@ public enum OrganismResidualRepair {
 
         let correctionNode = field.nodes["signal:correctionReceived"]
         let derivedContradiction = correctionNode.map { max($0.charge, $0.activation * 0.5) } ?? 0
-        let resolvedPredictionCount = ledger.predictions.values.filter {
-            $0.status == .satisfied || $0.status == .violated || $0.status == .expired
-        }.count
         let bodyConfidenceMean = (
             ledger.bodyConfidence.providerPath
                 + ledger.bodyConfidence.toolPath
@@ -127,7 +140,7 @@ public enum OrganismResidualRepair {
                 + ledger.bodyConfidence.approvalPath
                 + ledger.bodyConfidence.workflowPath
         ) / 5
-        let derivedCalibration = resolvedPredictionCount == 0
+        let derivedCalibration = !resolved
             ? 0
             : min(1, 0.55 * ledger.strategyCaution + 0.45 * (1 - bodyConfidenceMean))
         let components = OrganismSleepPressureComponents(
@@ -152,21 +165,11 @@ public enum OrganismResidualRepair {
 
         let trustedIngestionAt = lastSignalAt.flatMap { $0 <= now ? $0 : nil }
         let trustedRepairAt = lastRepairAt.flatMap { $0 <= now ? $0 : nil }
-        let fallbackEvidenceAt = ([field.lastUpdatedAt]
-            + unresolvedPredictions.map { Optional($0.lastUpdatedAt) })
-            .compactMap { $0 }
-            .filter { $0 <= now }
-            .max()
-        let latestEvidenceAt = [trustedIngestionAt, trustedRepairAt].compactMap { $0 }.max()
-            ?? fallbackEvidenceAt
+        let latestEvidenceAt = [trustedIngestionAt, trustedRepairAt].compactMap { $0 }.max() ?? lastEvidence
         let localQuietUntil = latestEvidenceAt?.addingTimeInterval(quietInterval) ?? now
         let localEligible = localRepairPressure >= minimumPressure && evidenceCount > 0 && hasTargets
         let localNext = localEligible ? max(now, localQuietUntil) : nil
 
-        let pendingPredictionDue = ledger.predictions.values
-            .filter { $0.status == .pending && $0.horizon?.peerJobID == nil && $0.dueAt > now }
-            .map(\.dueAt)
-            .min()
         let nextWake = [localNext, pendingPredictionDue].compactMap { $0 }.filter { $0 > now }.min()
         return OrganismResidualRepairOpportunity(
             generatedAt: now,

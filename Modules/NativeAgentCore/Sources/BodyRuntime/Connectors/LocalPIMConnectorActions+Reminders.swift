@@ -213,7 +213,7 @@ extension LocalPIMConnectorActions {
         return arguments
     }
 
-    public static func remindersUpdate(input: [String: JSONValue], handsBack: Bool) async throws -> JSONValue {
+    public static func remindersUpdate(input: [String: JSONValue], handsBack: Bool, turn: Turn? = nil) async throws -> JSONValue {
         let actionId = "mac.reminders_update"
         let arguments: ReminderUpdateArguments
         do { arguments = try reminderUpdateArguments(input: input) }
@@ -237,7 +237,7 @@ extension LocalPIMConnectorActions {
             reminder.dueDateComponents = arguments.due
         }
         try Task.checkCancellation()
-        do { try store.save(reminder) }
+        do { try store.save(reminder, consequences: turn?[ActConsequences.self]) }
         catch is CancellationError { throw CancellationError() }
         catch {
             return .object(["status": .string("failed"), "actionId": .string(actionId), "reason": .string(error.localizedDescription)])
@@ -317,7 +317,7 @@ extension LocalPIMConnectorActions {
         return try PIMReminderList(saved).answer()
     }
 
-    public static func remindersCreate(input: [String: JSONValue], handsBack: Bool) async throws -> JSONValue {
+    public static func remindersCreate(input: [String: JSONValue], handsBack: Bool, turn: Turn? = nil) async throws -> JSONValue {
         if let refusal = readRefusal(.reminder, actionId: "mac.reminders_create", handsBack: handsBack) { return refusal }
         let store = LocalPIMStore()
 
@@ -404,7 +404,7 @@ extension LocalPIMConnectorActions {
         reminder.calendar = targetList
 
         do {
-            try store.save(reminder)
+            try store.save(reminder, consequences: turn?[ActConsequences.self])
         } catch is CancellationError {
             throw CancellationError()
         } catch {
@@ -430,7 +430,7 @@ extension LocalPIMConnectorActions {
         return Time(at: at, allDay: allDay)
     }
 
-    public static func remindersComplete(input: [String: JSONValue], handsBack: Bool) async throws -> JSONValue {
+    public static func remindersComplete(input: [String: JSONValue], handsBack: Bool, turn: Turn? = nil) async throws -> JSONValue {
         if let refusal = readRefusal(.reminder, actionId: "mac.reminders_complete", handsBack: handsBack) { return refusal }
         let store = LocalPIMStore()
 
@@ -469,7 +469,7 @@ extension LocalPIMConnectorActions {
         reminder.completionDate = completedAt
 
         do {
-            try store.save(reminder)
+            try store.save(reminder, consequences: turn?[ActConsequences.self])
         } catch is CancellationError {
             throw CancellationError()
         } catch {
@@ -484,7 +484,7 @@ extension LocalPIMConnectorActions {
         return try PIMReminder(reminder).answer()
     }
 
-    public static func remindersDelete(input: [String: JSONValue], handsBack: Bool) async throws -> JSONValue {
+    public static func remindersDelete(input: [String: JSONValue], handsBack: Bool, turn: Turn? = nil) async throws -> JSONValue {
         let actionId = "mac.reminders_delete"
         func failed(_ reason: String, effects: String = "none") -> JSONValue {
             .object(["status": .string("failed"), "actionId": .string(actionId), "effects": .string(effects), "reason": .string(reason)])
@@ -497,7 +497,7 @@ extension LocalPIMConnectorActions {
         guard let reminder = store.reminder(withIdentifier: expected.id) else { return failed("reminder_not_found") }
         guard expected.title == nil || expected.title == PIMReminder.title(reminder) else { return reminderChanged(actionId) }
         guard reminder.calendar.allowsContentModifications else { return failed("reminder_list_read_only") }
-        do { try store.remove(reminder) }
+        do { try store.remove(reminder, consequences: turn?[ActConsequences.self]) }
         catch is CancellationError { throw CancellationError() }
         catch { return failed(error.localizedDescription, effects: "unknown") }
         return try ReceiptAnswer().answer()

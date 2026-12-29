@@ -12,6 +12,7 @@ public enum Attention {
     public static let detailSource = "attention"
     public static let weighKind = "attention.weigh", igniteKind = "attention.ignite", restoreKind = "attention.restore",
         wakeKind = "attention.wake", nightKind = "attention.night", heardKind = "attention.heard"
+    package static let promiseKind = "attention.promises"
     public static let batchKind = "attention.batch", batchEndKind = "attention.batch.terminal"
     package static let superseded = "attention.superseded"
     static let batchClaimKind = "attention.batch.claim"

@@ -34,18 +34,20 @@ If the front app is a recognized browser and an explicit read lacks the front ti
 `mac.look` for that app. A window read has its own gates and confers no tab ownership.
 
 Every reading is checked against the calling turn and the live console. Full Mac can admit one while the user is away; model access to activity
-needs the user's presence. With NativeAgent's own window in front only `somatic` is available. The agent's looks never show NativeAgent's own
-windows; `pane.look` instead draws one of the agent's panes by itself ([one door](ONE_DOOR.md)). In HUD, while a pane has the keyboard, the
+needs the user's presence. With NativeAgent's own window in front only `somatic` is available. `mac.look` with `app:"NativeAgent"`
+pictures NativeAgent's own windows where they stand, to look at and never to act on
+(its windows); `pane.look` draws one of the agent's panes by itself ([one door](ONE_DOOR.md)). In HUD, while a pane has the keyboard, the
 front is the app the user was last in (`MacBodyNerve.frontmostApplication`).
 
-Structural changes can wake parts through `body.changed:<joint>`. Automatic daily notes of the front app and
+Structural changes can wake parts through `body.changed:<joint>`. With NativeAgent in front `BodyField` can
+refresh `somatic`, but no front bundle is admitted to emit `body.changed:somatic`. Automatic daily notes of the front app and
 a move into a document or site require **Record which apps you use** or Full Mac. Live readings and the opening
-of a sheet during an action keep their own access rules.
+of a sheet during an action keep their own access rules. A sheet the act expected in its window, without user intervention, joins that act.
 
 ### Append observation
 
-An append is verified by the digest of the original bytes plus the payload. When the write's own identity could not be observed, the receipt says
-`write_observation: unavailable`: the bytes can be saved and the watcher can still report the change
+An append checks the digest of the original bytes plus the payload. A watch links a verified write or deletion to its act and drops older queued reads of that path.
+With `write_observation: unavailable`, saved bytes may still be reported as news
 ([self-write rule](INTENTIONS.md#intention-readiness)).
 
 ## Making a sense
@@ -62,12 +64,12 @@ request and callback to its admitted source and `SenseReadOperation`.
 
 - The helper sends `ready` first. An entry is `run` or `changed`, bound to its request ID; callbacks carry increasing IDs and are answered with
   both. `done` settles an entry and `entry_failed` reports its failure.
-- A read publishes one page before `done`; the last one published counts. Only a live sense may subscribe, and it must hold a live subscription
-  when `watch()` ends; only an admitted act may act.
+- A read must publish a page. The last valid publication before `done` wins. Only live senses may subscribe. A live app or file watch
+  must end subscribed. A site without a subscription stays unfollowed. Only an admitted act may act.
 - A Work pane's `senseEvent` is accepted only from the main frame at the current address, up to 16 KiB, while the view and source still match.
 - `source_copy` gives another independent copy of the admitted file for the same entry.
 
-`PlugFrame` is a ten-byte prefix (version 1, flags, and two big-endian 32-bit lengths) followed by a JSON header and an attachment, 24 MiB in all.
+`PlugFrame` is a ten-byte prefix (version 1, flags, and two big-endian 32-bit lengths) followed by a JSON header and an optional payload. The header and payload together may take 24 MiB, excluding the prefix.
 Flags 0, 1 and 2 mean no payload, file bytes and a JSON payload. The end of input between frames is an end; inside one it is a failure.
 
 ## What the user granted
@@ -75,7 +77,7 @@ Flags 0, 1 and 2 mean no payload, file bytes and a JSON payload. The end of inpu
 Calendar, Reminders, Mail, Messages and each shared folder are senses from the grant on. `GrantedSenses` holds one ear for each, only while Trust's
 Read switch is on and macOS allows it, and it never asks for either. Turned off, the ear closes at once; granted again, the first reading is
 silent, so nothing from the time between is told. What was taken away reaches the agent once, as one happening ("I no longer hear Mail: what let me
-read it was taken away."). **Pause everything** closes the ear too, and what changed meanwhile is read when it opens.
+read it was taken away."). Pause, shutdown and an undecided grant keep the last reading. Changes meanwhile are heard on return.
 
 Nothing polls. An ear reads when its source says it changed:
 
@@ -87,8 +89,8 @@ Nothing polls. An ear reads when its source says it changed:
 | Shared folder | macOS's file events, gathered for 30 seconds | the names of files that are new, changed or gone, also from while the app was shut; never their contents, hidden files or the app's own writes |
 
 - **What is news.** A reading is compared with what the source last held (`senses/granted/`, private to this Mac). A sync that rewrites the same
-  content is nothing, and neither is an event that only came into the 60 days, one that ended, or the exact version the agent itself wrote. An
-  item whose calendar is not there is unknown, never deleted. Up to three changes are one `world` happening each, more are told in groups, and
+  content is silent, as is an event entering the 60 days or ending. An exact EventKit version or a sent Message-ID with its sender
+  [joins the act](EXPERIENCE.md#what-an-act-keeps) before grouping. An item whose calendar is missing is unknown, never deleted. Up to three changes are one `world` happening each, more are told in groups, and
   more than a hundred files as their number.
 - **Whose words.** Everything is someone else's unless it is known to be the user's or the agent's: an entry the user organizes, or what sits in a
   calendar or list kept only on this Mac. The happening names them (`whose`, as in [the door's answers](ONE_DOOR.md#whose-words-an-answer-holds)),
@@ -122,10 +124,12 @@ else's unless it says otherwise, and names other agents in it (`peers`, `elevate
 `SenseTurnReads` keeps which sense and version a turn read, and `MemorySenseProvenance` stamps them on memories made from it. When `SensesHub`
 marks a version wrong, those memories, present and later, get a warning; their words stay.
 
-A Chrome tab the agent navigates or reads itself is watched for news (`NativeChromeNews`). A page opened inside `web.read` is not: a source cannot
-appoint itself a continuing interest. Only a whole read of the page moves a watch's baseline, never a search or a further page. When the user
-takes a tab, its happening uses the same subject as the news of that tab.
+`NativeChromeNews` watches tabs the agent opens or reads outside `web.read`. Each watch consumes an arrival or verified
+readback once. The latest settled change matters when awaited or in the work the agent read, searched or touched.
+A cover appearing and leaving, loading and changes outside that work stay quiet. Only whole views advance the baseline.
+Browser, group, tab and user sequence preserve the watch across worker replacement. During restoration the next passive
+observation owns the receipt and baseline. User takeover keeps the tab’s subject.
 
-On the phone, `PhoneSenses` queues the readings the user opted into against the pairing, and `PhoneSenseHistory` keeps them on the Mac. A known
+On the phone, `PhoneSenses` shares opted-in readings. `PhoneSenseHistory` keeps them by device and source on the Mac. A known
 location needs coordinates and accuracy. Changed observations post a world happening; a save that failed is reported back so delivery can be
 settled.

@@ -195,7 +195,7 @@ public actor SecurityCenter {
         turn: Turn?
     ) async -> SecurityToolEnvelope {
         do {
-            let snapshot = try await trustCenter.loadAuthorizationSnapshotChecked()
+            let snapshot = try trustCenter.loadAuthorizationSnapshotChecked()
             let evaluatedAt = clock()
             return try await evaluateTool(
                 tool: tool,

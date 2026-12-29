@@ -96,14 +96,6 @@ public struct BridgeMessage: Codable, Identifiable, Sendable, Equatable {
         return SHA256Hex.encode(Data(mac))
     }
 
-    public static func constantTimeEqual(_ a: String, _ b: String) -> Bool {
-        let aBytes = Array(a.utf8), bBytes = Array(b.utf8)
-        guard aBytes.count == bBytes.count else { return false }
-        var diff: UInt8 = 0
-        for i in aBytes.indices { diff |= aBytes[i] ^ bBytes[i] }
-        return diff == 0
-    }
-
     public static func innerActionCanonicalBody(_ data: Data) throws -> Data {
         guard var body = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             throw DeviceSyncError.underlying(message: "inner action envelope must be a JSON object")
@@ -113,25 +105,36 @@ public struct BridgeMessage: Codable, Identifiable, Sendable, Equatable {
     }
 
     public static func innerActionSignatureError(data: Data, signature sig: String, secret: () throws -> Data) -> String? {
+        if case .rejected(let reason) = verifyInnerAction(data: data, signature: sig, secret: secret) { return reason }
+        return nil
+    }
+
+    public enum InnerActionVerification: Sendable {
+        case verified(Data)
+        case rejected(String)
+    }
+
+    public static func verifyInnerAction(data: Data, signature: String?, secret: () throws -> Data) -> InnerActionVerification {
+        guard let sig = signature else { return .rejected("missing signature") }
         let hexChars = CharacterSet(charactersIn: "0123456789abcdefABCDEF")
         if sig.count != 64 || sig.unicodeScalars.contains(where: { !hexChars.contains($0) }) {
-            return "signature wrong format (expected 64 hex chars, got \(sig.count) chars)"
+            return .rejected("signature wrong format (expected 64 hex chars, got \(sig.count) chars)")
         }
 
         guard let canonical = try? innerActionCanonicalBody(data) else {
-            return "cannot canonicalize JSON for HMAC"
+            return .rejected("cannot canonicalize JSON for HMAC")
         }
         let expected: String
         do {
             expected = BridgeMessage.hmacHex(of: canonical, secret: try secret())
         } catch {
-            return "pairing secret unavailable: \(error.localizedDescription)"
+            return .rejected("pairing secret unavailable: \(error.localizedDescription)")
         }
         let sigLower = sig.lowercased()
-        if !constantTimeEqual(sigLower, expected) {
-            return "HMAC mismatch — possible tampering or wrong pairing secret"
+        if !SecretComparison.equal(sigLower, expected) {
+            return .rejected("HMAC mismatch — possible tampering or wrong pairing secret")
         }
-        return nil
+        return .verified(canonical)
     }
 
     public func signed(with secret: Data) throws -> BridgeMessage {
@@ -146,7 +149,7 @@ public struct BridgeMessage: Codable, Identifiable, Sendable, Equatable {
         do {
             let canonical = try canonicalBodyForSigning()
             let expected = Self.hmacHex(of: canonical, secret: secret)
-            return Self.constantTimeEqual(sig, expected)
+            return SecretComparison.equal(sig, expected)
         } catch {
             return false
         }

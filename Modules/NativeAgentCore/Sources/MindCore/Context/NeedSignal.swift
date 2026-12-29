@@ -36,7 +36,14 @@ public struct NeedSignal: Codable, Equatable, Sendable {
     public let message: String
     private let recallSubject: String?
     var rankingMessage: String { recallSubject ?? message }
-    var lastExchange: ArraySlice<String> { recallSubject == nil ? recentTurns.suffix(2) : [] }
+    var tellingWords: [String: Double] {
+        var inChat: [String: Double] = [:]
+        for (term, rarity) in wordRarity {
+            for word in ContextSelector.tokens(term) { inChat[word] = min(inChat[word] ?? 1, rarity) }
+        }
+        let words = ContextSelector.tokens(rankingMessage).subtracting(participantNames.flatMap(ContextSelector.tokens))
+        return Dictionary(uniqueKeysWithValues: words.map { ($0, inChat[$0] ?? 1) })
+    }
     public let extractedEntities: Set<ContextEntity>
     public let surface: ContextSurface
     public let origin: ContextOriginClass
@@ -44,7 +51,7 @@ public struct NeedSignal: Codable, Equatable, Sendable {
     public let sessionID: String?
     public let currentProjectID: String?
     public let executionID: String?
-    public let recentTurns: [String]
+    let wordRarity: [String: Double]
     public let activeTask: String?
     public let unresolvedQuestion: String?
     public let goal: String?
@@ -79,7 +86,7 @@ public struct NeedSignal: Codable, Equatable, Sendable {
         case message, recallSubject, extractedEntities, surface, origin, authorization
         case sessionID, currentProjectID
         case executionID
-        case recentTurns, activeTask, unresolvedQuestion, goal
+        case wordRarity, activeTask, unresolvedQuestion, goal
         case cognitiveActivation, feedbackUtilityOverrides, feedbackDecayOverrides
         case memoryReachability, servedAhead, passedReadings, precoveredSourceIDs, mandatoryAtomIDs, deletedAtomIDs, tombstonedAtomIDs
         case staleRuntimeAtomIDs, secretBearingAtomIDs, queryReadings
@@ -99,7 +106,7 @@ public struct NeedSignal: Codable, Equatable, Sendable {
         sessionID: String? = nil,
         currentProjectID: String? = nil,
         executionID: String? = nil,
-        recentTurns: [String] = [],
+        wordRarity: [String: Double] = [:],
         activeTask: String? = nil,
         unresolvedQuestion: String? = nil,
         goal: String? = nil,
@@ -139,7 +146,7 @@ public struct NeedSignal: Codable, Equatable, Sendable {
         self.sessionID = sessionID
         self.currentProjectID = currentProjectID
         self.executionID = executionID
-        self.recentTurns = recentTurns
+        self.wordRarity = wordRarity
         self.activeTask = activeTask
         self.unresolvedQuestion = unresolvedQuestion
         self.goal = goal
@@ -205,7 +212,7 @@ public struct NeedSignal: Codable, Equatable, Sendable {
         ]
         if let recallSubject { parts.append("recall-subject:" + recallSubject) }
         parts += entityParts
-        parts += recentTurns
+        parts += wordRarity.map { $0.key + ":" + String($0.value) }.sorted()
         parts += authorization.allowedOrigins.map(\.rawValue).sorted()
         parts += authorization.allowedPrivacy.map(\.rawValue).sorted()
         parts += authorization.allowedSourceIDs.map(\.rawValue).sorted()
@@ -230,9 +237,8 @@ public struct NeedSignal: Codable, Equatable, Sendable {
             "feedback-decay:\(atomID.rawValue):\(value.bitPattern)"
         }.sorted()
         if queryReadings == nil { parts.append("no-query-embedding") }
-        for source in queryReadings?.sources ?? [] {
-            parts.append("reading:" + source.kind.rawValue)
-            parts.append(source.values.withUnsafeBytes { unsafe Data($0) }.base64EncodedString())
+        for values in queryReadings?.message ?? [] {
+            parts.append(values.withUnsafeBytes { unsafe Data($0) }.base64EncodedString())
         }
         parts += participantNames.map { "participant:" + $0 }
         parts.append(queryEmbeddingModelFingerprint ?? "no-query-embedding-fingerprint")

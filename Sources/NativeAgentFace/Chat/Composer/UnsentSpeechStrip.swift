@@ -102,7 +102,7 @@ private struct UnsentSpeechRow: View {
             var edited: String
             repeat {
                 edited = words
-                do { try TranscriptFaceReply.acknowledged(try await client.act(.voice(.editUnsent(id: row.id, text: edited)))) }
+                do { try await client.act(.voice(.editUnsent(id: row.id, text: edited))).checkedAcknowledgement() }
                 catch { failed = error.localizedDescription }
             } while words != edited && failed == nil
         }
@@ -115,7 +115,7 @@ private struct UnsentSpeechRow: View {
         let client = appModel.client
         Task {
             defer { doing = nil }
-            do { try TranscriptFaceReply.acknowledged(try await client.act(.voice(command))) }
+            do { try await client.act(.voice(command)).checkedAcknowledgement() }
             catch { issue = (started == .discarding ? "Not discarded: " : "Not sent: ") + error.localizedDescription }
         }
     }

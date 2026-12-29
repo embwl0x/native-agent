@@ -10,12 +10,12 @@ import MacNerves
 import ProviderRouting
 import OSLog
 import Network
-// Blueprint: | `iCloudBridge+Receiving.swift` | What a phone's letter does here, how a taken message is delivered to its turn, the beat that settles what is still owed, and what each read of the conversation says about the link |
+// Blueprint: | `iCloudBridge+Receiving.swift` | What a phone's letter does here, how a taken message is delivered to its turn, pairing and retention at the incoming read, and what each read of the conversation says about the link |
 
 extension iCloudBridge {
     public func observeIncomingMessages(onMessage: @escaping (BridgeMessage, ICloudPhoneRoute) async -> Bool) {
         messageHandler = onMessage
-        Task { await answerWhatIsHeld() }
+        Task { await sync.zone.admissionChanged() }
     }
     func receive(_ message: BridgeMessage) async -> Bool {
         let handled = await handle(message)
@@ -49,15 +49,17 @@ extension iCloudBridge {
             isSetUp && generation == setupGeneration
         }) else { return false }
         if msg.metadata?["kind"] == PhonePlaceEvent.messageKind {
-            guard let event = try? JSONDecoder().decode(PhonePlaceEvent.self, from: Data(msg.text.utf8)),
-                  event.id == msg.id, event.isValid else {
+            guard var place = try? JSONDecoder().decode(PhonePlaceEvent.self, from: Data(msg.text.utf8)),
+                  place.id == msg.id, place.isValid else {
                 nativeLog("[iCloudBridge] dropping iOS→Mac CK msg %@: %@", msg.id, "invalid_place_event")
                 return true
             }
+            place.device = msg.metadata?["device"]
+            let event = place
             do {
                 let root = sync.dataRoot
                 try await sync.storage.perform {
-                    let previous = try PhonePlaceHistory.read(root).filter { $0.placeID == event.placeID }
+                    let previous = try PhonePlaceHistory.read(root).filter { $0.device == event.device && $0.placeID == event.placeID }
                         .max { $0.timestamp < $1.timestamp }
                     try PhonePlaceHistory.record(event, dataRoot: root)
                     if let previous {
@@ -149,7 +151,7 @@ extension iCloudBridge {
         }
     }
     enum IncomingChatDelivery { case delivered, handled, rejected, deferred }
-    func deliverIncomingChat(_ message: BridgeMessage, expires: Bool = true) async -> IncomingChatDelivery {
+    func deliverIncomingChat(_ message: BridgeMessage, expires: Bool = true, device: String? = nil) async -> IncomingChatDelivery {
         guard isSetUp, !inFlightIncomingMessageIDs.contains(message.id) else { return .deferred }
         let generation = setupGeneration
         inFlightIncomingMessageIDs.insert(message.id)
@@ -158,7 +160,7 @@ extension iCloudBridge {
         }
         let dataRoot = sync.dataRoot
         let route: ICloudPhoneRoute
-        do throws(ICloudPhoneRoute.Malformed) { route = try ICloudPhoneRoute.read(message.metadata) }
+        do throws(ICloudPhoneRoute.Malformed) { route = try ICloudPhoneRoute.read(message.metadata, device: device) }
         catch { return await refuseMalformedChat(message, error, dataRoot: dataRoot) }
         let reservation = await Self.reserveChat(message, dataRoot: dataRoot, canDispatch: messageHandler != nil, expires: expires)
         guard isSetUp, generation == setupGeneration else { return .deferred }
@@ -253,36 +255,22 @@ extension iCloudBridge {
               await Self.finishChat(message, dataRoot: dataRoot) else { return .deferred }
         return .delivered
     }
-    @discardableResult
     public func repairReceive() async {
         await claimPhonePairing()
         await sync.zone.wake("read")
     }
-    func startDeviceReceiveBeat() {
-        guard deviceReceiveBeatTask == nil, isSetUp, deviceTransport != nil else { return }
-        let generation = setupGeneration
-        deviceReceiveBeatTask = Task {
-            defer {
-                deviceReceiveBeatTask = nil
-                if isSetUp, generation != setupGeneration { startDeviceReceiveBeat() }
+    func prepareRead() async throws {
+        guard isSetUp, let ck = deviceTransport else { return }
+        if !phonePairingSettled || pairingPublicationOwed {
+            let failure = await claimPhonePairing()
+            guard isSetUp, deviceTransport === ck else { return }
+            if !phonePairingSettled {
+                let why = ["this Mac does not hold the phone's pairing yet", deviceReceiveNote].filter { !$0.isEmpty }
+                OrganPulse.record("icloud_drain", .held, note: why.joined(separator: "; "), cadence: nil)
             }
-            while !Task.isCancelled, isSetUp, generation == setupGeneration {
-                guard let ck = deviceTransport else { return }
-                var pause = NAMacPresence.receiveInterval
-                if !phonePairingSettled || pairingPublicationOwed {
-                    pause = await claimPhonePairing().flatMap(DeviceSyncError.retryAfter) ?? pause
-                    if !phonePairingSettled {
-                        let why = ["this Mac does not hold the phone's pairing yet", deviceReceiveNote].filter { !$0.isEmpty }
-                        OrganPulse.record("icloud_drain", .held, note: why.joined(separator: "; "), cadence: nil)
-                    }
-                }
-                await answerWhatIsHeld()
-                await publishOwedOutcomes()
-                startDeviceRetentionSweepIfIdle(ck)
-                do { try await Task.sleep(for: .seconds(pause)) }
-                catch { return }
-            }
+            if let failure { throw failure }
         }
+        if speaksToPhone, ck.retentionDue { startDeviceRetentionSweepIfIdle(ck) }
     }
 
     func noteRead(_ found: Int) async {
@@ -350,6 +338,7 @@ extension iCloudBridge {
                 }
                 nativeLog("[iCloudBridge] retention failed: %@", error.localizedDescription)
             }
+            if let self, generation == self.setupGeneration { await self.sync.zone.retentionDue() }
             self?.deviceRetentionSweepTask = nil
         }
     }

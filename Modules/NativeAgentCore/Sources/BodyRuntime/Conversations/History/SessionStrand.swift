@@ -1,4 +1,3 @@
-import CryptoKit
 import Dispatch
 import Foundation
 import MindCore
@@ -19,18 +18,21 @@ package struct SessionStrand: Sendable {
         let kind: ChatThreadKind
         package let usersDoor: Bool
         package let holdsMessages: Bool
+        let address: String
     }
 
     package struct Lineage: Sendable {
         package let key: String?
         package let conversations: [String]
-        let names: [String: String]
         let runs: Set<String>
-        let saw: [String: Seen]
+        var saw: [String: Seen]
+        var localOnly = false
+        var here: String?
     }
 
     struct Seen: Sendable {
         let stamp: SnapshotTailOpLog.FileStamp?
+        var from: Int? = nil
         var runs: Set<String>? = nil
         var opening: Set<String> = []
 
@@ -40,9 +42,14 @@ package struct SessionStrand: Sendable {
 
         func lacks(_ moment: SettledMoment) -> Bool {
             if let runs { return runs.isDisjoint(with: moment.runs) }
+            return lacks(place: moment.place)
+        }
+
+        func lacks(place: Int?) -> Bool {
+            if let from { return place.map { $0 >= from } ?? false }
             return switch stamp {
             case .absent?: true
-            case .present(_, _, let size, _, _, _, _)?: moment.place.map { $0 >= Int(size) } ?? false
+            case .present(_, _, let size, _, _, _, _)?: place.map { $0 >= Int(size) } ?? false
             case nil: false
             }
         }
@@ -59,6 +66,7 @@ package struct SessionStrand: Sendable {
 
     let own: String
     package let atUsersDoor: Bool
+    let here: String?
     package let members: [Member]
     private let key: String
     let owner: String?
@@ -81,8 +89,21 @@ package struct SessionStrand: Sendable {
         return owner
     }
 
+    static func address(_ id: String, kind: ChatThreadKind?, user: Bool) -> String {
+        let audience: String
+        if id == Attention.stream { audience = "My thoughts" }
+        else if user { audience = "User chat" }
+        else if kind?.isPeerConversation == true { audience = "Agent chat" }
+        else if kind?.isOwnWork == true { audience = "My work" }
+        else if kind?.isPersonConversation == true { audience = "Direct chat" }
+        else if kind == .channel { audience = "Channel" }
+        else { audience = "Conversation" }
+        let tag = UUID(uuidString: id) == nil ? SHA256Hex.of(utf8: id, prefixBytes: 2) : String(id.prefix(4))
+        return "[" + audience + " " + tag + "] "
+    }
+
     private static func beside(_ sessionID: String, dataRoot: URL) throws -> SessionStrand? {
-        let index = try ChatSessionIndexFile.snapshot(at: dataRoot.appendingPathComponent("chat/sessions.json"))
+        let index = try ChatSessionIndexFile.snapshot(at: DataRootPaths.chatSessionIndex(in: dataRoot))
         let sessions = index.sessionConversation
         guard !sessions.isHelper(sessionID) else { return nil }
         let owner = TurnRunner.telegramOwnerId(dataRoot: dataRoot)
@@ -98,11 +119,14 @@ package struct SessionStrand: Sendable {
                   NativeAgentChatSessionID.normalizedPathComponent(id) == id, row["archived"] != .bool(true) else { return nil }
             let last = row["lastMessageAt"]?.stringValue
             let at = last.flatMap(NativeTimestampFormat.parseISO8601FractionalFirst) ?? .distantFuture
-            return Member(id: id, at: at, name: row["title"]?.stringValue, kind: sessions.kind(id) ?? .unclassified, usersDoor: usersDoor(row, id),
-                          holdsMessages: (row["messageCount"]?.integerValue ?? 0) > 0 || last != nil)
+            let kind = sessions.kind(id) ?? .unclassified, user = usersDoor(row, id)
+            return Member(id: id, at: at, name: row["title"]?.stringValue, kind: kind, usersDoor: user,
+                          holdsMessages: (row["messageCount"]?.integerValue ?? 0) > 0 || last != nil,
+                          address: address(id, kind: kind, user: user))
         }.sorted { ($0.at, $0.id) > ($1.at, $1.id) }
-        let root = SHA256Hex.encode(SHA256.hash(data: Data(dataRoot.standardizedFileURL.path.utf8)).prefix(6))
-        return SessionStrand(own: sessionID, atUsersDoor: index.byID[sessionID].map { usersDoor($0, sessionID) } == true, members: members,
+        let root = SHA256Hex.of(utf8: dataRoot.standardizedFileURL.path, prefixBytes: 6)
+        let user = index.byID[sessionID].map { usersDoor($0, sessionID) } == true
+        return SessionStrand(own: sessionID, atUsersDoor: user, here: user ? address(sessionID, kind: .direct, user: true) : nil, members: members,
                              key: "user-strand-" + root, owner: owner, dataRoot: dataRoot)
     }
 
@@ -124,7 +148,6 @@ package struct SessionStrand: Sendable {
         let hasOpening: Bool
         let room: [HistoryChatMessage]
         let rows: [HistoryChatMessage]
-        let lastCalls: [HistoryChatMessage]
         let lineage: Lineage
         let unread: [Unreadable]
         let tallies: [StandingTranscripts.Tally]
@@ -132,7 +155,15 @@ package struct SessionStrand: Sendable {
     }
 
     private func stamp(of member: Member) -> SnapshotTailOpLog.FileStamp? {
-        SnapshotTailOpLog.fileStamp(SessionHistoryReader.liveTranscript(member.id, in: dataRoot))
+        SnapshotTailOpLog.fileStamp(DataRootPaths.liveTranscript(member.id, in: dataRoot))
+    }
+
+    func freshOpening() -> Lineage {
+        var saw = members.reduce(into: [String: Seen]()) { result, member in
+            if member.kind.isPersonConversation { result[member.id] = Seen(stamp: stamp(of: member)) }
+        }
+        saw[own] = Seen(stamp: SnapshotTailOpLog.fileStamp(DataRootPaths.liveTranscript(own, in: dataRoot)))
+        return Lineage(key: nil, conversations: [], runs: [], saw: saw)
     }
 
     func woven(own saved: [HistoryChatMessage], opening causes: [ExperienceStore.CausingTurn] = [],
@@ -142,7 +173,7 @@ package struct SessionStrand: Sendable {
         func clock() -> UInt64 { DispatchTime.now().uptimeNanoseconds }
         let opened = clock()
         var saw = members.reduce(into: [String: Seen]()) { $0[$1.id] = Seen(stamp: stamp(of: $1)) }
-        let room = try SettledMoment.room(saved)
+        let room = try SettledMoment.room(saved).addressed(here, in: own)
         var contributors = room.rows.isEmpty ? [] : [own], tallies: [StandingTranscripts.Tally] = []
         var unread: [Unreadable] = []
         let held = room.runs.union([current].compactMap { $0 })
@@ -180,16 +211,13 @@ package struct SessionStrand: Sendable {
         }
         let ordering = clock()
         if !atUsersDoor { try weave.keep(from: BesideWindow.start(of: own, dataRoot: dataRoot, units: weave.beside)) }
-        let names = Dictionary(members.compactMap { member in member.name.map { (member.id, $0) } }) { first, _ in first }
-        let ownEnd = weave.ownEnd
-        let newer = atUsersDoor ? weave.beside.filter { $0.calls != nil && $0.settled > ownEnd }.max { $0.settled < $1.settled } : nil
-        let woven = matter.flatMap(\.rows) + weave.rows, lastCalls = newer?.calls ?? room.lastCalls
+        let woven = matter.flatMap(\.rows) + weave.rows
         trace.record(.weaveRead, nanoseconds: read, of: .promptRead)
         trace.record(.weaveTrust, nanoseconds: company.asking, of: .promptRead)
         trace.record(.weaveMoments, nanoseconds: telling, of: .promptRead)
         trace.record(.weaveOrder, since: ordering, of: .promptRead)
-        return Woven(hasOpening: !matter.isEmpty, room: room.rows, rows: woven, lastCalls: lastCalls,
-                     lineage: Lineage(key: atUsersDoor ? key : nil, conversations: contributors, names: names, runs: weave.runs, saw: saw),
+        return Woven(hasOpening: !matter.isEmpty, room: room.rows, rows: woven,
+                     lineage: Lineage(key: atUsersDoor ? key : nil, conversations: contributors, runs: weave.runs, saw: saw, here: here),
                      unread: unread, tallies: tallies, trace: trace)
     }
 
@@ -220,7 +248,7 @@ package struct SessionStrand: Sendable {
                               cut == nil || asked.allSatisfy({ Self.stands($0.recordedDate ?? .distantFuture, before: cut) }) else { continue }
                         let others = MomentProvenance(asked).others(than: owner)
                         guard others.isSubset(of: company.trusted(among: others)) else { continue }
-                        units.append(Unit(conversation: conversation, index: 0, rows: asked, at: at, settled: at))
+                        units.append(Unit(conversation: conversation, index: 0, rows: asked.map { $0.addressed(member.address) }, at: at, settled: at))
                         continue
                     }
                 }
@@ -241,13 +269,14 @@ package struct SessionStrand: Sendable {
         return Unit.inOrder(kept)
     }
 
-    func settled(since lineage: Lineage, besides met: Set<String>, reader: SessionHistoryReader) async throws
-        -> (runs: Set<String>, rows: [HistoryChatMessage]) {
+    func settled(since lineage: Lineage, besides met: Set<String>, reader: SessionHistoryReader,
+                 in destination: String?, asking: String?) async throws -> Meeting {
+        var questions: [HistoryChatMessage] = []
         var units: [Unit] = [], told: Set<String> = [], company = Company(dataRoot)
-        for member in members {
+        for member in members where destination == nil || member.id == destination {
             try Task.checkCancellation()
             let seen = lineage.saw[member.id]
-            if let seen, seen.stamp == stamp(of: member) { continue }
+            if let seen, let stamp = seen.stamp, stamp == self.stamp(of: member) { continue }
             do {
                 guard let other = try await transcript(of: member, reader: reader), let standing = other.value else { continue }
                 let known = lineage.runs.union(met).union(told)
@@ -258,15 +287,23 @@ package struct SessionStrand: Sendable {
                         units += try self.units([moment], of: member, whole: true, among: &company)
                     } else if seen?.lacks(moment) != false { news.append(moment) }
                 }
-                units += try self.units(news, of: member, among: &company)
+                let addressed = destination != nil || member.id == asking
+                units += try self.units(news, of: member, whole: addressed, among: &company)
                 for unit in units[start...] { told.formUnion(unit.runs) }
-            } catch is Unreadable { continue }
+                if addressed {
+                    if let missing = standing.replay.missing { throw missing }
+                    questions = unanswered(in: standing, since: seen, besides: known.union(told), among: &company).map { $0.addressed(member.address) }
+                }
+            } catch is Unreadable where destination == nil { continue }
         }
         let rows = Unit.inOrder(units).flatMap { unit -> [HistoryChatMessage] in
             guard let seen = lineage.saw[unit.conversation], !seen.opening.isEmpty else { return unit.rows }
             return unit.rows.filter { !seen.presented($0) }
         }
-        return (told, rows)
+        let shown = destination == nil ? rows : rows.filter { row in
+            (row.role == "assistant" || row.role == "user") && !row.replayShape.isTool && !row.isCard
+        }
+        return Meeting(runs: told, rows: shown, unanswered: questions)
     }
 
     private func transcript(of member: Member, reader: SessionHistoryReader) async throws -> StandingTranscripts.Reading? {

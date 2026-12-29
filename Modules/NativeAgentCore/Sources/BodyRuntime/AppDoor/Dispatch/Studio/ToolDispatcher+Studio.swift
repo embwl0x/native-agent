@@ -69,11 +69,7 @@ extension ToolDispatcher {
     }
 
     private func studioRefusal(_ error: StudioError) -> JSONValue {
-        .object([
-            "status": .string("refused"),
-            "effects": .string("none"),
-            "reason": .string(error.errorDescription ?? "\(error)"),
-        ])
+        ChatToolOutcome.refusedBeforeRunning(code: "studio_refused", detail: error.localizedDescription)
     }
 
 

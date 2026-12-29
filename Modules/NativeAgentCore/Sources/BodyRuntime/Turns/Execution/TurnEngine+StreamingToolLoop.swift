@@ -51,7 +51,15 @@ extension TurnEngine {
             var part = try await TurnProgram(dataRoot: remPinsDataRoot ?? defaultDataRoot(), surface: surface, stop: cancelFlagPath,
                                           context: context, log: restarted?.log ?? [], turn: turn, deadlines: work.deadlines)
             do {
-                inFlight = try await openPart(&part, gathered: context.opening, surface: surface, turn: turn)
+                var opening = turn
+                if restarted == nil, let wake = turn[WorkConversation.Wake.self], wake.repeatingRead, let looks,
+                   await looks.stillWaiting(), !turn.untrustedSteering, turn.attended == nil,
+                   let current = try await DeskStore(dataRoot: turn.dataRoot).liveState().items.first(where: { $0.handle == wake.item.handle }),
+                   current.stands(as: wake.item), let sessionId,
+                   !ChatTurnSteering.hasPending(sessionId), !ChatTurnSteering.hasPersonWaiting(sessionId) {
+                    opening.attended = .object(["noop": .object(["silent": .bool(true)])])
+                }
+                inFlight = try await openPart(&part, gathered: context.opening, surface: surface, turn: opening)
                 stem = try await openStem(part: part, dispatchTrace: &dispatchTrace, surface: surface, userMessage: userMessage,
                     sessionId: sessionId, toolSessionId: toolSessionId, runId: runId, llm: llm, tools: tools, gathered: context.opening,
                     progress: progress, onDelivery: onDelivery, cancelFlagPath: cancelFlagPath, providerAdmission: providerAdmission,
@@ -114,7 +122,7 @@ extension TurnEngine {
     nonisolated static func took(rounds: Int, tokens: Int?, seconds: Int, repeated: (call: String, count: Int)) -> String {
         let amount: String
         if let tokens {
-            amount = tokens >= 1_000_000 ? String(format: "%.1fM", Double(tokens) / 1_000_000)
+            amount = unsafe tokens >= 1_000_000 ? String(format: "%.1fM", Double(tokens) / 1_000_000)
                 : tokens >= 1_000 ? "\(tokens / 1_000)k" : "\(tokens)"
         } else { amount = "unavailable" }
         var line = "This took \(rounds) round\(rounds == 1 ? "" : "s")" + (tokens == nil ? ", token usage unavailable" : ", \(amount) tokens")

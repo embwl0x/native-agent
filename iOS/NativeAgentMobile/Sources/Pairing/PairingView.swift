@@ -4,8 +4,8 @@ import NativeAgentShared
 // Blueprint: | `PairingView.swift` | Pair with Mac shows the key check, this phone’s code while asking, comparison only on a pending reply, and what to do if no answer comes |
 
 enum IOSPairingPresentation {
-    static let macDependence = "I run on your Mac. Keep it awake with NativeAgent open so I can answer you here."
-    static let notSignedSyncMessage = "This iPhone doesn’t hold your Mac’s pairing key right now. Open Pair with Mac here and tap Check for Mac."
+    static let macDependence = "Install NativeAgent on an Apple silicon Mac with macOS 26 or later. Use the same Apple Account for iCloud and connect a Chat provider on your Mac. Keep NativeAgent open and your Mac awake."
+    static let notSignedSyncMessage = "This \(PhoneDevice.name) doesn’t hold your Mac’s pairing key right now. Open Pair with Mac here and tap Check for Mac."
     static let unfinishedPairing = "I couldn’t finish pairing. Tap Connect to try again or open Diagnostics for details."
 }
 
@@ -38,7 +38,7 @@ struct PairingView: View {
         if let stored = pairingStore.secretStorageError {
             items.append(AliveNoticeItem(id: "storage", message: stored, systemImage: "lock"))
         }
-        if !canConnect, !isCheckingForMac, let next = bridge.pairingKeyRead?.line {
+        if !canConnect, !isCheckingForMac, let next = bridge.pairingKeyRead?.line("Check for Mac") {
             items.append(AliveNoticeItem(id: "check", message: next, systemImage: "exclamationmark.circle"))
         }
         if let connected = errorMessage {
@@ -54,6 +54,7 @@ struct PairingView: View {
                 VStack(alignment: .leading, spacing: NativeAgentSpacing.xl) {
                     VStack(alignment: .leading, spacing: NativeAgentSpacing.sm) {
                         AlivePageHeader(title: "Welcome.", style: .pushed)
+                        Text(NAPairingConfirmation.purpose).font(.headline)
                         Text(IOSPairingPresentation.macDependence)
                             .font(.body)
                             .lineSpacing(NativeAgentSpacing.xs)
@@ -66,7 +67,7 @@ struct PairingView: View {
                     if let (code, fact) = pairingStore.comparison {
                         AliveCard {
                             VStack(alignment: .leading, spacing: NativeAgentSpacing.xs) {
-                                Text("This phone’s code").font(.headline).foregroundStyle(AlivePalette.text)
+                                Text("This \(PhoneDevice.name)’s code").font(.headline).foregroundStyle(AlivePalette.text)
                                 Text(code)
                                     .font(.title2.monospaced().weight(.semibold))
                                     .lineLimit(1)
@@ -131,12 +132,12 @@ struct PairingView: View {
             .toolbar {
                 if let skip = onSkip {
                     ToolbarItem(placement: .navigationBarTrailing) {
-                        Button("Skip") {
+                        Button(showsSystemToasts ? "Done" : "Write now") {
                             pairingStore.stopWaiting(closing: true)
                             skip()
                         }
                         .foregroundStyle(AlivePalette.text)
-                        .accessibilityHint("Opens NativeAgent without pairing. You can pair later in Control.")
+                        .accessibilityHint("Opens NativeAgent without pairing. To pair later, open Settings, then Pair with Mac.")
                     }
                 }
             }
@@ -187,7 +188,7 @@ struct PairingView: View {
 
     private var keyLine: String {
         if isCheckingForMac { return "Checking for Mac…" }
-        if request == .preparing { return "I’m getting this phone’s code." }
+        if request == .preparing { return "I’m getting this \(PhoneDevice.name)’s code." }
         if keyIsCurrent { return "I have your Mac’s pairing key." }
         if pairingStore.isICloudSigned { return "I have a saved key. I haven’t verified it with your Mac yet." }
         return keyTrouble ? "I don’t have your Mac’s pairing key." : "Waiting for your Mac’s pairing key."

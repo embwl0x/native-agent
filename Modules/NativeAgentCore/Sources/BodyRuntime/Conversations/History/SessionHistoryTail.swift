@@ -1,7 +1,7 @@
 import Foundation
 import NativeAgentCore
 import PersistenceCore
-// Blueprint: | `SessionHistoryTail.swift` | Locate the held whole-turn boundary before projecting messages. Compute half-budget checkpoints and final release only when the request needs a cut |
+// Blueprint: | `SessionHistoryTail.swift` | Locate the held whole-turn boundary before projecting messages. Name the exchanges a held projection keeps in front. Compute half-budget checkpoints and final release only when the request needs a cut |
 
 struct SessionTranscriptError: LocalizedError, Sendable {
     let errorDescription: String?
@@ -14,18 +14,21 @@ package struct SessionHistoryTail: Sendable {
         package let previousCharacters: Int
         package let threshold: Int
     }
-    private let laid: LaidHistory
+    let laid: LaidHistory
+    private let destination: String?
     private let starts: [Int]
     package var rowCount: Int { laid.rendered.count }
 
-    init(_ laid: LaidHistory) {
+    init(_ laid: LaidHistory, destination: String? = nil) {
+        self.destination = destination
         self.laid = laid
         starts = laid.starts.rows + (laid.rendered.isEmpty ? [] : [laid.rendered.count])
     }
 
-    static func question(before answer: String, in messages: [HistoryChatMessage]) -> HistoryChatMessage? {
-        guard let end = messages.firstIndex(where: { $0.savedMessageID == answer }) else { return nil }
-        return messages[..<end].last { $0.role == "user" }
+    func holdsAnswer(_ identity: String, words: String) -> Bool {
+        guard let row = laid.rendered.last(where: { $0.historyIdentity == identity }) else { return false }
+        return row.role == "assistant" && !row.isTool && !row.isMoment && row.incompleteReplyLabel == nil
+            && row.content == words && row.replayed.contains(words)
     }
 
     static func requireQuestion(_ id: String, in messages: [HistoryChatMessage]) throws {
@@ -96,11 +99,19 @@ package struct SessionHistoryTail: Sendable {
         (starts.count { $0 > anchor && $0 <= row }, laid.widths[row] - laid.widths[anchor])
     }
 
+    func exchanges(in held: SessionHistoryMessages.Result) -> Set<String> {
+        guard let first = laid.rows.lastIndex(where: { $0.historyIdentity() == held.contextWindow }) else { return [] }
+        return laid.rows[first...].reduce(into: []) { known, row in
+            if let session = row.session, let message = row.savedMessageID { known.insert(session + "/" + message) }
+            if let turn = row.facts["envelope"]?.objectValue?["answerExperienceID"]?.nonemptyString { known.insert(turn) }
+        }
+    }
+
     package func project(after checkpoint: Checkpoint) -> SessionHistoryMessages.Result {
         project(from: checkpoint.row)
     }
 
     package func project(from row: Int) -> SessionHistoryMessages.Result {
-        SessionHistoryMessages.project(laid.rendered.dropFirst(row))
+        SessionHistoryMessages.project(laid.rendered.dropFirst(row), destination: destination)
     }
 }

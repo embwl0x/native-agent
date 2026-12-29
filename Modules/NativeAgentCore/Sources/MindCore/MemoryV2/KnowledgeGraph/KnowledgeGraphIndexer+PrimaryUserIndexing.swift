@@ -156,61 +156,7 @@ extension KnowledgeGraphIndexer {
         for row in rows {
             let duplicateID: String = try row.decode(forColumn: "id")
             guard duplicateID != canonicalID else { continue }
-            let relationships = try Row.fetchAll(db, sql: """
-                SELECT id, from_id, to_id, type, weight, mention_count,
-                       provenance, metadata_json
-                FROM kg_relationships
-                WHERE from_id = ? OR to_id = ?
-                """, arguments: [duplicateID, duplicateID])
-            for relationship in relationships {
-                let relationshipID: Int64 = try relationship.decode(forColumn: "id")
-                let oldFrom: String = try relationship.decode(forColumn: "from_id")
-                let oldTo: String = try relationship.decode(forColumn: "to_id")
-                let newFrom = oldFrom == duplicateID ? canonicalID : oldFrom
-                let newTo = oldTo == duplicateID ? canonicalID : oldTo
-                if newFrom != newTo {
-                    let relationshipType: String = try relationship.decode(forColumn: "type")
-                    let weight: Double? = relationship["weight"]
-                    let mentionCount: Int64 = try relationship.decode(Int64?.self, forColumn: "mention_count") ?? 0
-                    let priorCount = try Int64.fetchOne(db, sql: """
-                        SELECT COALESCE(mention_count, 0) FROM kg_relationships
-                        WHERE from_id = ? AND to_id = ? AND type = ?
-                        """, arguments: [newFrom, newTo, relationshipType]) ?? 0
-                    let (combinedCount, overflow) = priorCount.addingReportingOverflow(mentionCount)
-                    guard !overflow else {
-                        throw MemoryStorageError.databaseUnavailable("kg_relationships mention_count overflow while merging row \(relationshipID)")
-                    }
-                    let provenance: String? = relationship["provenance"]
-                    let metadataJSON: String? = relationship["metadata_json"]
-                    try db.execute(sql: """
-                        INSERT INTO kg_relationships
-                          (from_id, to_id, type, weight, mention_count, provenance, metadata_json)
-                        VALUES (?, ?, ?, ?, ?, ?, ?)
-                        ON CONFLICT(from_id, to_id, type) DO UPDATE SET
-                          weight = MAX(
-                            COALESCE(kg_relationships.weight, 0),
-                            COALESCE(excluded.weight, 0)
-                          ),
-                          mention_count = ?,
-                          provenance = COALESCE(
-                            kg_relationships.provenance,
-                            excluded.provenance
-                          ),
-                          metadata_json = COALESCE(
-                            kg_relationships.metadata_json,
-                            excluded.metadata_json
-                          )
-                        """, arguments: [
-                            newFrom, newTo, relationshipType, weight, mentionCount,
-                            provenance, metadataJSON,
-                            combinedCount,
-                        ])
-                }
-                try db.execute(
-                    sql: "DELETE FROM kg_relationships WHERE id = ?",
-                    arguments: [relationshipID]
-                )
-            }
+            try moveRelationships(from: duplicateID, to: canonicalID, in: db)
             try db.execute(
                 sql: "DELETE FROM kg_entities WHERE id = ?",
                 arguments: [duplicateID]
@@ -236,6 +182,64 @@ extension KnowledgeGraphIndexer {
                 canonicalID,
             ])
         return (canonicalID, names)
+    }
+
+    private static func moveRelationships(from duplicateID: String, to canonicalID: String, in db: Database) throws {
+        let relationships = try Row.fetchAll(db, sql: """
+            SELECT id, from_id, to_id, type, weight, mention_count,
+                   provenance, metadata_json
+            FROM kg_relationships
+            WHERE from_id = ? OR to_id = ?
+            """, arguments: [duplicateID, duplicateID])
+        for relationship in relationships {
+            let relationshipID: Int64 = try relationship.decode(forColumn: "id")
+            let oldFrom: String = try relationship.decode(forColumn: "from_id")
+            let oldTo: String = try relationship.decode(forColumn: "to_id")
+            let newFrom = oldFrom == duplicateID ? canonicalID : oldFrom
+            let newTo = oldTo == duplicateID ? canonicalID : oldTo
+            if newFrom != newTo {
+                let relationshipType: String = try relationship.decode(forColumn: "type")
+                let weight: Double? = relationship["weight"]
+                let mentionCount: Int64 = try relationship.decode(Int64?.self, forColumn: "mention_count") ?? 0
+                let priorCount = try Int64.fetchOne(db, sql: """
+                    SELECT COALESCE(mention_count, 0) FROM kg_relationships
+                    WHERE from_id = ? AND to_id = ? AND type = ?
+                    """, arguments: [newFrom, newTo, relationshipType]) ?? 0
+                let (combinedCount, overflow) = priorCount.addingReportingOverflow(mentionCount)
+                guard !overflow else {
+                    throw MemoryStorageError.databaseUnavailable("kg_relationships mention_count overflow while merging row \(relationshipID)")
+                }
+                let provenance: String? = relationship["provenance"]
+                let metadataJSON: String? = relationship["metadata_json"]
+                try db.execute(sql: """
+                    INSERT INTO kg_relationships
+                      (from_id, to_id, type, weight, mention_count, provenance, metadata_json)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(from_id, to_id, type) DO UPDATE SET
+                      weight = MAX(
+                        COALESCE(kg_relationships.weight, 0),
+                        COALESCE(excluded.weight, 0)
+                      ),
+                      mention_count = ?,
+                      provenance = COALESCE(
+                        kg_relationships.provenance,
+                        excluded.provenance
+                      ),
+                      metadata_json = COALESCE(
+                        kg_relationships.metadata_json,
+                        excluded.metadata_json
+                      )
+                    """, arguments: [
+                        newFrom, newTo, relationshipType, weight, mentionCount,
+                        provenance, metadataJSON,
+                        combinedCount,
+                    ])
+            }
+            try db.execute(
+                sql: "DELETE FROM kg_relationships WHERE id = ?",
+                arguments: [relationshipID]
+            )
+        }
     }
 
     static func removeUnreferencedPrimaryUserRole(

@@ -113,7 +113,7 @@ public enum InlineInteractionSignatureWitness {
 
     public static func isStillSigned(_ witness: Witness, dataRoot: URL) throws -> Bool {
         guard let receipt = witness.continuation.signatureReceipt, !receipt.isEmpty else { return false }
-        return try BridgeMessage.constantTimeEqual(receipt, signature(for: witness, dataRoot: dataRoot))
+        return try SecretComparison.equal(receipt, signature(for: witness, dataRoot: dataRoot))
     }
 
     private static func signature(for witness: Witness, dataRoot: URL) throws -> String {

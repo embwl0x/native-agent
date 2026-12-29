@@ -15,14 +15,16 @@ extension SenseHelperProcess {
 
     func receiveChange(_ change: SenseSourceChange, generation: UUID, initial: Bool = false) async {
         guard !stopped, !Task.isCancelled, generation == observationGeneration else { return }
-        if case .absent(_, let events) = change {
+        if case .absent(let edge, let events) = change {
             fileObservationEvents = events
             fileObservationFailure = nil
+            pendingChange = nil
+            if !sourceUnavailable, let edge, await edge.isSelfWrite { return }
+            guard generation == observationGeneration, !stopped, !Task.isCancelled else { return }
             do {
                 try await postNews(SenseNews(senseID: record.id, version: record.version,
                     address: sourceAddress ?? record.corner.key,
                     summary: "Watched path is absent.", at: Date(), whose: []))
-                pendingChange = nil
                 sourceUnavailable = false
                 lastSkippedFileLinks = 0
             } catch {
@@ -30,7 +32,7 @@ extension SenseHelperProcess {
             }
             return
         }
-        guard case .changed(let material, let file, _) = change else {
+        guard case .changed(let material, let file, let edge) = change else {
             if case .unavailable(let failure) = change {
                 fileObservationEvents = nil
                 fileObservationFailure = failure
@@ -49,6 +51,9 @@ extension SenseHelperProcess {
         if let file {
             fileObservationEvents = file.events
             fileObservationFailure = nil
+            pendingChange = nil
+            if !sourceUnavailable, let edge, await edge.isSelfWrite { return }
+            guard generation == observationGeneration, !stopped, !Task.isCancelled else { return }
         }
         if sourceUnavailable {
             do {

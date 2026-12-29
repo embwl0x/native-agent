@@ -6,7 +6,7 @@ import Synchronization
 
 struct ContinuityField: Sendable {
     var nodesByKey: [String: CognitiveNode] = [:]
-    var claimedAttentionNodes: Set<String> = []
+    private var claims: [String: Set<UUID>] = [:]
     private var decayAnchorsByKey: [String: Date] = [:]
     private(set) var nonLiveNodeKeys: Set<String> = []
     private var seenEventKeys: Set<String> = []
@@ -146,13 +146,20 @@ struct ContinuityField: Sendable {
         return (key, drive)
     }
 
-    mutating func drain(_ key: String) -> Double? {
-        guard var node = nodesByKey[key] else { return nil }
-        let drive = node.drive
+    mutating func drain(_ claim: AttentionClaim) -> Bool {
+        let key = claim.node.key
+        guard var node = nodesByKey[key] else { return false }
         node.drive = 0
         nodesByKey[key] = node
-        claimedAttentionNodes.insert(key)
-        return drive
+        claims[key, default: []].insert(claim.id)
+        return true
+    }
+
+    mutating func release(_ claim: AttentionClaim) -> Bool {
+        let key = claim.node.key
+        guard claims[key]?.remove(claim.id) != nil else { return false }
+        if claims[key]?.isEmpty == true { claims[key] = nil }
+        return true
     }
 
     mutating func restore(_ drive: Double, to key: String, now: Date) throws -> Bool {
@@ -165,7 +172,6 @@ struct ContinuityField: Sendable {
         node.drive = restored
         nodesByKey[key] = node
         decayAnchorsByKey[key] = now
-        claimedAttentionNodes.remove(key)
         return true
     }
 
@@ -297,7 +303,6 @@ struct ContinuityField: Sendable {
         nodesByKey.map { key, node in
             decayedNode(node, forKey: key, at: now) ?? node
         }
-        .sorted(by: Self.snapshotSort)
     }
 
     private mutating func rememberSeenEventKey(_ key: String) {
@@ -365,7 +370,7 @@ struct ContinuityField: Sendable {
     }
 
     mutating func clear() {
-        claimedAttentionNodes.removeAll()
+        claims.removeAll()
         nodesByKey.removeAll(keepingCapacity: false)
         decayAnchorsByKey.removeAll(keepingCapacity: false)
         nonLiveNodeKeys.removeAll(keepingCapacity: false)
@@ -424,7 +429,7 @@ struct ContinuityField: Sendable {
     }
 
     private mutating func removeNode(forKey key: String) {
-        claimedAttentionNodes.remove(key)
+        claims[key] = nil
         nodesByKey.removeValue(forKey: key)
         decayAnchorsByKey.removeValue(forKey: key)
         nonLiveNodeKeys.remove(key)
@@ -453,7 +458,7 @@ struct ContinuityField: Sendable {
         }
         let excess = nodesByKey.count - cap
         let candidates = nodesByKey.compactMap { key, node -> Candidate? in
-            guard key != retainedKey, !claimedAttentionNodes.contains(key),
+            guard key != retainedKey, claims[key] == nil,
                   !(painWindow.contains(node.lastActivatedAt) && Self.holdsToolFailure(node)) else { return nil }
             let current = decayedNode(node, forKey: key, at: now) ?? node
             guard current.drive < Self.spentDrive else { return nil }
@@ -519,7 +524,7 @@ struct ContinuityField: Sendable {
         return out
     }
 
-    private static func snapshotSort(_ lhs: CognitiveNode, _ rhs: CognitiveNode) -> Bool {
+    static func snapshotSort(_ lhs: CognitiveNode, _ rhs: CognitiveNode) -> Bool {
         if lhs.activation != rhs.activation { return lhs.activation > rhs.activation }
         if lhs.salience != rhs.salience { return lhs.salience > rhs.salience }
         if lhs.lastActivatedAt != rhs.lastActivatedAt { return lhs.lastActivatedAt > rhs.lastActivatedAt }
@@ -564,8 +569,6 @@ struct ContinuityField: Sendable {
             "source",
             "toolName",
             "event_class",
-            "replyCharacterCount",
-            "replyTail",
         ]
         let presentPriority = priority.filter { metadata[$0] != nil }
         let prioritySet = Set(presentPriority)

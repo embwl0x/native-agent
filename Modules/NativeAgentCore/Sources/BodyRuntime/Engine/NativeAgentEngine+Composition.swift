@@ -196,23 +196,34 @@ extension EngineBackgroundWorkPort: MaintenanceBackgroundWorkPort {
         let doctor = NativeAgentEngine.live.doctor
         let owned = doctor.dataRoot == dataRoot
         if owned, !(await doctor.admitRun()) { throw DoctorRunInFlight() }
+        let measuredAt = Date()
+        let report: DoctorReport
         do {
-            let measuredAt = Date()
-            let report = try await NativeAgentEngine.live.ports.backgroundWork.runAutoDoctor(checks: checks, dataRoot: dataRoot)
-            try Task.checkCancellation()
-            guard !report.checks.isEmpty else {
-                if owned { await doctor.finishRun(nil) }
-                return []
-            }
-            let dir = dataRoot.appendingPathComponent("doctor", isDirectory: true)
-            try await DoctorReadout.persistDoctorSnapshot(
-                report.checks, to: dir.appendingPathComponent("latest.json"),
-                runAt: NativeTimestampFormat.plainZulu(Date()), measuredAt: NativeTimestampFormat.plainZulu(measuredAt))
-            if owned { await doctor.finishRun(report) }
-            return report.checks
+            report = try await NativeAgentEngine.live.ports.backgroundWork.runAutoDoctor(checks: checks, dataRoot: dataRoot)
+            if !report.repaired { try Task.checkCancellation() }
         } catch {
             if owned { await doctor.finishRun(nil, failure: error is CancellationError ? nil : error.localizedDescription) }
             throw error
         }
+        guard !report.checks.isEmpty else {
+            if owned { await doctor.finishRun(nil) }
+            return []
+        }
+        let stopped = report.interrupted == true || Task.isCancelled
+        try await NativeAgentCore.settle {
+            do {
+                try await DoctorReadout.persistDoctorSnapshot(report.checks,
+                    to: dataRoot.appendingPathComponent("doctor/latest.json"),
+                    runAt: NativeTimestampFormat.plainZulu(Date()), measuredAt: NativeTimestampFormat.plainZulu(measuredAt),
+                    interrupted: stopped)
+            } catch {
+                if owned { await doctor.finishRun(report.repaired ? report : nil, failure: error.localizedDescription) }
+                throw error
+            }
+            if owned { await doctor.finishRun(report, failure: stopped ? "Repair applied before Stop." : nil) }
+        }
+        if stopped { throw CancellationError() }
+        try Task.checkCancellation()
+        return report.checks
     }
 }

@@ -34,12 +34,12 @@ final class AppModel {
     @ObservationIgnored var preferenceSaves: [String: Task<Void, Never>] = [:]
     @ObservationIgnored var chatComposerDrafts: [String: ChatComposerDraft] = [:]
     var chatPendingAttachments: [String: [FaceAttachment]] = [:]
-    var chatCapturing: [UUID: String] = [:]
+    var chatCapturing: [UUID: ComposerSubmission] = [:]
     @ObservationIgnored var chatSendTails: [String: (id: UUID, task: Task<Void, Never>)] = [:]
     var chatSent: [String: [SentMessage]] = [:]
     @ObservationIgnored var chatSentAfter: [String: Set<String>?] = [:]
     var chatChoices: [ChatChoiceChange] = []
-    @ObservationIgnored var chatChoiceTail: Task<ProviderTurnChoice, any Error>?
+    @ObservationIgnored var chatChoiceTail: Task<(session: String, words: String), Error>?
     var chatSpoken: [String: Date] = [:]
     @ObservationIgnored var chatAccepted: [String: Date] = [:]
     @ObservationIgnored var chatAsked: [String: (session: String, isTaken: Bool)] = [:]
@@ -106,7 +106,7 @@ final class AppModel {
 
     func greet() async -> String? {
         do {
-            let value = try FaceWindowReply.value(await client.act(.onboarding(.greet)))
+            let value = try await client.act(.onboarding(.greet)).checkedValue()
             guard case .object(let fields) = value else { throw FaceActionFeedback.unexpected("the greeting disposition") }
             switch fields["routeFailure"] {
             case .string(let issue): return issue

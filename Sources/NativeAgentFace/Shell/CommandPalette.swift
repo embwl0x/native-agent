@@ -118,7 +118,7 @@ struct CommandPaletteView: View {
                     let reply = try await appModel.client.act(.deskCommand(.init(command: "close", handle: handle,
                         arguments: ["expected_updated_at": .string(version)])))
                     var words = "Closed “" + match.row.title + "”."
-                    if case .object(let receipt) = try FaceWindowReply.value(reply), case .string(let confirmation)? = receipt["confirmation"] {
+                    if case .object(let receipt) = try reply.checkedCommit().value, case .string(let confirmation)? = receipt["confirmation"] {
                         words = confirmation
                     }
                     if isPresented { model.done = words }
@@ -156,7 +156,7 @@ struct CommandPaletteView: View {
             ApplicationLifetime.shared.request(.sidebar(.chat))
         case .refresh(let scope):
             if scope == .panel(SidebarItem.activity.rawValue) { ApplicationLifetime.shared.request(.sidebar(.activity)) }
-            follow { try FaceWindowReply.check(await appModel.client.act(.refresh(scope))) }
+            follow { try await appModel.client.act(.refresh(scope)).checkedAcknowledgement() }
         case .desk(let handle, _): openDesk(handle)
         case .memory(let id): ApplicationLifetime.shared.request(.savedThing(.memory(id)))
         case .dream(let date): ApplicationLifetime.shared.request(.savedThing(.dream(date)))
@@ -168,7 +168,7 @@ struct CommandPaletteView: View {
     private func openDesk(_ handle: String, putOff: Bool = false) {
         ApplicationLifetime.shared.request(.sidebar(.desk))
         follow {
-            try FaceWindowReply.check(await appModel.client.act(.deskCommand(.init(command: "open", handle: handle, arguments: [:]))))
+            try await appModel.client.act(.deskCommand(.init(command: "open", handle: handle, arguments: [:]))).checkedCommit()
             guard putOff else { return }
             var face = appModel.face.slot(.page("desk")).value(as: PartFaceSnapshot.self)?.drawnFace
             guard let selected = FacePageView.takeOpen(from: &face), selected.id == "page:desk/" + handle,

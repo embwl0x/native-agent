@@ -44,6 +44,8 @@ extension AppModel {
 struct TurnPreviewImage: View {
     let data: Data
     let caption: String
+    var glimpseHeight: CGFloat? = nil
+    @State private var hovering = false
     @Environment(\.quietCaptureSession) private var capture
     @State private var image: NSImage?
     @State private var failure: String?
@@ -55,27 +57,45 @@ struct TurnPreviewImage: View {
                                preview: TranscriptAttachmentPreview(png: data))
     }
 
+    @ViewBuilder private var picture: some View {
+        if let capture, capture.screenData == data, let image = capture.screenImage {
+            Image(nsImage: image).resizable().accessibilityLabel(caption)
+        } else if decodedData == data, let image {
+            Image(nsImage: image).resizable().accessibilityLabel(caption).opensThing(thing)
+        } else if decodedData == data, let failure {
+            Text(failure).font(ShellType.caption).foregroundStyle(ShellInk.quiet)
+        } else {
+            Color.clear.accessibilityLabel("Reading the screen preview…")
+        }
+    }
+
     var body: some View {
         Group {
-            if let capture, capture.screenData == data, let image = capture.screenImage {
-                Image(nsImage: image).resizable().accessibilityLabel(caption)
-            } else if decodedData == data, let image {
-                Image(nsImage: image).resizable().accessibilityLabel(caption).opensThing(thing)
-            } else if decodedData == data, let failure {
-                Text(failure).font(ShellType.caption).foregroundStyle(ShellInk.quiet)
-            } else {
-                Color.clear.accessibilityLabel("Reading the screen preview…")
-            }
+            if let height = glimpseHeight {
+                let shape = RoundedRectangle(cornerRadius: NativeAgentRadius.control, style: .continuous)
+                picture
+                    .aspectRatio(16.0 / 10.0, contentMode: .fill)
+                    .frame(width: (height * 1.6).rounded(), height: height)
+                    .clipShape(shape)
+                    .overlay(shape.strokeBorder(NativeAgentShell.hairline, lineWidth: 0.5).allowsHitTesting(false))
+                    .onHover { hovering = $0 }
+                    .onDisappear { hovering = false }
+                    .popover(isPresented: $hovering, arrowEdge: .top) {
+                        picture
+                            .aspectRatio(contentMode: .fit)
+                            .frame(maxWidth: 480, maxHeight: 300)
+                            .clipShape(RoundedRectangle(cornerRadius: NativeAgentRadius.inline, style: .continuous))
+                            .padding(NativeAgentSpacing.sm)
+                    }
+            } else { picture }
         }
         .task(id: data) {
-            guard capture == nil else { return }
-            image = nil
-            failure = nil
+            guard capture == nil, decodedData != data else { return }
             let decoded = await Self.decode(data)
             guard !Task.isCancelled else { return }
             decodedData = data
-            if let decoded { image = decoded }
-            else { failure = "The screen preview image is unreadable." }
+            image = decoded
+            failure = decoded == nil ? "The screen preview image is unreadable." : nil
         }
     }
 

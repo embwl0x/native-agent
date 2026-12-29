@@ -7,7 +7,9 @@ public struct ZoneMessage: Codable, Sendable, Equatable {
     public struct Growing: Codable, Sendable, Equatable {
         public var line: String?
         public var kept: SpokenBoundary?
-        public init(line: String? = nil, kept: SpokenBoundary? = nil) {
+        public var invocation: String?
+        public init(line: String? = nil, kept: SpokenBoundary? = nil, invocation: String? = nil) {
+            self.invocation = invocation
             self.line = line
             self.kept = kept
         }
@@ -16,6 +18,7 @@ public struct ZoneMessage: Codable, Sendable, Equatable {
             let c = try decoder.container(keyedBy: CodingKeys.self)
             line = c.known(.line)
             kept = c.known(.kept)
+            invocation = c.known(.invocation)
         }
     }
 
@@ -134,8 +137,24 @@ public struct ZoneMessage: Codable, Sendable, Equatable {
 
     public static let untaken: Double = 1e15
 
-    public var ordinal: Double {
-        place ?? Self.untaken + (times.pressed ?? .distantPast).timeIntervalSince1970
+    private static func unplaced(_ pressed: Date?) -> Double {
+        untaken + (pressed ?? .distantPast).timeIntervalSince1970
+    }
+
+    public var ordinal: Double { place ?? Self.unplaced(times.pressed) }
+
+    struct Ordering: Decodable {
+        let ordinal: Double
+        private enum Time: CodingKey { case pressed }
+
+        init(from decoder: Decoder) throws {
+            let fields = try decoder.container(keyedBy: ZoneMessage.CodingKeys.self)
+            if let place = fields.known(.place, as: Double.self) { ordinal = place }
+            else {
+                let times = try? fields.nestedContainer(keyedBy: Time.self, forKey: .times)
+                ordinal = ZoneMessage.unplaced(times?.known(.pressed))
+            }
+        }
     }
 }
 

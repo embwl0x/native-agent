@@ -1,4 +1,5 @@
 import Foundation
+import NativeAgentShared
 import PersistenceCore
 // Blueprint: | `JobEntry.swift` | The commission every job action answers and takes: where it stands, what it gave, what may be done with it now, and the awaited lines around it |
 
@@ -107,16 +108,21 @@ struct JobEntry: DoorThing {
     }
 
     struct Report: DoorAnswer {
-        let by: String
+        var by: String
         var text: String
         let model: String?
-        let helper: String?
+        var helper: String?
         var detail: String? = nil
         var truncated: Bool
         let partial: Bool?
         var untrustedRemoteData: Bool
         var steeredBy: [String]? = nil
         var excerpt: String? = nil
+        var exitCode: Int? = nil
+        var readWith: ActionCall? = nil
+        var thread: String?
+        var turn: String?
+        var outcome: String?
     }
 
     struct Check: Codable, Sendable {
@@ -200,6 +206,8 @@ struct JobEntry: DoorThing {
     var progress: String? = nil
     var workingNote: String? = nil
     var agentNote: Words? = nil
+    var background: [Report]? = nil
+    var helpers: String?
     var report: Report? = nil
     var value: JSONValue? = nil
     var valueInReport: String? = nil
@@ -244,6 +252,8 @@ struct JobEntry: DoorThing {
     var relay: String? = nil
     var msgID: String? = nil
     var relayDelivery: String? = nil
+    var messageFacts: JSONValue?
+    var deliveredAt: String?
     var reportedVia: String? = nil
     var transcript: String? = nil
     var otherReport: Report? = nil
@@ -284,6 +294,7 @@ struct JobEntry: DoorThing {
         job = row.id
         self.state = state ?? row.state.rawValue
         standing = row.label
+        deliveredAt = row.attempt?.arrivedAt.map { NativeTimestampFormat.fractionalZulu($0) }
     }
 
     init(named row: AgentJob, state: String? = nil) {

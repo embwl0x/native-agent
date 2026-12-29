@@ -73,7 +73,7 @@ public enum AppDoorNames {
 
     public static let items: [String: [String: String]] = [
         "chat": ["<conversation id>":
-            "background read: page:chat, item:<conversation id>; composer, latest 8 messages (args {limit}: max 16), and chat.reply eligibility. "
+            "Background read (args {limit}): composer, recent messages and chat.reply eligibility for a human chat, or an agent story. "
                  + """
                      Resolve with chat.list; older history: chat.search {session_id, sort:newest, limit:12}, no query; follow next_call. chat.message \
                      expands clipped bodies. Screen controls are separate actions.

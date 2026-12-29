@@ -7,7 +7,7 @@ import DeskCore
 import PersistenceCore
 import ProviderRouting
 import NativeAgentShared
-// Blueprint: | `NativeCognitionRuntime+BodyEvidence.swift` | Read checked device, provider, memory, dream and approval evidence |
+// Blueprint: | `NativeCognitionRuntime+BodyEvidence.swift` | Read checked device, provider, memory, dream publication and approval evidence |
 
 extension NativeCognitionRuntime {
     nonisolated static func makeOrganismBodyRead(
@@ -217,10 +217,10 @@ extension NativeCognitionRuntime {
         dataRoot: URL,
         now: Date
     ) async -> DreamIntegrityReading {
-        let source = DreamDiary.boundarySource
+        let source = DreamDiary.publicationSource
         let latest: Date?
         do {
-            latest = try await DreamDiary(dataRoot: dataRoot).readCutoff()?.lastDreamedAt
+            latest = try await DreamDiary(dataRoot: dataRoot).latestPublication()
         } catch {
             _ = bodySourceFailure(error, source: source)
             return DreamIntegrityReading(generatedAt: now, storeAvailable: false, completionEvidence: [])

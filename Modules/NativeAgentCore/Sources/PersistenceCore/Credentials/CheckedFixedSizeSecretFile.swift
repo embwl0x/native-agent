@@ -194,7 +194,7 @@ public enum CheckedFixedSizeSecretFile {
         var offset = 0
         try checked(at: url) {
             try unsafe data.withUnsafeBytes { rawBuffer in
-                guard let base = unsafe rawBuffer.baseAddress else { return }
+                guard let base = rawBuffer.baseAddress else { return }
                 while offset < rawBuffer.count {
                     let count = unsafe Darwin.write(fd, base.advanced(by: offset), rawBuffer.count - offset)
                     if count > 0 {
@@ -214,7 +214,7 @@ public enum CheckedFixedSizeSecretFile {
         guard unsafe lstat(url.path, &current) == 0,
               current.st_dev == device,
               current.st_ino == inode else { return }
-        _ = unlink(url.path)
+        _ = unsafe unlink(url.path)
     }
 
     private static func unavailable(_ url: URL, operation: String, code: Int32) -> Unavailable {

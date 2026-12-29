@@ -10,14 +10,18 @@ final class ActionResponseWaiters {
     private var arrived: Set<String> = []
     private var armed: Set<String> = []
 
-    var isWaiting: Bool { !armed.isEmpty }
+    private var unhurried: Set<String> = []
 
-    func arm(_ correlationID: String) {
+    var isWaiting: Bool { !armed.isSubset(of: unhurried) }
+
+    func arm(_ correlationID: String, hurried: Bool = true) {
+        if !hurried { unhurried.insert(correlationID) }
         if armed.insert(correlationID).inserted { arrived.remove(correlationID) }
     }
 
     func disarm(_ correlationID: String) {
         armed.remove(correlationID)
+        unhurried.remove(correlationID)
         arrived.remove(correlationID)
         for token in Array((waiters[correlationID] ?? [:]).keys) {
             resume(correlationID: correlationID, token: token)

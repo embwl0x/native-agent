@@ -1,9 +1,9 @@
 import Foundation
-import Synchronization
+import Dispatch
 import NativeAgentCore
 // Blueprint: | `ProcessCapture.swift` | `runProcess`: `ManagedProcess` lifetime/group settlement; strict UTF-8 or caller-owned bytes |
 
-package struct FileSystemProcessRunResult {
+package struct FileSystemProcessRunResult: Sendable {
     package var launched: Bool
     package var timedOut: Bool
     var termination: ManagedProcess.Termination? = nil
@@ -31,19 +31,27 @@ package func runProcess(
 func runProcess(
     _ launchPath: String, _ args: [String], cwdDescriptor: Int32,
     inheritDescriptor: (source: Int32, target: Int32)? = nil,
-    timeout: TimeInterval, environment: [String: String]? = nil, captureByteLimit: Int? = nil,
-    captureAsBytes: Bool = false
-) -> FileSystemProcessRunResult {
+    deadline: TimeInterval, environment: [String: String]? = nil, captureByteLimit: Int? = nil, captureAsBytes: Bool = false
+) async -> FileSystemProcessRunResult {
     let process = ManagedProcess()
     process.currentDirectoryDescriptor = cwdDescriptor
     process.inheritedDescriptor = inheritDescriptor
-    return captureProcessOutput(process, launchPath, args, timeout: timeout,
-        environment: environment, captureByteLimit: captureByteLimit, captureAsBytes: captureAsBytes)
+    let launch = ProcessExecution.Launch(process)
+    return await withTaskCancellationHandler {
+        await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .utility).async {
+                continuation.resume(returning: captureProcessOutput(process, launchPath, args, timeout: nil,
+                    environment: environment, captureByteLimit: captureByteLimit, captureAsBytes: captureAsBytes,
+                    launch: launch, deadline: deadline))
+            }
+        }
+    } onCancel: { launch.cancel() }
 }
 
 private func captureProcessOutput(
     _ process: ManagedProcess, _ launchPath: String, _ args: [String],
-    timeout: TimeInterval?, environment: [String: String]?, captureByteLimit: Int?, captureAsBytes: Bool
+    timeout: TimeInterval?, environment: [String: String]?, captureByteLimit: Int?, captureAsBytes: Bool,
+    launch: ProcessExecution.Launch? = nil, deadline: TimeInterval? = nil
 ) -> FileSystemProcessRunResult {
     let outPipe = Pipe(), errPipe = Pipe()
     process.executableURL = URL(fileURLWithPath: launchPath)
@@ -51,38 +59,40 @@ private func captureProcessOutput(
     process.environment = environment
     process.standardOutput = outPipe
     process.standardError = errPipe
-    let capturedOut = Mutex(ProcessPipeCapture()), capturedErr = Mutex(ProcessPipeCapture())
-    let outDrain: ProcessPipeDrain
-    let errDrain: ProcessPipeDrain
+    let capturedOut: ProcessExecution.Output, capturedErr: ProcessExecution.Output
     do {
-        outDrain = try ProcessPipeDrain(handle: outPipe.fileHandleForReading) { chunk in
-            capturedOut.withLock { $0.append(chunk, byteLimit: captureByteLimit) }
-        }
-        do {
-            errDrain = try ProcessPipeDrain(handle: errPipe.fileHandleForReading) { chunk in
-                capturedErr.withLock { $0.append(chunk, byteLimit: captureByteLimit) }
-            }
-        } catch { outDrain.stopAndWait(); throw error }
+        capturedOut = try ProcessExecution.Output(outPipe, limit: captureByteLimit)
+        do { capturedErr = try ProcessExecution.Output(errPipe, limit: captureByteLimit) }
+        catch { capturedOut.drain.stopAndWait(); throw error }
     } catch {
         return FileSystemProcessRunResult(launched: false, timedOut: false,
             stdout: "", stderr: "Process capture could not start: \(error.localizedDescription)", captureReadFailed: true)
     }
-    do { try process.run(timeout: timeout) }
-    catch {
-        outDrain.stopAndWait()
-        errDrain.stopAndWait()
+    let remaining = deadline.map { $0 - ProcessInfo.processInfo.systemUptime } ?? timeout
+    if let remaining, remaining <= 0, deadline != nil {
+        capturedOut.drain.stopAndWait()
+        capturedErr.drain.stopAndWait()
+        return .init(launched: false, timedOut: true, stdout: "", stderr: "Search deadline reached.")
+    }
+    do {
+        if let launch { try launch.start(timeout: remaining) }
+        else { try process.run(timeout: remaining) }
+    } catch {
+        capturedOut.drain.stopAndWait()
+        capturedErr.drain.stopAndWait()
         return FileSystemProcessRunResult(launched: false, timedOut: false,
             stdout: "", stderr: "Process launch failed: \(error.localizedDescription)")
     }
     process.waitForSettlement()
-    outDrain.stop()
-    errDrain.stop()
-    outDrain.waitForEOF()
-    errDrain.waitForEOF()
-    let out = capturedOut.withLock { $0 }, err = capturedErr.withLock { $0 }
+    launch?.settled()
+    capturedOut.drain.stop()
+    capturedErr.drain.stop()
+    capturedOut.drain.waitForEOF()
+    capturedErr.drain.waitForEOF()
+    let out = capturedOut.bytes, err = capturedErr.bytes
     let stdout = captureAsBytes ? nil : String(data: out.data, encoding: .utf8)
     let stderr = captureAsBytes ? nil : String(data: err.data, encoding: .utf8)
-    let incomplete = outDrain.captureIncomplete || errDrain.captureIncomplete
+    let incomplete = capturedOut.drain.captureIncomplete || capturedErr.drain.captureIncomplete
     let invalidText = !captureAsBytes && (stdout == nil || stderr == nil)
     var problems: [String] = []
     if let failure = process.terminationError { problems.append(failure) }
@@ -96,14 +106,4 @@ private func captureProcessOutput(
         stdoutTruncated: out.truncated, stderrTruncated: err.truncated,
         captureReadFailed: !problems.isEmpty,
         rawOutput: captureAsBytes || (incomplete && invalidText) ? (out.data, err.data) : nil)
-}
-
-private struct ProcessPipeCapture {
-    var data = Data()
-    var truncated = false
-    mutating func append(_ chunk: Data, byteLimit: Int?) {
-        let retained = min(chunk.count, max(0, (byteLimit ?? Int.max) - data.count))
-        data.append(chunk.prefix(retained))
-        if retained < chunk.count { truncated = true }
-    }
 }

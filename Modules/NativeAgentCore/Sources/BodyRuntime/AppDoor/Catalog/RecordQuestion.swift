@@ -8,7 +8,7 @@ enum RecordQuestion: String, CaseIterable {
 
     typealias Field = DoorActionArguments.Field
     private static let common: [Field] = [
-        .optional("kind"), .optional("status"), .optional("conversation", .thing(ConversationEntry.self)),
+        .optional("id", .any), .optional("kind"), .optional("status"), .optional("conversation", .thing(ConversationEntry.self)),
         .optional("since"), .optional("until"), .optional("limit", .integer), .optional("before", .any), .optional("skip", .integer)
     ]
 
@@ -17,7 +17,7 @@ enum RecordQuestion: String, CaseIterable {
     private var own: [Field] {
         switch self {
         case .notebook: []
-        case .experiences: [.optional("id"), .optional("id_prefix"), .optional("open_only", .boolean)]
+        case .experiences: [.optional("id_prefix"), .optional("open_only", .boolean)]
         case .details: [.optional("message_id", .oneOrMany(SavedMessage.self)),
             .optional("did", .options(ActDid.allCases.map(\.rawValue)))]
         }
@@ -41,12 +41,15 @@ enum RecordQuestion: String, CaseIterable {
         return Set((Self.common + Self.subjects + own).flatMap(\.names)).union(["of", "by"])
     }
 
-    private var implies: [String] { (own + (self == .details ? Self.subjects : [])).flatMap(\.names) }
+    private var implies: [String] {
+        own.flatMap(\.names) + (self == .details ? Self.subjects.flatMap(\.names) : ["id"])
+    }
 
     private static let detailGroups = ExperienceStore.Facet.allCases.filter { !ExperienceStore.Facet.shared.contains($0) }.map(\.rawValue)
 
     static func resolve(_ input: [String: JSONValue]) -> Self? {
         if let of = input["of"] { return of.stringValue.flatMap(Self.init(rawValue:)) }
+        if case .int? = input["id"] { return .details }
         if experiences.implies.contains(where: { input[$0] != nil }) { return .experiences }
         if details.implies.contains(where: { input[$0] != nil }) || detailGroups.contains(input["by"]?.stringValue ?? "") { return .details }
         return nil

@@ -13,7 +13,7 @@ extension DreamReport {
         let entries = DoctorReadout.intValue(result["entriesWritten"]) ?? 0
         let disabled = DoctorReadout.boolValue(result["disabled"]) ?? false
         if disabled { return "Dream cycle disabled" }
-        if let reason = result["skipReason"] as? String {
+        if entries <= 0, let reason = result["skipReason"] as? String {
             switch reason {
             case "already_running": return "A dream cycle is already running"
             case "no_new_material": return "No new material to dream about"

@@ -209,7 +209,7 @@ actor ChatGPTDotConversation {
         let principal = principal(peer), context = "mcp-" + peer.id
         let identity = AgentContactIdentity(contacts: contacts)
         let session = principal.storedConversation(context)
-        let transcript = dataRoot.appendingPathComponent("chat/messages/\(session).jsonl")
+        let transcript = DataRootPaths.liveTranscript(session, in: dataRoot)
         let saved = try await StandingTranscripts.saved(at: transcript).rows
         try checkRecovery()
         let replies = try replies(messages, rows: saved)

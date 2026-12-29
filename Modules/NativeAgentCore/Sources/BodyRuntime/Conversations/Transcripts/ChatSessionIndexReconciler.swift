@@ -317,12 +317,11 @@ public actor ChatSessionIndexReconciler {
                 wroteRow = true
                 if disagreed { repaired += 1 }
             }
-            let insertions = pendingRecovered.filter {
+            let recovered = pendingRecovered.filter {
                 guard let id = ($0["id"])?.trimmedString else { return false }
                 return positions[id] == nil && !archivedIDs.contains(id)
-            }.sorted {
-                (($0["updatedAt"])?.trimmedString ?? "") > (($1["updatedAt"])?.trimmedString ?? "")
             }
+            let insertions = ChatSession.recentFirst(recovered, by: { $0["updatedAt"]?.trimmedString })
             rows.insert(contentsOf: insertions, at: 0)
             if wroteRow || !insertions.isEmpty {
                 try ChatSessionIndexFile.write(rows, to: sessionsPath)

@@ -60,7 +60,7 @@ enum AppScriptRunner {
             }
             run.homeRecord = { name in
                 guard let scope else { return nil }
-                let workspace = ChatWorkspaceBinding.operation(turn: turn, invocation: execution.invocation, jobs: jobStore)
+                let workspace = ChatWorkspaceBinding.operation(turn: turn.unseeing, invocation: execution.invocation, jobs: jobStore)
                 guard case .action(.open(.record(let tool, let input, _))) = await AgentScreen.resolve(
                     workspace: workspace, name, dataRoot: dataRoot, scope: scope, browserPages: [], locating: true),
                     let (action, args) = try AppToolExecutor.homeReader(tool, input: input,
@@ -70,7 +70,7 @@ enum AppScriptRunner {
             }
         }
         return await OwnedProgramRunner(dataRoot: dataRoot).run(program, input: nil, preview: preview, replay: nil,
-            host: Host(call: perform, dataRoot: dataRoot, jobStore: jobStore, execution: execution, catalogTurn: turn),
+            host: Host(call: perform, dataRoot: dataRoot, jobStore: jobStore, execution: execution, catalogTurn: turn, tellsLocalTime: true),
             execution: run)
     }
 
@@ -171,6 +171,7 @@ enum AppScriptRunner {
         let jobStore: AgentJobStore
         var execution: AppActionExecution
         var catalogTurn: Turn?
+        var tellsLocalTime = false
         var view: DoorView?
         func viewed() -> any OwnedProgramToolHost {
             var host = self
@@ -310,8 +311,10 @@ enum AppScriptRunner {
         func receiptField(_ key: String, in receipt: JSONValue) -> JSONValue? {
             ChatTranscriptEvidenceRendering.receiptField(key, in: receipt)
         }
-        func answer(_ receipt: JSONValue) -> JSONValue {
-            let answer = told(ToolResult.stepAnswer(receipt), by: receipt.objectValue?["action"]?.stringValue)
+        func answer(_ receipt: JSONValue, read: Bool) -> JSONValue {
+            if read { return tellsLocalTime ? TurnEngine.localTimes(receipt) : receipt }
+            let given = told(ToolResult.stepAnswer(receipt), by: receipt.objectValue?["action"]?.stringValue)
+            let answer = tellsLocalTime ? TurnEngine.localTimes(given) : given
             guard case .object(var fields) = answer, fields["ability_run"] != nil, ToolResult(receipt).outcome == .succeeded else { return answer }
             for key in ["ability_run", "calls", "changed", "runs"] { fields[key] = nil }
             if fields["returned"] != nil { for key in ["landed", "observations"] { fields[key] = nil } }

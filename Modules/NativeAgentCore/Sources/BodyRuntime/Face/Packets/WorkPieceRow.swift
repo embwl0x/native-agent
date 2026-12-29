@@ -11,7 +11,7 @@ extension NativeAgentEngine {
         guard item.takesRounds, let step = item.step, step.owedToPerson, let session = step.session, let run = step.run, session != item.workSession,
               NativeAgentChatSessionID.normalizedPathComponent(session) == session,
               try SessionConversation.checkedKind(session, dataRoot: dataRoot)?.isPersonConversation == true else { return }
-        let path = dataRoot.appendingPathComponent("chat/messages/\(session).jsonl")
+        let path = DataRootPaths.liveTranscript(session, in: dataRoot)
         let pane = "work-" + item.handle.replacingOccurrences(of: "_", with: "-")
         let rows = try await StandingTranscripts.saved(at: path).rows
         guard !rows.contains(where: { $0.row.views.contains { $0.pane == pane } }), Self.replyRow(of: run, in: rows) != nil else { return }

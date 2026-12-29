@@ -115,11 +115,13 @@ extension AbilityStore {
         try checkPaths(result.paths)
         return result.rows
     }
-    private func checkedHeader(_ record: RecordProjection, in snapshot: CatalogSnapshot) throws -> [String: JSONValue] {
+    private func checkedHeader(_ record: RecordProjection, in snapshot: CatalogSnapshot,
+                               counts: [String: JSONValue]? = nil) throws -> [String: JSONValue] {
         if record.fields["runs"] != nil, snapshot.accounting.rows[record.file.id]?.objectValue?["runs"] == nil {
             _ = try overlay(nil, on: record.fields, file: record.file, previous: snapshot.source.retained[.previous]?[record.file.id])
         }
-        return try Parts.readRow(record.fields)
+        let fields = counts.map { counted($0[record.file.id], on: record.fields, file: record.file).row } ?? record.fields
+        return try Parts.readRow(fields)
     }
     package func partCallRows(named name: String? = nil) throws -> [[String: JSONValue]] {
         try withCatalog { snapshot in
@@ -139,7 +141,8 @@ extension AbilityStore {
             previous: snapshot.source.retained[.previous]?[record.file.id])
         return try Parts.readRow(fields)
     }
-    package func listing(offset: Int, limit: Int) throws -> (rows: [[String: JSONValue]], page: Range<Int>) {
+    package func listing(offset: Int, limit: Int, versioned: Bool) throws
+        -> (rows: [[String: JSONValue]], page: Range<Int>, version: String?) {
         try withCatalog { snapshot in
             let records = try checkedRecords(snapshot, kind: nil)
             let stats = try snapshot.accounting.redactedRows()
@@ -147,11 +150,20 @@ extension AbilityStore {
             let page = start..<(start + min(max(0, limit), records.count - start))
             let rows = try records.enumerated().map { index, record in
                 if !page.contains(index), record.file.kind != .sense {
-                    return try checkedHeader(record, in: snapshot)
+                    return try checkedHeader(record, in: snapshot, counts: versioned ? stats : nil)
                 }
                 return try reading(record, in: snapshot, stats: stats)
             }
-            return (rows, page)
+            guard versioned else { return (rows, page, nil) }
+            let keys: Set<String> = ["id", "kind", "version", "name", "description", "status", "unavailableReason",
+                "language", "callable", "codeFingerprint", "candidateDigest", "validationErrors", "run_counts", "lastUsedAt"]
+            let revisions = zip(records, rows).map { record, row -> JSONValue in
+                var revision = row.filter { keys.contains($0.key) }
+                revision["body"] = .string(record.file.bodyDigest)
+                return .object(revision)
+            }
+            let digest = try JSONValue.array(revisions).serializedSHA256()
+            return (rows, page, "tools@" + digest.prefix(12))
         }
     }
     package func registry(_ snapshot: CatalogSnapshot, kind: Kind?) throws -> JSONValue {
@@ -317,7 +329,8 @@ extension AbilityStore {
         }
         return .object(statistics)
     }
-    private func overlay(_ statistics: JSONValue?, on fields: [String: JSONValue], file: File, previous: File?) throws -> [String: JSONValue] {
+    private func counted(_ statistics: JSONValue?, on fields: [String: JSONValue], file: File)
+        -> (row: [String: JSONValue], evidence: [String: JSONValue], use: [String: JSONValue]) {
         var row = fields
         if let statistics = statistics?.objectValue {
             row.merge(statistics) { _, new in new }
@@ -327,10 +340,14 @@ extension AbilityStore {
         }
         let evidence = row["runs"]?.objectValue?["versions"]?.objectValue ?? [:]
         let use = evidence[versionKey(file)]?.objectValue ?? [:]
-        let currentRuns = use["count"] ?? .int(0)
+        row["run_counts"] = .object(["all_versions": row["useCount"] ?? .int(0), "current_version": use["count"] ?? .int(0)])
+        return (row, evidence, use)
+    }
+    private func overlay(_ statistics: JSONValue?, on fields: [String: JSONValue], file: File, previous: File?) throws -> [String: JSONValue] {
+        let (countedRow, evidence, use) = counted(statistics, on: fields, file: file)
+        var row = countedRow
         var runTotals = use.filter { (["count"] + Self.runOutcomes).contains($0.key) }
-        runTotals["count"] = currentRuns
-        row["run_counts"] = .object(["all_versions": row["useCount"] ?? .int(0), "current_version": currentRuns])
+        runTotals["count"] = use["count"] ?? .int(0)
         var versions: [JSONValue] = []
         for (retained, slot) in [(file, "current")] + (previous.map { [($0, "previous")] } ?? []) {
             let key = versionKey(retained)

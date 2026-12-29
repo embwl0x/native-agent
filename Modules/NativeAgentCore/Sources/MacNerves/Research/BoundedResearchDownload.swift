@@ -55,7 +55,7 @@ final class BoundedResearchDownload: NSObject, URLSessionDataDelegate {
 
     static func publicAddress(_ url: URL) throws -> Bool {
         guard let host = url.host, !host.isEmpty else { throw ResearchClientError.transport("Missing host: \(url)") }
-        var hints = addrinfo(); hints.ai_family = AF_UNSPEC; hints.ai_socktype = SOCK_STREAM
+        var hints = unsafe addrinfo(); unsafe hints.ai_family = AF_UNSPEC; unsafe hints.ai_socktype = SOCK_STREAM
         var first: UnsafeMutablePointer<addrinfo>?
         let resolved = unsafe getaddrinfo(host.trimmingCharacters(in: CharacterSet(charactersIn: "[]")), nil, &hints, &first)
         guard resolved == 0 else {
@@ -76,7 +76,7 @@ final class BoundedResearchDownload: NSObject, URLSessionDataDelegate {
             let numeric = String(decoding: bytes.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }, as: UTF8.self)
             let address = String(numeric.prefix { $0 != "%" })
             if NetworkAddress.loopback(address) || NetworkAddress.privateNetwork(address) { return false }
-            cursor = unsafe at.pointee.ai_next
+            unsafe cursor = unsafe at.pointee.ai_next
         }
         return true
     }

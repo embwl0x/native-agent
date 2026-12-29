@@ -69,7 +69,7 @@ private struct SealedSenseWebView: NSViewRepresentable {
         let view = WKWebView(frame: .zero, configuration: configuration)
         view.allowsLinkPreview = false
         view.navigationDelegate = coordinator
-        view.uiDelegate = coordinator
+        view.uiDelegate = FaceWebUI.shared
         if let capture {
             coordinator.capture = capture.register(view, cancel: { [weak coordinator] in coordinator?.cancel() })
         }
@@ -88,7 +88,7 @@ private struct SealedSenseWebView: NSViewRepresentable {
     }
 
     @MainActor
-    final class InteractiveSenseView: NSObject, WKURLSchemeHandler, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler {
+    final class InteractiveSenseView: NSObject, WKURLSchemeHandler, WKNavigationDelegate, WKScriptMessageHandler {
         var capture: QuietWebCapture?
         private let presentation: SenseViewFace
         private let client: any FaceClient
@@ -198,27 +198,6 @@ private struct SealedSenseWebView: NSViewRepresentable {
             return allowed ? .allow : .cancel
         }
 
-        func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration,
-                     for action: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? { nil }
-
-        func webView(_ webView: WKWebView, requestMediaCapturePermissionFor origin: WKSecurityOrigin,
-                     initiatedByFrame frame: WKFrameInfo, type: WKMediaCaptureType,
-                     decisionHandler: @escaping @MainActor (WKPermissionDecision) -> Void) { decisionHandler(.deny) }
-
-        func webView(_ webView: WKWebView, runOpenPanelWith parameters: WKOpenPanelParameters,
-                     initiatedByFrame frame: WKFrameInfo,
-                     completionHandler: @escaping @MainActor ([URL]?) -> Void) { completionHandler(nil) }
-
-        func webView(_ webView: WKWebView, runJavaScriptAlertPanelWithMessage message: String,
-                     initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping @MainActor () -> Void) { completionHandler() }
-
-        func webView(_ webView: WKWebView, runJavaScriptConfirmPanelWithMessage message: String,
-                     initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping @MainActor (Bool) -> Void) { completionHandler(false) }
-
-        func webView(_ webView: WKWebView, runJavaScriptTextInputPanelWithPrompt prompt: String,
-                     defaultText: String?, initiatedByFrame frame: WKFrameInfo,
-                     completionHandler: @escaping @MainActor (String?) -> Void) { completionHandler(nil) }
-
         func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
             if !cancelled { fail("I couldn't open this Sense view: \(error.localizedDescription)") }
         }
@@ -249,8 +228,8 @@ private struct SealedSenseWebView: NSViewRepresentable {
                     guard let self else { return }
                     defer { eventTasks[id] = nil }
                     do {
-                        _ = try FaceWindowReply.message(await client.act(.senseViewEvent(
-                            presentation: identity, revision: revision, event: event)))
+                        try await client.act(.senseViewEvent(
+                            presentation: identity, revision: revision, event: event)).checkedAcknowledgement()
                         reportEvent(nil)
                     } catch { reportEvent(error.localizedDescription) }
                 }

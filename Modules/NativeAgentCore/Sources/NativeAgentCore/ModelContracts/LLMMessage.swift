@@ -18,6 +18,16 @@ public struct LLMMessage: Sendable, Equatable {
     public enum Role: String, Sendable, Equatable { case user, assistant, system }
     public let role: Role
     public let content: [LLMContentBlock]
+    private var boundary = false
+    package var isAssistantReply: Bool { role == .assistant && !boundary }
+
+    package static let roomBreak = "[Conversation boundary]"
+
+    package static func separating(_ role: Role) -> Self {
+        var message = Self(role: role == .assistant ? .user : .assistant, content: [.text(roomBreak)])
+        message.boundary = true
+        return message
+    }
 
     public init(
         role: Role,

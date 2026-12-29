@@ -123,13 +123,15 @@ public final class ProviderHolds: Sendable {
         }
     }
 
-    func pass(_ id: UUID, provider: String, model: String, call: LLMCall, moved: @Sendable () async throws -> Void) async throws {
+    func pass(_ id: UUID, provider: String, model: String, call: LLMCall, moved: @Sendable () async throws -> Void) async throws -> Bool {
         var last: ProviderHold?, said: String?
         while true {
             try Self.stopped(call)
             let account = present(provider)
             switch state.withLock({ Self.admit(id, provider: provider, account: account, model: model, state: &$0) }) {
-            case .go(let hold): return passed(id, last == nil ? nil : hold ?? last, call: call)
+            case .go(let hold):
+                passed(id, last == nil ? nil : hold ?? last, call: call)
+                return last != nil
             case .wait(let hold, let wake):
                 attend()
                 try await moved()
@@ -168,9 +170,9 @@ public final class ProviderHolds: Sendable {
         }
     }
 
-    func answered(_ id: UUID, provider: String, model: String) {
+    func answered(_ id: UUID, sent: SentCredential?, provider: String, model: String) {
         let ended = state.withLock { state -> Bool in
-            guard let account = state.waiters[id]?.account else { return false }
+            guard let account = sent?.account ?? state.waiters[id]?.account else { return false }
             var any = false
             for index in state.holds.indices where state.holds[index].sharesLimit(with: provider) && state.holds[index].stands(for: account) {
                 switch state.holds[index].cause {
@@ -188,16 +190,18 @@ public final class ProviderHolds: Sendable {
         if ended { changed(saves: true) }
     }
 
-    func refused(_ id: UUID, provider: String, model: String, cause: ProviderFailure, retryAfter: Int?) {
+    func refused(_ id: UUID, sent: SentCredential?, provider: String, model: String, cause: ProviderFailure, retryAfter: Int?) {
         let now = Date()
-        let listed = cause != .modelUnavailable || ProviderRouter.listed(model, provider: provider,
-            in: ProviderRouter(dataRoot: dataRoot).catalogRows(provider).rows)?.isOffered == true
+        let listed = cause != .modelUnavailable || ProviderRouter(dataRoot: dataRoot).catalogRows(provider).row(model)?.isOffered == true
         state.withLock { state in
-            guard let account = state.waiters[id]?.account else { return }
+            guard let account = sent?.account ?? state.waiters[id]?.account else { return }
             let hold: UUID
             if let index = state.holds.firstIndex(where: {
                 guard $0.stands(for: account) else { return false }
-                if $0.provider != provider { return cause.reportedReason == .window && $0.sharesLimit(with: provider) }
+                if cause.reportedReason == .window {
+                    return $0.cause.reportedReason == .window && $0.sharesLimit(with: provider)
+                }
+                guard $0.provider == provider, $0.cause.reportedReason != .window else { return false }
                 if cause == .modelUnavailable { return $0.cause == .modelUnavailable && $0.models.contains(model) }
                 return $0.cause != .modelUnavailable
             }) {
@@ -209,8 +213,14 @@ public final class ProviderHolds: Sendable {
                 state.holds.append(new)
                 hold = new.id
             }
-            if let run = state.waiters[id]?.asker?.run { state.refusedRuns[hold, default: []].insert(run) }
-            for (held, knocker) in state.knocking where knocker == id { state.knocking[held] = nil }
+            let run = state.waiters[id]?.asker?.run
+            if let run { state.refusedRuns[hold, default: []].insert(run) }
+            for (held, knocker) in state.knocking where knocker == id {
+                if let run, state.holds.contains(where: { $0.id == held && $0.stands(for: account) }) {
+                    state.refusedRuns[held, default: []].insert(run)
+                }
+                state.knocking[held] = nil
+            }
         }
         changed(saves: true)
     }
@@ -282,9 +292,7 @@ public final class ProviderHolds: Sendable {
     }
 
     private func present(_ provider: String) -> ProviderHold.Account {
-        ProviderHold.Account(
-            credential: (try? LLMProviderStatusFeed.credentialFingerprint(providerID: provider, dataRoot: dataRoot)) ?? "",
-            owner: (try? OAuthRefreshBinding.savedAccount(provider, dataRoot: dataRoot)).map(LLMProviderStatusFeed.fingerprint))
+        (try? LLMProviderStatusFeed.credential(providerID: provider, dataRoot: dataRoot)) ?? .init()
     }
 
     private func changed(saves: Bool) {
@@ -337,12 +345,12 @@ public final class ProviderHolds: Sendable {
         var released: [UUID: ProviderHold] = [:]
         for (provider, holds) in Dictionary(grouping: snapshot, by: \.provider) {
             let account = present(provider)
-            let rows: [ProviderModelInfo] = holds.allSatisfy(\.listed) ? [] : ProviderRouter(dataRoot: dataRoot).catalogRows(provider).rows
+            let catalog = holds.allSatisfy(\.listed) ? nil : ProviderRouter(dataRoot: dataRoot).catalogRows(provider)
             for hold in holds {
                 if !hold.stands(for: account) {
                     released[hold.id] = hold
                 } else if !hold.listed, let model = hold.models.first,
-                          ProviderRouter.listed(model, provider: provider, in: rows)?.isOffered == true {
+                          catalog?.row(model)?.isOffered == true {
                     released[hold.id] = hold
                 }
             }

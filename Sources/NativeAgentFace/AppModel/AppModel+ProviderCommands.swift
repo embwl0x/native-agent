@@ -4,12 +4,6 @@ import NativeAgentShared
 
 @MainActor
 extension AppModel {
-    func performSlashBrain(_ route: ChatSlashCommandRoute, argument: String, session: String) async throws -> String {
-        let pick = ChatChoicePick(route, argument)
-        let choice = try await saveChoice(pick, in: session)
-        return pick == nil ? "Chat model: " + choice.model : "Chat brain saved: " + choice.model + " / " + choice.reasoningEffort
-    }
-
     var providerSettingsIssue: String? {
         face.slot(.settings).select("providers.issue", as: SettingsFace.self) { $0?.providers.error }
     }
@@ -38,7 +32,7 @@ extension AppModel {
     @discardableResult
     func loadProvidersForChat() async -> Bool {
         do {
-            _ = try await checkedFaceAct(.refresh(.panel(SidebarItem.providers.rawValue)))
+            try await checkedFaceAct(.refresh(.panel(SidebarItem.providers.rawValue))).checkedAcknowledgement()
             return true
         } catch { setFailureStatus(error, action: "read Providers"); return false }
     }

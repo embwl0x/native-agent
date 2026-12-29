@@ -1,9 +1,43 @@
 import Foundation
 import PersistenceCore
-// Blueprint: | `SenseWire.swift` | Sense wire bounds and request limit validation |
+// Blueprint: | `SenseWire.swift` | Sandbox callback names, payloads, replies and sense output validation |
 
 public enum SenseWire {
-    public static let newsBytes = 4_000, htmlBytes = 256 * 1_024, stateKeyBytes = 256, stateValueBytes = AbilityStore.notebookValueBytes
+    public static let newsBytes = 4_000, htmlBytes = 256 * 1_024
+    public static let progress = "progress", log = "log", logBytes = 2_048
+    public static let callbackBytes = 2 * 1_024 * 1_024
+
+    public enum Reply: String, Sendable {
+        case source = "source_reply", state = "state_reply", app = "app_reply", act = "act_reply"
+        case publish = "publish_reply", present = "present_reply", notify = "notify_reply"
+
+        public var carriesJSON: Bool {
+            switch self {
+            case .source, .state, .app, .act: true
+            case .publish, .present, .notify: false
+            }
+        }
+    }
+
+    public enum Callback: String, Sendable {
+        case sourceRead = "source_read", sourceWatch = "source_watch", sourceCopy = "source_copy"
+        case get = "state_get", set = "state_set", delete = "state_delete", list = "state_list", cas = "state_cas"
+        case appRead = "app_read", act, publish, present, notify
+
+        public var reply: Reply {
+            switch self {
+            case .sourceRead, .sourceWatch, .sourceCopy: .source
+            case .get, .set, .delete, .list, .cas: .state
+            case .appRead: .app
+            case .act: .act
+            case .publish: .publish
+            case .present: .present
+            case .notify: .notify
+            }
+        }
+
+        public var needsPayload: Bool { reply != .source }
+    }
 
     public static func decodePage(_ input: [String: JSONValue], corner: SenseCorner) throws -> NativePage {
         var fields = input
@@ -42,6 +76,4 @@ public enum SenseWire {
         }
         return SenseInteractiveView(senseID: senseID, version: version, title: title, html: html)
     }
-
-    public static func validStateKey(_ key: String) -> Bool { !key.isEmpty && key.utf8.count <= stateKeyBytes }
 }

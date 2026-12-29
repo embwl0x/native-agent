@@ -24,7 +24,7 @@ public enum ChromeSocketIdentity {
         guard let ownStaticCode else { throw ChromeHostIdentity.SigningFailure(check: "socket signer static code", status: errSecCSNoSuchCode) }
         try requireSuccess(unsafe SecCodeCopyDesignatedRequirement(ownStaticCode, [], &ownRequirement), "SecCodeCopyDesignatedRequirement (socket signer)")
         guard let ownRequirement else { throw ChromeHostIdentity.SigningFailure(check: "socket signer requirement", status: errSecCSReqFailed) }
-        try requireSuccess(SecRequirementCopyString(ownRequirement, [], &text), "SecRequirementCopyString (socket signer)")
+        try unsafe requireSuccess(SecRequirementCopyString(ownRequirement, [], &text), "SecRequirementCopyString (socket signer)")
         guard let text else { throw ChromeHostIdentity.SigningFailure(check: "socket signer requirement text", status: errSecCSReqFailed) }
         let source = text as String
         guard source.contains("anchor apple generic"),
@@ -34,7 +34,7 @@ public enum ChromeSocketIdentity {
               ) else { throw ChromeHostIdentity.SigningFailure(check: "socket signer vendor admission", status: errSecCSReqFailed) }
         let pinned = source.replacingCharacters(in: prefix, with: "identifier \"\(identifier)\" and ")
         var requirement: SecRequirement?
-        try requireSuccess(SecRequirementCreateWithString(pinned as CFString, [], &requirement), "SecRequirementCreateWithString (socket peer)")
+        try unsafe requireSuccess(SecRequirementCreateWithString(pinned as CFString, [], &requirement), "SecRequirementCreateWithString (socket peer)")
         guard let requirement else { throw ChromeHostIdentity.SigningFailure(check: "socket peer requirement", status: errSecCSReqFailed) }
         return requirement
     }

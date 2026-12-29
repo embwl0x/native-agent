@@ -39,7 +39,7 @@ public enum DeviceSecretKeychain {
         var item = query(service: service, account: account)
         item[kSecValueData as String] = data
         item[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
-        guard unsafe SecItemAdd(item as CFDictionary, nil) == errSecSuccess else { throw Failure.unavailable }
+        guard SecItemAdd(item as CFDictionary, nil) == errSecSuccess else { throw Failure.unavailable }
         try verifyAcceptedWrite(data, service: service, account: account)
     }
 

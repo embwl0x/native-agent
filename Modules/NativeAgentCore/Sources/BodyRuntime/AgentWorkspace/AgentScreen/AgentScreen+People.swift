@@ -74,7 +74,8 @@ extension AgentScreen {
 
     static func thread(_ contact: Contact, dataRoot: URL, identity: AgentContactIdentity, transcripts: [(String, URL)]) throws -> BridgeChat? {
         let owner = String(contact.id.dropFirst(5))
-        let tail = try ContactThread.mergedLines(dataRoot: dataRoot, owner: owner, tailBytes: 65_536, identity: identity, transcripts: transcripts)
+        let tail = try ContactThread.mergedTranscript(dataRoot: dataRoot, owner: owner, tailBytes: 65_536,
+                                                      identity: identity, transcripts: transcripts).lines
         guard let last = tail.last else { return nil }
         return BridgeChat(id: ContactThread.session(owner: owner), who: contact.id, title: "", at: last.at,
                           heard: tail.last { !$0.mine }?.date, answered: last.mine)

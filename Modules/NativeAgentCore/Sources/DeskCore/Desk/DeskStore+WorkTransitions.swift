@@ -4,7 +4,7 @@ import Foundation
 import PersistenceCore
 import NativeAgentCore
 import Synchronization
-// Blueprint: | `DeskStore+WorkTransitions.swift` | Locked work creation, bounded reservations, idempotent receipts and `updateTitle` |
+// Blueprint: | `DeskStore+WorkTransitions.swift` | File board and system work, change status and record receipts |
 extension DeskStore {
     @discardableResult
     public func createItem(
@@ -60,144 +60,6 @@ extension DeskStore {
             refreshRefs: refreshRefs, waitingOn: waitingOn
         )
     }
-    func addQueueStep(_ incoming: DeskStep, replacing: MyQueue.Entry? = nil, matchingWords: Bool = true, resumeRun: String? = nil,
-                      capturing: Bool = false, addition: String? = nil, handingBack: Bool = false, blockedOn: [String] = []) async throws
-        -> (entry: MyQueue.Entry, change: MyQueue.Change) {
-        try await DurableFiles.withFileLock(opsPath) {
-            let feed = try await readFeedUnlocked()
-            let state = feed.state
-            if replacing == nil, let id = incoming.scheduledJobID,
-               let item = state.items.first(where: { $0.step?.scheduledJobID == id }), let step = item.step {
-                if !item.status.isTerminal,
-                   step.words != incoming.words || step.when != incoming.when || step.rhythm != incoming.rhythm
-                    || step.until != incoming.until || step.aim != incoming.aim || step.say != incoming.say || step.clockStart != incoming.clockStart
-                    || step.status != incoming.status {
-                    throw ToolFailureError("""
-                        Scheduled intention \(id) changed before its migration committed. Reconcile its Desk step and source job before \
-                        relaunching; no scheduler work was retired.
-                        """, effects: .none)
-                }
-                return (MyQueue.Entry(item: item, step: step), .reused)
-            }
-            let same: MyQueue.Entry?
-            if let replacing {
-                guard let current = state.items.first(where: { $0.handle == replacing.item.handle }).flatMap(MyQueue.entry),
-                      current.item.updatedAt == replacing.item.updatedAt else { throw MyQueue.Superseded() }
-                same = current
-            } else if let resumeRun {
-                same = state.items.lazy.filter { MyQueue.resumeRun(findingKey: $0.findingKey) == resumeRun }
-                    .compactMap(MyQueue.entry).max { $0.item.updatedAt < $1.item.updatedAt }
-            } else if incoming.scheduledJobID == nil && matchingWords {
-                let words = Self.equivalentDeskText(incoming.words, preservingPunctuation: true)
-                same = state.items.lazy.compactMap(MyQueue.entry).filter {
-                    $0.item.isOwnWork == (incoming.ownWork == true) && Self.sameCommitment($0.step, incoming)
-                        && Self.equivalentDeskText($0.step.words, preservingPunctuation: true) == words
-                }.max { $0.item.updatedAt < $1.item.updatedAt }
-            } else { same = nil }
-            var step = incoming
-            step.lifeID = try DataRootLife.current(in: dataRoot)
-            if let same {
-                if incoming.source != nil, replacing == nil { step = same.step }
-                if replacing == nil, same.step.sourceTime != nil {
-                    step.when = same.step.when
-                    step.sourceTime = same.step.sourceTime
-                }
-                if replacing == nil { step.quietReport = same.step.quietReport }
-                if replacing == nil { step.aim = step.aim ?? same.step.aim }
-                step.promiseCaptures = incoming.promiseCaptures
-                step.prove = incoming.prove
-                (step.peers, step.elevated, step.fileAccessCeiling) = (same.step.peers, same.step.elevated, same.step.fileAccessCeiling)
-                step.narrow(peers: incoming.peers, elevated: incoming.elevated, access: incoming.fileAccessCeiling)
-                step.preserveOrigin(of: same.step)
-                if replacing == nil { step.best = step.best ?? same.step.best }
-                if step.causalWait != nil, step.action != nil || step.say != nil || step.rhythm != nil {
-                    throw ToolFailureError("Clear wait_for before binding a habit, fixed speech or a repeating rhythm.",
-                                           argumentPath: "$.wait_for", effects: .none)
-                }
-                if incoming.source == nil, replacing == nil, case .userWrites? = MyQueue.When(step.when, card: step.card) {
-                    step.filedAt = DeskClock.commitStamp(notBefore: feed.maxCommittedTs)
-                }
-                if step.when != same.step.when || step.sourceTime != same.step.sourceTime || step.card != same.step.card || step.rhythm != same.step.rhythm {
-                    if step.status?.isCardRelease == true { step.status = nil }
-                    step.filedAt = DeskClock.commitStamp(notBefore: feed.maxCommittedTs)
-                } else if step.status == nil || step.status?.isCardRelease == true,
-                          case .afterCard(let card)? = MyQueue.when(same), MyQueue.cardIsReleased(same, card: card) {
-                    step.status = .cardReleased(card)
-                }
-                if step == same.step, !handingBack, Set(blockedOn).isSubset(of: same.item.blockedOn) { return (same, .reused) }
-                if replacing == nil, let conflict = try await runHold(same.item.handle) { throw conflict }
-            } else {
-                step.filedAt = DeskClock.commitStamp(notBefore: feed.maxCommittedTs)
-            }
-            let title = step.title(dataRoot: dataRoot)
-            let handle = same?.item.handle ?? DeskClock.newHandle()
-            let opening: QueueStepOpening? = try same == nil ? QueueStepOpening(
-                alias: Self.nextAlias(parentHandle: nil, parentAlias: nil, in: feed.reduction), title: title,
-                findingKey: resumeRun.map { "ability.resume:" + $0 }) : nil
-            var bodies = try Self.queueStepBodies(step, opening: opening, after: same?.step)
-            if handingBack, let same {
-                bodies.append(same.item.handBack)
-                bodies.append(.setStatus(status: .todo, blockedReason: nil, waitingOn: nil, progress: nil, assignee: nil, laneOf: nil))
-            }
-            if !blockedOn.isEmpty {
-                let proposed = Self.normalizeBlockers((same?.item.blockedOn ?? []) + blockedOn)
-                try Self.validateBlockedOn(handle: handle, proposed: proposed, in: state)
-                bodies.append(.setBlockedOn(handles: proposed))
-            }
-            if let addition { bodies.append(.appendNote(text: addition, author: "agent")) }
-            if let same, !same.item.isPursuit, same.item.title != title, !capturing || title == step.withheldTitle {
-                bodies.append(.updateTitle(title: title, summary: nil))
-            }
-            let ops = bodies.map { DeskOp(handle: handle, body: $0) }
-            for op in ops {
-                try Self.validateHierarchyTransition(op, in: state)
-                try Self.validatePursuitInvariants(op, in: state, viaGenericPath: false)
-            }
-            let committed = try await commitUnlocked(ops, feed: feed, atomicBatch: (capturing || !blockedOn.isEmpty || step.causalWait != nil) && ops.count > 1)
-            guard let entry = committed.state.items.first(where: { $0.handle == handle }).flatMap(MyQueue.entry) else {
-                throw DeskError.unknownHandle(handle)
-            }
-            return (entry, same == nil ? .added : .updated)
-        }
-    }
-    private static func sameCommitment(_ open: DeskStep, _ incoming: DeskStep) -> Bool {
-        func destination(_ route: JSONValue?) -> JSONValue? {
-            guard var fields = route?.objectValue else { return route }
-            for key in ["replyTo", "correlationId", "workIdentity", "answerExperienceID", "declaredRemote", "senderIsNotOwner"] { fields[key] = nil }
-            return .object(fields)
-        }
-        if let wait = incoming.causalWait {
-            guard open.waitsFor(wait.trigger, sourceTime: wait.sourceTime) else { return false }
-        } else if incoming.source == nil, open.causalWait != nil { return false }
-        let sameTime = incoming.sourceTime.map { open.sourceTime?.follows($0) == true }
-            ?? (open.sourceTime == nil && open.when == incoming.when)
-        return open.origin == incoming.origin && open.session == incoming.session
-            && destination(open.replyRoute) == destination(incoming.replyRoute)
-            && sameTime && open.card == incoming.card && open.rhythm == incoming.rhythm
-            && open.action == incoming.action && open.say == incoming.say && open.until == incoming.until
-            && (open.aim == incoming.aim || open.aim == nil || incoming.aim == nil)
-    }
-    struct QueueStepOpening {
-        let alias: String
-        let title: String
-        let findingKey: String?
-    }
-    static func queueStepBodies(_ step: DeskStep, opening: QueueStepOpening?, after previous: DeskStep?) throws -> [DeskOpBody] {
-        var bodies: [DeskOpBody] = []
-        if let opening {
-            bodies.append(.createItem(alias: opening.alias, kind: .plan, project: MyQueue.project, title: opening.title,
-                parent: nil, summary: nil, assignee: nil, laneOf: nil, origin: .agent, pursuit: nil,
-                findingKey: opening.findingKey))
-            bodies.append(.setStatus(status: .todo, blockedReason: nil, waitingOn: nil,
-                progress: nil, assignee: nil, laneOf: nil))
-        }
-        bodies.append(.addRef(ref: DeskRef(kind: .step(step))))
-        if step.action != previous?.action {
-            let note = try step.action.map { "Habit bound: " + (try $0.serialize(pretty: false)) } ?? "Habit dropped."
-            bodies.append(.appendNote(text: note, author: "agent"))
-        }
-        return bodies
-    }
     private func createItemTransaction(
         kind: DeskKind,
         project: String,
@@ -223,7 +85,7 @@ extension DeskStore {
         let (agentName, assignee) = withAgentIdentity(assignee)
         let refs = try refs.map(beginStep)
         return try await DurableFiles.withFileLock(opsPath) {
-            let feed = try await readFeedUnlocked()
+            let held = try await readHeldUnlocked(), feed = held.feed
             var reduction = feed.reduction
             let priorState = feed.state
             var parentAlias: String?
@@ -251,89 +113,26 @@ extension DeskStore {
                         && Self.equivalentDeskText($0.title) == titleKey
                 }
                 if let existing = matches.first {
-                    var ops: [DeskOp] = []
-                    if let note {
-                        let assigned = Self.agentIdentity(existing.assignee, agent: agentName) ?? ""
-                        guard matches.count == 1, assigned.caseInsensitiveCompare(assignee ?? "") == .orderedSame,
-                              existing.title.caseInsensitiveCompare(title) == .orderedSame,
-                              existing.project.caseInsensitiveCompare(project) == .orderedSame else {
-                            throw ToolFailureError("I found similar work. Use desk.note with the exact number or allow_duplicate for new work.",
-                                argumentPath: "$.title", effects: .none, code: "invalid_input")
-                        }
-                        if existing.notes.last?.text != note.text || existing.notes.last?.author != note.author {
-                            let op = DeskOp(handle: existing.handle, body: .appendNote(text: note.text, author: note.author))
-                            try Self.validateHierarchyTransition(op, in: priorState)
-                            try Self.validatePursuitInvariants(op, in: priorState, viaGenericPath: false)
-                            ops.append(op)
-                        }
-                    }
-                    if let deferUntil { ops.append(try Self.deferOp(existing.handle, until: deferUntil)) }
-                    guard !ops.isEmpty else { return CreateResult(item: existing, reusedEquivalent: true) }
-                    if let conflict = try await runHold(existing.handle) { throw conflict }
-                    let committed = try await commitUnlocked(ops, feed: feed, atomicBatch: ops.count > 1)
-                    guard let item = committed.state.items.first(where: { $0.handle == existing.handle }) else {
-                        throw DeskError.unknownHandle(existing.handle)
-                    }
-                    return CreateResult(item: item, reusedEquivalent: true, committed: committed.ops)
+                    return try await reuseItem(existing, unique: matches.count == 1, agentName: agentName, assignee: assignee,
+                        title: title, project: project, note: note, deferUntil: deferUntil, held: held)
                 }
             }
             let keyed = findingKey.map { key in
                 priorState.items.filter { $0.project == project && $0.findingKey == key }
             } ?? []
-            if !reopenKeyed, keyed.isEmpty, let findingKey,
-               let archived = try await self.archivedRecords().first(where: { $0.project == project && $0.findingKey == findingKey }) {
-                throw DeskError.findingArchived(handle: archived.handle)
+            if !reopenKeyed, keyed.isEmpty, let findingKey {
+                let archive = await self.archiveReading()
+                if let archived = archive.records.first(where: { $0.project == project && $0.findingKey == findingKey }) {
+                    throw DeskError.findingArchived(handle: archived.handle)
+                }
+                if let issue = archive.issue { throw PersistenceCoreError.ioFailure(issue) }
             }
             if !reopenKeyed, let existing = keyed.first,
                existing.status.isTerminal || DeskNextMove.party(existing, dataRoot: dataRoot) == .owner {
-                return CreateResult(item: existing, reusedEquivalent: true)
+                return try CreateResult(existing.handle, reusedEquivalent: true, state: held.now, root: dataRoot)
             }
             if let existing = keyed.first(where: { !$0.status.isTerminal }) ?? keyed.first {
-                var bodies: [DeskOpBody] = []
-                if existing.status.isTerminal {
-                    bodies.append(.setStatus(status: .watch, blockedReason: nil, waitingOn: nil,
-                        progress: nil, assignee: nil, laneOf: nil))
-                }
-                var incomingRefs = refs
-                if let index = incomingRefs.lastIndex(where: { $0.kind.token == "step" }),
-                   case .step(var step) = incomingRefs[index].kind {
-                    if let previous = existing.step {
-                        step.preserveOrigin(of: previous)
-                        step.best = step.best ?? previous.best
-                        step.lifeID = previous.lifeID
-                    }
-                    incomingRefs[index].kind = .step(step)
-                    if !refreshRefs && step != existing.step {
-                        bodies.append(.addRef(ref: DeskRef(kind: .step(step))))
-                    }
-                } else if refreshRefs, let previous = existing.refs.last(where: { $0.kind.token == "step" }),
-                          case .step(let step) = previous.kind, !step.promiseCaptures.isEmpty || step.causalWait != nil {
-                    incomingRefs.append(previous)
-                }
-                let nextTitle = existing.title != title ? title : nil
-                let nextSummary = summary?.isEmpty == false && existing.summary != summary ? summary : nil
-                let nextRefs = refreshRefs && existing.refs.map(\.kind) != incomingRefs.map(\.kind) ? incomingRefs : nil
-                if nextTitle != nil || nextSummary != nil || nextRefs != nil {
-                    bodies.append(.updateTitle(title: nextTitle, summary: nextSummary, refs: nextRefs))
-                }
-                let ops = bodies.map { DeskOp(handle: existing.handle, body: $0) }
-                for op in ops { try Self.validateHierarchyTransition(op, in: priorState) }
-                reduction.apply(ops[...])
-                guard let staged = reduction.item(existing.handle) else {
-                    throw DeskError.unknownHandle(existing.handle)
-                }
-                let newRefs = if !refreshRefs && !staged.status.isTerminal && DeskNextMove.party(staged, dataRoot: dataRoot) != .owner {
-                    Self.missingFilingRefOps(refs, for: staged)
-                } else { [DeskOp]() }
-                let updates = ops + newRefs
-                guard !updates.isEmpty else {
-                    return CreateResult(item: existing, reusedEquivalent: true)
-                }
-                let committed = try await commitUnlocked(updates, feed: feed)
-                guard let item = committed.state.items.first(where: { $0.handle == existing.handle }) else {
-                    throw DeskError.unknownHandle(existing.handle)
-                }
-                return CreateResult(item: item, reusedEquivalent: true)
+                return try await refreshSystemItem(existing, title: title, summary: summary, refs: refs, refreshRefs: refreshRefs, held: held)
             }
             let alias = try Self.nextAlias(parentHandle: parent, parentAlias: parentAlias, in: feed.reduction)
             let handle = DeskClock.newHandle()
@@ -363,13 +162,88 @@ extension DeskStore {
                 }
             }
             if let deferUntil { ops.append(try Self.deferOp(handle, until: deferUntil)) }
-            let committed = try await commitUnlocked(ops, feed: feed, atomicBatch: deferUntil != nil || (note != nil && findingKey == nil))
-            guard let created = committed.state.items.first(where: { $0.handle == handle }) else {
-                throw DeskError.unknownHandle(handle)
-            }
-            return CreateResult(item: created, reusedEquivalent: false, committed: committed.ops)
+            let committed = try await commitUnlocked(ops, feed: feed)
+            return try CreateResult(handle, reusedEquivalent: false, state: committed.state, root: dataRoot, committed: committed.ops)
         }
     }
+    private func reuseItem(_ existing: DeskItem, unique: Bool, agentName: String, assignee: String?, title: String, project: String,
+                           note: (text: String, author: String)?, deferUntil: String?, held: DeskHeld.Value) async throws -> CreateResult {
+        let feed = held.feed, priorState = held.feed.state
+        var ops: [DeskOp] = []
+        if note != nil || deferUntil != nil {
+            let assigned = Self.agentIdentity(existing.assignee, agent: agentName) ?? ""
+            guard unique, assigned.caseInsensitiveCompare(assignee ?? "") == .orderedSame,
+                  existing.title.caseInsensitiveCompare(title) == .orderedSame,
+                  existing.project.caseInsensitiveCompare(project) == .orderedSame else {
+                let action = deferUntil == nil ? "desk.note" : "desk.defer"
+                throw ToolFailureError("I found similar work. Use \(action) with the exact number or allow_duplicate for new work.",
+                    argumentPath: "$.title", effects: .none, code: "invalid_input")
+            }
+        }
+        if let note {
+            if existing.notes.last?.text != note.text || existing.notes.last?.author != note.author {
+                let op = DeskOp(handle: existing.handle, body: .appendNote(text: note.text, author: note.author))
+                try Self.validateHierarchyTransition(op, in: priorState)
+                try Self.validatePursuitInvariants(op, in: priorState, viaGenericPath: false)
+                ops.append(op)
+            }
+        }
+        if let deferUntil { ops.append(try Self.deferOp(existing.handle, until: deferUntil)) }
+        guard !ops.isEmpty else { return try CreateResult(existing.handle, reusedEquivalent: true, state: held.now, root: dataRoot) }
+        try checkHoldsUnlocked([existing], in: priorState)
+        let committed = try await commitUnlocked(ops, feed: feed)
+        return try CreateResult(existing.handle, reusedEquivalent: true, state: committed.state, root: dataRoot, committed: committed.ops)
+    }
+
+    private func refreshSystemItem(_ existing: DeskItem, title: String, summary: String?, refs: [DeskRef], refreshRefs: Bool,
+                                   held: DeskHeld.Value) async throws -> CreateResult {
+        let feed = held.feed, priorState = held.feed.state
+        var reduction = feed.reduction
+        var bodies: [DeskOpBody] = []
+        if existing.status.isTerminal {
+            bodies.append(.setStatus(status: .watch, blockedReason: nil, waitingOn: nil,
+                progress: nil, assignee: nil, laneOf: nil))
+        }
+        var incomingRefs = refs
+        if let index = incomingRefs.lastIndex(where: { $0.kind.token == "step" }),
+           case .step(var step) = incomingRefs[index].kind {
+            if let previous = existing.step {
+                step.preserveOrigin(of: previous)
+                step.best = step.best ?? previous.best
+                step.lifeID = previous.lifeID
+            }
+            incomingRefs[index].kind = .step(step)
+            if !refreshRefs && step != existing.step {
+                bodies.append(.addRef(ref: DeskRef(kind: .step(step))))
+            }
+        } else if refreshRefs, let previous = existing.refs.last(where: { $0.kind.token == "step" }),
+                  case .step(let step) = previous.kind, !step.promiseCaptures.isEmpty || step.causalWait != nil {
+            incomingRefs.append(previous)
+        }
+        let nextTitle = existing.title != title ? title : nil
+        let nextSummary = summary?.isEmpty == false && existing.summary != summary ? summary : nil
+        let nextRefs = refreshRefs && existing.refs.map(\.kind) != incomingRefs.map(\.kind) ? incomingRefs : nil
+        if nextTitle != nil || nextSummary != nil || nextRefs != nil {
+            bodies.append(.updateTitle(title: nextTitle, summary: nextSummary, refs: nextRefs))
+        }
+        let ops = bodies.map { DeskOp(handle: existing.handle, body: $0) }
+        for op in ops { try Self.validateHierarchyTransition(op, in: priorState) }
+        reduction.apply(ops[...])
+        guard let staged = reduction.item(existing.handle) else {
+            throw DeskError.unknownHandle(existing.handle)
+        }
+        let newRefs = if !refreshRefs && !staged.status.isTerminal && DeskNextMove.party(staged, dataRoot: dataRoot) != .owner {
+            Self.missingFilingRefOps(refs, for: staged)
+        } else { [DeskOp]() }
+        let updates = ops + newRefs
+        guard !updates.isEmpty else {
+            return try CreateResult(existing.handle, reusedEquivalent: true, state: held.now, root: dataRoot)
+        }
+        try checkHoldsUnlocked([existing], in: priorState)
+        let committed = try await commitUnlocked(updates, feed: feed)
+        return try CreateResult(existing.handle, reusedEquivalent: true, state: committed.state, root: dataRoot, committed: committed.ops)
+    }
+
     static func deferOp(_ handle: String, until: String?) throws -> DeskOp {
         let trimmed = until?.trimmingCharacters(in: .whitespacesAndNewlines)
         let value = (trimmed?.isEmpty == false) ? trimmed : nil
@@ -407,59 +281,7 @@ extension DeskStore {
             .joined(separator: " ")
     }
     @discardableResult
-    public func openPursuit(
-        project: String,
-        title: String,
-        pursuit: Pursuit,
-        firstStep: DeskStep,
-        summary: String? = nil
-    ) async throws -> (pursuit: DeskItem, step: MyQueue.Entry?, reused: Bool) {
-        guard firstStep.words.trimmedNonEmpty != nil else {
-            throw DeskError.pursuitFieldMissing(reason: "first step is empty")
-        }
-        let cares = Set(pursuit.evidence.citations.compactMap { citation -> String? in
-            if case .care(let id) = citation { return id }
-            return nil
-        })
-        let same: @Sendable (String, String) -> Bool = { Self.equivalentDeskText($0) == Self.equivalentDeskText($1) }
-        return try await DurableFiles.withFileLock(opsPath) {
-            let feed = try await readFeedUnlocked()
-            let current = feed.state
-            let cited = Self.agentPursuits(citing: cares, in: current)
-            if let refused = cited.first(where: \.refusedByUser) {
-                throw DeskError.pursuitCareCanceled(handle: refused.handle)
-            }
-            if let open = cited.first(where: { item in
-                guard !item.status.isTerminal, let held = item.pursuit else { return false }
-                return same(item.title, title) && same(held.why, pursuit.why) && same(held.aim.met, pursuit.aim.met)
-                    && same(held.aim.against ?? "", pursuit.aim.against ?? "")
-                    && same(held.aim.unless ?? "", pursuit.aim.unless ?? "")
-            }) {
-                return (open, MyQueue.entry(open) ?? current.items.first { $0.laneOf == open.handle && !$0.status.isTerminal }.flatMap(MyQueue.entry), true)
-            }
-            let alias = try Self.nextAlias(parentHandle: nil, parentAlias: nil, in: feed.reduction)
-            let handle = DeskClock.newHandle()
-            let opening = DeskOp(
-                handle: handle,
-                body: .openPursuit(
-                    alias: alias, project: project, title: title,
-                    summary: summary, pursuit: pursuit, notify: NotifyPolicy()
-                )
-            )
-            var step = firstStep
-            step.lifeID = try DataRootLife.current(in: dataRoot)
-            step.filedAt = DeskClock.commitStamp(notBefore: feed.maxCommittedTs)
-            let ops = [opening, DeskOp(handle: handle, body: .addRef(ref: DeskRef(kind: .step(step))))]
-            try Self.validatePursuitInvariants(opening, in: current, viaGenericPath: false)
-            let after = try await commitUnlocked(ops, feed: feed, atomicBatch: true).state
-            guard let created = after.items.first(where: { $0.handle == handle }) else {
-                throw DeskError.unknownHandle(handle)
-            }
-            return (created, MyQueue.entry(created), false)
-        }
-    }
-    @discardableResult
-    public func appendWorkReceipt(_ handle: String, receipt: String) async throws -> DeskOp {
+    public func appendWorkReceipt(_ handle: String, receipt: String) async throws -> Edit {
         try await DurableFiles.withFileLock(opsPath) {
             let feed = try await readFeedUnlocked()
             let state = feed.state
@@ -472,7 +294,7 @@ extension DeskStore {
             )
             try Self.validateHierarchyTransition(op, in: state)
             try Self.validatePursuitInvariants(op, in: state, viaGenericPath: false)
-            return try await commitUnlocked([op], feed: feed).ops[0]
+            return try await commitEdit([op], feed: feed)
         }
     }
     package func withAgentIdentity(_ assignee: String?) -> (agent: String, assignee: String?) {
@@ -497,7 +319,7 @@ extension DeskStore {
         note: String? = nil,
         chosenRead: DeskThing? = nil,
         sources: [String] = []
-    ) async throws -> DeskOp {
+    ) async throws -> Edit {
         func normalized(_ value: String?, field: String) throws -> String? {
             guard let value else { return nil }
             let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -523,21 +345,22 @@ extension DeskStore {
         return try await appendValidated(op, note: note, sources: sources)
     }
     @discardableResult
-    public func updateTitle(_ handle: String, title: String? = nil, summary: String? = nil) async throws -> DeskOp {
+    public func updateTitle(_ handle: String, title: String? = nil, summary: String? = nil) async throws -> Edit {
         try await appendValidated(DeskOp(handle: handle, body: .updateTitle(title: title, summary: summary)))
     }
     @discardableResult
-    public func addRef(_ handle: String, ref: DeskRef) async throws -> DeskOp {
+    public func addRef(_ handle: String, ref: DeskRef) async throws -> Edit {
         try await appendValidated(DeskOp(handle: handle, body: .addRef(ref: beginStep(ref))))
     }
-    func attachCapturedStepUnlocked(_ incoming: DeskStep, to expected: DeskItem, addition: String?, handingBack: Bool) async throws {
+    func attachCapturedStepUnlocked(_ incoming: DeskStep, to expected: DeskItem, addition: String?, handingBack: Bool, echo: Bool) async throws {
         let handle = expected.handle
         let feed = try await readFeedUnlocked()
         let state = feed.state
         guard let item = state.items.first(where: { $0.handle == handle }),
               item.updatedAt == expected.updatedAt else { throw MyQueue.Superseded() }
+        try checkHoldsUnlocked([item], in: state)
         var step = incoming
-        step.filedAt = DeskClock.commitStamp(notBefore: item.updatedAt)
+        step.filedAt = incoming.filedAt ?? DeskClock.commitStamp(notBefore: item.updatedAt)
         let title = step.title(dataRoot: dataRoot)
         var ops: [DeskOp] = []
         if item.title != title, title == step.withheldTitle {
@@ -547,11 +370,12 @@ extension DeskStore {
         if handingBack { ops.append(DeskOp(handle: handle, body: item.handBack)) }
         let ref = try beginStep(DeskRef(kind: .step(step)))
         ops.append(DeskOp(handle: handle, body: .addRef(ref: ref)))
+        if echo { ops.append(DeskOp(handle: handle, body: .markHandled(through: nil))) }
         for op in ops {
             try Self.validateHierarchyTransition(op, in: state)
             try Self.validatePursuitInvariants(op, in: state, viaGenericPath: false)
         }
-        try await commitUnlocked(ops, feed: feed, atomicBatch: ops.count > 1)
+        try await commitUnlocked(ops, feed: feed)
     }
     private func beginStep(_ incoming: DeskRef) throws -> DeskRef {
         var ref = incoming
@@ -563,7 +387,7 @@ extension DeskStore {
     }
     @discardableResult
     public func appendNote(_ handle: String, text: String, author: String = "system") async throws -> DeskOp {
-        try await appendValidated(DeskOp(handle: handle, body: .appendNote(text: text, author: author)))
+        try await appendValidated(DeskOp(handle: handle, body: .appendNote(text: text, author: author))).op
     }
     @discardableResult
     public func settleWaits(
@@ -665,15 +489,15 @@ extension DeskStore {
                 DeskOp(handle: $0.handle, body: .setStatus(status: .canceled, blockedReason: nil, waitingOn: nil,
                     progress: nil, assignee: nil, laneOf: nil))
             }
-            return try await commitUnlocked([op] + steps, feed: feed, atomicBatch: !steps.isEmpty).ops[0]
+            return try await commitUnlocked([op] + steps, feed: feed).ops[0]
         }
     }
     @discardableResult
-    public func setCadence(_ handle: String, cadence: Cadence) async throws -> DeskOp {
+    public func setCadence(_ handle: String, cadence: Cadence) async throws -> Edit {
         try await appendValidated(DeskOp(handle: handle, body: .setCadence(cadence: cadence)))
     }
     @discardableResult
-    public func setNotify(_ handle: String, policy: NotifyPolicy) async throws -> DeskOp {
+    public func setNotify(_ handle: String, policy: NotifyPolicy) async throws -> Edit {
         try await appendValidated(DeskOp(handle: handle, body: .setNotify(policy: policy)))
     }
 }

@@ -24,7 +24,9 @@ extension NativeAgentEngine {
 @MainActor
 public final class BodyChatCommands: MacChatTurnPresentationPort {
     private let engine: NativeAgentEngine
-    public private(set) var activeChatSessionId = ""
+    public private(set) var activeChatSessionId = "" {
+        didSet { if oldValue != activeChatSessionId { readAloud.leavingConversation() } }
+    }
     public var macChatTurns: MacChatTurnRuntime { engine.turns.runtime }
     public var macChatClient: TurnRunner { engine.chatClient(profile: .mac) }
     public var knownChatSessionIDs: Set<String> { Set(engine.transcripts.sessions.map(\.id)) }
@@ -234,12 +236,15 @@ public final class BodyChatCommands: MacChatTurnPresentationPort {
         var exchange = attachments.lazy.compactMap { VoiceInputCapture.exchanges[$0.id] }.first
         exchange?.sent = sent
         let heardTo = request.options.hideUserBubble ? nil : readAloud.heardTo(in: target)
+        let clip = attachments.first { $0.utterance != nil }
+        let aloud = clip != nil && readAloud.isOn(in: target)
+        let pause = readAloud.interruption(heardTo, clip: aloud ? clip?.id : nil)
         let started = await startChatTurn(request.text, attachments: attachments,
             sessionId: target, hideUserBubble: request.options.hideUserBubble, requireActiveSession: request.session == nil,
             expectedSelection: expectedSelection, renderer: renderer, inHand: await engine.told(request.inHand, in: target),
             heardTo: heardTo?.withoutSecrets, draftRevision: draftRevision,
-            answerIsHeard: attachments.contains { $0.utterance != nil } && readAloud.isOn(in: target),
-            spokenExchange: exchange, cardShown: request.cardShown,
+            answerIsHeard: aloud, interruptedReading: pause,
+            spokenExchange: exchange, cardShown: request.cardShown, viewpoint: request.viewpoint,
             stillCurrent: stillCurrent, userMessageID: request.messageID)
         switch started.acceptance {
         case .rejected(let message): return .refused(FaceActRouter.failure("send_refused", message))

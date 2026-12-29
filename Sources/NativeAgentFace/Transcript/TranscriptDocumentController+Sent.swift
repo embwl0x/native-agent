@@ -27,7 +27,7 @@ extension TranscriptDocumentController {
             knowsMessage(String(chip.key[..<(chip.key.lastIndex(of: "@") ?? chip.key.endIndex)])) && data.things[chip.key] == nil
         }
         var rows: [Sent] = []
-        let known = drawing.known ? Set(knownBlocks.map(\.messageID)) : nil
+        lazy var known = drawing.known ? self.knownMessageIDs : nil
         var held: [String: SentMessageHold] = [:]
         var previous = newestKnown
         do {

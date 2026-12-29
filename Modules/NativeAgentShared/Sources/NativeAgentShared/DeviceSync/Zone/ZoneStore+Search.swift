@@ -55,7 +55,7 @@ extension ZoneStore {
         guard !names.isEmpty else { return ([], unindexed, next) }
         let slots = Array(repeating: "?", count: names.count).joined(separator: ",")
         let records = try database.read("""
-            SELECT \(Self.columns) FROM thing WHERE name IN (\(slots)) ORDER BY at DESC, name DESC
+            SELECT \(Self.displayColumns) FROM thing WHERE name IN (\(slots)) ORDER BY at DESC, name DESC
             """, names).map { row in
                 guard let thing = Self.thing(row) else { throw CocoaError(.fileReadCorruptFile) }
                 return thing

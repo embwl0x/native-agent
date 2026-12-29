@@ -1,6 +1,7 @@
-// Blueprint: | `HUDScroller.swift` | `HUDScroller`: a scroller on the HUD's glass is a knob, never a track: no slot drawn, a slim capsule of white ink edged in black at the deepest the words' edge reaches (`GlassLook.haloMost`, so it reads at every clearness; it does not follow a pane's own look), opaque white on an opaque edge under Increase Contrast or Reduce Transparency, along the knob AppKit places, centred in a lane of its own width; the transcript's scroll view gets `HUDTranscriptScroller`, its own `TranscriptScroller` (whole-conversation place, thumb and seek, its controller carried over) drawn as the same knob; each knob is put on once, has the scroll view hide it while its content fits and, under the user's Always setting, holds the scroll view to the legacy style even where its maker asked for overlay, so the knob stays while the content overflows, its lane taken beside the content (overlay, the system's choice otherwise, shows and fades it over the content); a subtree added to the pane's hosting root is walked once as it is added (`hold(in:)`), and after that `HUDScrollerWatch` notes each scroll view still owed its knob when a view in it changes frame or scrolls, and the root's next layout settles only those; a scroll view a descendant inserts already at its final frame keeps the system's scroller until something in it moves or scrolls; `grabbed(at:in:)` says the pointer is on a showing knob, asked of the knobs put on, never by walking the pane, so the pane's edge resize yields there |
+// Blueprint: | `HUDScroller.swift` | `HUDScroller`: a scroller on the HUD's glass is a knob, never a track: no slot drawn, a slim capsule of white ink edged in black at the deepest the words' edge reaches (`GlassLook.haloMost`, so it reads at every clearness; it does not follow a pane's own look), opaque white on an opaque edge under Increase Contrast or Reduce Transparency, along the knob AppKit places, centred in a lane of its own width; the transcript's scroll view gets `HUDTranscriptScroller`, its own `TranscriptScroller` (whole-conversation place, thumb and seek, its controller carried over) drawn as the same knob; each knob is put on once, has the scroll view hide it while its content fits and, under the user's Always setting, holds the scroll view to the legacy style even where its maker asked for overlay, so the knob stays while the content overflows, its lane taken beside the content (overlay, the system's choice otherwise, shows and fades it over the content); a subtree added to the pane's hosting root is walked once as it is added (`hold(in:)`), and after that `HUDScrollerWatch` notes each scroll view still owed its knob when a view in it changes frame or scrolls, and one turn of the main queue settles just those, without forcing layout; a scroll view a descendant inserts already at its final frame keeps the system's scroller until something in it moves or scrolls; `grabbed(at:in:)` says the pointer is on a showing knob, asked of the knobs put on, never by walking the pane, so the pane's edge resize yields there |
 
 import AppKit
+import Dispatch
 import NativeAgentShared
 
 protocol HUDKnob: NSScroller {}
@@ -13,11 +14,6 @@ final class HUDScroller: NSScroller, HUDKnob {
     static func hold(in view: NSView) {
         if let scroll = view as? NSScrollView { hold(scroll) }
         for subview in view.subviews { hold(in: subview) }
-    }
-
-    static func settle(in window: NSWindow?) {
-        HUDScrollerWatch.shared.start()
-        HUDScrollerWatch.shared.settle(in: window)
     }
 
     fileprivate static func owed(_ scroll: NSScrollView) -> Bool {
@@ -113,15 +109,13 @@ final class HUDTranscriptScroller: TranscriptScroller, HUDKnob {
 }
 
 @MainActor
-private final class HUDScrollerWatch: NSObject {
+final class HUDScrollerWatch: NSObject {
     static let shared = HUDScrollerWatch()
     let knobs = NSHashTable<NSScroller>.weakObjects()
     private let owed = NSHashTable<NSScrollView>.weakObjects()
-    private var started = false
+    private var pending = false
 
     func start() {
-        guard !started else { return }
-        started = true
         let center = NotificationCenter.default
         center.addObserver(self, selector: #selector(changed(_:)), name: NSView.frameDidChangeNotification, object: nil)
         center.addObserver(self, selector: #selector(changed(_:)), name: NSView.boundsDidChangeNotification, object: nil)
@@ -129,19 +123,26 @@ private final class HUDScrollerWatch: NSObject {
                                                           name: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification, object: nil)
     }
 
-    func settle(in window: NSWindow?) {
-        guard let window, owed.count > 0 else { return }
-        for scroll in owed.allObjects where scroll.window === window {
-            owed.remove(scroll)
-            HUDScroller.hold(scroll)
-        }
+    func stop() {
+        NotificationCenter.default.removeObserver(self)
+        NSWorkspace.shared.notificationCenter.removeObserver(self)
+        owed.removeAllObjects()
+    }
+
+    private func settle() {
+        pending = false
+        let scrolls = owed.allObjects
+        owed.removeAllObjects()
+        for scroll in scrolls where scroll.window is HUDPanel { HUDScroller.hold(scroll) }
     }
 
     @objc private func changed(_ notification: Notification) {
-        guard let view = notification.object as? NSView, let panel = view.window as? HUDPanel,
-              let scroll = (view as? NSScrollView) ?? view.enclosingScrollView, HUDScroller.owed(scroll), !owed.contains(scroll) else { return }
+        guard let view = notification.object as? NSView, view.window is HUDPanel,
+              let scroll = (view as? NSScrollView) ?? view.enclosingScrollView, !owed.contains(scroll), HUDScroller.owed(scroll) else { return }
         owed.add(scroll)
-        panel.holdScrollers()
+        guard !pending else { return }
+        pending = true
+        DispatchQueue.main.async { self.settle() }
     }
 
     @objc private func inkChanged(_ notification: Notification) {

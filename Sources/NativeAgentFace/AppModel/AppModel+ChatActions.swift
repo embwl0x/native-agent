@@ -73,7 +73,7 @@ extension AppModel {
 
     func submitChat(_ text: String, attachments: [FaceAttachment], session: String, whileSelected: Bool = false,
                     messageID: String? = nil, inHand: InHand? = nil,
-                    cardShown: String? = nil) async throws -> (session: String, turn: String?) {
+                    cardShown: String? = nil, viewpoint: MessageViewpoint? = nil) async throws -> (session: String, turn: String?) {
         if messageID == nil, let hold = attachmentHold(attachments) {
             throw WireFailure(code: "attachment_not_ready", message: hold, cause: nil, effects: .none)
         }
@@ -85,7 +85,7 @@ extension AppModel {
         }
         let reply = try await checkedFaceAct(.send(SendRequest(session: session, text: text, attachments: sending,
                                                         expectedSelection: whileSelected ? session : nil, options: options, messageID: messageID,
-                                                        inHand: inHand, cardShown: cardShown)))
+                                                        inHand: inHand, cardShown: cardShown, viewpoint: viewpoint)))
         let accepted = try acceptedConversation(reply)
         guard accepted == session, !accepted.isEmpty else { throw chatProtocolFailure("a send admission.") }
         return (accepted, acceptedTurn(reply))
@@ -110,10 +110,6 @@ extension AppModel {
         case .help:
             try await checkedFaceAct(.appendSlashHelp(session: session)).checkedAcknowledgement()
             return nil
-        case .new:
-            startConversation()
-            return nil
-        case .model, .think, .fast: return try await performSlashBrain(route, argument: argument, session: session)
         case .persona:
             let name = argument.trimmingCharacters(in: .whitespacesAndNewlines)
             let reply = try await checkedFaceAct(.setPreference(key: "chatPersona", value: .string(name)))
@@ -123,10 +119,11 @@ extension AppModel {
             }
             _ = try reply.checkedCommit()
             return "My persona is now " + name + " in all conversations."
-        case .remember, .note:
-            let act: FaceAct = route == .remember ? .remember(text: argument) : .commitNote(text: argument)
-            try await checkedFaceAct(act).checkedAcknowledgement()
-            return route == .remember ? "Memory saved" : "Note committed"
+        case .remember:
+            return try await checkedFaceAct(.remember(text: argument, reply: false)).checkedMemorySave()
+        case .note:
+            try await checkedFaceAct(.commitNote(text: argument)).checkedAcknowledgement()
+            return "Note committed"
         case .scratch:
             let parts = argument.split(maxSplits: 1, whereSeparator: \.isWhitespace)
             let result = try await checkedFaceAct(.writeScratch(session: session, key: String(parts[0]), value: String(parts[1]))).checkedValue()

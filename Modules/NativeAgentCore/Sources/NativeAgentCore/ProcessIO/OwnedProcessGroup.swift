@@ -13,7 +13,7 @@ public final class OwnedProcessGroup: Sendable {
         consuming func reap(error: inout Int32) -> Self? {
             var status: Int32 = 0
             var result: pid_t
-            repeat { result = waitpid(pid, &status, 0) } while result == -1 && errno == EINTR
+            repeat { result = unsafe waitpid(pid, &status, 0) } while result == -1 && errno == EINTR
             if result == pid { return nil }
             error = errno
             return self
@@ -84,7 +84,7 @@ public final class OwnedProcessGroup: Sendable {
             guard directoryDescriptor >= 0 else { throw POSIXError(.EBADF) }
             try checked(unsafe posix_spawn_file_actions_addfchdir(&actions, directoryDescriptor))
         }
-        if let directory { try checked(unsafe posix_spawn_file_actions_addchdir_np(&actions, directory.path)) }
+        if let directory { try checked(unsafe posix_spawn_file_actions_addchdir(&actions, directory.path)) }
         for (value, target) in [(input, STDIN_FILENO), (output, STDOUT_FILENO), (errors, STDERR_FILENO)] {
             guard let value else {
                 try checked(unsafe posix_spawn_file_actions_addinherit_np(&actions, target))
@@ -111,15 +111,15 @@ public final class OwnedProcessGroup: Sendable {
             guard inherited >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
             try checked(unsafe posix_spawn_file_actions_adddup2(&actions, inherited, inheritedDescriptor.target))
         }
-        let argv = ([executable] + arguments).map { unsafe strdup($0) }
-        let envp = environment.sorted { $0.key < $1.key }.map { unsafe strdup("\($0.key)=\($0.value)") }
-        defer { argv.forEach { unsafe free($0) }; envp.forEach { unsafe free($0) } }
-        guard argv.allSatisfy({ $0 != nil }), envp.allSatisfy({ $0 != nil }) else { throw POSIXError(.ENOMEM) }
-        let args = argv + [nil], env = envp + [nil]
+        let argv = unsafe ([executable] + arguments).map { unsafe strdup($0) }
+        let envp = unsafe environment.sorted { $0.key < $1.key }.map { unsafe strdup("\($0.key)=\($0.value)") }
+        defer { unsafe argv.forEach { unsafe free($0) }; unsafe envp.forEach { unsafe free($0) } }
+        guard unsafe argv.allSatisfy({ unsafe $0 != nil }), unsafe envp.allSatisfy({ unsafe $0 != nil }) else { throw POSIXError(.ENOMEM) }
+        let args = unsafe argv + [nil], env = unsafe envp + [nil]
         var pid: pid_t = 0
         let result = args.withUnsafeBufferPointer { args in
             env.withUnsafeBufferPointer { env in
-                guard let arguments = unsafe args.baseAddress, let environment = unsafe env.baseAddress else { return EINVAL }
+                guard let arguments = args.baseAddress, let environment = env.baseAddress else { return EINVAL }
                 return unsafe posix_spawn(&pid, executable, &actions, &attributes, arguments, environment)
             }
         }
@@ -243,7 +243,7 @@ public final class OwnedProcessGroup: Sendable {
         while capacity <= 16_384 {
             var pids = [pid_t](repeating: 0, count: capacity)
             errno = 0
-            let used = proc_listpids(UInt32(PROC_PGRP_ONLY), UInt32(pid), &pids, Int32(pids.count * MemoryLayout<pid_t>.stride))
+            let used = unsafe proc_listpids(UInt32(PROC_PGRP_ONLY), UInt32(pid), &pids, Int32(pids.count * MemoryLayout<pid_t>.stride))
             guard used > 0, used % Int32(MemoryLayout<pid_t>.stride) == 0 else {
                 throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
             }
@@ -275,22 +275,22 @@ public final class OwnedProcessGroup: Sendable {
     private func recordLeaderExit() throws {
         try state.withLock { state in
             guard state.exitStatus == nil else { return }
-            var info = siginfo_t()
+            var info = unsafe siginfo_t()
             var observed: Int32
-            repeat { observed = waitid(P_PID, id_t(pid), &info, WEXITED | WNOWAIT) }
+            repeat { observed = unsafe waitid(P_PID, id_t(pid), &info, WEXITED | WNOWAIT) }
             while observed == -1 && errno == EINTR
             guard observed == 0 else {
                 let cause = NSError(domain: NSPOSIXErrorDomain, code: Int(errno)).localizedDescription
                 throw NSError(domain: "NativeAgent.ProcessExit", code: 4, userInfo: [NSLocalizedDescriptionKey:
                     "Process group leader \(pid) exit read failed: \(cause). It remains owned."])
             }
-            guard info.si_pid == pid,
-                  info.si_code == CLD_EXITED || info.si_code == CLD_KILLED || info.si_code == CLD_DUMPED else {
+            guard unsafe info.si_pid == pid,
+                  unsafe info.si_code == CLD_EXITED || info.si_code == CLD_KILLED || info.si_code == CLD_DUMPED else {
                 throw NSError(domain: "NativeAgent.ProcessExit", code: 5, userInfo: [NSLocalizedDescriptionKey:
                     "Process group leader \(pid) has no checked exit observation. It remains owned."])
             }
-            state.exitStatus = info.si_status
-            state.exitedBySignal = info.si_code != CLD_EXITED
+            state.exitStatus = unsafe info.si_status
+            state.exitedBySignal = unsafe info.si_code != CLD_EXITED
         }
     }
 

@@ -188,19 +188,15 @@ extension NativeCognitionRuntime {
 
     private func runResidualRepairDeadline(generation: UInt64) async {
         guard generation == residualDeadline.generation else { return }
-        let opportunity = await organismKernel.residualRepairOpportunity()
-        guard generation == residualDeadline.generation else { return }
-        guard opportunity.ready else {
-            await rescheduleResidualRepairDeadline()
-            return
-        }
-        var repaired = false
+        var unapplied = true
         do {
-            let receipt = try await organismKernel.runResidualRepairIfDue {
+            let repair = try await organismKernel.runResidualRepairIfDue {
                 await self.residualDeadline.generation == generation
             }
-            if let receipt {
-                repaired = true
+            switch repair {
+            case .notDue: unapplied = false
+            case .applied(let receipt):
+                unapplied = false
                 await settle {
                     let saved = await self.persistOrganismContinuity(reason: "residual_pressure_repair")
                     await self.publishRuntimeChange(reason: "residual_repair:completed")
@@ -208,7 +204,8 @@ extension NativeCognitionRuntime {
                         : MindClockResult("failed", "repaired residual pressure in memory; continuity was not saved")
                     await self.beat(.residualRepair, result.recording(receipt))
                 }
-            } else if generation == residualDeadline.generation {
+            case .unapplied:
+                guard generation == residualDeadline.generation else { return }
                 beat(.residualRepair, .init("nothing", "no bounded field repair was applied"))
             }
         } catch {
@@ -216,18 +213,18 @@ extension NativeCognitionRuntime {
             beat(.residualRepair, .init("failed", DreamPart.redact(error.localizedDescription)))
         }
         guard generation == residualDeadline.generation else { return }
-        await rescheduleResidualRepairDeadline(afterUnappliedPass: !repaired)
+        await rescheduleResidualRepairDeadline(afterUnappliedPass: unapplied)
     }
 
     public func repairDueResidualForDoctor() async -> Bool {
         await bootstrap()
         guard !isAdmissionClosed else { return false }
         guard await organismKernel.residualRepairOpportunity().ready else { return false }
-        let before = await organismKernel.snapshot().dreamRepairSummary.receiptCount
+        let before = await organismKernel.repairReceiptCount
         let generation = residualDeadline.invalidate()
         await OneClock.at(dataRoot).release(held: residualDeadlineID, order: generation)
         await runResidualRepairDeadline(generation: generation)
-        let after = await organismKernel.snapshot().dreamRepairSummary.receiptCount
+        let after = await organismKernel.repairReceiptCount
         let stillReady = await organismKernel.residualRepairOpportunity().ready
         return after > before && !stillReady
     }
@@ -265,13 +262,14 @@ extension NativeCognitionRuntime {
             await rescheduleCognitionMaintenanceDeadline()
             return
         }
+        let tickStart = ContinuousClock.now
         let outcome = await runMaintenance(reason: "cognition_maintenance_deadline")
-        await reportLoopOutcome(loopId: "cognition_maintenance", outcome: outcome)
+        await reportLoopOutcome(loopId: "cognition_maintenance", outcome: outcome, since: tickStart)
     }
 
     func reportLoopOutcome(
         loopId: String,
-        outcome: LoopTickOutcome
+        outcome: LoopTickOutcome, since start: ContinuousClock.Instant
     ) async {
         let tick: LoopTickOutcome
         switch outcome {
@@ -283,13 +281,13 @@ extension NativeCognitionRuntime {
             tick = .failed(error: String(error.prefix(180)))
         }
         await SenseCore.BackgroundLoopLifetimes.shared
-            .recordOutOfBandOutcome(loopId: loopId, outcome: tick)
+            .recordOutOfBandOutcome(loopId: loopId, outcome: tick, duration: ContinuousClock.now - start)
     }
 
     public func reanchorDeadlinesAfterWake() async {
         guard bootstrapTask != nil, !isAdmissionClosed else { return }
         sourceWakes.canonDirty = true
-        sourceWakes.horizonDirty = true
+        sourceWakes.horizon.dirty = HorizonSource.all
         sourceWakes.clockDirty = true
         await sourceTimesChanged(force: true)
         await rescheduleCognitionMaintenanceDeadline(force: true)

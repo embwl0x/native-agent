@@ -261,20 +261,26 @@ extension MacControl {
             .filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
             .map(Self.shownTitle)
     }
+    static func windows<Window>(_ windows: [Window], titled wanted: String, title: (Window) -> String?) -> (found: [Window], exact: Bool) {
+        func plain(_ text: String) -> String { text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+        let wanted = plain(wanted)
+        guard !wanted.isEmpty else { return ([], false) }
+        let titled = windows.compactMap { window in title(window).map { (window, plain($0)) } }
+        let exact = titled.filter { $0.1 == wanted }
+        return ((exact.isEmpty ? titled.filter { $0.1.hasPrefix(wanted) } : exact).map(\.0), !exact.isEmpty)
+    }
     private func namedWindowMissing(_ title: String, pid: Int32?, started: Date, context: MacOperationContext) -> MacControlResult {
         let name = pid.flatMap { accessibilitySource(context: context).appInfo(pid: $0)?.name } ?? "The app"
         let titles = pid.map { shownWindowTitles(pid: $0, context: context) } ?? []
         let named = title.trimmingCharacters(in: .whitespacesAndNewlines)
-        if titles.filter({ $0.trimmingCharacters(in: .whitespacesAndNewlines).caseInsensitiveCompare(named) == .orderedSame }).count > 1 {
+        if Self.windows(titles, titled: named, title: { $0 }).found.count > 1 {
             return MacControlResult(ok: false, action: "look", output: .object([
                 "error": .string("window_ambiguous"), "status": .string("window_ambiguous"),
                 "windows": .array(titles.map(JSONValue.string)),
-                "message": .string("I found several windows titled \"\(named)\" in \(name). Nothing was sent.")
+                "message": .string("Several windows of \(name) are titled \"\(named)\" or begin with it: \(titles.joined(separator: ", ")). Give one's whole title. Nothing was sent.")
             ]), error: "window_ambiguous", durationMs: Int(now().timeIntervalSince(started) * 1000))
         }
-        if let away = pid.flatMap(MacWindowStanding.unread), away.titles.contains(where: {
-            $0.trimmingCharacters(in: .whitespacesAndNewlines).caseInsensitiveCompare(named) == .orderedSame
-        }) {
+        if let away = pid.flatMap(MacWindowStanding.unread), !Self.windows(Array(away.titles), titled: named, title: { $0 }).found.isEmpty {
             return MacControlResult(ok: false, action: "look", output: .object([
                 "error": .string("window_other_space"), "status": .string("window_other_space"), "window": .string(named),
                 "window_state": .string(away.place.rawValue),
@@ -285,7 +291,7 @@ extension MacControl {
         return MacControlResult(ok: false, action: "look", output: .object([
             "error": .string("window_not_found"), "status": .string("window_not_found"),
             "window": .string(named), "windows": .array(titles.map(JSONValue.string)),
-            "message": .string("\(name) has no single window titled \"\(named)\". "
+            "message": .string("\(name) has no window titled \"\(named)\" or beginning with it. "
                 + (titles.isEmpty ? "It has no titled window." : "Its windows: " + titles.joined(separator: ", ") + ".")
                 + " Nothing was read."),
         ]), error: "window_not_found", durationMs: Int(now().timeIntervalSince(started) * 1000))
@@ -392,38 +398,32 @@ extension MacControl {
         return "(a protected title)"
     }
     private func perceiveLook(_ looking: MacLookCapture, read: MacAXRead, body: [String: JSONValue], context: MacOperationContext) -> MacLookPerception {
-        let grade = looking.grade
-        let carried = looking.carried
+        let fourVerbs = body["app_map"] == .bool(true) && looking.grade == "look"
         var seam = looking.seam
         seam.merge(read.snapshot.readGapsJSON) { _, gap in gap }
-        let secretContext = MacScreenViewTextRedaction.nodeSecretContext(read.snapshot.nodes)
-        let percept = (carried == nil ? nil : context.capture?.percept) ?? MacPerceptionCompiler.compile(
-            snapshot: read.snapshot,
-            secretContext: secretContext,
-            app: read.app,
-            windowTitle: read.rootTitle,
-            focusPath: read.focusPath,
+        let reading = MacPerceptionCompiler.Reading(read.snapshot)
+        let percept = (looking.carried == nil ? nil : context.capture?.percept) ?? MacPerceptionCompiler.compile(reading,
+            app: read.app, windowTitle: read.rootTitle, focusPath: read.focusPath,
             maxAffordances: body["max_affordances"]?.integerValue.flatMap(Int.init(exactly:)) ?? MacPerceptionCompiler.maxAffordances,
-            uncapped: body["app_map"] == .bool(true) && grade == "look"
-        )
-        let fourVerbs = body["app_map"] == .bool(true) && grade == "look"
-        let redactedNodes = fourVerbs ? read.snapshot.nodes.map {
-            JSONValue.object(MacScreenViewTextRedaction.redactedNodeFields($0, valueChars: .max, context: secretContext))
-        } : []
+            uncapped: fourVerbs)
+        let needsMaterial = fourVerbs && (seam["chromium_family"] == .bool(true) || body["sense_material"] == .bool(true))
+        let captureTree = fourVerbs && context.appCapture != nil && read.app?.bundleIdentifier != nil
+        let redactedNodes = needsMaterial || captureTree ? read.snapshot.nodes.map {
+            JSONValue.object(MacScreenViewTextRedaction.redactedNodeFields($0, valueChars: .max, context: reading.secretContext))
+        } : nil
         if fourVerbs, read.section == nil, !read.snapshot.truncationReasons.contains("time_budget") {
             context.capture?.walked = (read, seam)
         }
-        let needsMaterial = fourVerbs && (seam["chromium_family"] == .bool(true) || body["sense_material"] == .bool(true))
-        let accessibility: [String: JSONValue]? = needsMaterial || (fourVerbs && context.appCapture != nil && read.app?.bundleIdentifier != nil) ? {
+        let accessibility: [String: JSONValue]? = redactedNodes.map { nodes in
             let snapshot = read.snapshot
             return [
-                "nodes": .array(redactedNodes), "count": .int(Int64(redactedNodes.count)),
+                "nodes": .array(nodes), "count": .int(Int64(nodes.count)),
                 "truncated": .bool(snapshot.truncated),
                 "truncation_reasons": .array(snapshot.truncationReasons.map(JSONValue.string)),
                 "skipped_at_least": .int(Int64(snapshot.skippedAtLeast)),
             ]
-        }() : nil
-        let material = needsMaterial ? accessibility.map { ["accessibility": JSONValue.object($0)] } : nil
+        }
+        let material = needsMaterial ? accessibility.map(JSONValue.object) : nil
         let windowKind = fourVerbs
             ? MacKnownControl.windowKind(role: read.windowIdentity?.role, subrole: read.windowIdentity?.subrole)
             : nil
@@ -448,19 +448,20 @@ extension MacControl {
             readContent?.record(.string(frameId), content: .string("<frame>"))
             readContent?.depend(on: dependency)
         }
-        if fourVerbs, let capture = context.appCapture, let bundle = read.app?.bundleIdentifier, var tree = accessibility {
+        let capturedControls = captureTree ? percept.controlJSON : nil
+        if let capturedControls, let capture = context.appCapture, let bundle = read.app?.bundleIdentifier, var tree = accessibility {
             tree["seam"] = .object(seam)
             tree["frame_id"] = .string(frameId)
             tree["app_bundle_id"] = .string(bundle)
-            tree["affordances"] = .array(percept.affordances.map { $0.toJSON() })
+            tree["affordances"] = .array(capturedControls)
             tree["window_identity"] = read.windowIdentity?.toJSON()
             tree["renderer_wait_note"] = seam["renderer_wait_note"]
             let seen = JSONValue.object(tree)
             context.recording { capture.record(bundleID: bundle, tree: seen) }
         }
         looking.seam = seam
-        return MacLookPerception(percept: percept, fourVerbs: fourVerbs, redactedNodes: redactedNodes, material: material,
-            windowKind: windowKind, capturedAt: capturedAt, frameId: frameId)
+        return MacLookPerception(percept: percept, fourVerbs: fourVerbs, reading: reading, redactedNodes: redactedNodes,
+            capturedControls: capturedControls, material: material, windowKind: windowKind, capturedAt: capturedAt, frameId: frameId)
     }
     private func renderLook(
         _ looking: MacLookCapture, read: MacAXRead, perception: MacLookPerception, body: [String: JSONValue],
@@ -472,7 +473,6 @@ extension MacControl {
         let limits = looking.limits
         let percept = perception.percept
         let fourVerbs = perception.fourVerbs
-        let redactedNodes = perception.redactedNodes
         let capturedAt = perception.capturedAt
         let frameId = perception.frameId
         let nativePage: NativePage?
@@ -481,7 +481,7 @@ extension MacControl {
         let menuReading = fourVerbs ? read.app.map { menuBarReading(pid: $0.processIdentifier, context: context) } : nil
         do {
             if fourVerbs {
-                let compilation = try MacScreenPageCompiler.compile(snapshot: read.snapshot, redactedNodes: redactedNodes,
+                let compilation = try MacScreenPageCompiler.compile(perception.reading, redactedNodes: perception.redactedNodes,
                     percept: percept, frameID: frameId,
                     isFront: anchoredApp.map { accessibilitySource(context: context).frontmostApp()?.processIdentifier == $0.processIdentifier } ?? true,
                     menuReading: menuReading,
@@ -499,12 +499,15 @@ extension MacControl {
         let captureStamp = JSONValue.string(NativeTimestampFormat.plainZulu(capturedAt))
         var envelope = lookEnvelope(looking, read: read, perception: perception, captureStamp: captureStamp,
             nativePageBlocks: nativePageBlocks, context: context)
+        let display = percept.displayReadouts()
+        envelope["glance"] = .string(percept.glanceLine(leading: display.rows.first))
         if unreadableEditorCount > 0 { envelope["unreadable_editor_count"] = .int(Int64(unreadableEditorCount)) }
         if menuReading?.incomplete == true { envelope["menu_incomplete"] = .bool(true) }
         let rendering: JSONValue?
         do {
             rendering = grade == "look"
-                ? try percept.lookJSON(byteBudget: fourVerbs ? nil : MacPerceptionCompiler.lookByteBudget,
+                ? try percept.lookJSON(display: display, controls: perception.capturedControls ?? percept.controlJSON,
+                    byteBudget: fourVerbs ? nil : MacPerceptionCompiler.lookByteBudget,
                     envelope: { envelope.merging($0) { _, look in look } })
                 : nil
         } catch {
@@ -540,7 +543,7 @@ extension MacControl {
             ),
             completeWindow: fourVerbs
         )
-        if let bundle = read.app?.bundleIdentifier, let retained = context.appCapture {
+        if perception.capturedControls == nil, let bundle = read.app?.bundleIdentifier, let retained = context.appCapture {
             let affordances = output["affordances"] ?? .array([])
             context.recording { retained.augment(bundleID: bundle, fields: ["affordances": affordances]) }
         }
@@ -571,7 +574,6 @@ extension MacControl {
         let limits = looking.limits
         let runningApps = looking.runningApps
         let percept = perception.percept
-        let material = perception.material
         let windowKind = perception.windowKind
         let frameId = perception.frameId
         context.recording { [readContent = context.readContent] in
@@ -608,20 +610,16 @@ extension MacControl {
             let others = shownWindowTitles(pid: pid, except: read.root, context: context)
             if !others.isEmpty { output["other_windows"] = .array(others.map(JSONValue.string)) }
         }
-        if let material {
-            for (key, value) in material { output[key] = value }
-        }
+        if let material = perception.material { output["accessibility"] = material }
         if let windowKind { output["window_kind"] = .string(windowKind) }
         if let nativePageBlocks { output["native_page_blocks"] = nativePageBlocks }
         if grade == "glance" {
-            output["glance"] = .string(percept.glanceLine())
             output["addressable_handles"] = .int(Int64(percept.affordances.count))
             output["how_to_read"] = .string(
                 "One summary line; this frame has \(percept.affordances.count) labeled controls. "
                 + "Use app {action:\"mac.look\",args:{part:\"controls\"}} to inspect controls, or mac.read for document text."
             )
         } else if grade == "look" {
-            output["glance"] = .string(percept.glanceLine())
             output["how_to_read"] = .string(
                 "`affordances` are the things you can act on, each with a stable `handle` for "
                 + "THIS frame_id; `path` records observed topology. Unknown or drifted handles require a fresh look. `unlabeled` counts the "
@@ -674,8 +672,10 @@ private final class MacLookCapture {
 private struct MacLookPerception {
     let percept: MacLookPercept
     let fourVerbs: Bool
-    let redactedNodes: [JSONValue]
-    let material: [String: JSONValue]?
+    let reading: MacPerceptionCompiler.Reading
+    let redactedNodes: [JSONValue]?
+    let capturedControls: [JSONValue]?
+    let material: JSONValue?
     let windowKind: String?
     let capturedAt: Date
     let frameId: String

@@ -6,7 +6,7 @@
   "record": {
     "description": "Draw the Desk from its packet: the selection, what I'm on now, what I made and the table, what is next, what is set aside, what is over by day, then timers, the night and my own upkeep.",
     "actions": [], "inputSchema": {"type": "object",
-      "required": ["items","waiting","keys","unavailable","activity","jobs","timedHelpers","missedHelpers","timers","deferPresets"]}
+      "required": ["items","keys","deferPresets"]}
   }
 }
 */
@@ -82,7 +82,7 @@ function face(input) {
     // A piece is something I made, laid on an item. A person reads its own title and what it is, and its row opens the piece itself:
     // in Make on the Mac, as its own page on the phone and at the agent's door.
     const PIECE_ACTION = {"copy-reference": "Copy reference"};
-    const WHAT = {picture: "a picture", page: "a page", document: "a document", sheet: "a table", board: "a whiteboard", view: "a live view", file: "a file"};
+    const WHAT = {film: "a film", picture: "a picture", page: "a page", document: "a document", sheet: "a table", board: "a whiteboard", view: "a live view", file: "a file"};
     const pieceTitle = piece => piece.title === null ? "Something I made" : piece.title;
     const versionsLine = n => n === 1 ? "one version" : spelled(n) + " versions";
     function pieceLine(piece) {
@@ -121,10 +121,10 @@ function face(input) {
         let used = 0, end = 0;
         for (const c of text) {
             const point = c.codePointAt(0), size = point < 0x80 ? 1 : point < 0x800 ? 2 : point < 0x10000 ? 3 : 4;
-            if (used + size > limit) return {text: text.slice(0, end), cut: true};
+            if (used + size > limit) return {text: text.slice(0, end), cut: true, used};
             used += size; end += c.length;
         }
-        return {text, cut: false};
+        return {text, cut: false, used};
     }
 
     const items = input.items.slice().sort((a, b) =>
@@ -281,6 +281,21 @@ function face(input) {
         }
     }
 
+    // What the Desk has open, for the ask bar and the agent's page read. A title is one line there, so its line breaks become spaces.
+    const opened = selected === null || !selected.found ? null : selected.kind === "execution"
+        ? {link: "page:desk/execution:" + selected.id, title: selected.title.replace(/\s+/g, " ").trim()}
+        : {link: "page:desk/" + selected.handle, title: (selected.title + " · desk." + selected.alias).replace(/\s+/g, " ").trim()};
+    const sectionLimit = 64;
+    function addSlice(t) {
+        if (t.slice && sections.length < sectionLimit) sections.splice(1, 0, {id: "selected-table-slice", title: "This item on the table",
+            block: {kind: "leaf", key: "selected-table-slice", leaf: "table_slice", ref: t.ref, ids: t.slice.ids, alt: t.slice.reading}});
+    }
+    if (input.detail) {
+        sections.length = Math.min(sections.length, sectionLimit);
+        addSlice(input.table);
+        return row({title: "Desk", opened, sections});
+    }
+
     const gone = input.unavailable, families = new Set();
     if (gone.jobs === null) {
         const working = item => !item.requiresOwnerInput && item.activity === "working";
@@ -426,7 +441,13 @@ function face(input) {
     }
     const laid = [...laidOn.values()].map(({piece, places}) => "- " + pieceTitle(piece) + " · " + pieceLine(piece) + " · " + piece.ref
         + " · on " + [...places].join(" and on "));
-    const cut = laid.findIndex((_, i) => utf8Fit(laid.slice(0, i + 1).join("\n"), 8000).cut), told = cut < 0 ? laid : laid.slice(0, cut);
+    let remaining = 8000;
+    const cut = laid.findIndex(entry => {
+        const fit = utf8Fit(entry, remaining);
+        remaining -= fit.used + 1;
+        return fit.cut;
+    });
+    const told = cut < 0 ? laid : laid.slice(0, cut);
     if (input.made || laid.length) sections.push({id: "made", title: "What I made", block: {kind: "leaf", key: "made", leaf: "made", ref: "make",
         alt: "The newest things I made." + (told.length ? " On live items:\n" + told.join("\n") : "")
             + (told.length < laid.length ? "\nNot listed here: " + (laid.length - told.length) + " more on live items. Each item lists every piece on it." : "")
@@ -509,7 +530,6 @@ function face(input) {
             id: index ? "my-marks-" + index : "my-marks", title: index ? "My own upkeep, older" : "My own upkeep",
             ...(index ? {} : {footer}), style: "list", rows, folded: true}));
     }
-    const sectionLimit = 64;
     sections.length = Math.min(sections.length, input.table ? sectionLimit - 1 : sectionLimit);
     if (input.table) {
         const t = input.table, key = "piece:" + t.ref;
@@ -533,12 +553,7 @@ function face(input) {
                 alt: t.reading}},
                 empty ? afterLivePosition : tablePosition);
         }
-        if (t.slice && sections.length < sectionLimit) sections.splice(1, 0, {id: "selected-table-slice", title: "This item on the table",
-            block: {kind: "leaf", key: "selected-table-slice", leaf: "table_slice", ref: t.ref, ids: t.slice.ids, alt: t.slice.reading}});
+        addSlice(t);
     }
-    // What the Desk has open, for the ask bar and the agent's page read. A title is one line there, so its line breaks become spaces.
-    const opened = selected === null || !selected.found ? null : selected.kind === "execution"
-        ? {link: "page:desk/execution:" + selected.id, title: selected.title.replace(/\s+/g, " ").trim()}
-        : {link: "page:desk/" + selected.handle, title: (selected.title + " · desk." + selected.alias).replace(/\s+/g, " ").trim()};
     return row({title: "Desk", line: input.headline, opened, sections});
 }

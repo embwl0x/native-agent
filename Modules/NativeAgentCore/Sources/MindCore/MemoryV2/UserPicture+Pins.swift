@@ -24,7 +24,7 @@ extension UserPicture {
               MemoryRecordDisclosurePolicy.isTemporallyEligible(validTo: memory.validTo, at: now),
               !MemoryStorage.metadataFlag(memory.metadata, MemoryStorage.pendingAdmissionKey),
               MemoryCandidateQuality.isDurableCandidate(text: memory.content) else { return nil }
-        let content = MemoryTextClip.memoryDisplayText(memory.content.replacingOccurrences(of: "\n", with: " "), kind: kind)
+        let content = MemoryTextClip.memoryDisplayText(memory.wording.replacingOccurrences(of: "\n", with: " "), kind: kind)
         return content.isEmpty ? nil : content
     }
 

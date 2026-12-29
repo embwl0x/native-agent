@@ -1,9 +1,10 @@
+import DeskCore
 import Foundation
 import MacNerves
 import NativeAgentShared
 import PersistenceCore
 import SenseCore
-// Blueprint: | `LiveFaces+Read.swift` | A live face's declared reads (`{action, args?, on?, every?}`, at most 8, every at least 5 seconds; a `turn.plan` cause in a saved read is let go, since no turn has a plan) and each read's answer as the face reads it (`{value, at, age, stale}`, `value` what an ability's run returned without its run receipt, and any other action's answer without the door's receipt, a change in value, drawing, error or error code reaching the view, `{error, at, age, stale}`, or a failed re-read's `error` beside the last good `value` and `at`, stale; a stale answer also says `confirmed`, the last time a read gave it; `past` holds its good answers as they changed, `[{at, age, value}]`, every answer merged into it by one bounded merge, at most 120 within the last hour and 256 KB, kept while the face is held, filtered by age when it draws and given only the room the face input has left after the current answers and controls) |
+// Blueprint: | `LiveFaces+Read.swift` | A live face's declared reads (`{action, args?, on?, every?}`, at most 8, every at least 5 seconds; a `turn.plan` cause in a saved read is let go, since no turn has a plan) and each read's answer as the face reads it (`{value, at, age, stale}`, `value` what an ability's run returned without its run receipt, and any other action's answer without the door's receipt, incomplete answers marked `partial` for display only, a change in value, coverage, drawing, error or error code reaching the view, `{error, at, age, stale}`, or a failed re-read's `error` beside the last good `value` and `at`, stale; a stale answer also says `confirmed`, the last time a read gave it; `past` holds its good answers as they changed, `[{at, age, value}]`, every answer merged into it by one bounded merge, at most 120 within the last hour and 256 KB, kept while the face is held, filtered by age when it draws and given only the room the face input has left after the current answers and controls) |
 
 extension LiveFaces {
     struct Read: Sendable, Equatable {
@@ -48,7 +49,7 @@ extension LiveFaces {
 
         static func json(_ reads: [String: Read]) -> JSONValue { .object(reads.mapValues(\.json)) }
 
-        static func declaration(_ value: JSONValue) throws -> [String: Read] {
+        static func declaration(_ value: JSONValue, watching: Bool = false) throws -> [String: Read] {
             func bad(_ words: String) -> PartCallError { PartCallError(code: "bad_reads", message: words) }
             guard case .object(let named) = value else {
                 throw bad("reads maps each name to {action, args?, on?, every?}: a read-only door action and what reads it again.")
@@ -78,6 +79,13 @@ extension LiveFaces {
                     guard case .array(let list) = given else { throw bad("\(name)'s on is a list of signal names.") }
                     for item in list {
                         guard let signal = item.stringValue else { throw bad("\(name)'s on is a list of signal names.") }
+                        if watching {
+                            guard case .signal(let pattern)? = MyQueue.When("on " + signal) else {
+                                throw bad("\(name) needs a watch signal, such as source.changed:calendar.")
+                            }
+                            on.append(pattern)
+                            continue
+                        }
                         if signal == "turn.plan" { continue }
                         let file = signal.hasPrefix(filePrefix) && !signal.dropFirst(filePrefix.count).trimmingCharacters(in: .whitespaces).isEmpty
                         guard file || heard.contains(signal) else {
@@ -118,6 +126,7 @@ extension LiveFaces {
         }
 
         var value: JSONValue?
+        let complete: Bool
         let error: String?
         let code: String?
         var drawn: Drawn?
@@ -130,7 +139,8 @@ extension LiveFaces {
                                              "unknown_job", "unknown_ref", "unknown_session"]
         var gone: Bool { error != nil && code.map(Self.goneCodes.contains) == true }
 
-        init(value: JSONValue? = nil, error: String? = nil, code: String? = nil, at: Date = Date()) {
+        init(value: JSONValue? = nil, complete: Bool = false, error: String? = nil, code: String? = nil, at: Date = Date()) {
+            self.complete = complete
             self.value = value; self.error = error; self.code = code; self.at = at; checked = at; good = error == nil ? at : nil
         }
 
@@ -148,7 +158,10 @@ extension LiveFaces {
                         value = .object(fields)
                     }
                 }
-                self.init(value: value, at: at)
+                let answer = ToolResult.stepAnswer(reply)
+                let complete = ScriptObservations.coverage(reply, value: answer) == "complete"
+                    && ChatToolOutcome.hasReadEvidence(answer, completeOnly: true) && answer.objectValue?["coverage"] != .string("partial")
+                self.init(value: value, complete: complete, at: at)
             } else {
                 let fields = reply.objectValue ?? [:], inner = fields["result"]?.objectValue ?? [:]
                 let code = [inner["error_code"], fields["error_code"], inner["reason"], fields["reason"]].compactMap { $0?.stringValue }.first
@@ -185,13 +198,20 @@ extension LiveFaces {
             return next
         }
 
-        func same(as other: Outcome) -> Bool { value == other.value && error == other.error && code == other.code && drawn == other.drawn }
+        func same(as other: Outcome) -> Bool {
+            value == other.value && complete == other.complete && error == other.error && code == other.code && drawn == other.drawn
+        }
 
         func stale(every: Double?, at now: Date) -> Bool {
             guard value != nil else { return false }
             if error != nil { return true }
-            guard let every, let good else { return false }
-            return now.timeIntervalSince(good) > every * Self.staleAfter
+            guard let good else { return false }
+            return Self.stale(age: now.timeIntervalSince(good), every: every)
+        }
+
+        static func stale(age: TimeInterval, every: Double?) -> Bool {
+            guard let every else { return false }
+            return age > every * staleAfter
         }
 
         func json(every: Double?, at now: Date, aged: Bool, room: Int = Outcome.pastBytes) -> JSONValue {
@@ -200,6 +220,7 @@ extension LiveFaces {
             if lapsed, let good { fields["confirmed"] = .string(LiveFaces.stamp(good)) }
             if let value { fields["value"] = value } else if error == nil { fields["value"] = .null }
             if let error { fields["error"] = .string(error) }
+            else if !complete { fields["partial"] = .bool(true) }
             if aged { fields["age"] = .int(Int64(max(0, now.timeIntervalSince(good ?? at)).rounded())) }
             guard room > 0, !past.isEmpty else {
                 fields["past"] = .array([])

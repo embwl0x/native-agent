@@ -15,7 +15,7 @@ extension TelegramPollLoop {
         guard !token.isEmpty, !text.isEmpty else {
             return .init(.notDelivered(reason: "Telegram notification needs credentials and a nonempty message"))
         }
-        let words = TelegramAssistantDeliveryState(answer: text, files: []).packets.joined().count
+        let words = TelegramAssistantDeliveryState(answer: text, files: []).packets().joined().count
         let sending = OSAllocatedUnfairLock(initialState: Sending())
         let driver = TelegramAssistantDeliveryDriver(
             token: token, destination: destination, draftKey: "", turn: nil, silent: false,

@@ -35,8 +35,8 @@ extension AgentHostRow {
         var requirement: SecRequirement?
         var code: SecStaticCode?
         let flags = SecCSFlags(rawValue: 0)
-        guard SecRequirementCreateWithString(rule as CFString, flags, &requirement) == errSecSuccess, let requirement,
-              SecStaticCodeCreateWithPath(URL(fileURLWithPath: path) as CFURL, flags, &code) == errSecSuccess, let code else { return false }
+        guard unsafe SecRequirementCreateWithString(rule as CFString, flags, &requirement) == errSecSuccess, let requirement,
+              unsafe SecStaticCodeCreateWithPath(URL(fileURLWithPath: path) as CFURL, flags, &code) == errSecSuccess, let code else { return false }
         return SecStaticCodeCheckValidity(code, flags, requirement) == errSecSuccess
     }
 

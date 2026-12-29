@@ -18,7 +18,7 @@ actor OwedReturns {
         guard watches[root] == nil else { return }
         let chat = root.appendingPathComponent("chat", isDirectory: true)
         let files = EventDeadlinePhysiology.storeAndFileEvents(paths: [
-            chat.appendingPathComponent("sessions.json"), chat.appendingPathComponent("archive/sessions.jsonl")])
+            DataRootPaths.chatSessionIndex(in: root), chat.appendingPathComponent("archive/sessions.jsonl")])
         let (wakes, wake) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
         wake.yield()
         watches[root] = Task {

@@ -21,13 +21,16 @@ extension AgentScreen {
         let request: String?
         let asks: JobPermissionRequest.Asks?
         let label: String
+        let message: String?
         let evidence: String?
         let commission: Presence.Commission
         let judgment: String?
+        let judged: Bool
         let generation: Int
         let wait: AgentJob.Wait?
         let queueNote: String
         let stopAsked: Bool
+        let inSight: Bool
 
         init(_ job: AgentJob) {
             id = job.id; agent = job.agent; name = job.name; own = job.isOwn
@@ -38,6 +41,7 @@ extension AgentScreen {
             request = job.request.map { SHA256Hex.of(utf8: [$0.id, $0.title, $0.subject ?? ""].joined(separator: "\u{0}")) }
             asks = job.asks
             label = job.label
+            message = job.messageSession == job.commission.session ? job.messageStanding?.datedWord : nil
             if !job.state.isTerminal { evidence = nil }
             else {
                 evidence = [job.outcomeUnknown ? job.dispatchEvidence : nil, job.report?.text.isEmpty == false
@@ -45,9 +49,11 @@ extension AgentScreen {
             }
             commission = Presence.Commission(job)
             judgment = job.judgment
+            judged = judgment != nil && job.restored != true
             generation = job.continued ?? 0
             wait = job.codexWait
             stopAsked = job.stopPending
+            inSight = job.attempt?.sight == nil
             queueNote = (job.pickupOverdue ? " · pickup overdue" : "")
                 + (job.codexWait == .queued && job.codexQueue?.fileOnly == true ? " · may need opening" : "")
         }

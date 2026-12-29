@@ -25,7 +25,7 @@ public enum ChromeControlAuthorityError: Error, LocalizedError, Sendable, Equata
 
 extension TrustCenter {
     public func authorizeChromeControlEffect(origin: SecurityOriginContext? = nil, turn: Turn?) async throws {
-        let snapshot = try await loadAuthorizationSnapshotChecked()
+        let snapshot = try loadAuthorizationSnapshotChecked()
         if let paused = PermissionLaw.workRefusal(policy: snapshot.policy, for: .effectAuthority) {
             throw ChromeControlAuthorityError.paused(reason: paused.detail, remedy: paused.remedy)
         }

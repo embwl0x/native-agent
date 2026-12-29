@@ -1,8 +1,8 @@
 # NativeAgent Privacy Policy
 
-The agent runs on your Mac. Requests go to your chosen AI provider. With
-iCloud Drive on, the Mac also makes daily backups there. Pairing an iPhone
-or iPad shares conversations through iCloud. These are separate uses of your Apple Account.
+Your agent runs on your Mac. Requests go to your chosen AI provider. With
+iCloud Drive on, the Mac also makes a backup there each month. [Chat sync](#pairing-and-sharing)
+uses iCloud separately and can begin before you approve a device.
 
 **Effective date:** July 28, 2026
 
@@ -43,13 +43,16 @@ can disclose network and browser information to the site operator.
 
 ### Mac activity and access
 
-In **Control → Trust → Activity capture**, you can separately allow recording
-and use of activity in answers. Turning off recording stops history queries.
-Without Full Mac, it also stops new daily notes about the app in front and
-changes of document or site. **Delete all recorded activity** clears the activity
-database. Earlier notes and chats remain. With activity access while you’re
-present, or with Full Mac, the agent can still read the current window,
-document and browser tab. [Live readings](docs/SENSES.md#body-joints)
+In **Control → Trust → Activity capture**, turning on **Record which apps you use** lets
+your agent answer from that history under **Full Mac**, even if you left **Let me answer
+from activity history** off. With a narrower standing, that switch decides whether your
+agent can use recorded activity in answers. What it uses can reach your provider.
+
+Turning off recording stops new recordings and history queries. Saved history stays until
+cleanup or **Delete all recorded activity**. Earlier notes and chats remain. Without Full Mac,
+stopping recording also stops new daily notes about the app in front and changes of document
+or site. With activity access while you’re present, or with Full Mac, your agent can still read
+the current window, document and browser tab. [Live readings](docs/SENSES.md#body-joints)
 
 With read access, the agent follows changes to Calendar, Reminders, Mail,
 Messages and shared folders. The Mac keeps digital fingerprints of items,
@@ -60,32 +63,33 @@ the folder’s read access in **Trust** to stop new readings.
 
 ## iCloud and phone data
 
-### Daily copies in iCloud Drive
+### Monthly copies in iCloud Drive
 
-With iCloud Drive on, the Mac makes a daily copy in **NativeAgent-Backups**
-in your iCloud Drive, even if you never pair a phone. Apple’s terms apply.
+After the first chat or memory, the Mac makes monthly copies in **NativeAgent-Backups**
+if iCloud Drive is on, even if you never pair a phone. Apple’s terms apply.
 The project operator has no access to that folder. The copy includes chats,
 memories, the agent’s work history and files. The app leaves out credential
-stores, sign-ins, permissions, phone pairing and activity recordings.
+stores, sign-ins, permissions, phone pairing, activity recordings and unsent drafts with their files.
 Personal information you put in a chat or file can still be in the copy.
 
-The Mac keeps the newest 14 daily copies and any copies you request. With
-each new copy, the app can remove one older daily copy if no other copy
-needs it. Keep each backup folder together. Restoring a copy leaves the
-previous data beside the active folder on the Mac.
+The Mac keeps the three newest uploaded monthly copies, pending uploads,
+copies you request and their parts. It removes surplus copies directly.
+Keep backup folders together. When you go back, drafts and their files stay
+with you. The previous data stays beside the active folder on the Mac.
 
-There’s no separate switch for daily copies. Turning off iCloud Drive for this
+There’s no separate switch for monthly copies. Turning off iCloud Drive for this
 Mac in System Settings stops them and affects other apps too. Earlier copies
 remain until removed in Finder. [What a copy holds](docs/canonical_data_paths.md#a-copy-of-the-agent)
 
 ### Pairing and sharing
 
-The apps use the private iCloud database of your Apple Account for pairing
-keys, device information, signed messages and delivery receipts. Once paired,
-the Mac shares conversation history, including attachments, and information
-such as pending approvals. The Mac filters recognized secrets from outgoing
+The apps use your Apple Account’s private iCloud database for keys, device
+information, messages and receipts. **Chat sync can start before you choose Pair.**
+Once a device with the shared key appears, the Mac can publish active conversations,
+attachments and pages such as pending approvals. [Pair and Remove](docs/ios-device-pairing.md#connect)
+control who can answer approvals. The Mac filters recognized secrets from outgoing
 chat text while keeping the original on the Mac. Deletions reach iCloud and
-the phone as changes sync. [Phone data](docs/mobile_companion.md#transport-architecture) ·
+the phone as changes sync. [Phone data](docs/device-sync.md#transport-architecture) ·
 [Credentials](docs/threat-model.md#credential-ownership)
 
 Your phone keeps local copies for reading and search, drafts and messages
@@ -150,8 +154,11 @@ Archiving keeps the conversation. [Data limits](docs/data-bounds.md)
 
 ### Remove the app and data
 
-1. Note the active folder, workspace, connection folders and daily copy location in **Privacy map**.
+1. Note the active folder, workspace, connection folders and monthly copy location in **Privacy map**.
    Sign out in Providers, disconnect services and [remove paired devices](docs/ios-device-pairing.md).
+   Leave a [shared Codex login](docs/threat-model.md#credential-ownership) in place.
+   If you configured [direct APNS](docs/apns-push.md#optional-direct-apns-configuration),
+   review the external signing key and token cache separately.
    Remove any browser extension you installed for the app. Check Keychain Access for remaining
    NativeAgent entries. Revoke access at each connected service where needed.
 2. Quit the Mac app. Remove it from Login Items if listed. Move the app, the active data folder,
@@ -168,8 +175,7 @@ Archiving keeps the conversation. [Data limits](docs/data-bounds.md)
    Apple’s account and backup controls govern retained iCloud, paired-device and backup data.
    Connected services, other devices, the Trash and system backups can retain their own copies.
 
-Removing a device stops it from answering approvals on the Mac. It doesn’t
-erase the device. [Repair connection](docs/ios-device-pairing.md#repair-connection)
+[Removing a device](docs/ios-device-pairing.md#approval-authority) doesn’t erase it. [Repair connection](docs/ios-device-pairing.md#repair-connection)
 starts pairing again and leaves data on the Mac and in iCloud.
 
 ## Security and privacy contact

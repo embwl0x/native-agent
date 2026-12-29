@@ -15,7 +15,7 @@ public enum ConnectorProofLedger {
         let path = ConnectorActionReceipt.receiptsPath(root: root)
         var newest: Outcome?
         guard let read = try DurableFiles.tailPhysicalLines(path, limit: .max, maxBytes: maxTailBytes) else { return newest }
-        for line in read.lines.dropFirst(read.leadingFragment ? 1 : 0) {
+        for line in read.lines {
             guard String(data: line, encoding: .utf8) != nil,
                   case .object(let row) = try JSONValue.parse(line) else { throw ledgerUnavailable(path) }
             guard let connector = row["connectorId"]?.stringValue.map(ConnectorOAuthRegistry.normalizedConnectorID),

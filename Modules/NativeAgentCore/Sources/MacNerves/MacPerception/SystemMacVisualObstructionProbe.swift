@@ -36,7 +36,7 @@ public struct SystemMacVisualObstructionProbe: Sendable {
             guard unsafe AXUIElementCopyElementAtPosition(AXUIElementCreateSystemWide(), Float(x), Float(y), &element) == .success,
                   let element else { return nil }
             var pid: pid_t = 0
-            guard AXUIElementGetPid(element, &pid) == .success, pid > 0 else { return nil }
+            guard unsafe AXUIElementGetPid(element, &pid) == .success, pid > 0 else { return nil }
             return pid
         }
     }

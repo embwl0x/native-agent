@@ -1,6 +1,6 @@
 import { pageActionResult, normalizedPageError } from "./page-evidence.js";
 import { ProtocolError } from "./protocol-error.js";
-import { READABLE_DOCUMENT, activeRequestWaits, activeTabWaits, cancelledRequests, workspace, requireActiveRequest } from "./background.js";
+import { READABLE_DOCUMENT, pageLoads, registerWait, workspace, requireActiveRequest } from "./background.js";
 import { waitForReadablePage } from "./background+navigation.js";
 import { readStructuredSnapshot, requireSnapshotRoute } from "./background+snapshots.js";
 import { sendPageMessage } from "./background+page-reader.js";
@@ -51,11 +51,12 @@ async function waitForNavigation(ownedTab, payload, actionId, timeoutMs) {
       expectedDocumentId: payload.expectedDocumentId, expectedURL: payload.expectedURL });
   const tab = await chrome.tabs.get(ownedTab.tabId);
   await workspace.requireForPageAction(payload);
-  const matched = !tab.pendingUrl && settlement.matched;
+  const leaving = pageLoads.leaving(tab);
+  const matched = !leaving && settlement.matched;
   return { outcome: matched ? "succeeded" : "not_settled", detail: {
     matched, documentId: settlement.documentId ?? await currentDocument(ownedTab.tabId),
-    reason: tab.pendingUrl ? "Chrome still has a pending URL." : settlement.reason,
-    loaded: tab.id === ownedTab.tabId && tab.status === "complete" && !tab.pendingUrl,
+    reason: leaving && settlement.matched ? "Chrome still has a pending URL." : settlement.reason,
+    loaded: tab.id === ownedTab.tabId && tab.status === "complete" && !leaving,
     url: tab.url ?? "", title: tab.title ?? "",
   } };
 }
@@ -100,22 +101,20 @@ async function waitForText(ownedTab, payload, actionId, timeoutMs) {
   await workspace.requireForPageAction(payload);
   const waitId = `${actionId}.text`;
   const documentId = frames.find(frame => frame.frameId === 0)?.documentId;
-  const waits = activeTabWaits.get(tabId) ?? new Set();
-  activeTabWaits.set(tabId, waits);
-  let cancel;
-  const cancelled = new Promise((_, reject) => { cancel = reject; });
-  waits.add(cancel);
-  activeRequestWaits.set(actionId, cancel);
-  if (cancelledRequests.has(actionId)) cancel(new ProtocolError("action_cancelled", "The Chrome action was cancelled."));
-  let topLost = null;
-  const shown = new Promise(resolve => {
-    void Promise.all(frames.map(frame => sendPageMessage(tabId,
-      { type: "nativeagent.page.wait", actionId: waitId, text: payload.text, timeoutMs }, { documentId: frame.documentId })
-      .then(answer => { if (answer.matched) resolve({ ...answer, frameId: frame.frameId }); },
-        error => { if (frame.frameId === 0) { topLost = error; resolve(null); } }))).then(() => resolve(null));
-  });
+  let release, ended = false, topLost = null;
+  const beforeDispatch = () => {
+    requireActiveRequest(actionId);
+    if (ended) throw new ProtocolError("action_cancelled", "The text wait ended before dispatch.");
+  };
   try {
-    const answer = await Promise.race([shown, cancelled]);
+    const answer = await new Promise((resolve, reject) => {
+      release = registerWait(actionId, error => { ended = true; reject(error); }, tabId);
+      const message = { type: "nativeagent.page.wait", actionId: waitId, text: payload.text, timeoutMs };
+      void Promise.all(frames.map(frame => sendPageMessage(tabId, message, { documentId: frame.documentId }, beforeDispatch)
+        .then(answer => { if (answer.matched) resolve({ ...answer, frameId: frame.frameId }); },
+          error => { if (frame.frameId === 0) { topLost = error; resolve(null); } }))).then(() => resolve(null), reject);
+    });
+    ended = true;
     await workspace.requireForPageAction(payload);
     if (answer) return { outcome: "succeeded", detail: { ...answer, documentId } };
     if (topLost && await currentDocument(tabId) !== documentId) {
@@ -127,10 +126,9 @@ async function waitForText(ownedTab, payload, actionId, timeoutMs) {
     return { outcome: "timed_out", detail: { text: payload.text, matched: false, ended: "deadline", documentId,
       reason: "The page did not show this text in the time given." } };
   } finally {
-    waits.delete(cancel);
-    if (!waits.size && activeTabWaits.get(tabId) === waits) activeTabWaits.delete(tabId);
-    if (activeRequestWaits.get(actionId) === cancel) activeRequestWaits.delete(actionId);
-    void chrome.tabs.sendMessage(tabId, { type: "nativeagent.page.action.cancel", requestId: waitId }).catch(() => {});
+    ended = true;
+    release?.();
+    if (release) void chrome.tabs.sendMessage(tabId, { type: "nativeagent.page.action.cancel", requestId: waitId }).catch(() => {});
   }
 }
 

@@ -179,11 +179,6 @@ public enum OrganismPlasticity {
         }
 
         let activeNodes = nodes(for: signal, bodySchema: bodySchema)
-        guard !activeNodes.isEmpty else {
-            next.lastUpdatedAt = signal.occurredAt
-            return enforcingCapacity(next)
-        }
-
         let activationImpulse = activationImpulse(for: signal)
         let chargeImpulse = chargeImpulse(for: signal)
         for template in activeNodes {
@@ -194,19 +189,14 @@ public enum OrganismPlasticity {
             next.nodes[node.id] = node
         }
 
-        for pair in unorderedPairs(activeNodes.map(\.id)) {
-            let edgeID = OrganismEdge.edgeID(sourceID: pair.0, targetID: pair.1)
-            var edge = next.edges[edgeID] ?? OrganismEdge(
-                sourceID: pair.0,
-                targetID: pair.1,
-                lastUpdatedAt: signal.occurredAt
-            )
-            applyPlasticity(
-                signal: signal,
-                chemicalState: chemicalState,
-                edge: &edge
-            )
-            next.edges[edge.id] = edge
+        for i in activeNodes.indices.reversed() {
+            for j in 0..<i {
+                let a = activeNodes[i].id, b = activeNodes[j].id
+                let id = OrganismEdge.edgeID(sourceID: a, targetID: b)
+                var edge = next.edges[id] ?? OrganismEdge(sourceID: a, targetID: b, lastUpdatedAt: signal.occurredAt)
+                applyPlasticity(signal: signal, chemicalState: chemicalState, edge: &edge)
+                next.edges[edge.id] = edge
+            }
         }
 
         if isRepairSignal(signal.kind) {
@@ -322,69 +312,36 @@ public enum OrganismPlasticity {
     }
 
     private static func nodes(for signal: SomaticSignal, bodySchema: BodySchema) -> [OrganismNode] {
-        var nodes: [OrganismNode] = [
-            OrganismNode(
-                id: "organ:\(OrganismToken.canonicalToken(signal.sourceOrgan))",
-                kind: .organ,
-                label: "organ \(OrganismToken.canonicalToken(signal.sourceOrgan))",
-                lastActivatedAt: signal.occurredAt
-            ),
-            OrganismNode(
-                id: "signal:\(signal.kind.rawValue)",
-                kind: .signal,
-                label: signal.kind.rawValue,
-                lastActivatedAt: signal.occurredAt
-            ),
+        let organ = OrganismToken.canonicalToken(signal.sourceOrgan)
+        let kind = signal.kind.rawValue, at = signal.occurredAt
+        var nodes = [
+            OrganismNode(id: "organ:\(organ)", kind: .organ, label: "organ \(organ)", lastActivatedAt: at),
+            OrganismNode(id: "signal:\(kind)", kind: .signal, label: kind, lastActivatedAt: at),
         ]
-
-        for id in bodyNodeIDs(for: signal.kind, bodySchema: bodySchema) {
-            nodes.append(OrganismNode(
-                id: id,
-                kind: .body,
-                label: id.replacingOccurrences(of: "body:", with: ""),
-                lastActivatedAt: signal.occurredAt
-            ))
+        if let label = bodyLabel(for: signal.kind, bodySchema: bodySchema) {
+            nodes.append(OrganismNode(id: "body:\(label)", kind: .body, label: label, lastActivatedAt: at))
         }
-
-        var seen: Set<String> = []
-        return nodes.filter { seen.insert($0.id).inserted }
+        return nodes
     }
 
-    private static func bodyNodeIDs(
-        for kind: SomaticSignalKind,
-        bodySchema: BodySchema
-    ) -> [String] {
+    private static func bodyLabel(for kind: SomaticSignalKind, bodySchema: BodySchema) -> String? {
         switch kind {
         case .providerStarted, .providerSucceeded, .providerFailed, .providerCancelled, .providerRecovered:
-            return ["body:provider:\(bodySchema.providersHealthy ? "healthy" : "brittle")"]
+            return "provider:\(bodySchema.providersHealthy ? "healthy" : "brittle")"
         case .toolStarted, .toolSucceeded, .toolFailed, .toolCancelled:
-            return ["body:tools:\(bodySchema.toolHandsAvailable ? "available" : "unavailable")"]
+            return "tools:\(bodySchema.toolHandsAvailable ? "available" : "unavailable")"
         case .dreamCompleted, .remIntegrated:
-            return ["body:dream:\(bodySchema.dreamHealthy ? "healthy" : "brittle")"]
+            return "dream:\(bodySchema.dreamHealthy ? "healthy" : "brittle")"
         case .iPhoneReachable, .phoneDeliveryStarted, .phoneDeliveryReceived, .phoneDeliveryFailed:
-            return ["body:phone:\(bodySchema.iPhoneReachable ? "reachable" : "stale")"]
+            return "phone:\(bodySchema.iPhoneReachable ? "reachable" : "stale")"
         case .approvalRequested, .approvalResolved:
-            return ["body:approval:\(bodySchema.approvalChannelsOpen ? "open" : "closed")"]
+            return "approval:\(bodySchema.approvalChannelsOpen ? "open" : "closed")"
         case .appWake, .appSleep:
-            return ["body:mac:\(bodySchema.macAwake ? "awake" : "sleeping")"]
+            return "mac:\(bodySchema.macAwake ? "awake" : "sleeping")"
         case .userSpoke, .assistantSpoke, .correctionReceived, .deskItemCreated, .deskItemBlocked, .deskItemClosed, .deskItemCancelled,
-             .organDeviated:
-            return []
-        case .horizonRefresh:
-            return []
+             .organDeviated, .horizonRefresh:
+            return nil
         }
-    }
-
-    private static func unorderedPairs(_ ids: [String]) -> [(String, String)] {
-        guard ids.count >= 2 else { return [] }
-        let sorted = ids.sorted()
-        var pairs: [(String, String)] = []
-        for i in 0..<(sorted.count - 1) {
-            for j in (i + 1)..<sorted.count {
-                pairs.append((sorted[i], sorted[j]))
-            }
-        }
-        return pairs
     }
 
     static func enforcingCapacity(_ field: OrganismField) -> OrganismField {

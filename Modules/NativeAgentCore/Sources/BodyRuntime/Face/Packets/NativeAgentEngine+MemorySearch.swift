@@ -87,8 +87,8 @@ extension NativeAgentEngine {
 
         var text: String {
             switch self {
-            case .memory(let record): record.text
-            case .waiting(let proposal), .letGo(let proposal): proposal.content
+            case .memory(let record): record.wording
+            case .waiting(let proposal), .letGo(let proposal): proposal.wording
             case .choice(let choice): choice.title + " " + choice.detail
             }
         }

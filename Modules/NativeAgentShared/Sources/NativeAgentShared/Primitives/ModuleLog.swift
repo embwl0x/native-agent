@@ -11,7 +11,7 @@ public struct ModuleLog: Sendable {
     }
 
     public func callAsFunction(_ format: String, _ arguments: CVarArg..., level: OSLogType = .default) {
-        let message = arguments.isEmpty ? format : String(format: format, arguments: arguments)
+        let message = unsafe arguments.isEmpty ? format : String(format: format, arguments: arguments)
         let safeMessage = TurnSecretRedactor.redactText(message)
         logger.log(level: level, "\(safeMessage, privacy: .public)")
     }

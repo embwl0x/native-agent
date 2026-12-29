@@ -1,5 +1,5 @@
 import Foundation
-// Blueprint: | `KnownWord.swift` | `KnownWord`: one alert or finished piece the user now knows, as a phone and its Mac tell each other in a letter; a letter that names neither says nothing |
+// Blueprint: | `KnownWord.swift` | `KnownWord`: one alert, finished piece or exact Today row the user now knows, as a phone and its Mac tell each other in a letter; a letter without one says nothing |
 
 public struct KnownWord: Codable, Sendable, Equatable {
     public static let messageKind = "known"
@@ -8,6 +8,13 @@ public struct KnownWord: Codable, Sendable, Equatable {
 
     public var event: String?
     public var at: Date
+    public var today: String?
+
+    public init(change row: PartFace.Row, at: Date) {
+        self.at = at
+        if row.id.hasPrefix(Self.piecePrefix) { event = row.id }
+        else { today = row.todayReceipt }
+    }
 
     public init(event: String?, at: Date) {
         self.event = event
@@ -25,5 +32,18 @@ public struct KnownWord: Codable, Sendable, Equatable {
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .millisecondsSince1970
         return try? decoder.decode([KnownWord].self, from: Data(message.text.utf8))
+    }
+}
+
+public extension PartFace.Row {
+    var isTodayChange: Bool {
+        id.hasPrefix(KnownWord.piecePrefix) || id.hasPrefix("news:changed:") || id.hasPrefix("ending:")
+    }
+
+    var todayReceipt: String? {
+        guard isTodayChange else { return nil }
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        return (try? encoder.encode(self)).map { SHA256Hex.of($0) }
     }
 }

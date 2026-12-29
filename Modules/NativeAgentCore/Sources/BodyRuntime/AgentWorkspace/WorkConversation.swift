@@ -16,8 +16,13 @@ package enum WorkConversation {
         let kind: Happening.Kind
         let trigger: DeskStep.CausalWait.Trigger?
         let pursuitReturn: Happening?
-        let answerOwed: Bool
+        let repeatingRead: Bool
         let subject: String
+
+        var met: String? {
+            guard trigger != nil, let wait = item.step?.causalWait else { return nil }
+            return MyQueue.causalPrefix(item.handle, wait)
+        }
     }
 
     package static func id(_ handle: String) -> String { prefix + handle }
@@ -42,7 +47,7 @@ package enum WorkConversation {
         guard isOpen(handle, dataRoot: dataRoot) else { return nil }
         if let session, try SessionConversation.checkedKind(session, dataRoot: dataRoot)?.isPersonConversation == true {
             let item = try await DeskStore(dataRoot: dataRoot).liveState().items.first { $0.handle == handle }
-            guard answerOwed(item, at: Date(), dataRoot: dataRoot)?.session == session else { return nil }
+            guard answerRoute(item, at: Date(), dataRoot: dataRoot)?.session == session else { return nil }
         }
         return id(handle)
     }
@@ -52,7 +57,7 @@ package enum WorkConversation {
         return Dictionary(handles.filter { rooms.kind(id($0)) != nil }.map { ($0, id($0)) }, uniquingKeysWith: { first, _ in first })
     }
 
-    static func answerOwed(_ item: DeskItem?, at now: Date, dataRoot: URL) -> (session: String, route: TurnEnvelope)? {
+    static func answerRoute(_ item: DeskItem?, at now: Date, dataRoot: URL) -> (session: String, route: TurnEnvelope)? {
         guard let item, !item.status.isTerminal, let step = item.step, step.owedToPerson, !step.quietReport, !MyQueueReady.held(item, at: now),
               let session = step.session, SessionConversation.kind(session, dataRoot: dataRoot)?.isPersonConversation == true,
               let route = TurnEnvelope.fromPersistedMetadata(step.replyRoute) else { return nil }
@@ -74,7 +79,7 @@ package enum WorkConversation {
     private static func opening(_ step: DeskStep?, for room: String, dataRoot: URL) async throws -> ChatSession.WorkOpening? {
         guard let session = step?.session, session != room, NativeAgentChatSessionID.normalizedPathComponent(session) == session,
               let run = step?.run, !run.isEmpty else { return nil }
-        let path = SessionHistoryReader.liveTranscript(session, in: dataRoot)
+        let path = DataRootPaths.liveTranscript(session, in: dataRoot)
         let rows = try await StandingTranscripts.now(session, at: path).value?.replay.messages ?? []
         let exchanges = ExchangeRuns(rows), exchange = exchanges.of(run, in: session)
         let asked = rows.filter { !$0.isCard && exchanges.exchange($0) == exchange }

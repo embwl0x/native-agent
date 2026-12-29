@@ -202,8 +202,160 @@ public enum AgentContactThreads {
             (doors, recordRead) = try await contactOwner.refreshDoors()
         }
         let dot = ChatGPTDotIPCTransport.snapshot(at: root)
+        var contacts = presentations(doors, extent: extent, dot: dot)
+        let identity = try AgentContactIdentity(dataRoot: root)
+        let displayed = Dictionary(contacts.map { (identity.canonical($0.id), $0.id) }, uniquingKeysWith: { first, _ in first })
+        let ids = Set(contacts.map(\.id))
+        let dots = Set(contacts.filter(\.dot).map(\.id))
+        func owner(_ agent: String) -> String? {
+            if ids.contains(agent) { return agent }
+            if let id = displayed[identity.canonical(agent)] { return id }
+            if agent.hasPrefix("bot:") { return UUID(uuidString: String(agent.dropFirst(4))).map(key) }
+            return nil
+        }
+
+        var ledgerIssue: String?
+        let records: [AgentConversationRecord]
+        switch recordRead {
+        case .success(let rows): records = rows
+        case .failure(let error):
+            try Task.checkCancellation()
+            records = []
+            ledgerIssue = "My record of what I sent couldn’t be read, so I can’t say what happened to those messages. Nothing in it was changed. "
+                + NativeAgentSecretRedactor.redactText(error.localizedDescription)
+        }
+        let conversationIssue = ledgerIssue
+        let earlier = identity.earlierTranscripts
+        var jobs: [String: [AgentContactThreadLine]] = [:]
+        do {
+            for job in try AgentJobStore(dataRoot: root).jobs() where !job.isOwn {
+                guard let id = owner(job.agent) ?? earlier[job.agent].flatMap(owner), extent.takes(id) else { continue }
+                jobs[id, default: []] += job.contactMessages
+            }
+        } catch {
+            try Task.checkCancellation()
+            ledgerIssue = [ledgerIssue, "I couldn’t read the job receipts. " + NativeAgentSecretRedactor.redactText(error.localizedDescription)]
+                .compactMap { $0 }.joined(separator: " ")
+        }
+        var latest: [String: AgentConversationRecord] = [:]
+        var lastActive = Dictionary(contacts.compactMap { contact in
+            contact.lastActivityAt.map { (contact.id, $0) }
+        }, uniquingKeysWith: { first, _ in first })
+        var grouped: [String: [AgentConversationRecord]] = [:]
+        let live = AgentConversationLives(root: root)
+        var activity: [String: AgentConversationLive] = [:]
+        var atWork: Set<String> = []
+        for record in records {
+            guard let id = owner(record.agent), extent.takes(id) else {
+                if let current = earlier[record.agent], let id = owner(current), extent.takes(id) {
+                    grouped[id, default: []].append(record)
+                }
+                continue
+            }
+            grouped[id, default: []].append(record)
+            if let current = live.current(for: record) {
+                activity[record.id] = current
+                if current.firstActivityAt != nil { atWork.insert(record.operationID) }
+            }
+            guard !dots.contains(id) else { continue }
+            lastActive[id] = max(lastActive[id] ?? .distantPast, record.updatedAt)
+            if record.updatedAt >= (latest[id]?.updatedAt ?? .distantPast) { latest[id] = record }
+        }
+        var lines: [String: [AgentContactThreadLine]] = [:]
+        for (id, rows) in grouped where id.hasPrefix("bot:") { lines[id] = helperLines(rows, working: atWork) }
+        let read = ContactTranscriptRead(root, doors: identity.doors)
+        let archives = contacts.contains { extent.reach($0.id) > .last }
+        var sources: [String: ContactReadingSource] = [:]
+        var unread: [String: String] = [:], reached: [String: Reach] = [:]
+        for contact in contacts {
+            let wanted = extent.reach(contact.id)
+            let stamps: Bool = if case .looked = extent { wanted > .last } else { false }
+            let owners = identity.transcriptOwners(String(contact.id.dropFirst(5)))
+            let entries = try read.entries(owners, archives: archives)
+            let stamped = entries.compactMap { stamps || $0.hot ? $0.file : nil }
+            let theirs = grouped[contact.id] ?? []
+            let heldAnswers = Set(theirs.flatMap { row in
+                (row.exchanges ?? []).filter { $0.heldAnswerID(in: row, root: root) != nil }.map(\.id)
+            })
+            let source = ContactReadingSource(name: contact.name, owners: owners, doors: identity.doors, dotAvailable: contact.dot ? dot.available : nil,
+                transcripts: Dictionary(stamped.map { ($0.1.path, SnapshotTailOpLog.fileStamp($0.1)) }, uniquingKeysWith: { first, _ in first }),
+                fetched: try? read.fetched(stamped),
+                records: theirs, issue: ledgerIssue, working: atWork.intersection(theirs.map(\.operationID)), heldAnswers: heldAnswers,
+                jobs: jobs[contact.id] ?? [])
+            sources[contact.id] = source
+            if let last, last.unread[contact.id] == nil, last.sources[contact.id] == source, let had = last.reach[contact.id], had >= wanted {
+                lines[contact.id] = last.lines[contact.id]
+                reached[contact.id] = had
+                continue
+            }
+            reached[contact.id] = wanted
+            do {
+                let sends = ContactSends(ledger: AgentMessageStanding.ledger(theirs), issue: conversationIssue, working: atWork, dotAvailable: dot.available)
+                let files = wanted == .last || stamps ? stamped : entries.map(\.file)
+                let said = try contactLines(contact, read: read, owners: owners, transcripts: files, to: wanted,
+                                            reaching: out(theirs, heldAnswers: heldAnswers, working: atWork), sends: sends, heldAnswers: heldAnswers)
+                var merged = said.lines
+                if !source.jobs.isEmpty {
+                    let first = said.lines.first?.at ?? .distantPast
+                    let ordered = source.jobs.sorted { ($0.at ?? .distantPast) < ($1.at ?? .distantPast) }
+                    let floor = said.reach == .last ? (ordered.last?.at ?? first) : first
+                    let extras = ordered.filter { said.reach == .whole || ($0.at ?? .distantPast) >= floor || $0.standing?.awaited == true }
+                    var next = 0
+                    merged = []
+                    for line in said.lines {
+                        while next < extras.count, (extras[next].at ?? .distantPast) < (line.at ?? .distantPast) {
+                            merged.append(extras[next])
+                            next += 1
+                        }
+                        merged.append(line)
+                    }
+                    merged += extras.dropFirst(next)
+                }
+                if !merged.isEmpty { lines[contact.id] = merged }
+                reached[contact.id] = said.reach
+            } catch {
+                try Task.checkCancellation()
+                unread[contact.id] = "I can’t read my conversation with \(contact.name). "
+                    + NativeAgentSecretRedactor.redactText(error.localizedDescription)
+                    + " Nothing in it was changed. Ask me to repair that file and keep its lines."
+            }
+        }
+        for key in lines.keys {
+            if let at = lines[key]?.compactMap(\.at).max() { lastActive[key] = max(lastActive[key] ?? .distantPast, at) }
+        }
+
+        let experiences = try await ExperienceStore.at(root).projection()
+        assignOpenExperiences(experiences, to: &contacts, identity: identity, displayed: displayed)
+        var waiting: Set<String> = []
+        var flights: [String: AgentContactFlight] = [:]
+        for (id, record) in latest {
+            flights[id] = AgentContactFlight(record, live: activity[record.id])
+            let answered = lines[id]?.contains { $0.answers == record.operationID } == true
+            if let standing = AgentMessageStanding.current(record, contact: record.name, root: root, answered: answered,
+                                                         working: atWork.contains(record.operationID)) {
+                if standing.awaited { waiting.insert(id) }
+            } else if ["sending", "waiting"].contains(record.phase) { waiting.insert(id) }
+        }
+        for (id, lines) in jobs where lines.contains(where: { $0.standing?.awaited == true }) { waiting.insert(id) }
+        for id in dots where lines[id]?.last?.standing?.awaited == true { waiting.insert(id) }
+        let ordered = contacts.sorted { a, b in
+            switch (lastActive[a.id], lastActive[b.id]) {
+            case let (x?, y?): x > y
+            case (_?, nil): true
+            default: false
+            }
+        }
+        var snapshot = Snapshot(contacts: ordered, lines: lines, waiting: waiting, unread: unread, ledgerIssue: ledgerIssue, flights: flights,
+                         flightRecords: latest.mapValues(\.id))
+        snapshot.reach = reached
+        snapshot.standing = standing
+        snapshot.sources = sources
+        return snapshot
+    }
+
+    private static func presentations(_ doors: [AgentContactRow], extent: Extent, dot: ChatGPTDotIPCTransport.Snapshot) -> [AgentContactPresentation] {
         let recipes = AgentRecipeStore.snapshot()
-        var contacts = doors.compactMap { row -> AgentContactPresentation? in
+        return doors.compactMap { row -> AgentContactPresentation? in
             guard row.primary, let contact = row.contact, extent.takes(row.id) else { return nil }
             let isDot = ChatGPTDotIPCTransport.owns(contact, recipes: recipes)
             let canStart = contact.canStartTurn(dotAvailable: dot.available, recipes: recipes)
@@ -226,94 +378,10 @@ public enum AgentContactThreads {
                                  dot: isDot,
                                  health: row.health)
         }.sorted { $0.sendRestriction == nil && $1.sendRestriction != nil }
-        let identity = try AgentContactIdentity(dataRoot: root)
-        let displayed = Dictionary(contacts.map { (identity.canonical($0.id), $0.id) }, uniquingKeysWith: { first, _ in first })
-        let ids = Set(contacts.map(\.id))
-        let dots = Set(contacts.filter(\.dot).map(\.id))
-        func owner(_ agent: String) -> String? {
-            if ids.contains(agent) { return agent }
-            if let id = displayed[identity.canonical(agent)] { return id }
-            if agent.hasPrefix("bot:") { return UUID(uuidString: String(agent.dropFirst(4))).map(key) }
-            return nil
-        }
+    }
 
-        var ledgerIssue: String?
-        let records: [AgentConversationRecord]
-        switch recordRead {
-        case .success(let rows): records = rows
-        case .failure(let error):
-            try Task.checkCancellation()
-            records = []
-            ledgerIssue = "My record of what I sent couldn’t be read, so I can’t say what happened to those messages. Nothing in it was changed. "
-                + NativeAgentSecretRedactor.redactText(error.localizedDescription)
-        }
-        var latest: [String: AgentConversationRecord] = [:]
-        var lastActive = Dictionary(contacts.compactMap { contact in
-            contact.lastActivityAt.map { (contact.id, $0) }
-        }, uniquingKeysWith: { first, _ in first })
-        var grouped: [String: [AgentConversationRecord]] = [:]
-        let live = AgentConversationLives(root: root)
-        var activity: [String: AgentConversationLive] = [:]
-        var atWork: Set<String> = []
-        for record in records {
-            guard let id = owner(record.agent), extent.takes(id) else { continue }
-            grouped[id, default: []].append(record)
-            if let current = live.current(for: record) {
-                activity[record.id] = current
-                if current.firstActivityAt != nil { atWork.insert(record.operationID) }
-            }
-            guard !dots.contains(id) else { continue }
-            lastActive[id] = max(lastActive[id] ?? .distantPast, record.updatedAt)
-            if record.updatedAt >= (latest[id]?.updatedAt ?? .distantPast) { latest[id] = record }
-        }
-        var lines: [String: [AgentContactThreadLine]] = [:]
-        for (id, rows) in grouped where id.hasPrefix("bot:") { lines[id] = helperLines(rows, working: atWork) }
-        let transcripts = contacts.isEmpty ? [] : try ChatSessionRetention.transcriptFiles(dataRoot: root,
-            archived: contacts.contains { extent.reach($0.id) > .last } ? ChatSessionRetention.archivedTranscripts(dataRoot: root) : [:])
-        let hot = root.appendingPathComponent("chat/messages", isDirectory: true).standardizedFileURL.path + "/"
-        var sources: [String: ContactReadingSource] = [:]
-        var unread: [String: String] = [:], reached: [String: Reach] = [:]
-        for contact in contacts {
-            let wanted = extent.reach(contact.id)
-            let stamps: Bool = if case .looked = extent { wanted > .last } else { false }
-            let owners = identity.owners(String(contact.id.dropFirst(5))), prefixes = owners.map(ContactThread.prefix(owner:))
-            let files = transcripts.filter { file in
-                (wanted > .last || file.1.standardizedFileURL.path.hasPrefix(hot)) && prefixes.contains { file.0.hasPrefix($0) }
-            }
-            let stamped = stamps ? files : files.filter { $0.1.standardizedFileURL.path.hasPrefix(hot) }
-            let theirs = grouped[contact.id] ?? []
-            let heldAnswers = Set(theirs.flatMap { row in
-                (row.exchanges ?? []).filter { $0.heldAnswerID(in: row, root: root) != nil }.map(\.id)
-            })
-            let source = ContactReadingSource(name: contact.name, owners: owners, doors: identity.doors, dotAvailable: contact.dot ? dot.available : nil,
-                transcripts: Dictionary(stamped.map { ($0.1.path, SnapshotTailOpLog.fileStamp($0.1)) }, uniquingKeysWith: { first, _ in first }),
-                fetched: try? ContactReplyReads.finalRuns(root, sessions: Set(stamped.map(\.0))),
-                records: theirs, issue: ledgerIssue, working: atWork.intersection(theirs.map(\.operationID)), heldAnswers: heldAnswers)
-            sources[contact.id] = source
-            if let last, last.unread[contact.id] == nil, last.sources[contact.id] == source, let had = last.reach[contact.id], had >= wanted {
-                lines[contact.id] = last.lines[contact.id]
-                reached[contact.id] = had
-                continue
-            }
-            reached[contact.id] = wanted
-            do {
-                let sends = ContactSends(ledger: AgentMessageStanding.ledger(theirs), issue: ledgerIssue, working: atWork, dotAvailable: dot.available)
-                let said = try contactLines(contact, root: root, identity: identity, transcripts: files, to: wanted,
-                                            reaching: out(theirs, heldAnswers: heldAnswers, working: atWork), sends: sends, heldAnswers: heldAnswers)
-                if !said.lines.isEmpty { lines[contact.id] = said.lines }
-                reached[contact.id] = said.reach
-            } catch {
-                try Task.checkCancellation()
-                unread[contact.id] = "I can’t read my conversation with \(contact.name). "
-                    + NativeAgentSecretRedactor.redactText(error.localizedDescription)
-                    + " Nothing in it was changed. Ask me to repair that file and keep its lines."
-            }
-        }
-        for key in lines.keys {
-            if let at = lines[key]?.compactMap(\.at).max() { lastActive[key] = max(lastActive[key] ?? .distantPast, at) }
-        }
-
-        let experiences = try await ExperienceStore.at(root).projection()
+    private static func assignOpenExperiences(_ experiences: [Experience], to contacts: inout [AgentContactPresentation],
+                                              identity: AgentContactIdentity, displayed: [String: String]) {
         var owed: [String: [Experience]] = [:]
         for experience in experiences where experience.isOpen {
             var seen: Set<String> = []
@@ -326,37 +394,13 @@ public enum AgentContactThreads {
             let agent = identity.canonical(contacts[index].id)
             contacts[index].owedExperiences = owed[agent] ?? []
         }
-        var waiting: Set<String> = []
-        var flights: [String: AgentContactFlight] = [:]
-        for (id, record) in latest {
-            flights[id] = AgentContactFlight(record, live: activity[record.id])
-            let answered = lines[id]?.contains { $0.answers == record.operationID } == true
-            if let standing = AgentMessageStanding.current(record, contact: record.name, root: root, answered: answered,
-                                                         working: atWork.contains(record.operationID)) {
-                if standing.awaited { waiting.insert(id) }
-            } else if ["sending", "waiting"].contains(record.phase) { waiting.insert(id) }
-        }
-        for id in dots where lines[id]?.last?.standing?.awaited == true { waiting.insert(id) }
-        let ordered = contacts.sorted { a, b in
-            switch (lastActive[a.id], lastActive[b.id]) {
-            case let (x?, y?): x > y
-            case (_?, nil): true
-            default: false
-            }
-        }
-        var snapshot = Snapshot(contacts: ordered, lines: lines, waiting: waiting, unread: unread, ledgerIssue: ledgerIssue, flights: flights,
-                         flightRecords: latest.mapValues(\.id))
-        snapshot.reach = reached
-        snapshot.standing = standing
-        snapshot.sources = sources
-        return snapshot
     }
 
     static func standing(root: URL) throws -> Standing {
         let folder = root.appendingPathComponent("chat/messages", isDirectory: true)
         var talks: [String: SnapshotTailOpLog.FileStamp] = [:]
         do {
-            for name in try FileManager.default.contentsOfDirectory(atPath: folder.path) where name.hasPrefix("agent-") {
+            for name in try FileManager.default.contentsOfDirectory(atPath: folder.path) where name.hasPrefix(ChatSessionRetention.contactPrefix) {
                 talks[name] = try stamp(folder.appendingPathComponent(name).path)
             }
         } catch CocoaError.fileReadNoSuchFile {}

@@ -2,14 +2,13 @@ import Foundation
 import PersistenceCore
 import NativeAgentShared
 import DeskCore
-import OSLog
 // Blueprint: | `DeskPagePresentation.swift` | Desk page snapshots, measured activity, parking and next state deadline; stuck-reason words |
 public struct DeskPageSnapshot: Sendable {
     public private(set) var id = UUID()
     public private(set) var board: DeskBoardRead?
     public var loaded: Bool { board != nil }
     public var items: [DeskItem] { board?.items ?? [] }
-    public private(set) var boardItems: [DeskItem] = []
+    public var boardItems: [DeskItem] { board?.boardItems ?? [] }
     public var deskUnavailable: String? { board?.deskError }
     public var generatedTs: String? { board?.deskState?.generatedTs }
     public var agentJobs: DeskLaneState<AgentJob> { board?.agentJobs ?? .rows([]) }
@@ -32,12 +31,7 @@ public struct DeskPageSnapshot: Sendable {
     }
 
     public static let empty = DeskPageSnapshot()
-    public init() {}
-
-    public init(read: DeskBoardRead, boardItems: [DeskItem]? = nil) {
-        board = read
-        self.boardItems = boardItems ?? read.deskState?.board.items ?? []
-    }
+    public init(read: DeskBoardRead? = nil) { board = read }
 }
 
 public enum DeskPageContent {
@@ -66,14 +60,14 @@ public enum DeskPageContent {
         return "Blocked, with no reason written down."
     }
 
-    static func project(snapshot loaded: DeskPageSnapshot, now presentationNow: Date) -> Content {
-        let movement = DeskMovementPresentation.movement(loaded.agentJobs.items, on: loaded.board?.deskState)
-        let items = loaded.boardItems
+    static func project(_ loaded: DeskPageSnapshot) -> Content {
+        guard let board = loaded.board else { return (.quiet, [], nil) }
+        let items = board.boardItems, presentationNow = loaded.now
         var parked: Set<String> = []
         var parkingExpiry: Date?
-        if let board = loaded.board, board.deskError == nil, case .rows = board.agentJobs {
+        if board.deskError == nil, case .rows = board.agentJobs {
             for item in DeskBoardLayout.activeItems(items) where item.parent == nil {
-                let live = !movement.live.isEmpty && !movement.live.isDisjoint(with: DeskParking.subtreeHandles(item.handle, in: loaded.plan.children))
+                let live = !board.movement.live.isEmpty && !board.movement.live.isDisjoint(with: DeskParking.subtreeHandles(item.handle, in: loaded.plan.children))
                 let parking = DeskParking.parking(item, plan: loaded.plan, live: live, now: presentationNow)
                 if parking.parked { parked.insert(item.handle) }
                 if let boundary = parking.boundary, boundary > presentationNow {
@@ -81,20 +75,16 @@ public enum DeskPageContent {
                 }
             }
         }
-        let lane: DeskLaneState<DeskItem> = loaded.deskUnavailable.map { .unavailable($0) } ?? .rows(items)
-        let activity = DeskLiveActivityPresentation.make(deskItems: lane, jobs: loaded.agentJobs,
-                                                        evidence: movement.evidence,
-                                                        generatedTs: loaded.generatedTs, now: presentationNow)
+        let activity = DeskLiveActivityPresentation.make(board, plan: loaded.plan, now: presentationNow)
         let movementExpiry = loaded.agentJobs.items.filter { $0.state == .working }.map {
             $0.updatedAt.addingTimeInterval(DeskActivityState.movementWindow)
         }.filter { $0 > presentationNow }.min()
-        let deferExpiry = DeskCirculation.nextDeferBoundary(in: loaded.items, after: presentationNow)
         let muteExpiry = loaded.nagConfigError == nil && loaded.nagConfig.mutedUntil != DeskNagConfig.indefiniteMuteSentinel
             ? loaded.nagConfig.muteEnd : nil
         let nowExpiry = items.filter { $0.status == .now }.compactMap {
             NativeTimestampFormat.parseOptionalISO8601FractionalFirst($0.updatedAt)?.addingTimeInterval(DeskActivityState.movementWindow)
         }.filter { $0 > presentationNow }.min()
-        let deadline = [activity.nextRefreshAt, movementExpiry, deferExpiry, muteExpiry, nowExpiry, parkingExpiry]
+        let deadline = [activity.nextRefreshAt, movementExpiry, loaded.plan.nextDeferBoundary, muteExpiry, nowExpiry, parkingExpiry]
             .compactMap { $0 }.filter { $0 > presentationNow }.min()
         return (activity, parked, deadline)
     }

@@ -21,7 +21,7 @@ extension PartFace.Row {
     func same(as other: Self) -> Bool { id == other.id && (open == nil || other.open == nil || open == other.open) }
 
     func offers(_ sent: FaceActSubmission) -> Bool {
-        ((actions ?? []) + (ask.map { [$0.button(on: FaceView.door)] } ?? [])).contains { $0.id == sent.action && $0.call == sent.expectedCall }
+        ((actions ?? []) + (ask.map { [$0.button(on: FaceView.door)] } ?? [])).contains { $0.id == sent.action && sent.expectedCall.matches($0.call) }
     }
 }
 

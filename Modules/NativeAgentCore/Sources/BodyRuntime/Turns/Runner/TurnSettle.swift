@@ -34,6 +34,7 @@ enum TurnSettle {
             let operation = "dispatch:\(turn.id):\(call.invocationID)"
             do {
                 try await TurnTracePersistLane(dataRootOverride: turn.dataRoot).appendChecked(event, transitionId: operation)
+                await CrossedMessage.settle(call, result: result, turn: turn)
             } catch {
                 let cause = TurnTraceRedactor.redactText(error.localizedDescription)
                 ModuleLog.app("[dispatch] settlement receipt for %@ in turn %@ was not confirmed: %@",

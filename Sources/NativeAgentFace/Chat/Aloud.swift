@@ -52,7 +52,7 @@ import SwiftUI
                 do {
                     let reply = try await model.client.act(.visibleReplies(receipt))
                     if case .result(.bool(false)) = reply { continue }
-                    try TranscriptFaceReply.acknowledged(reply)
+                    try reply.checkedAcknowledgement()
                     pending[entry] = nil
                     reached.insert(entry)
                     dismiss(entry.message, in: entry.session)

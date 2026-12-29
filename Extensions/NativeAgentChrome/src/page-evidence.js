@@ -4,12 +4,111 @@ import { ProtocolError } from "./protocol-error.js";
 // Reserve response-envelope headroom within the relay's 1,048,576-byte UTF-8 limit.
 export const MAX_SNAPSHOT_RESULT_BYTES = 1_000_000;
 export const utf8Encoder = new TextEncoder();
-export function frameAddressFragment(frameId, fragment) {
+function frameAddressFragment(frameId, fragment) {
   if (!fragment) return undefined;
   return frameId === 0 ? fragment : `frame/${frameId}/${fragment}`;
 }
 
-export function boundSnapshotForTransport(snapshot, routes, byteLimit = MAX_SNAPSHOT_RESULT_BYTES) {
+function qualifiedPaths(row, frameId) {
+  const result = { ...row };
+  for (const key of Object.keys(row)) {
+    if (key.endsWith("Path") && typeof row[key] === "string" && row[key]) result[key] = `frame/${frameId}/${row[key]}`;
+  }
+  return result;
+}
+
+function publishedRows(localSnapshots, tabId, documentId, url) {
+  const nodes = [];
+  const routes = new Map();
+  const truncationReasons = [];
+  for (const { frame, local, readLayer } of localSnapshots) {
+    const localToGlobal = new Map();
+    for (const localNode of local.nodes ?? []) {
+      const globalNodeId = `n${routes.size + 1}`;
+      localToGlobal.set(localNode.nodeId, globalNodeId);
+      routes.set(globalNodeId, {
+        frameId: frame.frameId,
+        documentId: frame.documentId,
+        localSnapshotId: local.snapshotId,
+        localNodeId: localNode.nodeId,
+      });
+      nodes.push({
+        ...qualifiedPaths(localNode, frame.frameId),
+        nodeId: globalNodeId,
+        addressFragment: frameAddressFragment(frame.frameId, localNode.addressFragment),
+        inlineText: (localNode.inlineText ?? []).map(part => qualifiedPaths(part, frame.frameId)),
+        ...(localNode.more ? { more: { ...localNode.more, tabId, documentId, readLayer, url,
+          frameURL: local.url, frameId: frame.frameId, frameDocumentId: frame.documentId } } : {}),
+        parentNodeId: localToGlobal.get(localNode.parentNodeId) ?? null,
+        frameId: frame.frameId,
+        frameDocumentId: frame.documentId,
+        ...(frame.frameId ? { frameOrigin: local.frame?.origin } : {}),
+      });
+    }
+    for (const reason of local.summary?.truncationReasons ?? []) truncationReasons.push(reason);
+  }
+  return { nodes, routes, truncationReasons };
+}
+
+export function assemblePage({ tabId, documentId, payload, topSnapshot, localSnapshots, frames,
+  maxNodes, maxTextChars, limits, find, cursorFrame, answers, pageMoved, readMore }) {
+  const snapshotId = crypto.randomUUID();
+  const { nodes, routes, truncationReasons } = publishedRows(localSnapshots, tabId, documentId, topSnapshot.url);
+  if (frames.some(frame => frame.error)) limits.add("frame_unavailable");
+  truncationReasons.push(...limits);
+  const joinedSummary = nodes.filter(node => !node.inlineProof).map(node => node.text || node.name).filter(Boolean).join("\n");
+  if (joinedSummary.length > maxTextChars) truncationReasons.push("text_limit");
+  const summaryText = joinedSummary.slice(0, maxTextChars);
+  const { frame: _topFrameMetadata, spent: _spent, ...topPage } = topSnapshot;
+  const result = boundSnapshotForTransport({
+    ...topPage,
+    access: topPage.access ?? (summaryText.length < 600 ? localSnapshots.find(({ local }) => local.access)?.local.access : null) ?? null,
+    snapshotId,
+    documentId,
+    reading: {
+      scope: payload.scope ?? "page",
+      arrival: topSnapshot.reading.arrival,
+      mainContentAvailable: localSnapshots.some(({ local }) => local.reading?.mainContentAvailable === true),
+      sections: [...new Set(localSnapshots.flatMap(({ local }) => local.reading?.sections ?? []))],
+      maxNodes,
+      maxTextChars,
+      transportByteLimit: MAX_SNAPSHOT_RESULT_BYTES,
+      cursor: payload.readCursor ?? null,
+      ...(find ? { find: {
+        text: find,
+        matched: localSnapshots.some(({ local }) => local.reading?.find?.matched === true),
+        walkLimited: localSnapshots.some(({ local }) => local.reading?.find?.walkLimited === true),
+      } } : {}),
+      ...(answers.length ? { waited: answers.every(Boolean) } : {}),
+      fromViewport: true,
+      pageMoved: pageMoved || localSnapshots.some(({ local }) => local.reading?.pageMoved === true),
+      viewportObservationId: localSnapshots.find(({ frame }) => frame.frameId === cursorFrame)?.local.reading?.viewportObservationId ?? null,
+      ...(payload.readCursor?.viewportObservationId ? {
+        viewportChanged: localSnapshots.find(({ frame }) => frame.frameId === cursorFrame)?.local.reading?.viewportChanged ?? null,
+      } : {}),
+    },
+    nodes,
+    readMore: readMore ? { ...readMore, tabId, documentId } : null,
+    frames,
+    summary: {
+      text: summaryText,
+      nodeCount: nodes.length,
+      truncated: truncationReasons.length > 0 || frames.some((frame) => !frame.accessible),
+      truncationReasons: [...new Set(truncationReasons)],
+      gaps: [...frames.filter(frame => frame.error).map(frame => ({ frameId: frame.frameId, url: frame.url, ...frame.error })),
+        ...localSnapshots.flatMap(({ frame, local }) => {
+          const gaps = local.summary?.gaps;
+          const unidentified = evidence => ({ frameId: frame.frameId, url: frame.url, evidence });
+          if (!Array.isArray(gaps)) return [unidentified(gaps)];
+          return gaps.map(gap => gap && typeof gap === "object" && !Array.isArray(gap)
+            ? { ...gap, frameId: frame.frameId, url: frame.url } : unidentified(gap));
+        })],
+    },
+  }, routes);
+  return { result, routes };
+}
+
+function boundSnapshotForTransport(snapshot, routes, byteLimit = MAX_SNAPSHOT_RESULT_BYTES) {
   const encodedBytes = (value) => utf8Encoder.encode(JSON.stringify(value)).byteLength;
   if (encodedBytes(snapshot) <= byteLimit) return snapshot;
 
@@ -83,7 +182,7 @@ export function boundSnapshotForTransport(snapshot, routes, byteLimit = MAX_SNAP
   snapshot.summary.nodeCount = snapshot.nodes.length;
   snapshot.summary.text = [...snapshot.nodes].sort((a, b) => Number(a.overlay === true) - Number(b.overlay === true))
     .filter(node => !node.inlineProof)
-    .map(node => node.text || node.name).filter(Boolean).join("\n");
+    .map(node => node.text || node.name).filter(Boolean).join("\n").slice(0, snapshot.reading.maxTextChars);
   snapshot.reading.sections = [...new Set(snapshot.nodes.map(node => node.sectionName).filter(Boolean))];
   return snapshot;
 }

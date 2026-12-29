@@ -156,13 +156,13 @@ extension InspectorTurnCard {
     }
 
     public func readFace(_ request: FaceReadRequest) throws -> PartFace {
-        if request.expectedCall == collectionCall {
+        if collectionCall.matches(request.expectedCall) {
             if let revision = request.revision, revision != pageRevision {
                 throw PartCallError(code: "collection_changed", message: "These Inspector events changed. Read again from the visible event.")
             }
             return try pageFace(cursor: request.cursor, anchor: request.cursor == nil ? request.anchor : nil)
         }
-        guard let event = rows.first(where: { request.expectedCall == $0.detailCall(turn: id) }) else {
+        guard let event = rows.first(where: { $0.detailCall(turn: id).matches(request.expectedCall) }) else {
             throw PartCallError(code: "inspector_event_changed", message: "The selected Inspector event is unavailable in this reading.")
         }
         let document = event.document
@@ -174,7 +174,7 @@ extension InspectorTurnCard {
     }
 
     public func readDocument(_ request: FaceReadRequest) throws -> String {
-        guard let document = rows.first(where: { $0.documentKey == request.key && $0.documentCall(turn: id) == request.expectedCall })?.document,
+        guard let document = rows.first(where: { $0.documentKey == request.key && $0.documentCall(turn: id).matches(request.expectedCall) })?.document,
               request.revision == document.revision else {
             throw PartCallError(code: "inspector_event_changed", message: "The selected Inspector event changed. Open its details again.")
         }

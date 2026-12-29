@@ -5,7 +5,7 @@ import MindCore
 import PersistenceCore
 import SenseCore
 import NativeAgentShared
-// Blueprint: | `MyQueueReady.swift` | Match steps to a turn before checking full Desk readiness, project due times, delivery identity and full task ranges |
+// Blueprint: | `MyQueueReady.swift` | Check full Desk readiness and project due times, delivery identity and full task ranges |
 
 public enum MyQueueReady {
     package static func conditions(items: [DeskItem], dataRoot: URL) async throws -> [String: Experience] {
@@ -42,30 +42,10 @@ public enum MyQueueReady {
         experience.kind == .decision ? "card" : experience.kind.rawValue
     }
 
-    static func dueForTurn(_ entries: [MyQueue.Entry], in state: DeskState, session: String, door: String,
-                           personTurn: Bool, verifiedUser: @autoclosure () -> Bool, at: Date) -> Set<String> {
-        lazy var verified = verifiedUser()
-        lazy var plan = DeskSequencing.compute(state, now: at)
-        var due = Set<String>()
-        for entry in entries {
-            guard entry.step.canRun, personTurn, case .userWrites(let wanted)? = entry.item.nextMove.when,
-                  wanted.map({ $0.rawValue == door }) ?? true else { continue }
-            if entry.owedToPerson {
-                guard entry.step.session == session else { continue }
-            } else {
-                guard entry.step.origin == "self", !entry.peerBorn, verified else { continue }
-            }
-            let handle = entry.item.handle
-            guard entry.itemWaits.isEmpty, !MyQueue.isOver(entry, at: at),
-                  let filed = DeskClock.parseISO(entry.step.filedAt ?? entry.item.openedAt), at > filed,
-                  plan.byHandle[handle]?.isReady == true else { continue }
-            due.insert(handle)
-        }
-        return due
-    }
-
     static func deskTiming(_ item: DeskItem, at now: Date) -> String? {
         guard !item.status.isTerminal, let step = item.step else { return nil }
+        if case .event(.cause(let trigger)) = item.nextMove, let words = trigger.userWords { return "Waits for " + words }
+        if case .news(let words)? = item.nextMove.when { return "Waits for " + MyQueue.news(words) }
         guard step.watch != nil, step.canRun, case .event(.moment(let when)) = item.nextMove else { return step.timeSummary }
         if step.ends.endsAt.map({ $0 <= now }) == true { return "Watch ended" }
         let next = IntentionClock.next(step, after: now)
@@ -154,6 +134,14 @@ public enum MyQueueReady {
             + (item.step?.habitRevision.map { ":" + $0 } ?? "")
     }
 
+    static func lastCheck(_ item: DeskItem) -> Date? {
+        item.notes.compactMap { note -> Date? in
+            guard let key = note.carriedOccurrence, let at = MyQueueCarried.occurrenceDate(key),
+                  key == once(item, at) else { return nil }
+            return at
+        }.max()
+    }
+
     package struct Moment: Sendable {
         package let item: DeskItem
         package let occurrence: Date
@@ -211,14 +199,24 @@ public enum MyQueueReady {
         for item in items where carried(item) && context.pursuitReturns[item.handle] == nil && item.step?.canRun != false && index.isReady(item)
             && (item.step?.run.map(running.contains) != true || isReminder(item)) && !(item.isOwnWork && item.goesOn && context.presence()?.here == true) {
             let occurrence: Date?
-            if let entry = MyQueue.entry(item) {
+            if item.nextMove == .event(.change) {
+                if let entry = MyQueue.entry(item), MyQueue.isOver(entry, at: context.now) { continue }
+                occurrence = revisedMoment(item)
+            } else if let entry = MyQueue.entry(item) {
                 guard entry.step.canRun, !MyQueue.isOver(entry, at: context.now), let when = entry.item.nextMove.when,
                       let filed = DeskClock.parseISO(entry.step.filedAt ?? item.openedAt) else { continue }
                 let until = MyQueue.until(entry)
-                let byRevision = item.opensRound || entry.step.action == nil && until != .standing && (entry.step.say == nil || until == .once)
+                let byRevision = item.opensRound || item.round?.quietTurn != nil && entry.step.say == nil && entry.step.action == nil
+                    || entry.step.action == nil && until != .standing && (entry.step.say == nil || until == .once)
                 switch when {
                 case .userWrites: continue
-                case .ownTurn: occurrence = byRevision ? revisedMoment(item) : outsideOccurrence(item, filed: filed)
+                case .ownTurn:
+                    if byRevision { occurrence = revisedMoment(item) }
+                    else {
+                        let outside = outsideOccurrence(item, filed: filed)
+                        if entry.step.action != nil, let handled = item.handledThrough.flatMap(DeskClock.parseISO), outside <= handled { continue }
+                        occurrence = outside
+                    }
                 case .at(let date):
                     guard context.now >= date else { continue }
                     if byRevision, isReminder(item), let words = entry.step.say, !MyQueue.spokeUnderOccurrence(entry, words: words) {
@@ -226,18 +224,22 @@ public enum MyQueueReady {
                     } else {
                         occurrence = byRevision ? revisedMoment(item, due: max(date, filed)) : date
                     }
-                case .every: occurrence = context.occurrence(entry.step, context.now)
+                case .every:
+                    let tick = context.occurrence(entry.step, context.now)
+                    if entry.step.question != nil {
+                        let released = MyQueue.releaseNotes(for: entry).compactMap { DeskClock.parseISO($0.ts) }.max()
+                        let last = lastCheck(item)
+                        occurrence = [tick, released].compactMap { $0 }.filter { $0 > (last ?? .distantPast) }.max()
+                    } else { occurrence = tick }
                 case .afterCard(let card):
                     occurrence = MyQueue.cardIsReleased(entry, card: card, completedCards: context.completedCards) ? filed : nil
                 case .userHere, .userAway:
                     guard let presence = context.presence(), presence.since > filed, presence.here == (when == .userHere) else { continue }
                     occurrence = presence.since
                 case .news, .signal:
-                    let released = MyQueue.releaseNotes(for: entry).compactMap { DeskClock.parseISO($0.ts) }.min()
-                    let primed = entry.step.watch == nil || item.notes.contains {
-                        guard let key = $0.carriedOccurrence, let at = MyQueueCarried.occurrenceDate(key) else { return false }
-                        return at >= filed && key == once(item, at)
-                    }
+                    let dates = MyQueue.releaseNotes(for: entry).compactMap { DeskClock.parseISO($0.ts) }
+                    let released = entry.step.question == nil ? dates.min() : dates.max()
+                    let primed = entry.step.watch == nil || (lastCheck(item) ?? .distantPast) >= filed
                     occurrence = released ?? (primed ? nil : filed)
                 }
             } else {
@@ -287,10 +289,18 @@ public enum MyQueueReady {
         return earliest
     }
 
-    package static func line(_ item: DeskItem, at: Date, dataRoot: URL, speechSpent: Bool = false) -> (head: String, rest: String, taskRange: Range<Int>) {
+    static func roomLossLine(_ item: DeskItem) -> (head: String, taskRange: Range<Int>) {
+        let lead = "Calendar left no room for desk.\(item.alias). Reconsider the plan and keep its timing. Do not carry out the step or send its reminder now.\n“"
+        let task = item.step?.words.trimmedNonEmpty ?? item.plainTitle
+        return (lead + task + "”", lead.count..<(lead.count + task.count))
+    }
+
+    package static func line(_ item: DeskItem, at: Date, dataRoot: URL, speechSpent: Bool = false,
+                             arrival: DeskStep.CausalWait.Trigger? = nil) -> (head: String, rest: String, taskRange: Range<Int>) {
         let step = item.step
+        let following = arrival == nil || arrival?.time != nil ? step?.following : nil
         let provenance = Self.provenance(step, dataRoot: dataRoot)
-        let released = MyQueue.entry(item).map { MyQueue.releaseNotes(for: $0).map { $0.text + " " }.joined() } ?? ""
+        let released = step?.question != nil ? "" : MyQueue.entry(item).map { MyQueue.releaseNotes(for: $0).map { $0.text + " " }.joined() } ?? ""
         let own = item.round == nil ? nil : item.pursuit
         let said = (own?.why ?? step?.words.trimmedNonEmpty ?? item.summary ?? item.title).trimmingCharacters(in: .whitespacesAndNewlines)
         let words = said.hasSuffix(".") && !said.hasSuffix("..") ? String(said.dropLast()) : said
@@ -298,13 +308,13 @@ public enum MyQueueReady {
         let yours = item.takesRounds ? "" : "It is yours: go on with it, and leave it done, waiting on what would move it, or let go with the reason."
         let lead: String
         var task = words, ending = ".", rest: String
-        if let source = step?.following, source.lost != nil {
+        if let source = following, source.lost != nil {
             lead = "Reconsider \(name) because " + source.reason() + " — "
             rest = ""
         } else if held(item, at: at) {
             lead = "You are holding \(name): "
             rest = "It waits on: \(item.waitingOn ?? item.blockedReason ?? "nothing you named"). " + yours
-        } else if let step, step.rhythm != nil {
+        } else if arrival == nil, let step, step.rhythm != nil {
             lead = "You meant to, now (" + MyQueue.shown(IntentionClock.occurrence(step, at: at) ?? at) + "): "
             ending = " (\(name))."
             rest = IntentionClock.next(step, after: at).map { "It comes back " + MyQueue.shown($0) + "." } ?? "This is its last time."
@@ -317,12 +327,14 @@ public enum MyQueueReady {
             task = "\(item.plainTitle) — \(words)"
             rest = yours
         }
-        if let source = step?.following, source.stale { rest = source.reason() + ". Check before acting." }
+        if let source = following, source.stale { rest = source.reason() + ". Check before acting." }
         if case .time(let ends)? = step?.ends { rest += " It ends by itself " + MyQueue.shown(ends) + "." }
         if let aim = item.aim, !item.takesRounds { rest += " It is done when: \(aim.met)." }
-        if step?.watch != nil {
+        if step?.question != nil {
+            rest += " Check failed reads before telling the user."
+        } else if step?.watch != nil {
             rest += " Report only a confirmed change. Check a failed reading before telling the user."
-        } else if let say = step?.say {
+        } else if following?.lost == nil, let say = step?.say {
             rest += speechSpent
                 ? " This speech occurrence is already settled. Do not repeat its words."
                 : " Say this as it is, nothing added: \"\(say)\""

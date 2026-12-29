@@ -197,7 +197,9 @@ extension ToolDispatcher {
             call.kindFilter = nil
             call.nameFilter = action
         }
-        call.fields = filters.wire["fields"]?.arrayValue?.compactMap(\.stringValue) ?? (call.receiptIDs?.count == 1 && !call.reach.isCode ? ["args", "receipt", "result"] : [])
+        let failed = call.receiptView && call.statusFilter.flatMap(ChatToolOutcome.ExactResultClass.init(rawValue:))?.isFailure == true
+        call.fields = filters.wire["fields"]?.arrayValue?.compactMap(\.stringValue)
+            ?? (call.reach.isCode ? [] : call.receiptIDs?.count == 1 ? ["args", "receipt", "result"] : failed ? ["args"] : [])
         if call.fields.contains(where: { $0.isEmpty }) {
             throw ToolFailureError("fields takes 1–16 payload keys of at most 80 characters.", argumentPath: "fields", effects: .none)
         }
@@ -214,11 +216,12 @@ extension ToolDispatcher {
                 known.map { index in
                     var input: [String: JSONValue] = ["turn_id": .string(rows[index].turnID)]
                     input["session_id"] = rows[index].sessionID.map(JSONValue.string)
-                    return ("trace_receipts", input, "Trace turn")
+                    input["receipt_id"] = rows[index].id.map(JSONValue.string)
+                    return ("trace_receipts", input, rows[index].id == nil ? "Trace turn" : "Trace call")
                 }, dataRoot: dataRoot)
             var told = rows
             for (index, ref) in zip(known, refs) { told[index].readRef = ref.stringValue }
-            return (told, "Open a turn with app {item:read_ref}.")
+            return (told, "Open one with app {item:read_ref}.")
         } catch {
             return (rows, "Read references were not saved: \(error.localizedDescription)")
         }
@@ -249,8 +252,8 @@ extension ToolDispatcher {
         }
         if receiptIDs != nil, rows.matches == 0 {
             status = "unavailable"
-            answer.detail = rows.unresolved > 0 ? "No unique receipts in this selection. See each id."
-                : rows.ambiguous ? "Receipt id is ambiguous. Narrow by turn or session." : rows.withoutOne.values.contains { $0 > 0 }
+            answer.detail = rows.unresolved > 0 ? "None of these receipts is in this selection. See each id."
+                : rows.withoutOne.values.contains { $0 > 0 }
                 ? "The receipt is retained, but another restriction excludes it; emptied_by names which."
                 : !completeSequences
                 ? "The receipt was not found in incomplete retained evidence. Its absence and the operation's outcome are unknown; do not replay it."

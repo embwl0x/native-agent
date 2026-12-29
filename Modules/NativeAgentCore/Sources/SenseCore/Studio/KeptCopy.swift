@@ -26,11 +26,26 @@ package enum KeptCopy {
 
     package static func stands(_ file: URL) -> Bool { (try? mark(of: file)) == file.deletingLastPathComponent().lastPathComponent }
 
-    package static func sendable(_ file: URL) -> Data? {
+    package struct Changed: LocalizedError {
+        package init() {}
+        package var errorDescription: String? { "The file is missing or changed since it was attached, so it wasn't sent." }
+    }
+
+    package static func verified(_ file: URL) throws -> (bytes: Data, digest: String) {
+        try checked(file, mapped: false)
+    }
+
+    static func checked(_ file: URL, mapped: Bool) throws -> (bytes: Data, digest: String) {
+        let held: Data
+        do {
+            guard try file.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true else { throw Changed() }
+            held = try Data(contentsOf: file, options: mapped ? .mappedIfSafe : [])
+        } catch CocoaError.fileReadNoSuchFile { throw Changed() }
+        guard !held.isEmpty else { throw Changed() }
         let folder = file.deletingLastPathComponent().lastPathComponent
-        guard let held = try? Data(contentsOf: file), !held.isEmpty else { return nil }
-        if folder.count == 32, folder.allSatisfy(\.isHexDigit), mark(held) != folder { return nil }
-        return held
+        let digest = SHA256Hex.of(held)
+        if folder.count == 32, folder.allSatisfy(\.isHexDigit), !digest.hasPrefix(folder) { throw Changed() }
+        return (held, digest)
     }
 
     private static func mark(of file: URL) throws -> String { mark(try Data(contentsOf: file, options: .mappedIfSafe)) }

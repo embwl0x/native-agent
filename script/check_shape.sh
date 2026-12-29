@@ -1,39 +1,39 @@
 #!/usr/bin/env bash
+# check_shape.sh [--staged]: the shape of the Swift you changed. Reads only; never touches the index.
 set -uo pipefail
 cd "$(git rev-parse --show-toplevel)"
-staged=0; [[ "${1:-}" == "--staged" ]] && staged=1
-if (( staged )); then
-  changed() { git diff --cached --name-only --diff-filter=AMR -- '*.swift'; }
-  body() { git show ":$1"; }
-  added() { git diff --cached -U0 --diff-filter=AMR -- '*.swift'; }
-else
-  git add -N . 2>/dev/null
-  changed() { git diff HEAD --name-only --diff-filter=AMR -- '*.swift'; }
-  body() { cat "$1"; }
-  added() { git diff HEAD -U0 --diff-filter=AMR -- '*.swift'; }
-fi
-failed=0
-while IFS= read -r file; do
-  [[ -z "$file" ]] && continue
-  lines="$(body "$file" | wc -l | tr -d ' ')"
-  if (( lines > 1000 )); then
-    echo "[shape] $file is $lines lines. Split it at its seam: move one facet to Owner+Facet.swift in the same folder, with its own // Blueprint: row." >&2
-    failed=1
-  fi
-done < <(changed)
-names="$(added | grep -E '^\+[^+]' | grep -nE '\b(User|Agent|Claude|Nova)\b' || true)"
-if [[ -n "$names" ]]; then
-  echo "[shape] Added Swift lines name a person. Product code says \"the agent\" and \"the user\"; a ruling's date belongs in the commit message:" >&2
-  echo "$names" | cut -c1-200 >&2
-  failed=1
-fi
-stray="$(added | grep -E '^\+[[:space:]]*//' | grep -vE '// (Blueprint:|swift-tools-version)' || true)"
-if [[ -n "$stray" ]]; then
-  echo "[shape] Swift carries no comments but its // Blueprint: row. Say it with a name or a type; the reason goes in the commit message:" >&2
-  echo "$stray" | cut -c1-200 | head -40 >&2
-  failed=1
-fi
-if (( ! staged )); then
+staged="${1:-}"
+python3 - "$staged" <<'PY'
+import os, re, subprocess, sys
+staged = sys.argv[1] == "--staged"
+def git(*a): return subprocess.run(["git", *a], capture_output=True, text=True, errors="replace", check=True).stdout
+diff = git("diff", *(["--cached"] if staged else ["HEAD"]), "-U0", "--no-color", "--no-ext-diff", "--diff-filter=AMR", "--", "*.swift")
+added, path, line = [], None, 0
+for s in diff.split("\n"):
+    if s.startswith("+++ "): path = s[6:]
+    elif s.startswith("@@"): line = int(re.search(r"\+(\d+)", s).group(1))
+    elif s.startswith("+") and path: added.append((path, line, s[1:])); line += 1
+changed = {p for p, _, _ in added}
+if not staged:
+    for p in git("ls-files", "-o", "--exclude-standard", "--", "*.swift").split("\n"):
+        if p:
+            changed.add(p)
+            added += [(p, i, s) for i, s in enumerate(open(p, encoding="utf-8").read().split("\n"), 1)]
+names = "script/private_names.txt"
+who = "|".join(open(names).read().split()) if os.path.isfile(names) else None
+bad = []
+for p in sorted(changed):
+    n = (git("show", f":{p}") if staged else open(p, encoding="utf-8").read()).count("\n")
+    if n > 1000: bad.append(f"{p}  {n} lines. Split it at its seam: one facet to Owner+Facet.swift in the same folder, with its own // Blueprint: row.")
+for p, i, s in added:
+    if who and re.search(rf"\b({who})\b", s): bad.append(f"{p}:{i}  names a person. Code says \"the agent\" and \"the user\": {s.strip()[:160]}")
+    if re.match(r"\s*//(?! (Blueprint:|swift-tools-version))", s): bad.append(f"{p}:{i}  a comment. Swift carries only its // Blueprint: row; the reason goes in the commit message: {s.strip()[:160]}")
+for b in bad[:60]: print("[shape] " + b, file=sys.stderr)
+if len(bad) > 60: print(f"[shape] and {len(bad) - 60} more", file=sys.stderr)
+sys.exit(bool(bad))
+PY
+failed=$?
+if [[ -z "$staged" ]]; then
   swift script/generate_architecture_blueprint.swift --check >&2 || failed=1
 fi
 (( failed )) && exit 1

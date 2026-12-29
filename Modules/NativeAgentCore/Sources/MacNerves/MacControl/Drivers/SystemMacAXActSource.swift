@@ -259,7 +259,7 @@ public final class SystemMacAXActSource: MacAXActSource {
     package func performNative(_ element: AXUIElement, action: String, turn: Turn, context: MacOperationContext) -> Result<AXError, MacNativeActionFailure> {
         MacAXExecutionLane.sync {
             var pid: pid_t = 0
-            guard AXUIElementGetPid(element, &pid) == .success, pid > 0 else {
+            guard unsafe AXUIElementGetPid(element, &pid) == .success, pid > 0 else {
                 return .failure(.evidence("The AX action target's process identity is unavailable; no action was attempted."))
             }
             guard !PersonOnlyWindows.isOwnProcess(pid) else { return .failure(.selfTarget) }
@@ -307,7 +307,7 @@ public final class SystemMacAXActSource: MacAXActSource {
             guard context.driver?.allowsAction(context: context) == true else { return .failure(.driver(MacAttentionSessionStore.driverRefusal(
                 context: context))) }
             var pid: pid_t = 0
-            _ = AXUIElementGetPid(element, &pid)
+            _ = unsafe AXUIElementGetPid(element, &pid)
             PersonOnlyWindows.noteAgentMotor()
             return .success(recordMutationStatus(AXUIElementSetAttributeValue(element, attribute as CFString, value), pid: pid,
                 turn: turn, context: context))
@@ -343,7 +343,7 @@ public final class SystemMacAXActSource: MacAXActSource {
             return actionOutcome(.failure(.evidence("The AX settable probe was stopped or exhausted its read budget.")))
         }
         var settable: DarwinBoolean = false
-        let status = AXUIElementIsAttributeSettable(element, attribute as CFString, &settable)
+        let status = unsafe AXUIElementIsAttributeSettable(element, attribute as CFString, &settable)
         guard status == .success else {
             return MacAXActOutcome(status: status == .attributeUnsupported ? .unsupported : .failed,
                 emissionAttempted: false, cause: "Reading AX settable state for \(attribute) returned \(status.rawValue).",
@@ -448,7 +448,7 @@ public final class SystemMacAXActSource: MacAXActSource {
                 || MacAXAttributeRead.copyBool(element, "AXEditable", context: context) == true { return true }
             if MacAXAttributeRead.copyTextRange(element, context: context) != nil { return true }
             var settable: DarwinBoolean = false
-            return AXUIElementIsAttributeSettable(element, kAXSelectedTextAttribute as CFString, &settable) == .success
+            return unsafe AXUIElementIsAttributeSettable(element, kAXSelectedTextAttribute as CFString, &settable) == .success
                 && settable.boolValue
         }
     }

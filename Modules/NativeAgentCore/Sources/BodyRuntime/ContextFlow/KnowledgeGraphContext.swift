@@ -52,7 +52,7 @@ struct KnowledgeGraphContext: ContextCompiledProjectionProvider, ContextAssociat
             generation.sources(id: atom.draft.sourceID).contains { $0.descriptor.owner == Self.owner }
         }
         guard !relations.isEmpty else { return ContextTurnExclusion() }
-        let current: (sources: [ContextCompiledSource], failures: [ContextSourceID: String])
+        let current: Prepared
         do { current = Self.prepare(try await readRelations(), sourceIDs: Set(relations.map(\.draft.sourceID))) }
         catch {
             return ContextTurnExclusion(atomIDs: Set(relations.map(\.draft.id)), unverified:
@@ -60,9 +60,8 @@ struct KnowledgeGraphContext: ContextCompiledProjectionProvider, ContextAssociat
                     ContextDegradedSourceNotice(sourceID: $0, reason: "Knowledge graph source unavailable: \(error.localizedDescription)")
                 })
         }
-        let hashes = Dictionary(current.sources.map { ($0.descriptor.id, $0.sourceHash) }, uniquingKeysWith: { first, _ in first })
         var exclusion = ContextTurnExclusion(atomIDs: Set(relations.filter {
-            hashes[$0.draft.sourceID] != $0.draft.sourceHash
+            current.hashes[$0.draft.sourceID] != $0.draft.sourceHash
         }.map(\.draft.id)))
         exclusion.unverified += current.failures.compactMap { id, reason in
             relations.contains { $0.draft.sourceID == id } ? ContextDegradedSourceNotice(sourceID: id, reason: reason) : nil
@@ -122,7 +121,7 @@ struct KnowledgeGraphContext: ContextCompiledProjectionProvider, ContextAssociat
                 Dictionary(uniqueKeysWithValues: unavailable.map { ($0, "Knowledge graph source unavailable: \(error.localizedDescription)") }))
         }
 
-        let prepared = Self.prepare(relations)
+        let prepared = Self.prepare(relations, compile: true)
         return ContextCompiledProjectionResult(
             owner: Self.owner, currentSources: prepared.sources, previousSources: previousSources,
             sourceFailures: prepared.failures, verifiedSources: prepared.sources)
@@ -147,8 +146,7 @@ struct KnowledgeGraphContext: ContextCompiledProjectionProvider, ContextAssociat
             records[MemoryStorage.contextRecordID(id)] = atom.draft.id
         }
         func memory(_ id: String) -> ContextAtomID? { records[MemoryStorage.contextRecordID(id)] }
-        let projected = Dictionary(Self.prepare(input.relations).sources.map { ($0.descriptor.id, $0.sourceHash) },
-                                   uniquingKeysWith: { first, _ in first })
+        let projected = Self.prepare(input.relations).hashes
         var studioSources: [String: ContextAtomID] = [:]
         var edges: [ContextAssociationGraph.Edge] = []
         var claims: [(KnowledgeGraphContextRelation, ContextAtomID, ContextAtomID)] = []
@@ -215,12 +213,17 @@ struct KnowledgeGraphContext: ContextCompiledProjectionProvider, ContextAssociat
 }
 
 extension KnowledgeGraphContext {
-    static func prepare(_ relations: [KnowledgeGraphContextRelation], sourceIDs: Set<ContextSourceID>? = nil)
-        -> (sources: [ContextCompiledSource], failures: [ContextSourceID: String]) {
+    private struct Prepared {
+        var sources: [ContextCompiledSource] = []
+        var hashes: [ContextSourceID: String] = [:]
+        var failures: [ContextSourceID: String] = [:]
+    }
+
+    private static func prepare(_ relations: [KnowledgeGraphContextRelation], sourceIDs: Set<ContextSourceID>? = nil,
+                                compile: Bool = false) -> Prepared {
         let usable = NativeContextProjectionText.pointers(relations, body: body)
         let grouped = Dictionary(grouping: usable, by: { $0.row.subjectID })
-        var sources: [ContextCompiledSource] = []
-        var failures: [ContextSourceID: String] = [:]
+        var prepared = Prepared()
         for subjectID in grouped.keys.sorted() {
             guard let edges = grouped[subjectID], !edges.isEmpty else { continue }
             let locator = subjectLocator(subjectID)
@@ -235,24 +238,23 @@ extension KnowledgeGraphContext {
                 [text, relation.objectID, String(relation.weight.bitPattern),
                  String(relation.mentionCount), relation.lastSeen ?? "", Self.support(relation)].joined(separator: "\u{1f}")
             })
-            let descriptor = ContextSourceDescriptor(
-                id: sourceID,
-                owner: owner,
-                kind: .other,
-                canonicalLocator: locator,
-                authority: .inferred,
-                privacy: .localPrivate,
-                permittedSurfaces: surfaces,
-                injectionPolicy: .adaptive
-            )
             do {
-                let atoms = try ordered.map { relation, text in
-                    try atom(relation, body: text, sourceID: sourceID, sourceHash: sourceHash)
+                var atoms: [ContextAtomDraft] = []
+                for (relation, text) in ordered {
+                    if let failure = relation.sourceDateFailure { throw MemoryV2Error.underlying(failure) }
+                    let date = try NativeContextProjectionText.requiredDate(relation.lastSeen, owner: "graph \(relation.subjectID) lastSeen")
+                    if compile { atoms.append(atom(relation, body: text, sourceID: sourceID, sourceHash: sourceHash, date: date)) }
                 }
-                sources.append(ContextCompiledSource(descriptor: descriptor, sourceHash: sourceHash, atoms: atoms))
-            } catch { failures[sourceID] = "Knowledge graph dates unavailable: \(error.localizedDescription)" }
+                if compile {
+                    let descriptor = ContextSourceDescriptor(id: sourceID, owner: owner, kind: .other, canonicalLocator: locator,
+                        authority: .inferred, privacy: .localPrivate, permittedSurfaces: surfaces, injectionPolicy: .adaptive)
+                    prepared.sources.append(ContextCompiledSource(descriptor: descriptor, sourceHash: sourceHash, atoms: atoms))
+                } else if prepared.hashes[sourceID] == nil {
+                    prepared.hashes[sourceID] = sourceHash
+                }
+            } catch { prepared.failures[sourceID] = "Knowledge graph dates unavailable: \(error.localizedDescription)" }
         }
-        return (sources, failures)
+        return prepared
     }
 
     static func body(_ relation: KnowledgeGraphContextRelation) -> String {
@@ -273,12 +275,9 @@ extension KnowledgeGraphContext {
             blockAnchor: "kg-relation-" + ContextStableID.digest(parts: [relation.predicate, relation.objectID]))
     }
 
-    static func atom(
-        _ relation: KnowledgeGraphContextRelation, body: String,
-        sourceID: ContextSourceID,
-        sourceHash: String
-    ) throws -> ContextAtomDraft {
-        if let failure = relation.sourceDateFailure { throw MemoryV2Error.underlying(failure) }
+    private static func atom(
+        _ relation: KnowledgeGraphContextRelation, body: String, sourceID: ContextSourceID, sourceHash: String, date: Date
+    ) -> ContextAtomDraft {
         let atomID = relationAtomID(relation, sourceID: sourceID)
         let entities = [ContextEntity(kind: supportKind, id: Self.support(relation), label: "")] + [
             ContextEntity(
@@ -302,8 +301,7 @@ extension KnowledgeGraphContext {
             body: body,
             authority: .inferred,
             confidence: min(1, max(0, relation.weight)),
-            freshness: ContextFreshness(
-                updatedAt: try NativeContextProjectionText.requiredDate(relation.lastSeen, owner: "graph \(relation.subjectID) lastSeen")),
+            freshness: ContextFreshness(updatedAt: date),
             privacy: .localPrivate,
             permittedSurfaces: surfaces,
             injectionPolicy: .adaptive,

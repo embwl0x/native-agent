@@ -71,7 +71,7 @@ public struct SystemMacScreenCaptureSource: MacScreenCaptureSource {
             throw MacScreenCaptureFailure.operationFailed("window capture", "The window's process identity is unavailable; read the app again.")
         }
         guard !PersonOnlyWindows.isOwnProcess(owner.processID) else {
-            throw MacScreenCaptureFailure.operationFailed("window capture", "NativeAgent's own window is for the user only; use page.screenshot.")
+            throw MacScreenCaptureFailure.operationFailed("window capture", "NativeAgent's own windows are pictured only by mac.look app:\"NativeAgent\".")
         }
         let main = try await picture(of: window, context: context)
         var layers = [(record: main.record, frame: window.frame, image: main.image)]
@@ -88,7 +88,7 @@ public struct SystemMacScreenCaptureSource: MacScreenCaptureSource {
         }
         let area = layers.reduce(window.frame) { $0.union($1.frame) }
         let scale = Double(main.image.width) / window.frame.width
-        guard let canvas = CGContext(data: nil, width: Int((area.width * scale).rounded()), height: Int((area.height * scale).rounded()),
+        guard let canvas = unsafe CGContext(data: nil, width: Int((area.width * scale).rounded()), height: Int((area.height * scale).rounded()),
                                      bitsPerComponent: 8, bytesPerRow: 0, space: main.image.colorSpace ?? CGColorSpaceCreateDeviceRGB(),
                                      bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue) else {
             throw MacScreenCaptureFailure.operationFailed("window capture", "The window and what is open over it could not be drawn as one picture.")
@@ -118,7 +118,7 @@ public struct SystemMacScreenCaptureSource: MacScreenCaptureSource {
             try Task.checkCancellation()
             let windows = content.windows.filter { !PersonOnlyWindows.contains(number: Int($0.windowID)) }
             guard let window = windows.first(where: { Int($0.windowID) == number && !$0.frame.isEmpty }) else {
-                let missing = PersonOnlyWindows.contains(number: number) ? "The requested window is reserved for the user and cannot be captured."
+                let missing = PersonOnlyWindows.contains(number: number) ? "That is NativeAgent's own window; mac.look app:\"NativeAgent\" shows it."
                     : "The requested window is not among the app's windows any more (closed or replaced); read the app again for its current window."
                 return .failure(.operationFailed("window selection", MacWindowStanding.unpictured(requested, context: context) ?? missing))
             }
@@ -134,12 +134,12 @@ public struct SystemMacScreenCaptureSource: MacScreenCaptureSource {
         await capture(rect: rect, of: nil, context: context)
     }
 
-    @concurrent func capture(rect: MacAXFrame?, of owners: Set<Int32>?, context: MacOperationContext) async -> Result<MacScreenShot, MacScreenCaptureFailure> {
+    @concurrent func capture(rect: MacAXFrame?, of owners: Set<Int32>?, showingOwn: Bool = false, context: MacOperationContext) async -> Result<MacScreenShot, MacScreenCaptureFailure> {
         guard isScreenRecordingTrusted() else { return .failure(.screenRecordingNotTrusted) }
         let content: SCShareableContent
         do {
             content = try await macScreenCaptureWait(context: context) { receive in
-                SCShareableContent.getExcludingDesktopWindows(false, onScreenWindowsOnly: true, completionHandler: receive)
+                SCShareableContent.getExcludingDesktopWindows(false, onScreenWindowsOnly: !showingOwn, completionHandler: receive)
             }
         } catch {
             return .failure(.operationFailed("SCShareableContent.getExcludingDesktopWindows", error.localizedDescription))
@@ -177,8 +177,11 @@ public struct SystemMacScreenCaptureSource: MacScreenCaptureSource {
         let densityY = (mode?.pixelHeight).map { Double($0) / Double(max(1, display.height)) } ?? 1.0
         let density = max(1.0, min(max(densityX, densityY), 4.0))
 
+        let sight = PersonOnlyWindows.sight
         let reserved = content.windows.filter {
-            PersonOnlyWindows.isOwnProcess($0.owningApplication?.processID) || PersonOnlyWindows.contains(number: Int($0.windowID))
+            let owner = $0.owningApplication?.processID, number = Int($0.windowID)
+            guard PersonOnlyWindows.isOwnProcess(owner) || PersonOnlyWindows.contains(number: number) else { return false }
+            return !(showingOwn && sight.shows(number, of: owner))
         }
         let filter: SCContentFilter
         if let owners {

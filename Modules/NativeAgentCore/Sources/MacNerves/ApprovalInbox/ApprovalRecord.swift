@@ -393,9 +393,14 @@ public struct ApprovalRecord: Sendable, Equatable, Identifiable {
         if case .local(let label)? = resolutionProvenance { return label.hasPrefix(Self.usersWordDecider) }
         return false
     }
+    private var decisionOrigin: ApprovalResolutionProvenance? {
+        resolutionProvenance ?? decidedBy.map(ApprovalResolutionProvenance.local)
+    }
+    package var excludesUserAnswer: Bool {
+        takenBack || replacedBy != nil || isAgentsOwnDecision || decisionOrigin == .local(decidedBy: "full_mac_yolo")
+    }
     public var decider: String? {
-        guard approvalDecision != nil, !takenBack,
-              let provenance = resolutionProvenance ?? decidedBy.map(ApprovalResolutionProvenance.local) else { return nil }
+        guard approvalDecision != nil, !takenBack, let provenance = decisionOrigin else { return nil }
         let who = switch provenance {
         case .telegram: "you, by a tap in Telegram"
         case .signedIOS: "you, by a tap on your iPhone"

@@ -110,7 +110,7 @@ public enum MacControlGate {
 
     public static func continuationCaptureRefusal(dataRoot: URL) async -> String? {
         do {
-            let snapshot = try await TrustCenter(dataRoot: dataRoot).loadAuthorizationSnapshotChecked()
+            let snapshot = try TrustCenter(dataRoot: dataRoot).loadAuthorizationSnapshotChecked()
             let authority = SecurityCenter.fullMacYoloAuthority(snapshot: snapshot)
             let policy = policyForAdmittedFullMac(
                 MacControlPolicy.fromTrustPolicyObject(snapshot.policy, dataRoot: dataRoot), admitted: authority.state == .admitted)

@@ -52,12 +52,12 @@ extension TelegramUpdateInbox {
         let terminal = index.entries.values
             .filter { $0.phase == .completed || $0.phase == .failedBeforeAnswer }
         guard terminal.count > keep else {
-            Self.pruneClaims.withLock { $0.removeValue(forKey: key) }
+            _ = Self.pruneClaims.withLock { $0.removeValue(forKey: key) }
             if let indexBefore, case .present = indexBefore, let dirBefore, case .present = dirBefore,
                SnapshotTailOpLog.fileStamp(key) == indexBefore, SnapshotTailOpLog.fileStamp(dirKey) == dirBefore {
                 Self.pruneState.withLock { $0[key] = PruneSnapshot(index: indexBefore, directory: dirBefore, life: nil, unsettled: nil) }
             } else {
-                Self.pruneState.withLock { $0.removeValue(forKey: key) }
+                _ = Self.pruneState.withLock { $0.removeValue(forKey: key) }
             }
             return
         }
@@ -108,13 +108,13 @@ extension TelegramUpdateInbox {
         Self.pruneClaims.withLock { $0[key] = cached }
         if changed {
             try await writeIndex(index)
-            Self.pruneState.withLock { $0.removeValue(forKey: key) }
+            _ = Self.pruneState.withLock { $0.removeValue(forKey: key) }
         } else if !hadRemovalFailure,
                   let indexBefore, case .present = indexBefore, let dirBefore, case .present = dirBefore,
                   SnapshotTailOpLog.fileStamp(key) == indexBefore, SnapshotTailOpLog.fileStamp(dirKey) == dirBefore {
             Self.pruneState.withLock { $0[key] = PruneSnapshot(index: indexBefore, directory: dirBefore, life: life, unsettled: referenced) }
         } else {
-            Self.pruneState.withLock { $0.removeValue(forKey: key) }
+            _ = Self.pruneState.withLock { $0.removeValue(forKey: key) }
         }
     }
 }

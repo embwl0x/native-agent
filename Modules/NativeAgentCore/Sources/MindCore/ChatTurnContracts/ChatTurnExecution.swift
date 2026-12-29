@@ -12,7 +12,9 @@ package final class ChatTurnExecution: Sendable {
         var filedPromise = false
         var attachedPixels: [String: (fingerprint: String, frameID: String, image: String, imageID: String)] = [:]
         var pictures: Set<String> = []
-        var originals: [String: FileSystemActions.Original] = [:]
+        var sheets: [String: (sheet: FileSystemActions.PictureSheet, reader: @Sendable (Turn, String) -> Bool)] = [:]
+        var details: [String: FileSystemActions.Original] = [:]
+        var awaitingSight: Set<String> = []
         var records: [ToolDispatchRecord] = []
         var pending: JSONValue?
         var pendingID: String?
@@ -56,10 +58,41 @@ package final class ChatTurnExecution: Sendable {
     package func forgetPixels(_ imageID: String) {
         state.withLock { state in state.attachedPixels = state.attachedPixels.filter { $0.value.imageID != imageID } }
     }
-    package func keepOriginals(_ originals: [String: FileSystemActions.Original]) {
-        state.withLock { $0.originals.merge(originals) { first, _ in first } }
+    package func keepSheet(_ sheet: FileSystemActions.PictureSheet, reader: @escaping @Sendable (Turn, String) -> Bool) {
+        state.withLock {
+            $0.sheets[sheet.address] = (sheet, reader)
+            if sheet.map != nil { $0.awaitingSight.insert(sheet.address) }
+        }
     }
-    package func original(_ path: String) -> FileSystemActions.Original? { state.withLock { $0.originals[path] } }
+    @concurrent package func sheet(_ path: String, turn: Turn, surface: String) async throws -> FileSystemActions.PictureSheet? {
+        let prefix = FileSystemActions.Original.prefix
+        guard path.hasPrefix(prefix) else { return nil }
+        let key = prefix + String(path.dropFirst(prefix.count).prefix { $0 != "/" })
+        if let held = state.withLock({ $0.sheets[key] }) {
+            return held.reader(turn, surface) ? held.sheet : nil
+        }
+        return try await turn[FileSystemActions.Listings.self]?.pictures(path, turn: turn, surface: surface)
+    }
+    package func keepDetail(_ original: FileSystemActions.Original, image: String) {
+        let address = FileSystemActions.Original.prefix + image
+        state.withLock {
+            $0.details[address] = original
+            $0.awaitingSight.insert(address)
+        }
+    }
+    package func drawn(_ address: String) -> [FileSystemActions.Original] {
+        state.withLock { state in
+            if let detail = state.details[address] { return [detail] }
+            return state.sheets[address]?.sheet.page.map { $0.original } ?? []
+        }
+    }
+    package func sheetsShown(in messages: [LLMMessage]) -> Set<String> {
+        let pending = state.withLock { $0.awaitingSight }
+        return pending.isEmpty ? [] : pending.intersection(LocalToolImage.imageNames(messages))
+    }
+    package func delivered(_ sheets: Set<String>) {
+        state.withLock { $0.awaitingSight.subtract(sheets) }
+    }
     package func notePicture(_ id: String) { _ = state.withLock { $0.pictures.insert(id) } }
     package func shownPicture(_ id: String) -> String? {
         state.withLock { state in

@@ -15,13 +15,10 @@ extension TurnEngine {
         _ = await desk
     }
 
-    func findAhead(_ words: String, after laid: LaidHistory?, in session: String) async {
+    func findAhead(_ words: String, in session: String) async {
         guard let contextFlow, let dataRoot = remPinsDataRoot,
               (try? MemoryPolicyGate.crossSessionRecallEnabled(dataRoot: dataRoot)) == true else { return }
-        let query = SessionHistoryPromptRenderer.semanticRecallQuery(
-            userMessage: words, recentTurns: laid.map { Self.lastExchange($0.rows, in: session) } ?? [])
-        let ticket = await contextFlow.beginQueryEmbedding(
-            query, incoming: (turn: Turn(dataRoot: dataRoot, session: session), ownWords: query == words ? nil : words))
+        let ticket = await contextFlow.beginQueryEmbedding(words, incoming: Turn(dataRoot: dataRoot, session: session))
         _ = try? await ticket?.checkedValue()
     }
 

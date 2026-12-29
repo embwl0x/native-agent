@@ -231,6 +231,7 @@ extension ChromeControlRuntime {
         attempt.interruptionRemedy = interruptionRemedy
         attempt.completedAt = Date()
         extensionReload = attempt
+        linkSettled()
         facts.extensionReload = attempt.receipt
         facts.extensionReloadAt = attempt.completedAt
         saveConnectionFacts()
@@ -272,9 +273,8 @@ extension ChromeControlRuntime {
             path: files.path, browserPID: pid, browserBirthStamp: birthStamp, startedAt: Date())
         let pair = files.shippedVersion + "/" + before
         let insertedPair = automaticReloadPairs.insert(pair).inserted
-        let generation = listenerGeneration
         defer {
-            if generation == listenerGeneration, extensionReload?.id == id, extensionReload?.phase == "awaiting_reconnect" {
+            if extensionReload?.id == id, extensionReload?.phase == "awaiting_reconnect" {
                 reconnectDeadline?.cancel()
                 reconnectDeadline = Task { [weak self, requestTimeout = ChromeControlChannel.requestTimeout] in
                     do { try await Task.sleep(for: requestTimeout) } catch { return }
@@ -284,22 +284,21 @@ extension ChromeControlRuntime {
         }
         do {
             let response = try await connection.request(action: .reloadExtension, payload: ["reloadId": .string(id)], context: context)
-            guard generation == listenerGeneration else { return }
+            guard extensionReload?.id == id, extensionReload?.pending == true else { return }
             guard case .object(let envelope) = response, case .object(let result)? = envelope["result"],
                   result["reloadId"] == .string(id), result["beforeVersion"] == .string(before),
                   result["status"] == .string("acknowledged") else {
                 throw ChromeControlRuntimeError.invalidResponse
             }
-            if extensionReload?.id == id, extensionReload?.pending == true {
-                extensionReload?.phase = "awaiting_reconnect"
-                extensionReload?.reason = "Reload acknowledged; awaiting the extension's accepted reconnect."
-                facts.extensionReload = extensionReload?.receipt
-                saveConnectionFacts()
-            }
+            extensionReload?.phase = "awaiting_reconnect"
+            extensionReload?.reason = "Reload acknowledged; awaiting the extension's accepted reconnect."
+            facts.extensionReload = extensionReload?.receipt
+            saveConnectionFacts()
         } catch is CancellationError {
-            if generation == listenerGeneration && extensionReload?.id == id {
+            if extensionReload?.id == id, extensionReload?.pending == true {
                 reconnectDeadline?.cancel()
                 extensionReload = nil
+                linkSettled()
                 if insertedPair || source == .automatic { automaticReloadPairs.remove(pair) }
                 let waiters = reloadWaiters.values
                 reloadWaiters.removeAll()
@@ -310,21 +309,19 @@ extension ChromeControlRuntime {
             }
             throw CancellationError()
         } catch {
-            guard generation == listenerGeneration else { return }
-            if extensionReload?.id == id {
-                if case ChromeControlRuntimeError.outcomeUnknown = error, extensionReload?.pending == true {
-                    extensionReload?.phase = "awaiting_reconnect"
-                    extensionReload?.reason = """
-                        Reload dispatch is unconfirmed: \(error.localizedDescription). Awaiting an accepted reconnect; the extension can retry a retained \
-                        unaccepted reload once within this bound.
-                        """
-                    facts.extensionReload = extensionReload?.receipt
-                    saveConnectionFacts()
-                } else {
-                    finishExtensionReload(
-                        phase: "failed",
-                        reason: "Extension reload failed: \(error.localizedDescription). Call chrome.reload_extension to try explicitly; no automatic retry.")
-                }
+            guard extensionReload?.id == id, extensionReload?.pending == true else { return }
+            if case ChromeControlRuntimeError.outcomeUnknown = error {
+                extensionReload?.phase = "awaiting_reconnect"
+                extensionReload?.reason = """
+                    Reload dispatch is unconfirmed: \(error.localizedDescription). Awaiting an accepted reconnect; the extension can retry a retained \
+                    unaccepted reload once within this bound.
+                    """
+                facts.extensionReload = extensionReload?.receipt
+                saveConnectionFacts()
+            } else {
+                finishExtensionReload(
+                    phase: "failed",
+                    reason: "Extension reload failed: \(error.localizedDescription). Call chrome.reload_extension to try explicitly; no automatic retry.")
             }
         }
     }

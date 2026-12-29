@@ -60,7 +60,7 @@ public enum VolumeIO {
 
     public static func requireReadyForReading(_ url: URL) throws {
         var info = stat()
-        guard stat(url.path, &info) == 0 else {
+        guard unsafe stat(url.path, &info) == 0 else {
             if errno == ENOENT { throw CocoaError(.fileReadNoSuchFile) }
             throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
         }

@@ -42,23 +42,6 @@ extension PartFace {
         return face
     }
 
-    public var boundReads: Set<String> {
-        var paths: [String] = []
-        for block in sections.compactMap(\.block) where Self.compositions.contains(block.kind) || block.chart != nil {
-            paths += (block.stat?.bind ?? [:]).values
-            paths += (block.gauge?.bind ?? [:]).values
-            paths += (block.table?.bind ?? [:]).values
-            for row in block.table?.rows ?? [] { paths += (row.bind ?? [:]).values }
-            paths += (block.timeline?.bind ?? [:]).values
-            for series in block.chart?.series ?? [] { paths += (series.bind ?? [:]).values }
-        }
-        for block in sections.compactMap(\.block) { paths += (block.view?.bind ?? [:]).values }
-        return Set(paths.compactMap { path in
-            let segments = path.split(separator: ".", maxSplits: 2)
-            return segments.count == 3 && segments[0] == "reads" ? String(segments[1]) : nil
-        })
-    }
-
     static func figure(_ number: Double, digits: Int?) -> String {
         let places = digits ?? (number.rounded() == number ? 0 : abs(number) < 10 ? 2 : abs(number) < 100 ? 1 : 0)
         return number.formatted(.number.precision(.fractionLength(0...max(0, min(6, places)))))

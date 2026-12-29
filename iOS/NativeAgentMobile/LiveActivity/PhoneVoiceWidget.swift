@@ -17,6 +17,7 @@ struct PhoneVoiceWidget: Widget {
                 endKey(context)
             }
             .padding()
+            .widgetURL(PhoneGlance.voiceLink)
         } dynamicIsland: { context in
             DynamicIsland {
                 DynamicIslandExpandedRegion(.leading) { Text(context.attributes.agentName).font(.headline) }
@@ -35,11 +36,13 @@ struct PhoneVoiceWidget: Widget {
             } minimal: {
                 Image(systemName: glyph(context))
             }
+            .widgetURL(PhoneGlance.voiceLink)
         }
     }
 
     private func glyph(_ context: ActivityViewContext<PhoneVoiceAttributes>) -> String {
         if context.isStale || context.state.take == nil { return "questionmark" }
+        if context.state.paused == true { return "pause.fill" }
         if context.state.liveSince != nil { return "mic.fill" }
         return context.state.operation == .finish ? "hourglass" : "waveform"
     }
@@ -59,9 +62,10 @@ struct PhoneVoiceWidget: Widget {
     @ViewBuilder private func endKey(_ context: ActivityViewContext<PhoneVoiceAttributes>) -> some View {
         if let take = context.state.take, let operation = context.state.operation {
             Button(intent: VoiceEndIntent(line: context.attributes.line, take: take, operation: operation)) {
-                Image(systemName: operation == .finish ? "stop.fill" : "speaker.slash.fill").frame(width: 44, height: 44)
+                if context.state.paused == true { Text("Off").frame(minWidth: 44, minHeight: 44) }
+                else { Image(systemName: operation == .finish ? "stop.fill" : "speaker.slash.fill").frame(width: 44, height: 44) }
             }
-            .accessibilityLabel(operation == .finish ? "Finish talking" : "Stop speaking")
+            .accessibilityLabel(operation.label)
         }
     }
 }

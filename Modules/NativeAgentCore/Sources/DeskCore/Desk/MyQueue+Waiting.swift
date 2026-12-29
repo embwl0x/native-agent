@@ -14,7 +14,7 @@ extension MyQueue {
 
     public enum When: Equatable, Sendable {
         case ownTurn
-        case userWrites(door: Door?)
+        case userWrites(about: String?)
         case userHere, userAway
         case news(String)
         case signal(String)
@@ -30,9 +30,12 @@ extension MyQueue {
             switch head {
             case "", "next_turn", "own_turn", "quiet": self = .ownTurn
             case "when_user_messages":
-                guard !rest.isEmpty else { self = .userWrites(door: nil); return }
-                guard let door = Door(rawValue: rest.lowercased()) else { return nil }
-                self = .userWrites(door: door)
+                if rest.isEmpty { self = .userWrites(about: nil) }
+                else if let door = Door(rawValue: rest.lowercased()) { self = .userWrites(about: door.rawValue) }
+                else {
+                    guard DeskWaitRow.userBinding(rest) != nil else { return nil }
+                    self = .userWrites(about: rest)
+                }
             case "when_user_here": self = .userHere
             case "when_user_away": self = .userAway
             case "on_news":
@@ -57,6 +60,13 @@ extension MyQueue {
                 guard let date = Self.time(text) else { return nil }
                 self = .at(date)
             }
+        }
+
+        public init?(said text: String) {
+            if let news = text.wholeMatch(of: /(?i)\s*(?:on[ _])?news\s*(?:about\s|of\s|:)\s*(.+)/.dotMatchesNewlines()) {
+                let words = news.1.trimmingCharacters(in: .whitespacesAndNewlines)
+                self = .news(words.wholeMatch(of: /“([^“”]+)”/.dotMatchesNewlines()).map { String($0.1) } ?? words)
+            } else { self.init(text) }
         }
 
         static func time(_ text: String) -> Date? {
@@ -119,7 +129,7 @@ extension MyQueue {
         public var stored: String {
             switch self {
             case .ownTurn: "own_turn"
-            case .userWrites(let door): "when_user_messages" + (door.map { " " + $0.rawValue } ?? "")
+            case .userWrites(let about): "when_user_messages" + (about.map { " " + $0 } ?? "")
             case .userHere: "when_user_here"
             case .userAway: "when_user_away"
             case .news(let words): "on_news " + words
@@ -136,7 +146,7 @@ extension MyQueue {
             let nanos = Int(((seconds - whole) * 1_000_000_000).rounded())
             let stamp = NativeTimestampFormat.plainZulu(Date(timeIntervalSinceReferenceDate: whole + (nanos == 1_000_000_000 ? 1 : 0)))
             guard nanos > 0, nanos < 1_000_000_000 else { return "at " + stamp }
-            return "at " + stamp.dropLast() + String(format: ".%09dZ", nanos)
+            return unsafe "at " + stamp.dropLast() + String(format: ".%09dZ", nanos)
         }
 
         public var card: String? { if case .afterCard(let id) = self { id } else { nil } }
@@ -167,6 +177,8 @@ extension MyQueue {
         }
     }
 
+    package static func news(_ words: String) -> String { "news about “" + words + "”" }
+
     public static func shown(_ date: Date) -> String {
         let format = DateFormatter()
         format.locale = Locale(identifier: "en_US_POSIX")
@@ -180,11 +192,21 @@ extension MyQueue {
         return When(entry.step.when, card: entry.step.card)
     }
 
-    package static func fileWatchSignal(_ step: DeskStep, at now: Date, clearingWait: Bool = false) -> String? {
-        guard clearingWait || step.causalWait == nil, step.canRun,
-              case .signal(let name)? = When(step.when, card: step.card), name.hasPrefix("file.changed:"),
-              step.ends.endsAt.map({ now < $0 }) ?? true else { return nil }
-        return name
+    package static func signals(_ step: DeskStep, at now: Date, clearingWait: Bool = false) -> Set<String> {
+        guard step.canRun,
+              step.ends.endsAt.map({ now < $0 }) ?? true else { return [] }
+        if !clearingWait, let wait = step.causalWait { return Set(wait.trigger.signals) }
+        var names = step.readSignals
+        if case .signal(let name)? = When(step.when, card: step.card) { names.insert(name) }
+        return names
+    }
+
+    package static func releasedSignals(_ entry: Entry, through at: Date) -> Set<String> {
+        Set(releaseNotes(for: entry).compactMap { note in
+            guard let date = DeskClock.parseISO(note.ts), date <= at,
+                  case .signal(let signal)? = When(note.releaseCondition) else { return nil }
+            return signal
+        })
     }
 
     public enum Until: Equatable, Sendable {
@@ -265,8 +287,10 @@ extension MyQueue {
     public static func releaseNotes(for entry: Entry) -> [DeskNote] {
         guard let condition = when(entry), let floor = listeningSince(entry) else { return [] }
         return entry.item.notes.filter {
-            $0.author == "system" && $0.releaseCondition == condition.stored
-                && DeskClock.parseISO($0.ts).map { $0 > floor } == true
+            guard $0.author == "system", let cause = $0.releaseCondition,
+                  let at = DeskClock.parseISO($0.ts), at > floor else { return false }
+            if entry.step.question != nil, case .signal? = When(cause) { return true }
+            return cause == condition.stored
         }
     }
 
@@ -274,6 +298,7 @@ extension MyQueue {
         guard let entry = Self.entry(item), let condition = when(entry), let released = MyQueueCarried.occurrenceDate(once) else { return }
         switch condition {
         case .news, .signal: break
+        case .every where entry.step.question != nil && !releaseNotes(for: entry).isEmpty: break
         default: return
         }
         let text = entry.step.watch != nil && released == entry.step.filedAt.flatMap(DeskClock.parseISO)

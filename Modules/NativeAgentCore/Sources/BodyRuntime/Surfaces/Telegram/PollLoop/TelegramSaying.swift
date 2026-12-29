@@ -6,13 +6,13 @@ import PersistenceCore
 
 struct TelegramSaying: Sendable {
     enum Author: Equatable, Sendable {
-        case sender, agent, other(String)
+        case sender, agent, other(String, Int64?)
 
         var name: String {
             switch self {
             case .sender: "the sender of this message"
             case .agent: "you"
-            case .other(let name): name
+            case .other(let name, let id): name + (id.map { " (Telegram \($0))" } ?? "")
             }
         }
     }
@@ -97,9 +97,14 @@ struct TelegramSaying: Sendable {
     private mutating func answer(_ reply: TelegramReplyContext, of part: TelegramMessage, bot: String, anyKind: Bool, sent: Sent?) {
         let fields = reply.extras?.objectValue ?? [:]
         guard fields["forum_topic_created"] == nil else { return }
-        let from: Author = reply.fromUserId.map(String.init) == bot ? .agent
-            : reply.fromUserId != nil && reply.fromUserId == part.fromUserId ? .sender
-            : .other(InHand.writer(reply.fromName) ?? "someone else in this chat")
+        let chat = fields["sender_chat"]?.objectValue
+        let from: Author = if let chat {
+            .other(InHand.writer(chat["title"]?.stringValue) ?? "another chat", chat["id"]?.integerValue)
+        } else {
+            reply.fromUserId.map(String.init) == bot ? .agent
+                : reply.fromUserId != nil && reply.fromUserId == part.fromUserId ? .sender
+                : .other(InHand.writer(reply.fromName) ?? "someone else in this chat", reply.fromUserId.map { Int64($0) })
+        }
         let content = TelegramContent(fields, anyKind: anyKind)
         let sent = from == .agent && (reply.chatId == nil || reply.chatId == part.chatId) ? sent : nil
         if let file = sent?.file {
@@ -126,14 +131,14 @@ struct TelegramSaying: Sendable {
                 let id = user["id"]?.integerValue
                 if id.map(String.init) == bot { return .agent }
                 if let id, let sender, id == Int64(sender) { return .sender }
-                return .other(TelegramReplyContext.name(of: user) ?? "someone whose name Telegram did not give")
+                return .other(TelegramReplyContext.name(of: user) ?? "someone whose name Telegram did not give", id)
             }
             let place = (origin["sender_chat"] ?? origin["chat"])?.objectValue
             let names = [origin["sender_user_name"], place?["title"], origin["author_signature"]].compactMap { InHand.writer($0?.stringValue) }
-            return .other(names.isEmpty ? "someone whose name Telegram did not give" : names.joined(separator: ", "))
+            return .other(names.isEmpty ? "someone whose name Telegram did not give" : names.joined(separator: ", "), place?["id"]?.integerValue)
         }
         if let through = fields["via_bot"]?.objectValue {
-            return .other("the inline bot " + (TelegramReplyContext.name(of: through) ?? "the sender used"))
+            return .other("the inline bot " + (TelegramReplyContext.name(of: through) ?? "the sender used"), through["id"]?.integerValue)
         }
         return from
     }

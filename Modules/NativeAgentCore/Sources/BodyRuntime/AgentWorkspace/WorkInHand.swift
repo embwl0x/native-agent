@@ -75,18 +75,22 @@ package struct WorkInHand: Sendable, Equatable {
     }
 
     static func going(_ state: DeskState, dataRoot: URL, at now: Date) async -> [DeskItem] {
-        let aimed = state.items.filter { $0.takesRounds && isPiece($0, at: now) }
+        let aimed = state.items.filter { isRoundCandidate($0, at: now) }
         guard !aimed.isEmpty else { return [] }
         let plan = DeskSequencing.compute(state, now: now), live = Set(ChatTurnSteering.liveSessions(dataRoot: dataRoot))
         var going: [DeskItem] = []
         for item in aimed {
-            if standing(item, in: state, plan: plan, live: live, dataRoot: dataRoot, at: now) == .going {
-                going.append(item)
-            } else if item.round?.outcome == .behind, !item.waitsOnParty, await WorkRound.runs(item.workSession, dataRoot: dataRoot) {
-                going.append(item)
-            }
+            if await isGoing(item, in: state, plan: plan, live: live, dataRoot: dataRoot, at: now) { going.append(item) }
         }
         return going
+    }
+
+    static func isRoundCandidate(_ item: DeskItem, at now: Date) -> Bool { item.takesRounds && isPiece(item, at: now) }
+
+    static func isGoing(_ item: DeskItem, in state: DeskState, plan: DeskSequencing.Plan, live: Set<String>, dataRoot: URL, at now: Date) async -> Bool {
+        if standing(item, in: state, plan: plan, live: live, dataRoot: dataRoot, at: now) == .going { return true }
+        guard item.round?.outcome == .behind, !item.waitsOnParty else { return false }
+        return await WorkRound.runs(item.workSession, dataRoot: dataRoot)
     }
 
     private static func isPiece(_ item: DeskItem, at now: Date, released: Bool = false) -> Bool {
@@ -102,7 +106,7 @@ package struct WorkInHand: Sendable, Equatable {
         let move = DeskNextMove(item, in: state, plan: plan.byHandle[item.handle], dataRoot: dataRoot, at: now)
         switch move {
         case .event(.lastStep): return OwnWork.rest(item).map(Standing.resting) ?? .going
-        case .event(.cause) where released, .event(.review) where released, .event(.moment) where released:
+        case .event(.change) where released, .event(.cause) where released, .event(.review) where released, .event(.moment) where released:
             return .resting(OwnWork.rest(item) ?? "Waiting for an hour of my own")
         case .agent: return ownStanding(item, dataRoot: dataRoot, at: now, released: released)
         case .event(.moment(.at(let date))) where date <= now: return ownStanding(item, dataRoot: dataRoot, at: now, released: released)

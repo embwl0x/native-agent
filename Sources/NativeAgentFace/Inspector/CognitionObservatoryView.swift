@@ -7,14 +7,9 @@ struct CognitionObservatoryView: View {
     @Environment(\.quietOffscreenRead) private var quietOffscreenRead
     @Environment(\.pageHeadScrolls) private var headScrolls
     @State private var feedback: String?
-    @State private var activityTarget: ActivityTarget?
+    @State private var activityTarget: WorkDetailTarget?
     private var session: FacePageSession { appModel.pageSessions.page("cognition") }
     private var snapshot: PartFaceSnapshot? { appModel.face.slot(.page("cognition")).value(as: PartFaceSnapshot.self) }
-
-    private struct ActivityTarget: Identifiable {
-        let reference: WorkOverviewReference
-        var id: String { reference.kind.rawValue + ":" + reference.id }
-    }
 
     var body: some View {
         let face = snapshot?.status == .ready ? snapshot?.face : nil
@@ -41,15 +36,13 @@ struct CognitionObservatoryView: View {
         .padding(.top, headScrolls ? NativeAgentSpacing.sm : TodayMetrics.topPadding)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .faceObservation(.key(.page("cognition")))
-        .pageSheet(item: $activityTarget) { target in
-            MacWorkOverviewDetail(reference: target.reference) { activityTarget = nil }
-        }
+        .workDetail($activityTarget)
     }
 
     private func open(_ link: String) {
         feedback = nil
         Task {
-            do { _ = try await MacFaceLinks.follow(link, appModel: appModel) { activityTarget = ActivityTarget(reference: $0) } }
+            do { _ = try await MacFaceLinks.follow(link, appModel: appModel) { activityTarget = WorkDetailTarget(reference: $0) } }
             catch { feedback = error.localizedDescription }
         }
     }

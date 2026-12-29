@@ -1,3 +1,4 @@
+// Blueprint: | `xlsx.js` | Excel worksheet reader |
 var read = (() => {
     const K = NativeKit, X = SenseXML;
     function coordinate(ref) {

@@ -63,18 +63,18 @@ public enum ContextCorrectionScope {
         private let fingerprint: String?
         private let floor: Double?
 
-        init(message: String, lastExchange: some Sequence<String>, subjectEntities: Set<ContextEntity> = [],
+        init(message: String, subjectEntities: Set<ContextEntity> = [],
              plainReadings: [[Float]] = [], fingerprint: String? = nil, model: String? = nil) {
             let subject = subjectEntities.flatMap { [$0.label, $0.id] }.joined(separator: "\n")
-            haystacks = ([message] + lastExchange + [subject]).map { Haystack(ContextCorrectionScope.words($0)) }
+            haystacks = [message, subject].map { Haystack(ContextCorrectionScope.words($0)) }
             self.plainReadings = plainReadings
             self.fingerprint = fingerprint
             self.floor = ContextSelectionConfiguration().memorySemanticFloor(forModel: model)
         }
 
         init(_ need: NeedSignal) {
-            self.init(message: need.message, lastExchange: need.lastExchange, subjectEntities: need.extractedEntities,
-                      plainReadings: need.queryReadings?.plain ?? [],
+            self.init(message: need.message, subjectEntities: need.extractedEntities,
+                      plainReadings: need.queryReadings?.message ?? [],
                       fingerprint: need.queryEmbeddingModelFingerprint, model: need.queryEmbeddingModelID)
         }
 

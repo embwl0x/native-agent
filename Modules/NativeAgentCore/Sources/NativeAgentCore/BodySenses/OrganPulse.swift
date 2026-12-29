@@ -118,7 +118,7 @@ public struct OrganRecord: Sendable, Equatable {
         guard let lastWorked = beats.lastIndex(where: { $0.outcome == .worked }), beats[lastWorked].yield == 0 else { return nil }
         let before = Self.workedYields(beats[..<lastWorked])
         guard before.count >= Self.precisionFloor, let usual = Self.median(before), usual > 0 else { return nil }
-        return Deviation(kind: .offRecord, why: "produced nothing at \(Self.clock(beats[lastWorked].at, now: now)); it usually produces "
+        return Deviation(kind: .offRecord, why: unsafe "produced nothing at \(Self.clock(beats[lastWorked].at, now: now)); it usually produces "
             + (usual.rounded() == usual ? String(Int(usual)) : String(format: "%.1f", usual)), since: beats[lastWorked].at, size: 1)
     }
 

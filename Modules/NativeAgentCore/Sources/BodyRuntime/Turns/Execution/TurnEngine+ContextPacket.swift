@@ -10,7 +10,7 @@ import MacNerves
 
 extension TurnEngine {
     func prepareContextFlow(_ gathering: ContextGathering, surface: String, personaOverride: String?, sessionID: String?,
-        recentTurns: [String], pointsBack: Bool, attention: AttentionInputs, suppressActiveIntent: Bool,
+        telling: ChatHistoryIndex.Telling, inFront: Set<String>, attention: AttentionInputs, suppressActiveIntent: Bool,
         contextFlowMode: ContextFlowMode, crossSessionRecall: Bool, readyQueryEmbedding: ContextQueryEmbeddingValue?,
         semanticRecallEnabled: Bool, userMemoryCore: UserPicture?, focusedAtomIDs: Set<ContextAtomID>, turn: Turn) async throws -> ContextPreparedTurn? {
         let queryMessage = gathering.queryMessage, turnBudget = gathering.turnBudget, currentTurnClock = gathering.currentTurnClock
@@ -26,13 +26,15 @@ extension TurnEngine {
             recallSubject: semanticRecallEnabled ? gathering.recallSubject : nil,
             personaIDHint: personaOverride,
             sessionID: sessionID,
-            recentTurns: recentTurns,
-            pointsBack: pointsBack,
+            saysLittle: telling.saysLittle,
+            wordRarity: telling.rarity,
             activeTask: suppressActiveIntent ? nil : attention.activeTask,
             unresolvedQuestion: attention.unresolvedQuestion,
             goal: suppressActiveIntent ? nil : attention.goal,
-            cognitiveActivation: attention.cognitiveActivation,
-            suppressedAtomIDs: attention.suppressedAtomIDs.union(focusedAtomIDs).union([waking].compactMap { $0 }),
+            sourceActivation: attention.sourceActivation,
+            suppressedSourceIDs: attention.suppressedSourceIDs,
+            suppressedAtomIDs: focusedAtomIDs.union([waking].compactMap { $0 }),
+            exchangesInFront: inFront,
             queryEmbedding: readyQueryEmbedding,
             characterBudget: turnBudget.packetChars,
             maximumCharacterBudget: turnBudget.packetExpandedChars,
@@ -254,11 +256,12 @@ extension TurnEngine {
         let recallNotice = [unreadNotice, preparedContextTurn.flatMap(Self.withheldContextNotice) ?? ""]
             .filter { !$0.isEmpty }.joined(separator: " ")
         let learned = try turn.workingHelper.flatMap { try BotChatContract.notebook(for: $0) } ?? ""
-        let packetSections: [String] = [intentions.subject ?? "", userPicture, intentions.queue, parts.text, contextPacket?.text ?? "",
-            continuationContext, recallNotice, learned]
+        let packetSections: [String] = [intentions.subject ?? "", intentions.queue, parts.text, contextPacket?.text ?? "",
+            continuationContext, recallNotice, learned, turn.untrustedSteering ? "" : intentions.heard]
         let packet = packetSections.filter { !$0.isEmpty }.joined(separator: "\n\n")
         var reach = TurnReach(
-            persona: [turn.lineInstructions ?? personaPrompt, turn.lineAnswer].compactMap { $0 }.joined(separator: "\n\n"),
+            persona: [turn.lineInstructions ?? personaPrompt, userPicture, turn.lineInstructions == nil && turn.workingHelper == nil ? Self.notesLaw : "",
+                turn.lineAnswer ?? ""].filter { !$0.isEmpty }.joined(separator: "\n\n"),
             expression: .object([:]),
             pins: remPins.map(\.text),
             recall: Self.renderRecalledMemoryBlock(deliveredRows) ?? "",

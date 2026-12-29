@@ -12,7 +12,6 @@ enum MobileNotificationActions {
         let replyEnvelope: BridgeMessage?
         let text: String?
         let destination: PhoneDestination
-        let source: String?
         init(_ response: UNNotificationResponse) {
             action = response.actionIdentifier
             let content = response.notification.request.content
@@ -23,7 +22,6 @@ enum MobileNotificationActions {
                 .flatMap { try? MobileNotificationRouting.decodeReplyEnvelope($0) }
             text = (response as? UNTextInputNotificationResponse)?.userText
             destination = PhoneDestination(notification: content.userInfo, envelope: replyEnvelope)
-            source = content.userInfo["source"] as? String
         }
         var isAction: Bool {
             [MobileNotificationRouting.approve, MobileNotificationRouting.deny, MobileNotificationRouting.reply].contains(action)

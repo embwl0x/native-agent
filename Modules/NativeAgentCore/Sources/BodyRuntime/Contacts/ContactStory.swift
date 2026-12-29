@@ -12,6 +12,7 @@ struct ContactStory {
     let dataRoot: URL
     let turn: Turn
     var cursor: String?
+    var since: Date?
     var limit = 100
     var conversation: AgentConversationRecord?
     var unseen: [AgentConversationExchange] = []
@@ -22,9 +23,12 @@ struct ContactStory {
         let at: Date
         var send: String?
         var kept: AgentMessageStanding.Kept?
+        var record: Experience?
         var queued: AgentContactFlight.Queued?
         var asked: [ContactThread.Line] = []
         var answers: [ContactThread.Line] = []
+
+        var latest: Date { ([at] + (asked + answers).map(\.at)).max() ?? at }
 
         func holds(_ id: String) -> Bool { key == id || (asked + answers).contains { $0.id == id } }
     }
@@ -60,6 +64,7 @@ struct ContactStory {
     private struct Source {
         let places: Places
         let peers: [AgentPeerContact]
+        let members: Set<String>
         let transcript: ContactThread.Transcript
         let known: Set<String>
         let trust: PeerDataTaint.TrustRead
@@ -96,16 +101,39 @@ struct ContactStory {
                 "This conversation's session could not be read (\(error.localizedDescription)). The conversation is preserved; no message was repeated.")
         }
         let members = Set(identity.members(agent))
+        let history = members.union(identity.transcriptOwners(owner).filter(AgentPeerStore.validID).map { "peer:" + $0 })
+        if conversation == nil, cursor == nil, unseen.isEmpty, let session = turn.verifiedSessionID {
+            do {
+                let sends = try AgentJobStore(dataRoot: dataRoot).jobs().filter {
+                    history.contains($0.agent) && $0.messageSession == session && $0.messageID != nil
+                }.sorted { $0.startedAt > $1.startedAt }
+                if !sends.isEmpty { fields["job_messages"] = .array(sends.prefix(min(limit, 10)).compactMap(\.messageFacts)) }
+            } catch { fields["job_messages_unavailable"] = .string(NativeAgentSecretRedactor.redactText(error.localizedDescription)) }
+        }
         let records = Result {
-            try AgentConversationStore(dataRoot: dataRoot).records(reconcilingApprovals: unseen.isEmpty).filter { members.contains($0.agent) }
+            try AgentConversationStore(dataRoot: dataRoot).records(reconcilingApprovals: unseen.isEmpty).filter { history.contains($0.agent) }
         }
         let ledger = records.map(AgentMessageStanding.ledger)
         let lines = thread(transcript, peers: peers)
         let known = Set(lines.flatMap { $0.speakers + $0.steeredBy } + [agent])
-        let source = Source(places: Places((try? records.get()) ?? [], dataRoot: dataRoot), peers: peers, transcript: transcript, known: known,
+        let source = Source(places: Places((try? records.get()) ?? [], dataRoot: dataRoot), peers: peers, members: members, transcript: transcript, known: known,
                             trust: PeerTrust.read(Array(known), dataRoot: dataRoot, peers: peers), ledger: ledger)
         var moments = Self.moments(lines)
-        moments += beside(moments, (try? records.get()) ?? [], source, members: members)
+        moments += beside(moments, source, members: members)
+        if let cursor, let queued = (try? records.get())?.lazy.compactMap({
+            members.contains($0.agent) ? AgentContactFlight($0, live: nil)?.queued.first { $0.id == cursor } : nil
+        }).first {
+            if let index = moments.firstIndex(where: { $0.send == cursor }) { moments[index].queued = queued }
+            else { moments.append(Moment(key: cursor, at: queued.at, send: cursor, queued: queued)) }
+        }
+        if let cursor, !moments.contains(where: { $0.holds(cursor) }) {
+            do {
+                if let saved = try AgentMessageStanding.recorded(cursor, root: dataRoot), members.contains(saved.agent) {
+                    let at = NativeTimestampFormat.parseISO8601FractionalFirst(saved.message.at) ?? .distantPast
+                    moments.append(Moment(key: cursor, at: at, send: cursor, record: saved.message))
+                }
+            } catch { return unavailable(error.localizedDescription) }
+        }
         moments = moments.reversed().sorted { $0.at > $1.at }
         if !unseen.isEmpty {
             let ids = Set(unseen.map(\.id))
@@ -117,7 +145,8 @@ struct ContactStory {
                 return unavailable("Which messages are in “\(conversation.label)” could not be read: " + error.localizedDescription)
             }
             func here(_ row: AgentConversationRecord) -> Bool {
-                row.id == conversation.id || row.label == conversation.label && row.conversationID != nil && row.conversationID == conversation.conversationID
+                row.id == conversation.id || members.contains(row.agent) && row.label == conversation.label
+                    && row.conversationID != nil && row.conversationID == conversation.conversationID
             }
             moments = moments.filter { moment in
                 let rows = source.places.of(moment)
@@ -132,6 +161,13 @@ struct ContactStory {
                 return unavailable("That exchange was not found in this conversation. The conversation is preserved; no message was repeated.")
             }
             moments = Array(moments[start...])
+        }
+        if let since {
+            let all = moments.count
+            moments.removeAll { $0.latest < since }
+            if moments.isEmpty, all > 0 {
+                fields["detail"] = .string("Nothing was said here since \(NativeTimestampFormat.local(since)). Leave since out to read earlier.")
+            }
         }
         let alone = limit == 1
         var page = SessionStory.Page(room: alone ? .open : SessionStory.room(turn, beside: SessionStory.size(fields)), limit: limit)
@@ -176,7 +212,7 @@ struct ContactStory {
         return moments
     }
 
-    private func beside(_ told: [Moment], _ records: [AgentConversationRecord], _ source: Source, members: Set<String>) -> [Moment] {
+    private func beside(_ told: [Moment], _ source: Source, members: Set<String>) -> [Moment] {
         let known = Set(told.compactMap(\.send)), fresh = Set(unseen.map(\.id))
         var found = ((try? source.ledger.get()) ?? [:]).compactMap { id, kept -> Moment? in
             guard !known.contains(id),
@@ -184,10 +220,7 @@ struct ContactStory {
             return Moment(key: id, at: kept.exchange.sentAt, send: id, kept: kept)
         }
         guard let cursor, !known.contains(cursor), !found.contains(where: { $0.key == cursor }) else { return found }
-        if let queued = records.lazy
-            .compactMap({ AgentContactFlight($0, live: nil)?.queued.first { $0.id == cursor } }).first {
-            found.append(Moment(key: cursor, at: queued.at, send: cursor, queued: queued))
-        } else if let sent = HeldSends(dataRoot: dataRoot).read(cursor).sent, sent.contact.map(members.contains) == true {
+        if let sent = HeldSends(dataRoot: dataRoot).read(cursor).sent, sent.contact.map(members.contains) == true {
             found.append(Moment(key: cursor, at: sent.at, send: cursor))
         }
         return found
@@ -199,7 +232,7 @@ struct ContactStory {
         told.at = moment.at == .distantPast ? nil : NativeTimestampFormat.fractionalZulu(moment.at)
         told.asked = moment.asked.first.map(Self.words)
         told.by = moment.asked.first?.speaker
-        told.also = moment.asked.dropFirst().map { .init(at: $0.date.map(NativeTimestampFormat.fractionalZulu), words: Self.words($0)) }
+        told.trail = .init(asked: moment.asked.dropFirst().map { .init(at: $0.date.map(NativeTimestampFormat.fractionalZulu), words: Self.words($0)) })
         let said = moment.answers.map(\.text).filter { !$0.isEmpty }.joined(separator: "\n\n")
         if moment.asked.isEmpty, moment.send == nil { told.lastSaid = Told(said) }
         else if !said.isEmpty { told.answer = Told(said); told.ended = .answered }
@@ -235,7 +268,7 @@ struct ContactStory {
         let ledger = try? source.ledger.get()
         let kept = moment.kept ?? ledger?[send]
         let current = kept.flatMap { $0.row.operationID == send ? $0.row : nil }
-        let delivered = kept?.row.heldDeliveredAt?[send] != nil || kept?.exchange.deliveredAt != nil
+        let delivered = kept?.row.heldDeliveredAt?[send] != nil || kept?.exchange.status == "delivered"
         let held = moment.answers.isEmpty || alone || moment.asked.isEmpty || delivered ? HeldSends(dataRoot: dataRoot).read(send) : nil
         told.evidence.exchange = send
         let open = moment.answers.isEmpty && !source.transcript.withheldAnswers.contains(nil) && !source.transcript.withheldAnswers.contains(send)
@@ -251,9 +284,9 @@ struct ContactStory {
                 told.evidence.heldAnswer = send
                 if held.delivered != nil { told.evidence.heldAnswerDelivered = true }
             }
-        } else if open, let kept, current != nil || !agent.hasPrefix("peer:") || kept.exchange.replyTruncated,
+        } else if open, let kept, alone || current != nil || !agent.hasPrefix("peer:") || kept.exchange.replyTruncated,
                   let text = current.flatMap({ AgentConversationView.reply($0.sendEvidence) }) ?? kept.exchange.reply {
-            if current?.peerRefused == true { told.lastSaid = Told(text) } else { told.answer = Told(text) }
+            told.answer = Told(text)
             if kept.exchange.replyTruncated { told.evidence.answerKeptShort = true }
             if agent.hasPrefix("peer:") { speakers.append(kept.row.agent) }
         }
@@ -262,9 +295,14 @@ struct ContactStory {
             if told.asked != nil { steering += (try? ExperienceStore.at(dataRoot).recordedExperience(send))?.steeredBy ?? [] }
         }
         let standing = stands(send, moment, kept, held, source, answered: told.answer != nil)
+        if standing.answer == .refused {
+            told.lastSaid = told.answer
+            told.answer = nil
+        }
         told.ended = held?.passed != nil && told.answer == nil && standing.answer != .stopped ? .passed : Self.ended(standing)
         told.why = standing.why.map { Told($0) }
         told.evidence.standing = standing.word
+        told.evidence.deliveredAt = standing.arrivedAt.map(NativeTimestampFormat.fractionalZulu)
         if let current {
             let transport = source.peers.first { "peer:" + $0.id == current.agent }?.transport
             told.evidence.keep(AgentConversationView.sendFacts(current, transport: transport))
@@ -276,7 +314,8 @@ struct ContactStory {
         }
         guard let row = kept?.row else { return }
         var facts: SessionStory.Fields = [:]
-        AgentConversationView.addMessageFacts(to: &facts, row: row, id: send, dataRoot: dataRoot, held: held, standing: standing)
+        let here = source.members.contains(row.agent) ? nil : MessageFacts.locator("agent.read", ["agent": .string(agent), "exchange": .string(send)])
+        AgentConversationView.addMessageFacts(to: &facts, row: row, id: send, dataRoot: dataRoot, held: held, standing: standing, readWith: here)
         told.evidence.messageFacts = facts["message_facts"]
         told.evidence.readWith = facts["read_with"]
         told.evidence.deliveredAt = facts["delivered_at"]?.stringValue ?? told.evidence.deliveredAt
@@ -294,6 +333,7 @@ struct ContactStory {
     private func stands(_ send: String, _ moment: Moment, _ kept: AgentMessageStanding.Kept?, _ held: HeldSend?, _ source: Source,
                           answered: Bool) -> AgentMessageStanding {
         if let queued = moment.queued { return queued.standing(contact: name) }
+        if let saved = moment.record { return .recorded(saved, contact: name) }
         if case .failure(let error) = source.ledger, let line = moment.asked.first {
             return .unread(name, answered: answered, fetched: line.fetched, why: error.localizedDescription)
         }

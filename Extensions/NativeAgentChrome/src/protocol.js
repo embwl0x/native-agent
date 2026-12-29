@@ -151,11 +151,26 @@ function requireNavigationURL(value, allowViewSource = true) {
   return parsed.href;
 }
 
+export function validateSnapshotView(payload) {
+  optionalInteger(payload.maxNodes, "maxNodes", 1, MAX_SNAPSHOT_NODES);
+  optionalInteger(payload.maxTextChars, "maxTextChars", 1, MAX_SNAPSHOT_TEXT_CHARS);
+  if (payload.scope !== undefined && !["page", "main_content"].includes(payload.scope)) {
+    throw new ProtocolError("invalid_payload", "Snapshot scope must be page or main_content.");
+  }
+}
+
 function validatePayload(action, payload) {
+  if (["page.element.click", "page.element.fill", "page.element.select", "page.element.keypress"].includes(action)) {
+    optionalBoolean(payload.byName, "byName");
+    optionalBoolean(payload.exact, "exact");
+    optionalString(payload.near, "near", 240);
+    if (payload.near !== undefined && !payload.near.trim()) throw new ProtocolError("invalid_payload", "near needs surrounding words.");
+  }
   switch (action) {
     case "attach":
       optionalString(payload.clientName, "clientName", 128);
       optionalString(payload.clientVersion, "clientVersion", 64);
+      optionalBoolean(payload.confirmAttach, "confirmAttach");
       return;
     case "extension.reload":
       requireId(payload.reloadId, "reloadId");
@@ -243,14 +258,10 @@ function validatePayload(action, payload) {
           throw new ProtocolError("invalid_payload", "Read continuations use page positions; read the current viewport to get a new continuation.");
         }
       }
-      optionalInteger(payload.maxNodes, "maxNodes", 1, MAX_SNAPSHOT_NODES);
-      optionalInteger(payload.maxTextChars, "maxTextChars", 1, MAX_SNAPSHOT_TEXT_CHARS);
+      validateSnapshotView(payload);
       optionalString(payload.find, "find", 2_048);
       if (payload.find !== undefined && (!payload.find.trim() || payload.readCursor !== undefined)) {
         throw new ProtocolError("invalid_payload", "find needs text and cannot be combined with a continuation.");
-      }
-      if (payload.scope !== undefined && !["page", "main_content"].includes(payload.scope)) {
-        throw new ProtocolError("invalid_payload", "Snapshot scope must be page or main_content.");
       }
       return;
     case "page.form.hold":

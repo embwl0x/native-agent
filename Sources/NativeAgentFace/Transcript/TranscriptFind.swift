@@ -81,6 +81,7 @@ final class TranscriptFind: FaceEscapeHolder {
             return go(Jump(from: from, step: step), in: answer)
         }
         search.issue = nil
+        controller.chooseDestination(findingSpot: true)
         search.owes = Jump(from: from, step: step)
         ask()
     }
@@ -163,6 +164,7 @@ final class TranscriptFind: FaceEscapeHolder {
 
     private func seek(_ next: Search) {
         stopAsking()
+        if next.owes != nil { controller?.chooseDestination(findingSpot: true) }
         search = next
         controller?.forgetFind()
         ask()

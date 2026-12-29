@@ -12,32 +12,28 @@ extension ProviderRouter {
         authEnvironment: [String: String] = ProcessInfo.processInfo.environment
     ) async throws -> ProviderCatalogSnapshot {
         async let openRouterRead = OpenRouterModelCatalog.modelsWithFreshness(dataRoot: dataRoot)
-        async let moonshotRead = MoonshotModelCatalog.modelsWithFreshness(dataRoot: dataRoot)
+        async let moonshotRead = MoonshotModelCatalog.savedRead(dataRoot: dataRoot)
         let (openRouter, moonshot) = await (openRouterRead, moonshotRead)
         let state = try await reconciledPickerState()
+        let catalogs = Catalogs(dataRoot, environment: authEnvironment)
+        catalogs.include("openrouter", read: openRouter)
+        catalogs.include("moonshot", read: moonshot)
         let inventory = try nativeListProviders(
-            openRouterModels: openRouter.models,
-            moonshotModels: moonshot.models,
+            catalogs: catalogs,
             authEnvironment: authEnvironment,
             additionalProviderIDs: Set(state.active.values),
             savedModels: Set(state.surfaces.compactMap { $0.key == "telegram" ? nil : $0.value.objectValue?["model"]?.stringValue })
         )
         let cache = inventory.cache
+        let routing = try routingSnapshot(
+            surfaces: state.surfaces, activeProviders: state.active,
+            soleConnectedRoute: soleConnectedProviderID(cache: cache), configCache: cache,
+            revision: state.revision, catalogs: catalogs
+        )
         return ProviderCatalogSnapshot(
-            routing: try routingSnapshot(
-                surfaces: state.surfaces, activeProviders: state.active,
-                soleConnectedRoute: soleConnectedProviderID(cache: cache), configCache: cache,
-                revision: state.revision
-            ),
-            providers: inventory.providers.map { provider in
-                var row = provider
-                if case .object(var extras)? = row.extras {
-                    if row.id == "openrouter" { extras["models_note"] = openRouter.note.map(JSONValue.string) }
-                    if row.id == "moonshot" { extras["models_note"] = moonshot.note.map(JSONValue.string) }
-                    row.extras = .object(extras)
-                }
-                return row
-            },
+            catalogs: catalogs.lists, account: catalogs.account, openRouter: openRouter,
+            moonshotFailure: moonshot.failure,
+            routing: routing, providers: inventory.providers,
             rowSet: ProviderSurfaceRowSet(
                 surfacePreferenceKeys: Set(state.surfaces.keys), activeProviderKeys: Set(state.active.keys)
             )
@@ -55,13 +51,13 @@ extension ProviderRouter {
         return saved?.isEmpty == false ? saved : nil
     }
     public func selectionValidator(reasoningEffort: String? = nil) async throws -> @Sendable (String, String, String?) throws -> Void {
-        let providers = try await checkedProviderSnapshot().providers
-        let dataRoot = self.dataRoot
+        let snapshot = try await checkedProviderSnapshot()
         return { route, model, savedInSlot in
-            guard let provider = providers.first(where: { $0.id == route }),
+            if route == "openrouter", let catalog = snapshot.catalogs[route] { _ = try catalog.require(model) }
+            guard let provider = snapshot.providers.first(where: { $0.id == route }),
                   provider.configured == true,
                   case .array(let models)? = provider.modelCatalog,
-                  let row = FirstPartyModelCatalog.pickerRow(model, providerID: route, rows: models, dataRoot: dataRoot) else {
+                  let row = snapshot.catalogs[route]?.pickerRow(model, visible: models) else {
                 throw ProviderRoutingError.configurationFailed("\(route) cannot serve \(model). Refresh Providers and choose an available model.")
             }
             guard ModelSlot.mayHold(model, rowOffered: row["offered"] != .bool(false), savedInSlot: savedInSlot) else {
@@ -90,11 +86,10 @@ extension ProviderRouter {
         public let message: String
     }
     public func botModelRefusal(provider: String, model: String, held: String?) throws -> BotModelRefusal? {
-        let openRouterModels = OpenRouterModelCatalog.cache.currentModels(dataRoot: dataRoot)
-        let moonshotModels = MoonshotModelCatalog.cache.currentModels(dataRoot: dataRoot)
+        let catalogs = Catalogs(dataRoot)
         let route = provider.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let notConnected = "\(provider) is not connected. Connect it in Providers, or choose an account that is."
-        guard let account = try nativeListProviders(openRouterModels: openRouterModels, moonshotModels: moonshotModels).providers
+        guard let account = try nativeListProviders(catalogs: catalogs).providers
                 .first(where: { $0.configured == true && $0.id.lowercased() == route }) else {
             return .init(field: "provider", code: "provider_not_connected", message: notConnected)
         }
@@ -103,11 +98,14 @@ extension ProviderRouter {
             return .init(field: "provider", code: "provider_not_connected",
                          message: readiness.detail.isEmpty ? notConnected : "\(notConnected) \(readiness.detail)")
         }
-        if let fault = catalogRows(account.id).fault {
+        if route == "openrouter", case .unknown(let note) = catalogs[route].lookup(model) {
+            return .init(field: nil, code: "model_catalog_unavailable", message: note)
+        }
+        if let fault = catalogs[account.id].fault {
             return .init(field: nil, code: "model_catalog_unavailable", message: fault)
         }
         guard case .array(let rows)? = account.modelCatalog,
-              let row = FirstPartyModelCatalog.pickerRow(model, providerID: account.id, rows: rows, dataRoot: dataRoot) else {
+              let row = catalogs[account.id].pickerRow(model, visible: rows) else {
             return .init(field: "model", code: "model_not_offered",
                          message: "\(provider) does not list \(model). Pick a model from bot.list include_models true.")
         }
@@ -120,14 +118,11 @@ extension ProviderRouter {
         return nil
     }
     public func botModelChoices() throws -> JSONValue {
-        let openRouterModels = OpenRouterModelCatalog.cache.currentModels(dataRoot: dataRoot)
-        let moonshotModels = MoonshotModelCatalog.cache.currentModels(dataRoot: dataRoot)
-        let rows = try nativeListProviders(
-            openRouterModels: openRouterModels, moonshotModels: moonshotModels
-        ).providers.filter { $0.configured == true }.map { provider in
+        let catalogs = Catalogs(dataRoot)
+        let rows = try nativeListProviders(catalogs: catalogs).providers.filter { $0.configured == true }.map { provider in
             let live = FirstPartyModelDiscovery.isLiveRoute(provider.id)
             let shipped = !live && !CodexAccountModelCatalog.isAccountBackedProvider(provider.id)
-                && (provider.id != "moonshot" || moonshotModels == nil)
+                && (provider.id != "moonshot" || catalogs["moonshot"].fault != nil)
                 && !FirstPartyModelCatalog.models(forProviderID: provider.id).isEmpty
             let models: [[String: JSONValue]]
             if case .array(let saved)? = provider.modelCatalog {
@@ -143,7 +138,7 @@ extension ProviderRouter {
                 "models_truncated": .bool(models.count > 40)
             ]
             if live {
-                let isProviderList = FirstPartyModelDiscovery.currentList(route: provider.id, dataRoot: dataRoot).isLive
+                let isProviderList = catalogs[provider.id].list?.isLive == true
                 choice["catalog_source"] = .string(isProviderList ? "provider_list" : "shipped_floor")
             } else if models.isEmpty {
                 choice["catalog_source"] = .string("unavailable")
@@ -283,7 +278,7 @@ extension ProviderRouter {
         guard let route = providerID ?? snapshot.routing.activeProviders[surface],
               let provider = snapshot.providers.first(where: { $0.id == route }),
               case .array(let models)? = provider.modelCatalog,
-              let row = FirstPartyModelCatalog.pickerRow(model, providerID: route, rows: models, dataRoot: dataRoot) else {
+              let row = snapshot.catalogs[route]?.pickerRow(model, visible: models) else {
             return (reasoningEffort, serviceTier)
         }
         var effort = reasoningEffort
@@ -601,7 +596,7 @@ extension ProviderRouter {
         return try routingSnapshot(
             surfaces: surfaces, activeProviders: active,
             soleConnectedRoute: soleConnectedProviderID(cache: cache),
-            configCache: cache, revision: revision, preview: preview
+            configCache: cache, revision: revision, catalogs: Catalogs(dataRoot, preview: preview)
         )
     }
     public func adoptConnectedProvider(_ providerId: String) async throws -> ProviderGroupWriteResult {

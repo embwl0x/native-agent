@@ -241,7 +241,7 @@ extension NativeAgentEngine {
         do {
             if let home = try CopyHome.read(dataRoot) { cloud += " → " + home.folder }
         } catch { cloud += "\nI can’t tell which folder is mine. " + error.localizedDescription }
-        rows.append(.init(id: "privacy.cloud", title: "Daily copies",
+        rows.append(.init(id: "privacy.cloud", title: "Monthly copies",
             detail: "I make them while iCloud Drive is on. Turning it off affects every app and leaves earlier copies here.\n" + cloud))
         rows.append(.init(id: "privacy.remove", title: "Before removing me",
             detail: "Sign out, disconnect accounts and remove paired phones. Quit before deleting my data folder. Check earlier copies, exports and Keychain separately."))

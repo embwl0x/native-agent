@@ -275,11 +275,6 @@ extension MacSyncEngine {
         return try kept(record)
     }
 
-    nonisolated static func inboxActionDigest(envelope: Data) -> String? {
-        guard let canonical = try? BridgeMessage.innerActionCanonicalBody(envelope) else { return nil }
-        return MacSyncSnapshotIntegrity.digest(canonical)
-    }
-
     private nonisolated static func isReadableInboxRecord(_ record: ICloudTransactionRecord, transactionID: String) -> Bool {
         guard InboxActionFileBoundary.isCanonicalUUID(transactionID),
               record.id == transactionID, record.direction == "ios_to_mac",
@@ -297,7 +292,7 @@ extension MacSyncEngine {
         action: String
     ) -> Bool {
         guard let digest, !digest.isEmpty else { return false }
-        return record.msgId == msgId && record.actionDigest == digest && record.action == action
+        return record.matches(action: action, msgId: msgId, digest: digest)
     }
 
     nonisolated static func inboxActionDidExecute(_ state: String) -> Bool {
@@ -321,28 +316,12 @@ extension MacSyncEngine {
             do {
                 let existing = try Self.savedAct(id)
                 guard onlyFrom == nil || onlyFrom == existing?.state else { return false }
-                if let existing {
-                    if state == "running", Self.inboxActionDidExecute(existing.state) { return false }
-                    guard existing.action == action,
-                          msgId == nil || msgId == existing.msgId,
-                          actionDigest == nil || actionDigest == existing.actionDigest else {
-                        nativeLog("[MacSyncEngine] Ledger binding collision for %@; existing evidence left intact", id)
-                        return false
-                    }
+                if let existing, state == "running", Self.inboxActionDidExecute(existing.state) { return false }
+                guard let record = ICloudTransactionRecord(merging: existing, id: id, action: action, state: state, at: now,
+                    attempts: attempts, error: error, response: response, msgId: msgId, actionDigest: actionDigest) else {
+                    nativeLog("[MacSyncEngine] Ledger binding collision for %@; existing evidence left intact", id)
+                    return false
                 }
-                let record = ICloudTransactionRecord(
-                    id: id,
-                    direction: "ios_to_mac",
-                    action: action,
-                    state: state,
-                    createdAt: existing?.createdAt ?? now,
-                    updatedAt: now,
-                    attempts: max(attempts, existing?.attempts ?? 0),
-                    lastError: error ?? existing?.lastError,
-                    response: response ?? existing?.response,
-                    msgId: msgId ?? existing?.msgId,
-                    actionDigest: actionDigest ?? existing?.actionDigest
-                )
                 guard Self.isReadableInboxRecord(record, transactionID: id) else { throw CocoaError(.fileWriteUnknown) }
                 try Asked.at(PersistenceCore.defaultDataRoot()).save(.act, Self.kept(record))
                 return true
@@ -372,7 +351,7 @@ extension MacSyncEngine {
         var writeError: String?
         let coordinator = NSFileCoordinator(filePresenter: nil)
         var coordError: NSError?
-        coordinator.coordinate(writingItemAt: url, options: [.forReplacing], error: &coordError) { writeURL in
+        unsafe coordinator.coordinate(writingItemAt: url, options: [.forReplacing], error: &coordError) { writeURL in
             do {
                 try DurableFiles.atomicWrite(data, to: writeURL)
             } catch {

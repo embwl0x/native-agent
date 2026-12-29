@@ -33,7 +33,7 @@ public enum StandingBotContinuity {
     }
 
     public static func openSession(for bot: BotDefinition, dataRoot: URL) async throws -> NativeAgentShared.ChatSession {
-        let path = dataRoot.appendingPathComponent("chat/sessions.json")
+        let path = DataRootPaths.chatSessionIndex(in: dataRoot)
         let row = try await ChatSessionIndexFile.mutate(at: path) { rows in
             if !rows.contains(where: { $0["id"] == .string(bot.sessionID) }),
                let restored = try await ChatSessionRetention.restoreArchivedRow(sessionId: bot.sessionID, dataRoot: dataRoot) {

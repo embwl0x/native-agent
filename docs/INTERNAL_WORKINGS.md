@@ -1,23 +1,7 @@
 # NativeAgent internal workings
 
-How the body admits a turn, reads its world and memory, acts, and returns evidence to
-the conversation and its faces: the owner at each stage, and the contract to read next.
-
-## One turn through the body
-
-| Stage | Owner |
-|---|---|
-| Compose the body | `NativeAgentEngine` binds the data root and `NativeAgentEnginePorts` to the resident services. |
-| Admit the work | The ingress creates a `Turn`. Its typed `NativeAgentCore.TurnPart` storage carries facts owned by the components serving that turn. |
-| Assemble the request | `TurnEngine` gathers the checked working set. The [turn anatomy](ANATOMY_OF_A_TURN.md#4-the-provider-request-is-assembled) owns the request layout. |
-| Run the turn | `TurnStem` drives model rounds and the body runtime's `TurnProgram`, which leases the agent's turn program. |
-| Act | `AppActions` declares what `AppToolExecutor` can resolve through the [one door](ONE_DOOR.md). `SecurityCenter` checks admission before domain owners perform effects. |
-| Settle | `TurnSettle` records dispatch receipts. `ExperienceStore` holds the durable [experience](EXPERIENCE.md). For cancellation and retained evidence, see [Stop](STOP.md). |
-
-A program's declared reach binds what it can ask the host to do.
-`Parts` resolves the authored part and `OwnedProgramRunner` runs the admitted
-revision. The [manifest](skill_manifest_spec.md) owns those declarations.
-The requesting turn supplies the authority used on each host call.
+For the order of a turn see [Anatomy](ANATOMY_OF_A_TURN.md). These decisions
+depend on the configuration and state the turn meets.
 
 ## What Fluid Context means across the system
 
@@ -39,13 +23,6 @@ usable. Existing leases keep their generation. `ContextSelector` selects
 what fits. `MemoryContext` checks canonical scope and live Trust. See
 [memory recall](MEMORY_SYSTEM_MAP.md#recall-into-a-turn)
 and [senses](SENSES.md) for the source contracts.
-
-## Anatomy of a memory
-
-`MemoryStore` owns the memory service. `MemoryStorage` commits its
-facts, and `UserPicture` derives the user picture. See the
-[memory map](MEMORY_SYSTEM_MAP.md) for writing and recall and
-[cognition wiring](COGNITION_WIRING.md) for interpretation.
 
 ## Operation recovery
 
@@ -75,20 +52,17 @@ navigation can establish a new page. The Chrome extension has its own
 `ProviderRouter` supplies the checked routing snapshot.
 `ProviderRoutingSnapshot` selects a provider, model and controls on the
 [model surface](SETTINGS.md#mac--control--providers) carried by the turn
-(`Turn.modelSurface`, otherwise the conversation surface). Live and resumed
-structured chat check the selected or saved route through `ProviderRouter.requireAdmittedRoute`. The lazy Chat
-route for a part's model call uses the same check. The admitted model's
+(`Turn.modelSurface`, otherwise the conversation surface). Structured chat, a part’s lazy Chat call and
+a resumed helper bind the admission `ProviderRouter.requireAdmittedRoute` returns.
+Chat applies the requested service tier before validation. The admitted model's
 catalog row says what that model can take (`ModelAdmission.Capabilities`:
 context length, images, tool format, thinking levels). The model and adapter
 must both accept pictures or native calls for the agent to send them. Models
-without native tools use the same text protocol as the CLI adapters. Structured chat binds the
-admission `requireAdmittedRoute` returns, filled from the row that check matched,
-so the turn reads the catalog once. A thought or return keeps the route checked
+without native tools use the same text protocol as the CLI adapters. A thought or return keeps the route checked
 before the work was claimed, including its capabilities. A saved admission or
 explicit request takes precedence over that check. A thought or helper that binds a route
 without that check reads the same row through the listed first-party spelling
-(dated and undated names of one model are the same row; OpenRouter matches
-exactly). Capabilities are outside the admission's equality and its saved form,
+(OpenRouter matches exactly). Capabilities are outside the admission's equality and its saved form,
 so a resumed turn reads them again. `ContextBudgetPolicy` takes the turn's window
 from them, and the turn's own history fitting uses that window every round. Before dispatch, Google and DeepSeek check
 the request's API key against routing's saved credential verdict, including for
@@ -122,8 +96,8 @@ binds publication to the credential that fetched it. A failed refresh keeps
 the prior complete list for that credential with its failure evidence and fetch time.
 The result of `provider.refresh` reports when the account and model list readback
 completed. Account connection checks and provider answers supply separate evidence.
-`FirstPartyModelDiscovery.RouteList` matches plain IDs and dated variants and
-keeps the provider's spelling for dispatch. `FirstPartyModelCatalog` combines
+One checked list per route supplies picker and controls in a snapshot. Live first-party matches
+prefer the exact ID, then a matching plain or dated name. Distinct dates stay separate. `FirstPartyModelCatalog` combines
 provider limits with the build's effective contract. Without a complete
 account list, `FirstPartyModelDiscovery` can describe shipped rows with
 `offered:false`. See [Provider settings](SETTINGS.md#mac--control--providers)
@@ -133,7 +107,8 @@ Saving a key starts discovery for that account. OpenRouter and Moonshot share th
 outdated list check on launch and when reading Providers. A blank Chat choice can take up a
 connected account while the list is loading. Model validation applies once a model is named.
 OpenRouter rows need text input and output, a positive window and readable controls. A partial list
-offers its usable rows and cannot establish that a missing model is gone. An unreadable or wholly
+offers its usable rows. An omitted saved choice stays selected, but sending waits for a refresh
+to verify its controls. An unreadable or wholly
 unusable list fails the refresh. Connection checks that read a model list use the provider’s decoder
 for both draft and saved keys. An unreadable list fails the check. If saving a decoded list fails,
 the check passes with a warning. Checking a draft key publishes neither a model list nor a saved verdict.
@@ -156,15 +131,6 @@ saved state before committing the result.
 
 ## One agent across every surface
 
-`MacChatTurnRuntime` owns admission from the Mac composer. `BodyFaceProcess`
-mounts the renderer and `BodyFaceConnection` carries typed acts, observations
-and replies. `PipeFaceClient` sends the user's acts and applies the body
-readings in the Face. `PartFaces` reads body-owned page packets and calls the selected part
-for its presentation. The Face renders the published rows.
-
-`ChatStore` queues phone sends and calls `PairedMacClient`. The phone's
-`iCloudBridge` carries the requests to the Mac. The body's `MacSyncEngine` publishes checked
-projections. `MacSyncActionRouter` dispatches phone actions. They reach the resident turn and domain
-owners. The [mobile companion contract](mobile_companion.md) owns transport
-and device behavior. [Session conversations](session-conversations.md) owns
-the conversation kinds that carry surface and speaker through the turn.
+The [surface entry points](ARCHITECTURE_BLUEPRINT.md#high-level-flow) share the resident engine.
+The [session](session-conversations.md#the-session-declares-its-kind) identifies the room.
+[Attribution](ANATOMY_OF_A_TURN.md#2-the-user-message-becomes-durable) identifies the speaker.

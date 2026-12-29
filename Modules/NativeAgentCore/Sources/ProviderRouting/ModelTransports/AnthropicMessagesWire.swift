@@ -15,4 +15,5 @@ struct AnthropicMessagesWire: ProviderWireCodec {
     let payload: Payload
     let thread: ReasoningThread?
     let cacheMarkers: [LLMCacheMarker]
+    var owner: String? = nil
 }

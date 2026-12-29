@@ -91,6 +91,14 @@ struct SlackInboundMessage: Sendable, Codable, Equatable {
         attachments = []
     }
 
+    var isAnswer: Bool { eventType == "answer" }
+
+    static func answer(_ run: String, team: String, channel: String, user: String?, thread: String?) -> Self {
+        .init(eventId: "answer:" + run, teamId: team, channelId: channel, userId: user ?? "",
+              eventType: "answer", text: "", ts: "", threadTs: thread, channelType: nil,
+              isDirectMessage: channel.hasPrefix("D"), opensReplyThread: false)
+    }
+
     var isOthers: Bool { text.isEmpty && files.isEmpty && !shares.isEmpty }
     var words: String { isOthers ? "Shared from Slack." : text }
     var inHand: InHand? {
@@ -117,20 +125,10 @@ struct SlackInboundMessage: Sendable, Codable, Equatable {
     }
 }
 
-struct SlackSocketModeReply: Sendable, Equatable {
-    var text: String
-    var attachments: [MultimodalAttachment]
-    var readBy: String?
-
-    init(
-        text: String,
-        attachments: [MultimodalAttachment] = [],
-        readBy: String? = nil
-    ) {
-        self.text = text
-        self.attachments = attachments
-        self.readBy = readBy
-    }
+enum SlackSocketModeReply: Sendable, Equatable {
+    case prepared(SlackPreparedReply)
+    case readBy(String)
+    case silent
 }
 
 

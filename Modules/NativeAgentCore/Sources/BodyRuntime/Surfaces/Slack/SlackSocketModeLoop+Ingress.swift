@@ -60,8 +60,8 @@ extension SlackSocketModeLoop {
                 }
             }
             switch admitted {
-            case .ran(let response): return SlackSocketModeReply(text: response.output, attachments: response.attachments ?? [])
-            case .steered(let steered): return SlackSocketModeReply(text: "", readBy: steered.turnID)
+            case .ran(let response): return response.isSilentCompletion ? .silent : .prepared(Self.preparedReply(response))
+            case .steered(let steered): return .readBy(steered.turnID)
             }
         }
         return SlackSocketModeLoop(

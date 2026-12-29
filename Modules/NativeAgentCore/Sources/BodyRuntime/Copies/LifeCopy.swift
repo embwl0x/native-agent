@@ -10,6 +10,7 @@ struct CopyRow: Codable, Equatable, Sendable {
     var pack: String?
     var stamp: String?
     var mode: Int?
+    var selections: [String]?
 }
 
 struct CopyLink: Codable, Equatable, Sendable {
@@ -100,6 +101,8 @@ public struct CopySummary: Codable, Equatable, Sendable {
     public var withheld: Int
     public var withheldNames: [WithheldFile]
 
+    var emptyHistory: Bool { conversations == 0 && memories == 0 }
+
     init(manifest: CopyManifest, memories: Int? = nil) {
         agent = manifest.agent
         mac = manifest.mac
@@ -143,7 +146,7 @@ struct CopyReceipt: Codable, Equatable, Sendable {
     var summary: CopySummary?
     var ancestry: CopyHistory?
 
-    var isDaily: Bool { daily ?? true }
+    var isByItself: Bool { daily ?? true }
 }
 
 public struct LifeCopy: Identifiable, Equatable, Sendable {

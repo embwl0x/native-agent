@@ -36,7 +36,7 @@ struct MadeThingView: View {
                 if matches(display) {
                     MadeFileView(file: display.file, title: thing.title, holding: holding(display)).id(display.file).transition(NativeAgentMotion.fade)
                 } else {
-                    Text("I can’t open the copy you marked on this iPhone.").font(.callout).foregroundStyle(AlivePalette.secondary)
+                    Text("I can’t open the copy you marked on this \(PhoneDevice.name).").font(.callout).foregroundStyle(AlivePalette.secondary)
                 }
             } else if let picture {
                 Image(uiImage: picture).resizable().scaledToFit().accessibilityLabel(thing.title)
@@ -103,14 +103,14 @@ struct MadeThingView: View {
     }
 
     private var reference: String? {
-        if fromSearch { return "I have the reference on this iPhone. I’m looking for the file." }
+        if fromSearch { return "I have the reference on this \(PhoneDevice.name). I’m looking for the file." }
         return nil
     }
 
     @ViewBuilder private var foot: some View {
         if let trouble = fetch.trouble {
             let detail = reference != nil && fetch.file == nil
-                ? "I have only the reference" + (picture == nil ? "" : " and a preview") + " on this iPhone. " + trouble
+                ? "I have only the reference" + (picture == nil ? "" : " and a preview") + " on this \(PhoneDevice.name). " + trouble
                 : fetch.file == nil && picture == nil ? trouble : "This is the copy I have here. " + trouble
             AliveNotice(message: detail,
                         systemImage: "icloud.slash", action: ("Try again", {

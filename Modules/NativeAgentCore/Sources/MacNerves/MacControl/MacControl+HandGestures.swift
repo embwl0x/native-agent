@@ -4,7 +4,7 @@ import CoreGraphics
 import ApplicationServices
 import NativeAgentCore
 import PersistenceCore
-// Blueprint: | `MacControl+HandGestures.swift` | Plan, admit, emit and adjudicate a requested hand gesture; a gesture in flight belongs to its press: the press is judged before it goes, moves while held and a plain release are not judged again, and a drop's release is judged over its own window (`MacControl+HandCarry.swift`); a hit test that stops at the view holding the target, as in a panel another process draws, lands on the target; an image point on the app's own pop-up over the window is what the image showed; a click in the app's pop-up waits for the pop-up to close before the after-look; a triple-click is three clicks at one point, judged by the text it selects once the selection has the gesture's own shape (a word, a whole paragraph); a key, a click, a hold or a drag is answered by the first difference in its thing (`MacWindowThing+Differences.swift`), where a key and a click on the window's own title-bar buttons also ask it of the window's title and shape; a scroll's wheel is judged at its point against the image like a click; a plain click on the menu bar or a Dock item is not judged against the window in front, and reads back what it brought (an app in front, a window back on screen, a menu or panel); a drag on a window's title area or edge moves or resizes it by accessibility (`MacControl+HandCarry.swift`); a hand bound to a window refuses the screen route, otherwise a hover, a move, a shortcut with no app named and a point on the system's chrome leave the seat for it; letters typed while the app's menu is open go to the menu as type-ahead, with no text field asked for |
+// Blueprint: | `MacControl+HandGestures.swift` | Plan balanced hand gestures, admit the target, deliver input and read its effect |
 
 extension MacControl {
     func handleHand(_ body: [String: JSONValue], turn: Turn, context: MacOperationContext) async -> MacControlResult {
@@ -33,17 +33,13 @@ extension MacControl {
             suppliedTravelMs = body["travel_seconds"] == nil ? nil : try Self.handDurationMilliseconds(
                 body["travel_seconds"], field: "travel_seconds", defaultMilliseconds: 240, range: 0.08...2)
         } catch { return injectionRefusal(action: "hand", error: error.localizedDescription, status: 400) }
-        var dragTravelMs: Int?
-        var plan: [MacHandStep] = []
-        var chords: [MacKeyChord] = []
-        if let refusal = handGesturePlan(gesture: gesture, button: button, body: body, waitMs: waitMs,
-            suppliedTravelMs: suppliedTravelMs, plan: &plan, chords: &chords, dragTravelMs: &dragTravelMs, context: context) {
-            return refusal
+        let planned: GesturePlan
+        switch handGesturePlan(gesture: gesture, button: button, body: body, waitMs: waitMs,
+                               suppliedTravelMs: suppliedTravelMs, context: context) {
+        case .refused(let refusal): return refusal
+        case .planned(let value): planned = value
         }
-
-        guard !plan.isEmpty, MacHandRepertoire.isBalanced(plan) || ["key_down", "key_up"].contains(gesture) else {
-            return injectionRefusal(action: "hand", error: "gesture plan was empty or unbalanced", status: 400)
-        }
+        let plan = planned.steps, chords = planned.chords
         let outside = Self.goesToTheSystem(gesture, plan, context: context)
         guard let context = context.deliveringInput(toSystem: outside) else {
             return injectionRefusal(action: "hand", error: "outside_window",
@@ -55,7 +51,7 @@ extension MacControl {
         let pid = context.sightedHandWindow?.pid ?? handTargetPID(plan, context: context)
         let held = await MacBodyNerve.holding(context.sightedHandWindow, pid: pid, turn: turn, context: context, expect: .hidInput) {
             let done = await context.keyed(plan.contains { $0.keyEvent != nil }) {
-                await performHandGesture(state, dragTravelMs: dragTravelMs, body: body, turn: turn, context: context)
+                await performHandGesture(state, dragTravelMs: planned.travelMs, body: body, turn: turn, context: context)
             }
             guard done.ok, state.emittedEvents > 0, !context.looking, let sent = context.sentInput else { return done }
             let holding = body["holding"]?.stringValue
@@ -101,7 +97,7 @@ extension MacControl {
             return try await MacSeat.holding(pid: pid, window: window?.nativeWindow, named: named, looking: context.looking, turn: turn, context: context, act).value
         } catch let refusal as MacAppActRefusal { return refusal.result(action: action) }
         catch {
-            return injectionRefusal(action: action, error: "window_out_of_reach",
+            return injectionRefusal(action: action, error: error is MacWindowHolder.Taken ? "window_in_use" : "window_out_of_reach",
                 extra: ["message": .string(error.localizedDescription), "effects": .string("none")])
         }
     }
@@ -138,10 +134,25 @@ extension MacControl {
             turn: turn, context: context)
     }
 
+    private struct GesturePlan {
+        var steps: [MacHandStep]
+        var chords: [MacKeyChord] = []
+        var travelMs: Int?
+    }
+
+    private enum GesturePlanning {
+        case planned(GesturePlan)
+        case refused(MacControlResult)
+    }
+
     private func handGesturePlan(
         gesture: String, button: MacMouseButton, body: [String: JSONValue], waitMs: Int, suppliedTravelMs: Int?,
-        plan: inout [MacHandStep], chords: inout [MacKeyChord], dragTravelMs: inout Int?, context: MacOperationContext
-    ) -> MacControlResult? {
+        context: MacOperationContext
+    ) -> GesturePlanning {
+        func refuse(_ error: String) -> GesturePlanning {
+            .refused(injectionRefusal(action: "hand", error: error, status: 400))
+        }
+        var plan: GesturePlan
         func point(_ xKey: String = "x", _ yKey: String = "y") -> CGPoint? {
             guard let x = body[xKey]?.numberValue(coercingStrings: false, finiteOnly: true), let y = body[yKey]?.numberValue(coercingStrings: false,
                 finiteOnly: true),
@@ -152,47 +163,45 @@ extension MacControl {
             switch gesture {
             case "click", "double_click", "triple_click", "click_type":
                 guard let at = point() else {
-                    return injectionRefusal(action: "hand", error: "gesture needs finite x/y", status: 400)
+                    return refuse("gesture needs finite x/y")
                 }
                 let count = gesture == "triple_click" ? 3 : gesture == "double_click" ? 2 : 1
                 var steps = MacHandRepertoire.click(button: button, at: at, count: count)
                 if gesture == "click_type" {
                     guard let text = body["text"]?.stringValue, !text.isEmpty else {
-                        return injectionRefusal(action: "hand", error: "click_type needs text", status: 400)
+                        return refuse("click_type needs text")
                     }
                     _ = try MacKeySyntax.validateText(text)
                     steps += MacHandRepertoire.type(text: text)
                 }
-                plan = steps
+                plan = GesturePlan(steps: steps)
             case "type":
                 guard let text = body["text"]?.stringValue, !text.isEmpty else {
-                    return injectionRefusal(action: "hand", error: "type needs text", status: 400)
+                    return refuse("type needs text")
                 }
                 _ = try MacKeySyntax.validateText(text)
-                plan = MacHandRepertoire.type(text: text)
+                plan = GesturePlan(steps: MacHandRepertoire.type(text: text))
             case "hover":
                 guard let at = point() else {
-                    return injectionRefusal(action: "hand", error: "hover needs finite x/y", status: 400)
+                    return refuse("hover needs finite x/y")
                 }
-                plan = MacHandRepertoire.hover(at: at, dwellMs: waitMs)
+                plan = GesturePlan(steps: MacHandRepertoire.hover(at: at, dwellMs: waitMs))
             case "move":
                 guard let at = point() else {
-                    return injectionRefusal(action: "hand", error: "move needs finite x/y", status: 400)
+                    return refuse("move needs finite x/y")
                 }
-                plan = MacHandRepertoire.move(to: at)
+                plan = GesturePlan(steps: MacHandRepertoire.move(to: at))
             case "hold":
                 guard let at = point() else {
-                    return injectionRefusal(action: "hand", error: "hold needs finite x/y", status: 400)
+                    return refuse("hold needs finite x/y")
                 }
-                plan = MacHandRepertoire.pressAndHold(button: button, at: at, holdMs: waitMs)
+                plan = GesturePlan(steps: MacHandRepertoire.pressAndHold(button: button, at: at, holdMs: waitMs))
             case "drag":
                 guard let start = point(), let end = point("to_x", "to_y") else {
-                    return injectionRefusal(action: "hand", error: "drag needs finite x/y and to_x/to_y", status: 400)
+                    return refuse("drag needs finite x/y and to_x/to_y")
                 }
-                if body["travel_seconds"] != nil {
-                    dragTravelMs = suppliedTravelMs
-                }
-                plan = try MacHandRepertoire.drag(
+                let dragTravelMs = suppliedTravelMs
+                let steps = try MacHandRepertoire.drag(
                     button: button,
                     from: start,
                     to: end,
@@ -200,61 +209,58 @@ extension MacControl {
                     holdMs: dragTravelMs == nil ? min(waitMs, 1_500) : 0,
                     travelMs: dragTravelMs ?? MacHandRepertoire.reachMilliseconds(from: start, to: end)
                 )
+                plan = GesturePlan(steps: steps, travelMs: dragTravelMs)
             case "scroll":
                 guard let at = point() else {
-                    return injectionRefusal(action: "hand", error: "scroll needs finite x/y", status: 400)
+                    return refuse("scroll needs finite x/y")
                 }
                 let dy = max(-120, min(body["dy"]?.integerValue.flatMap(Int.init(exactly:)) ?? -6, 120))
                 let dx = max(-120, min(body["dx"]?.integerValue.flatMap(Int.init(exactly:)) ?? 0, 120))
-                plan = MacHandRepertoire.move(to: at)
-                    + MacHandRepertoire.scroll(at: at, dx: Int32(dx), dy: Int32(dy), unit: .line)
+                plan = GesturePlan(steps: MacHandRepertoire.move(to: at)
+                    + MacHandRepertoire.scroll(at: at, dx: Int32(dx), dy: Int32(dy), unit: .line))
             case "key":
                 guard let keys = body["keys"]?.stringValue else {
-                    return injectionRefusal(action: "hand", error: "key needs keys", status: 400)
+                    return refuse("key needs keys")
                 }
-                chords = try MacKeySyntax.parseChords(keys)
-                plan = chords.flatMap(MacHandRepertoire.chord)
+                let chords = try MacKeySyntax.parseChords(keys)
+                plan = GesturePlan(steps: chords.flatMap(MacHandRepertoire.chord), chords: chords)
             case "hold_key", "key_down", "key_up":
                 guard let keys = body["keys"]?.stringValue else {
-                    return injectionRefusal(action: "hand", error: "\(gesture) needs a held key set", status: 400)
+                    return refuse("\(gesture) needs a held key set")
                 }
                 let held = try MacKeySyntax.parseHeldKeys(keys)
-                plan = MacHandRepertoire.hold(
+                var steps = MacHandRepertoire.hold(
                     modifiers: held.modifiers,
                     keys: held.keys,
                     whileDoing: gesture == "hold_key" ? [.wait(.milliseconds(waitMs))] : []
                 )
                 if gesture != "hold_key" {
                     guard context.holdsAcrossCalls else {
-                        return injectionRefusal(action: "hand", error: "\(gesture) holds a key across calls only inside a watch", status: 400)
+                        return refuse("\(gesture) holds a key across calls only inside a watch")
                     }
-                    plan = plan.filter { $0.keyEvent?.down == (gesture == "key_down") }
+                    steps = steps.filter { $0.keyEvent?.down == (gesture == "key_down") }
                 }
+                plan = GesturePlan(steps: steps)
             default:
-                return injectionRefusal(
-                    action: "hand",
-                    error: "unknown gesture: \(gesture)",
-                    status: 400
-                )
+                return refuse("unknown gesture: \(gesture)")
             }
 
             if let rawHolding = body["holding"]?.stringValue?
                 .trimmingCharacters(in: .whitespacesAndNewlines),
                !rawHolding.isEmpty {
                 guard gesture != "hold_key" else {
-                    return injectionRefusal(
-                        action: "hand",
-                        error: "holding cannot wrap another keyboard hold gesture",
-                        status: 400
-                    )
+                    return refuse("holding cannot wrap another keyboard hold gesture")
                 }
                 let held = try MacKeySyntax.parseHeldKeys(rawHolding)
-                plan = MacHandRepertoire.hold(modifiers: held.modifiers, keys: held.keys, whileDoing: plan)
+                plan.steps = MacHandRepertoire.hold(modifiers: held.modifiers, keys: held.keys, whileDoing: plan.steps)
             }
         } catch {
-            return injectionRefusal(action: "hand", error: "invalid gesture: \(error)", status: 400)
+            return refuse("invalid gesture: \(error)")
         }
-        return nil
+        guard !plan.steps.isEmpty, MacHandRepertoire.isBalanced(plan.steps) || ["key_down", "key_up"].contains(gesture) else {
+            return refuse("gesture plan was empty or unbalanced")
+        }
+        return .planned(plan)
     }
 
     private enum HandGestureAdmissionStep {
@@ -459,110 +465,6 @@ extension MacControl {
             return nil
         }
         return handback(state, (execution.emitted, execution.recovery, execution.refusal ?? state.dropRefusal))
-    }
-
-    func pointerRefusal(_ path: MacFourVerbs.PointerPath, event: MacMouseEvent, context: MacOperationContext) -> String? {
-        let covered = "target_point_obstructed"
-        let changed = "front_window_changed"
-        let secure = MacCrossAppDrag.secureCrossingReason
-        guard let point = MacPointerPosition(x: event.x, y: event.y) else { return covered }
-        let aims = [path.source] + (path.destination.map { [$0] } ?? [])
-        let source = accessibilitySource(context: context) as? SystemMacAXElementSource
-        let acts = accessibilityActSource(context: context) as? SystemMacAXActSource
-        let context = path.destination == nil ? context : context.with(\.seesAsPerson, false)
-        let dragging = path.destination != nil
-        return MacAXExecutionLane.sync {
-            func sameSize(_ lhs: MacAXFrame?, _ rhs: MacAXFrame?) -> Bool {
-                guard let lhs, let rhs else { return false }
-                return abs(lhs.w - rhs.w) <= MacAXWindowIdentity.rectTolerance && abs(lhs.h - rhs.h) <= MacAXWindowIdentity.rectTolerance
-            }
-            func carried(_ window: MacAXWindowIdentity?) -> Bool {
-                guard let window, let native = window.nativeWindow,
-                      sameSize(try? MacAXAttributeRead.checkedFrame(native.element, context: context), window.frame) else { return false }
-                return window.holdsDocument(context: context)
-            }
-            func check(_ aim: MacFourVerbs.PointerAim, at point: MacPointerPosition, pictured: Int?, moving: Bool = false) -> String? {
-                if context.seat == nil, aim.target == nil, !dragging, SystemMacVisualObstructionProbe.onSystemChrome(x: point.x, y: point.y) { return nil }
-                guard let window = aim.window, let native = window.nativeWindow,
-                      window.isCurrent(context: context) || moving && carried(window),
-                      !aim.requiresTarget || aim.target != nil else { return changed }
-                let top: MacVisualWindowRecord? = if !moving, context.seat == nil { SystemMacVisualObstructionProbe.inputTop(in: SystemMacVisualObstructionProbe.windows(), x: point.x, y: point.y) }
-                    else if !moving, let seat = context.seat, window.pid == seat.pid { seat.top(at: CGPoint(x: point.x, y: point.y)) }
-                    else { SystemMacVisualObstructionProbe.topmost(in: SystemMacVisualObstructionProbe.windows().filter { $0.ownerPID == window.pid }, x: point.x, y: point.y) }
-                if aim.target == nil, let top, top.number == pictured, top.ownerPID == window.pid || context.seat != nil,
-                   !MacAXWindowIdentity.rectsMatch(top.frame, window.frame) { return nil }
-                guard top?.ownerPID == window.pid else { return covered }
-                guard let acts,
-                      let hit = acts.elementAtPosition(x: point.x, y: point.y, pid: window.pid, context: context),
-                      var element = acts.element(hit.handle) else {
-                    return pictured != nil && aim.target == nil && MacAXWindowIdentity.rectsMatch(top?.frame, window.frame) ? nil : covered
-                }
-                var hasTarget = aim.target == nil
-                func holds(_ now: MacAXFrame?, _ then: MacAXFrame) -> Bool { moving ? sameSize(now, then) : now == then }
-                func answers(_ element: AXUIElement, _ target: MacFourVerbs.NativeTarget) -> Bool {
-                    let role = MacAXAttributeRead.copyString(element, kAXRoleAttribute, context: context)
-                    let label = role.map { MacAXAttributeRead.copyLabel(element, role: $0, context: context) }
-                    return role == target.role && holds(label?.frame, target.frame)
-                        && label?.identity == target.label
-                        && (context.looking || (try? MacAXAttributeRead.checkedEnabled(element, context: context)) != false)
-                }
-                if !hasTarget, let target = aim.target, moving || point.isInside(target.frame) {
-                    let stoppedAt = MacAXNativeElementIdentity(element: element)
-                    var ancestor = MacAXAttributeRead.parent(target.identity.element, context: context)
-                    for _ in 0...MacAXLimits.hardMaxDepth {
-                        guard let current = ancestor else { break }
-                        if MacAXNativeElementIdentity(element: current) == stoppedAt {
-                            guard answers(target.identity.element, target) else { return covered }
-                            hasTarget = true
-                            break
-                        }
-                        ancestor = MacAXAttributeRead.parent(current, context: context)
-                    }
-                }
-                for _ in 0...MacAXLimits.hardMaxDepth {
-                    let identity = MacAXNativeElementIdentity(element: element)
-                    if path.destination != nil {
-                        guard let role = MacAXAttributeRead.copyString(element, kAXRoleAttribute, context: context) else { return covered }
-                        let subrole = MacAXAttributeRead.copyString(element, kAXSubroleAttribute, context: context)
-                        let label = MacAXAttributeRead.copyLabel(element, role: role, context: context).identity
-                        if MacScreenViewBuilder.isSecretField(role: role, subrole: subrole, label: label) { return secure }
-                    }
-                    if let target = aim.target, identity == target.identity {
-                        guard answers(element, target) else { return covered }
-                        hasTarget = true
-                    }
-                    if identity == native { return hasTarget ? nil : covered }
-                    guard let parent = MacAXAttributeRead.parent(element, context: context) else { return covered }
-                    element = parent
-                }
-                return covered
-            }
-            if event.phase == .down || event.phase == .move {
-                if let refusal = check(path.source, at: path.start, pictured: path.picture?.start) { return refusal }
-                if let destination = path.destination, let end = path.end {
-                    if let refusal = check(destination, at: end, pictured: path.picture?.end) { return refusal }
-                    guard let source else { return secure }
-                    let deadline = min(context.wallDate ?? .distantFuture, Date().addingTimeInterval(MacAXLimits.readSeconds))
-                    var inspected: [MacAXNativeElementIdentity] = []
-                    for aim in aims {
-                        guard let window = aim.window, let native = window.nativeWindow, let bounds = window.frame else { return changed }
-                        guard !inspected.contains(native) else { continue }
-                        inspected.append(native)
-                        let geometry = MacScreenViewGeometry(bounds: bounds, pixelWidth: 1, pixelHeight: 1)
-                        guard let nodes = try? MacScreenViewTextRedaction.inspectSecretFields(source: source, root: source.mint(native.element),
-                                  deadline: deadline, context: context),
-                              let secrets = MacScreenViewTextRedaction.secretFrames(nodes: nodes, geometry: geometry,
-                                  deadline: deadline, context: context),
-                              MacRegionAim.pathIsClear(from: path.start, to: end, excluding: secrets) else { return secure }
-                    }
-                    if let refusal = check(destination, at: end, pictured: path.picture?.end) { return refusal }
-                    return check(path.source, at: path.start, pictured: path.picture?.start)
-                }
-            } else if event.phase == .up, let destination = path.destination {
-                return check(destination, at: point, pictured: path.picture?.end, moving: true)
-            }
-            return nil
-        }
     }
 
     private func handGestureVerdict(

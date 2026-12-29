@@ -73,19 +73,21 @@ struct TranscriptTurnSteps: View {
 }
 
 struct TranscriptStepOpens: ViewModifier {
+    @State private var activityTarget: WorkDetailTarget?
     let link: String?
     @Environment(AppModel.self) private var appModel
     @State private var hovering = false
 
     func body(content: Content) -> some View {
         if let link {
-            Button { MacFaceLinks.open(link, appModel) } label: {
+            Button { MacFaceLinks.open(link, appModel, card: $activityTarget) } label: {
                 content.underline(hovering).contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .pointerStyle(.link)
             .onHover { hovering = $0 }
             .accessibilityHint("Opens it")
+            .workDetail($activityTarget)
         } else {
             content.accessibilityElement(children: .combine)
         }

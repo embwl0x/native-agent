@@ -2,7 +2,7 @@ import AppKit
 import Foundation
 import NativeAgentShared
 import SwiftUI
-// Blueprint: | `ChatComposerInput.swift` | `ChatComposerInput`: the composer of the main chat, the HUD's chat and a detached chat: the field with the files that go with it and what the user holds over it (`ComposerHand`, its height the box's growth), attachments, voice, chat settings, Stop and Send on one plate and its foot under it |
+// Blueprint: | `ChatComposerInput.swift` | `ChatComposerInput`: the composer of the main chat, the HUD's chat and a detached chat: the field with the files that go with it and what the user holds over it (`ComposerHand`, its height the box's growth), attachments, voice, chat settings, the way back to the newest words, Stop and Send on one plate and its foot under it |
 
 struct ChatComposerActs {
     let toggleVoice: () -> Void
@@ -10,7 +10,7 @@ struct ChatComposerActs {
     let attach: () -> Void
     let send: () -> Void
     var suggestsCommands = false
-    let goTo: (InHand) -> Void
+    let transcript: TranscriptDocumentHandle
 }
 
 struct ChatComposerInput: View {
@@ -51,7 +51,7 @@ struct ChatComposerInput: View {
         let stop = appModel.shownStop(in: session)
         VStack(spacing: 0) {
             VStack(alignment: .leading, spacing: NativeAgentShellLayout.plateGap) {
-                ComposerHand(session: session, files: session, focused: inputFocused, goTo: acts.goTo) {
+                ComposerHand(session: session, files: session, focused: inputFocused, goTo: { [transcript = acts.transcript] in transcript.goTo($0) }) {
                     ComposerField(
                         draft: draft, placeholder: ChatShellCopy.composerPlaceholder, active: isActive, focused: $inputFocused,
                         tabInto: showsSettings ? { backwards in
@@ -64,7 +64,9 @@ struct ChatComposerInput: View {
                     )
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { if measured != nil { field = $0 } }
+                .onGeometryChange(for: CGFloat?.self) { [measuring = measured != nil] in measuring ? $0.size.height : nil } action: {
+                    if let height = $0 { field = height }
+                }
                 .background(alignment: .topLeading) {
                     if measured != nil {
                         Text(verbatim: ChatShellCopy.composerPlaceholder)
@@ -79,6 +81,7 @@ struct ChatComposerInput: View {
                     ComposerAttachMenu(session: session, isRunning: stop != nil, onCaptureScreen: acts.captureScreen, onAttach: acts.attach)
                     ComposerVoiceButton(draft: draft, onToggle: acts.toggleVoice)
                     if showsSettings { ChatComposerSettings(focusWordToken: focusWordToken) } else { Spacer(minLength: 0) }
+                    ComposerLatest(transcript: acts.transcript, session: session)
                     ComposerSend(stop: stop, readiness: readiness, onSend: acts.send)
                 }
                 .pointerStyle(.default)
@@ -105,7 +108,9 @@ struct ChatComposerInput: View {
             .overlay { ThinkingGlow(kind: .rim, cornerRadius: NativeAgentShellLayout.composerRadius, sessionId: session) }
             ComposerFoot(draft: draft, readiness: readiness) { MacChatOtherSessionsBanner(sessionID: session, onGoTo: onGoTo) }
         }
-        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { if measured != nil { whole = $0 } }
+        .onGeometryChange(for: CGFloat?.self) { [measuring = measured != nil] in measuring ? $0.size.height : nil } action: {
+            if let height = $0 { whole = height }
+        }
         .onChange(of: measure, initial: true) { _, now in if let now { measured?(now.resting, now.growth) } }
         .onAppear { cards?.session = session }
         .onChange(of: session) { _, session in cards?.session = session }
@@ -133,7 +138,7 @@ private struct ComposerAttachMenu: View {
             } label: {
                 Label(allowed ? "Show my screen" : "Enable screen capture in Trust", systemImage: "camera.viewfinder")
             }
-            .disabled(allowed && (isRunning || appModel.chatCapturing.values.contains(session)))
+            .disabled(allowed && (isRunning || appModel.capturing(in: session)))
             Button(action: onAttach) { Label("Attach a file or folder…", systemImage: "paperclip") }
         } label: {
             Image(systemName: "plus")

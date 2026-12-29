@@ -26,7 +26,7 @@ public struct OnboardingClient: Sendable {
     @concurrent public func readOnboarding() async throws -> OnboardingStartResult {
         try await DurableFiles.withFileLock(transactionManifestPath) {
             guard try Self.loadResetTransactionIfPresent(at: resetTransactionManifestPath, dataRoot: dataRoot) == nil else {
-                throw OnboardingError.ioFailure("A pending persona reset must settle before its identity can be presented.")
+                throw OnboardingError.ioFailure("I’m still starting setup over. Try again when that finishes.")
             }
             return try await inspectOnboardingLocked()
         }
@@ -59,7 +59,7 @@ public struct OnboardingClient: Sendable {
                 }
             } catch {
                 nativeLog("[setup] saved profile unreadable: %@", NativeAppSecretRedactor.redactText(error.localizedDescription))
-                profileUnreadable = "I can’t read the file with our names, so I left it as it is: \(profileJSONPath.path)"
+                profileUnreadable = "I can’t read our saved names. I left them in place. Check that I can open profile.json, then try again."
             }
         }
         return OnboardingStartResult(

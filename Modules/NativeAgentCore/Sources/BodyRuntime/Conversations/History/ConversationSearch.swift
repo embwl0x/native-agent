@@ -60,7 +60,7 @@ extension ChatHistoryIndex {
         let known = Set(sessions.map(\.id))
         let files = try ChatSessionRetention.transcriptFiles(dataRoot: dataRoot, archived: catalog.files)
             .filter { known.contains($0.0) || catalog.files[$0.0]?.contains($0.1) == true }
-        let picture = try self.picture(of: files.map(\.1))
+        let picture = try self.snapshot(of: files.map(\.1))
         var failures = catalog.unavailableSessionIDs
         for (id, file) in files where picture.read[file] == nil { failures.insert(id) }
         let present = Set(files.map(\.0))
@@ -107,7 +107,7 @@ extension ChatHistoryIndex {
         let files = try ChatSessionRetention.transcriptFiles(dataRoot: dataRoot, sessionId: passage.session, archived: archive)
         let missing = SessionTranscriptError(errorDescription: "I couldn't read that archived message. Try searching again.")
         guard let file = files.first(where: { SHA256Hex.of(utf8: key($0.1)) == passage.transcript })?.1 else { throw missing }
-        let picture = try self.picture(of: [file])
+        let picture = try self.snapshot(of: [file])
         guard let manifest = picture.read[file], let held = manifest.rows.first(where: { $0.ending == passage.ending }),
               let number = held.line, let group = HistoryExchange(manifest, opening: held.opening ?? held.ending)[number] else { throw missing }
         let lines = try picture.reading { db in

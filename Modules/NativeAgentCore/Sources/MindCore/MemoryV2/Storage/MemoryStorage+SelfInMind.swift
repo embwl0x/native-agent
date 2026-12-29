@@ -12,12 +12,6 @@ extension MemoryStorage {
         try await dbPool.read { db in try Self.presentSelf(in: db, persona: persona, document: document) }
     }
 
-    public func selfPersonas() async throws -> [String] {
-        try await dbPool.read { db in
-            try String.fetchAll(db, sql: "SELECT DISTINCT persona FROM self_in_mind WHERE left_at IS NULL ORDER BY persona")
-        }
-    }
-
     public func selfArrived(origin: String) async throws -> Bool {
         try await dbPool.read { db in
             try Bool.fetchOne(db, sql: "SELECT EXISTS(SELECT 1 FROM self_in_mind WHERE origin = ?)", arguments: [origin]) ?? false
@@ -59,12 +53,6 @@ extension MemoryStorage {
         let parts = try queue.read { db in try presentSelf(in: db, persona: nil, document: nil) }
         try queue.close()
         return parts
-    }
-
-    public func selfLastChangedAt() async throws -> String? {
-        try await dbPool.read { db in
-            try String.fetchOne(db, sql: "SELECT MAX(MAX(arrived_at, COALESCE(left_at, arrived_at))) FROM self_in_mind")
-        }
     }
 
     @discardableResult
@@ -271,6 +259,5 @@ extension MemoryStorage {
             canonicalLocator: path.path,
             reason: reason
         ))
-        NotificationCenter.default.post(name: SelfInMind.changed, object: nil)
     }
 }

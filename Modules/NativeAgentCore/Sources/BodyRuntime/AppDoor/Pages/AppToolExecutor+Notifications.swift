@@ -49,7 +49,7 @@ extension AppToolExecutor {
     func namedChatPostDestination(_ input: [String: JSONValue]) throws -> String? {
         guard let named = input["session_id"]?.stringValue, !named.isEmpty else { return nil }
         let root = securityCenter.dataRoot
-        let rows = try ChatSessionIndexFile.loadObjectRowsForMutation(at: root.appendingPathComponent("chat/sessions.json"))
+        let rows = try ChatSessionIndexFile.loadObjectRowsForMutation(at: DataRootPaths.chatSessionIndex(in: root))
         let kinds = SessionConversation(rows: rows)
         guard rows.contains(where: { $0["id"]?.stringValue == named && $0["archived"] != .bool(true) }),
               kinds.kind(named)?.isPersonConversation == true, !kinds.isHelper(named) else {
@@ -82,31 +82,43 @@ extension AppToolExecutor {
         let quietID = AttentionRouter.chatPost + key
         let notice = try Unasked.notice(at: root, requested: requested)
         let existing = try await ForPerson.at(root).matter(quietID)
+        let behind = Self.leftBehind(left)
         if existing != nil || !notice.speaks {
             if existing == nil {
                 let note = Matter(id: quietID, form: .words, from: "chat.post", title: NotificationDefaults.agentDisplayName(dataRoot: root),
                     summary: message, artifacts: carried.compactMap(\.path).map(CarriedFile.carried))
                 try await ForPerson.at(root).tell(note, doors: Door.person(thread: nil), steeredBy: turn.steeringStamp(), decided: notice)
             }
-            return .object(["status": .string("inbox"), "effects": .string(existing == nil ? "occurred" : "none"),
-                            "id": .string(quietID), "posted": .bool(false)])
+            var receipt: [String: JSONValue] = ["status": .string("inbox"), "effects": .string(existing == nil ? "occurred" : "none"),
+                                                "id": .string(quietID), "posted": .bool(false)]
+            if let behind {
+                receipt["left_out"] = .array(behind.named.map(JSONValue.string))
+                receipt["detail"] = .string(behind.words)
+            }
+            return .object(receipt)
         }
         let destination: String
         if let named { destination = named }
         else { destination = try await Self.personConversation(dataRoot: root) }
         let route = try await HumanConversationReader.read(sessionID: destination, dataRoot: root).route
         let telegram = try await HumanConversationReader.read(sessionID: destination, dataRoot: root, surface: "telegram").route
-        let result = try await proactiveSpeechClient(root).speakProactively(
-            content: message, caller: .reachOut,
-            idempotencyKey: key,
-            sessionId: destination, attachments: carried,
-            turn: turn.with(\.envelope, route))
+        let result: ProactiveSpeechOutcome
+        do {
+            result = try await proactiveSpeechClient(root).speakProactively(
+                content: message, caller: .reachOut, idempotencyKey: key,
+                sessionId: destination, attachments: carried,
+                meeting: requested && turn[Unasked.Scheduled.self] != nil ? nil : turn,
+                turn: turn.with(\.envelope, route))
+        } catch let crossed as TurnRunner.CrossedPost {
+            return .object(["status": .string("skipped"), "execution": .string("not_run"), "effects": .string("none"), "posted": .bool(false),
+                            "session_id": .string(destination), "said": .array(crossed.words.map(JSONValue.string)),
+                            "detail": .string("Nothing was sent. Read what was just said here. Send the same or changed words again now to post them, or leave it there.")])
+        }
         let (session, run, messageID, duplicate) = switch result {
         case .posted(let id, let messageRun, let saved): (id, messageRun, saved, false)
         case .duplicate(let id, let messageRun, let saved): (id, messageRun, saved, true)
         }
         let matter = AttentionRouter.chatPost + run
-        let behind = Self.leftBehind(left)
         var posted = ChatPosted(sessionID: session, runID: run, messageID: messageID, carried: carried.first.map { $0.name ?? $0.id }, leftOut: behind?.named, knockID: matter,
                                 duplicate: duplicate ? true : nil, detail: behind?.words,
                                 messageFacts: MessageFacts.project(id: run, accepted: MessageFacts.evidence("conversation_transcript", run)))
@@ -138,7 +150,7 @@ extension AppToolExecutor {
 
     static func personConversation(dataRoot root: URL) async throws -> String {
         if let current = ConversationAnchor.currentSessionId(dataRoot: root) { return current }
-        let rows = try ChatSessionIndexFile.loadObjectRowsForMutation(at: root.appendingPathComponent("chat/sessions.json"))
+        let rows = try ChatSessionIndexFile.loadObjectRowsForMutation(at: DataRootPaths.chatSessionIndex(in: root))
         let kinds = SessionConversation(rows: rows)
         let open = rows.compactMap { row -> (id: String, app: Bool)? in
             guard case .string(let id)? = row["id"], row["archived"] != .bool(true), kinds.kind(id)?.isPersonConversation == true,
@@ -150,7 +162,7 @@ extension AppToolExecutor {
             session = main.id
         } else {
             session = UUID().uuidString
-            try await ChatSessionIndexFile.ensureSession(id: session, title: "New Chat", source: "app", sourceKey: "app", kind: .direct,
+            try await ChatSessionIndexFile.ensureSession(id: session, title: ChatSession.placeholderTitle, source: "app", sourceKey: "app", kind: .direct,
                                                         dataRoot: root)
         }
         let opened = try await ConversationAnchor.publish(sessionId: session, source: "app", conversationKind: .direct, dataRoot: root,

@@ -175,7 +175,7 @@ public struct SystemMacAXEffectObserverSource: MacAXEffectObserverSource {
         MacAXExecutionLane.sync {
             var observer: AXObserver?
             let callback: AXObserverCallback = { _, element, notification, refcon in
-                guard let refcon else { return }
+                guard let refcon = unsafe refcon else { return }
                 let box = unsafe Unmanaged<MacAXEffectObserverBox>.fromOpaque(refcon).takeUnretainedValue()
                 let kind = notification as String
                 if kind == kAXSheetCreatedNotification { MacBodyNerve.shared.sheetCreated(element) }

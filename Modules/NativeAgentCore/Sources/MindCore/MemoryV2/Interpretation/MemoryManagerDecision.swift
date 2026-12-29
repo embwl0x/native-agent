@@ -30,7 +30,6 @@ public struct MemoryManagerGrounding: Codable, Sendable, Equatable {
 }
 
 public struct MemoryManagerPlan: Codable, Sendable, Equatable {
-    public static let wordsCap = 60
     public let on: String?
     public let words: String
     public let ends: String?
@@ -73,6 +72,7 @@ public struct MemoryManagerDecision: Codable, Sendable, Equatable {
     public let plan: MemoryManagerPlan?
     public let reviewedTarget: MemoryManagerReviewedTarget?
     public let grounding: MemoryManagerGrounding?
+    var limit: MemoryLimit?
     package var challenged: CorrectionTarget?
 
     public init(

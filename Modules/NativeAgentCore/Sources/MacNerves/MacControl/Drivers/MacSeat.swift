@@ -57,6 +57,7 @@ package final class MacSeat: Sendable {
     private let process: [UInt32]
     private let holdsKeyboard: Bool
     private let menus: MacOpenMenus?
+    private let windows: MacWindowHolder?
     private let menusBefore: Set<Int>
     private let state: Mutex<State>
 
@@ -94,20 +95,23 @@ package final class MacSeat: Sendable {
         guard window == nil || number != nil else {
             throw Unavailable(detail: "macOS gives the window asked for no number, so the hand cannot tell it from the app's other windows. Nothing was sent.")
         }
-        turn.macMenus?.settle()
         let shown = windows(of: pid)
-        let seat = MacSeat(pid: pid, named: named, pinned: pinned, process: process, menus: turn.macMenus, live: context.liveWindows,
-            window: Window(number: number ?? shown.first { $0.layer == 0 }?.number ?? 0, element: number == nil ? nil : element),
+        let held = number ?? shown.first { $0.layer == 0 }?.number ?? 0
+        let fresh = try turn.macWindows?.take(held) == true
+        turn.macMenus?.settle()
+        let seat = MacSeat(pid: pid, named: named, pinned: pinned, process: process, menus: turn.macMenus, windows: turn.macWindows, live: context.liveWindows,
+            window: Window(number: held, element: number == nil ? nil : element),
             known: Set(shown.map(\.number)))
         guard seat.activate() else {
             seat.putBack()
             _ = seat.focus(false)
+            if fresh { turn.macWindows?.leave(held) }
             throw Unavailable(detail: "macOS did not let the hand take that window, so it was left as it was. Nothing was sent.")
         }
         return seat
     }
 
-    private init(pid: pid_t, named: Bool, pinned: Bool, process: [UInt32], menus: MacOpenMenus?, live: MacLiveWindows, window: Window, known: Set<Int>) {
+    private init(pid: pid_t, named: Bool, pinned: Bool, process: [UInt32], menus: MacOpenMenus?, windows: MacWindowHolder?, live: MacLiveWindows, window: Window, known: Set<Int>) {
         let now = ProcessInfo.processInfo.systemUptime
         let front = NSWorkspace.shared.frontmostApplication?.pid
         self.pid = pid
@@ -115,6 +119,7 @@ package final class MacSeat: Sendable {
         self.pinned = pinned
         self.process = process
         self.menus = menus
+        self.windows = windows
         self.live = live
         menusBefore = MacSeat.menus(of: pid)
         holdsKeyboard = front != pid && MacKeyFront.app()?.pid == pid
@@ -183,10 +188,16 @@ package final class MacSeat: Sendable {
         if !pinned, held.acted, !held.emitting, !held.known.contains(number) || closed(),
            !(inFront && MacPersonInput.pressed(since: held.lastEvent, settle: 0) != nil) {
             let window = Window(number: number, element: focused)
-            move(to: window)
-            return (window, number)
+            if holds(number) {
+                move(to: window)
+                return (window, number)
+            }
         }
         return (held.window, Self.isSheet(focused, on: held.window.element) ? number : nil)
+    }
+
+    private func holds(_ number: Int) -> Bool {
+        do { try windows?.take(number); return true } catch { return false }
     }
 
     private func move(to window: Window) {
@@ -215,6 +226,7 @@ package final class MacSeat: Sendable {
 
     func renew() throws {
         guard !state.withLock({ $0.left }) else { throw Unavailable(detail: "The hand has already left this window. Nothing was sent.") }
+        try windows?.take(window)
         guard inFront || activate() else {
             throw Unavailable(detail: "macOS did not let the hand take that window again. Nothing was sent.")
         }
@@ -255,6 +267,7 @@ package final class MacSeat: Sendable {
             if pinned, keyable != window {
                 guard let sheet = Self.window(numbered: keyable, of: pid, live: live), Self.isSheet(sheet, on: element) else { return false }
             }
+            guard pinned || keyable == window || holds(keyable) else { return false }
             guard Self.focusedWindow(of: pid, live: live).flatMap(Self.number) == keyable || makeKey(keyable) else { return false }
             if !pinned, keyable != window {
                 move(to: Window(number: keyable, element: MacAXExecutionLane.sync {
@@ -542,7 +555,7 @@ package final class MacSeat: Sendable {
     static func resizes(_ window: MacAXNativeElementIdentity) -> Bool {
         MacAXExecutionLane.sync {
             var settable = DarwinBoolean(false)
-            return AXUIElementIsAttributeSettable(window.element, kAXSizeAttribute as CFString, &settable) == .success && settable.boolValue
+            return unsafe AXUIElementIsAttributeSettable(window.element, kAXSizeAttribute as CFString, &settable) == .success && settable.boolValue
         }
     }
 

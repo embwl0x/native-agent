@@ -30,14 +30,10 @@ final class DoorActionArguments: Sendable {
         }
         static let numbers = Self("[number]", .object(["type": .string("array"), "items": .object(["type": .string("number")])]))
         static let strings = Self("[string]", .object(["type": .string("array"), "items": ToolSchema.strSchema()]))
-        static let shortStrings = Self("[str]", strings.schema)
 
         static func thing(_ kind: any DoorThing.Type) -> Self { Self(kind.kind, ThingArgument.schema(kind)) }
         static func oneOrMany(_ kind: any DoorThing.Type) -> Self {
             Self(kind.kind + "|[" + kind.kind + "]", ThingArgument.oneOrMany(kind))
-        }
-        static func things(_ kind: any DoorThing.Type) -> Self {
-            Self("[" + kind.kind + "]", .object(["type": .string("array"), "items": ThingArgument.schema(kind)]))
         }
 
         static func options(_ first: String, _ rest: String...) -> Self {

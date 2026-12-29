@@ -101,16 +101,14 @@ extension AgentConversationSession {
                     """)
                 continue
             }
-            let route = row.replyRoute.map { saved in
-                ChatToolSessionContext.ReplyRoute(surface: saved["surface"] ?? row.sourceSurface, destinationId: saved["destinationId"],
-                    threadId: saved["threadId"], sourceKey: saved["sourceKey"], replyTo: saved["replyTo"],
-                    correlationId: saved["correlationId"], requesterUserId: saved["requesterUserId"])
-            }
-            let resumed = turn.with(\.envelope, turn.envelope.map { $0.withDeliveryRoute(route) })
+            let address = item.address
+            let surface = address?.surface ?? row.sourceSurface
+            let envelope = TurnEnvelope.current(turn: nil, surface: surface).withDeliveryRoute(address?.deliveryRoute)
+            let resumed = afterRestart ? turn.with(\.session, scope).with(\.verifiedSessionID, scope).with(\.envelope, envelope) : turn
             AgentConversationRunning.shared.launch(item.id) {
                     await sendWhenSettled(turn: resumed, mac: mac, conversation: conversation, workspace: workspace, row: row.id, item: item.id,
                         agent: row.agent, carried: [:],
-                                          transport: transport, scope: item.scopeSessionID ?? row.scopeSessionID, surface: row.sourceSurface,
+                                          transport: transport, scope: scope, surface: surface,
                                           dataRoot: dataRoot, afterRestart: afterRestart, perform: perform)
             }
         }
@@ -188,7 +186,12 @@ extension AgentConversationSession {
         if let asking { sent = (asking.id, asking.exchanges?.last(where: { $0.id == send })?.byPerson, asking.scopeSessionID) }
         else if let held = store.held.read(send).sent, held.contact == agent { sent = (held.row, held.byPerson, held.scope) }
         else {
-            return try AgentStopped(stopped: false, detail: "No message of yours to \(name) is waiting as \(send). Nothing was withdrawn.",
+            let known = rows.first { $0.agent == agent && $0.exchanges?.contains(where: { $0.id == send }) == true }
+            let standing = known.flatMap { row in
+                row.exchanges?.first { $0.id == send }.map { AgentMessageStanding.of($0, in: row, contact: name, root: store.held.dataRoot) }
+            }
+            let detail = standing?.word ?? "I couldn’t find a held entry or receipt for this message"
+            return try AgentStopped(stopped: false, detail: detail + ". Nothing was withdrawn.",
                                     withdrawn: false, agent: name, exchange: send).answer(status: "not_found", ["effects": .string("none")])
         }
         guard let row = rows.first(where: { $0.id == sent.row && $0.agent == agent }),
@@ -230,17 +233,13 @@ extension AgentConversationSession {
             .answer(status: "ok", ["effects": .string("occurred")])
     }
 
-    private static func withdraw(_ send: String, name: String, row: String?, store: AgentConversationStore) async throws -> JSONValue {
-        let withdrew = try await store.held.withdraw(send)
-        if withdrew, let row { try store.clearQueued(id: row, onlyHeld: send) }
-        let now = store.held.read(send)
-        let detail = withdrew
-            ? "Your message to \(name) is withdrawn: nothing waits on its answer now. If \(name) answers it, that comes as a message of its own."
-            : now.answered != nil ? "\(name) already answered it; nothing was withdrawn."
-            : now.withdrawn != nil ? "It was already withdrawn; nothing waits on its answer."
-            : "Your message to \(name) still waits on its answer: \(now.unreadable ?? "it could not be withdrawn"). Repair its record, then withdraw it again."
-        return try AgentStopped(stopped: false, detail: detail, withdrawn: withdrew, agent: name, exchange: send)
-            .answer(status: withdrew ? "ok" : now.owed ? "failed" : "no_change", ["effects": .string(withdrew ? "occurred" : "none")])
+    private static func withdraw(_ send: String, name: String, row: String, store: AgentConversationStore) async throws -> JSONValue {
+        let (changed, released, detail) = try await store.held.withdraw(send, row: row)
+        if changed && !released { try store.clearQueued(id: row, onlyHeld: send) }
+        let state = changed ? "ok" : store.held.read(send).owed ? "unconfirmed" : "no_change"
+        return try AgentStopped(stopped: false, detail: detail, stopState: released ? "released" : nil,
+                                withdrawn: changed && !released, agent: name, exchange: send, sent: changed ? released : nil)
+            .answer(status: state, ["effects": .string(changed ? "occurred" : "none")])
     }
 
     static let contactStop = "mac_ui:contact.stop"

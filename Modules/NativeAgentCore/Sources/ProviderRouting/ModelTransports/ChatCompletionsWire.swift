@@ -8,6 +8,7 @@ struct ChatCompletionsWire: ProviderWireCodec {
     let model: String
     let profile: any HTTPProviderProfile
     let call: LLMCall
+    var owner: String? = nil
     var reasoning: ChatReasoningReplay?
     var sentToolCallIDs: Set<String>? = nil
     var authorize: (@Sendable () throws -> Void)? = nil

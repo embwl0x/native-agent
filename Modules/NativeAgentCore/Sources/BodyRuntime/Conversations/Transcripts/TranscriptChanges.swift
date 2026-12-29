@@ -30,9 +30,7 @@ public enum TranscriptChanges {
         }
     }
 
-    private enum Landing: Equatable {
-        case landed(String?), unsure(String?), failed(String?), skipped(Int?)
-    }
+    private typealias Landing = ReceiptSteps.Step.Landing
 
     private struct Thing {
         var about: String
@@ -60,7 +58,11 @@ public enum TranscriptChanges {
                 fields["version_count"] = step.versions.map { .int(Int64($0)) }
             } else if step.action == "setting.set" {
                 fields["setting"] = .string(step.subject)
-                fields["old_value"] = try? JSONValue.parse(Data(step.before.utf8))
+                let original = try? step.settingEvidence()
+                fields["old_value"] = original?.value
+                for key in ["saved_before", "saved_after", "chat_access_before", "chat_access_after"] {
+                    fields[key] = original?.policy?[key]
+                }
                 fields["new_value"] = try? JSONValue.parse(Data(step.after.utf8))
             } else if step.action == "agent.recipe_write" { fields["host"] = .string(step.subject) }
             let index = actions.firstIndex { $0.receipt == step.id && $0.id == step.action }
@@ -89,7 +91,7 @@ public enum TranscriptChanges {
                 let name = (path as NSString).lastPathComponent
                 change.link = change.act == "make.remove" ? "page:desk/made:" + name : "file:" + path
                 if let step = held.first(where: { $0.id == change.receipt }), step.before != path {
-                    change.said += " as " + line(name, limit: 120)
+                    change.said += " as " + line(name, limit: 121)
                 }
             }
             return change
@@ -115,46 +117,38 @@ public enum TranscriptChanges {
 
     private static func act(_ step: ReceiptSteps.Step) -> Act? {
         let fields = step.fields
-        guard !step.read, fields["read_only"] != .bool(true) || step.changed else { return nil }
+        guard let landing = step.landing else { return nil }
         var answer = fields.merging(fields["result"]?.objectValue ?? [:]) { own, _ in own }
         answer.merge(step.ids) { own, _ in own }
-        let landing: Landing
-        let issue = step.issue.map { (step.n.map { "Step \($0) " } ?? "") + $0 }
-        if step.skipped {
-            landing = .skipped(step.n)
-        } else if step.changed {
-            landing = .landed(issue)
-        } else if let issue {
-            let reply = ToolResult(.object(fields))
-            if case .waitingOnPermission = reply.recordedActivityVerdict { return nil }
-            guard !reply.isWaitingInteraction, reply.outcome != .cancelled else { return nil }
-            landing = step.uncertain ? .unsure(issue) : .failed(issue)
-        } else { return nil }
         return Act(id: step.call, args: step.args, answer: answer, landed: landing, receipt: step.receipt)
     }
 
     private static func change(_ act: Act, sendWord: (String) -> String?, deskTitle: (String) -> String?, tile: (String) -> Int?) -> [TranscriptChange] {
         guard let done = participles[act.verb.isEmpty ? act.id : act.verb] ?? participles[act.verb.prefix { $0 != "_" }.description],
               let thing = place(of: act, sendWord: sendWord, deskTitle: deskTitle) else { return [] }
-        let title = line(thing.title, limit: 120)
+        let title = line(thing.title, limit: 121)
+        if let key = act.answer["message_facts"]?.objectValue?["id"]?.nonblankString,
+           let now = sendWord(key), ["agent.job", "agent.message", "claude.send", "codex.queue", "chat.reply"].contains(act.id) {
+            return [TranscriptChange(about: thing.about, act: act.id, title: title, said: now, link: thing.link, receipt: act.receipt)]
+        }
         switch act.landed {
         case .skipped(let n):
             let said = n.map { "I didn't start step \($0)." } ?? "I didn't start this."
             return [TranscriptChange(about: thing.about, act: act.id, title: title, said: said, left: true)]
         case .landed(let issue):
             let path = thing.link.flatMap { $0.hasPrefix("file:") ? String($0.dropFirst(5)) : nil }
-            var said = thing.said ?? issue.map { "I made a change. " + line($0, limit: 180) } ?? done
+            var said = thing.said ?? issue.map { "I made a change. " + line($0, limit: 181) } ?? done
             if ["files.trash", "make.remove"].contains(act.id), let reason = act.text("undo_unavailable") { said += " · " + reason }
             return [TranscriptChange(about: thing.about, act: act.id, title: title, said: said, link: thing.link,
                                      tile: path.flatMap(tile), receipt: act.receipt, was: thing.was)]
         case .unsure(let why):
             return [TranscriptChange(about: thing.about, act: act.id, title: title,
-                                     said: "I couldn't confirm this: " + done.lowercased() + (why.map { ". " + line($0, limit: 180) } ?? ""),
+                                     said: "I couldn't confirm this: " + done.lowercased() + (why.map { ". " + line($0, limit: 181) } ?? ""),
                                      link: thing.link, left: true)]
         case .failed(let why):
             let about = act.answer["argument_path"] == nil ? thing.about : act.id
             return [TranscriptChange(about: about, act: act.id, title: title,
-                                     said: "Not " + done.lowercased() + (why.map { ": " + line($0, limit: 180) } ?? ""),
+                                     said: "Not " + done.lowercased() + (why.map { ": " + line($0, limit: 181) } ?? ""),
                                      link: act.group == "files" ? nil : thing.link, left: true)]
         }
     }
@@ -180,8 +174,17 @@ public enum TranscriptChanges {
             guard let setting = act.text("setting") else { return nil }
             let page = act.answer["shown_on"]?.trimmedString ?? act.answer["page"]?.trimmedString ?? "settings"
             let was = value(act.answer["old_value"]), new = value(act.answer["new_value"])
-            return Thing(about: TranscriptChange.settingMark + setting, title: act.text("label") ?? setting, link: "page:" + page,
-                         said: new.map { new in was.map { $0 + " → " + new } ?? new }, was: was)
+            var thing = Thing(about: TranscriptChange.settingMark + setting, title: act.text("label") ?? setting, link: "page:" + page)
+            if was == new, act.answer["saved_before"] != act.answer["saved_after"] {
+                thing.said = "Saved policy changed"
+            } else if was == new, let before = value(act.answer["chat_access_before"]),
+                      let after = value(act.answer["chat_access_after"]), before != after {
+                thing.said = "Chat file access: \(before) → \(after)"
+            } else {
+                thing.said = new.map { new in was.map { $0 + " → " + new } ?? new }
+                thing.was = was
+            }
+            return thing
         case "layout":
             return Thing(about: "layout", title: "How the app is laid out", link: nil)
         case "agent" where act.id == "agent.recipe_write":
@@ -190,14 +193,12 @@ public enum TranscriptChanges {
         case "agent" where act.id == "agent.job":
             guard let who = act.text("agent") else { return nil }
             let job = act.text("job", "id")
-            return Thing(about: "job:" + (job ?? who), title: "A job for " + who, link: job.map { "page:desk/execution:" + $0 })
+            return Thing(about: "job:" + (job ?? who), title: "A job for " + who, link: job.map { "page:desk/execution:" + $0 },
+                         said: AgentMessageStanding.savedWord(act.answer))
         case "agent", "claude", "codex", "chat":
-            guard ["message", "send", "reply", "queue"].contains(act.verb), let who = act.text("agent_name", "agent") else { return nil }
+            guard ["message", "send", "reply", "queue"].contains(act.verb), let who = act.text("agent_name", "agent", "name", "title", "agent_id") else { return nil }
             let exchange = act.answer["message_facts"]?.objectValue?["id"]?.stringValue ?? act.text("exchange", "queued_id")
-            var said = AgentMessageStanding.savedWord(act.answer)
-            if let now = exchange.flatMap(sendWord), now != said {
-                said = said.map { $0 + " → " + now } ?? now
-            }
+            let said = exchange.flatMap(sendWord) ?? AgentMessageStanding.savedWord(act.answer)
             return Thing(about: "message:" + (exchange ?? who.lowercased()), title: "Message to " + (who.hasPrefix("peer:") ? "another agent" : who),
                          link: act.answer["agent_id"]?.trimmedString.map { "page:home/agent/" + $0 }, said: said)
         case "memory", "memories":
@@ -221,13 +222,13 @@ public enum TranscriptChanges {
     private static func value(_ value: JSONValue?) -> String? {
         switch value {
         case .bool(let on)?: on ? "On" : "Off"
-        case .string?, .int?, .double?: value?.scalarText.flatMap { $0.isEmpty ? nil : line($0, limit: 60) }
+        case .string?, .int?, .double?: value?.scalarText.flatMap { $0.isEmpty ? nil : line($0, limit: 61) }
         default: nil
         }
     }
 
     private static func line(_ text: String, limit: Int) -> String {
-        NativeAppSecretRedactor.redactText(text).split(whereSeparator: \.isWhitespace).joined(separator: " ").truncated(to: limit, suffix: "…")
+        TextClipping.ellipsized(NativeAppSecretRedactor.redactText(text).split(whereSeparator: \.isWhitespace).joined(separator: " "), limit)
     }
 
     private static let participles: [String: String] = [

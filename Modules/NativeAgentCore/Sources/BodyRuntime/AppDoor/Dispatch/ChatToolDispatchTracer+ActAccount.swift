@@ -14,6 +14,7 @@ extension ChatToolDispatchTracer {
         let turnID: String
         let id: String
         let script: Bool
+        let ask = Mutex<SessionStory.Ask?>(nil)
         let command = Mutex<ActThings.Launch?>(nil)
         let accounts = Mutex<[(account: JSONValue, digest: JSONValue?)]>([])
 
@@ -87,9 +88,20 @@ extension ChatToolDispatchTracer {
             if let folders = command?.paths.folders, !folders.isEmpty {
                 account["folders"] = .array(folders.sorted().map(JSONValue.string))
             }
+            let body = retained.objectValue?["result"]?.objectValue ?? retained.objectValue
+            let picture = (action == .string("files.read") || tool == "read_file") && ["sheet", "sheet_original"].contains(body?["read_mode"]?.stringValue ?? "")
+            let sheet = picture ? body?["name"]?.stringValue.map { FileSystemActions.Original.prefix + $0 } : nil
+            account["pictureSheet"] = sheet.map(JSONValue.string)
             let things = ActThings.named(action: action.stringValue ?? tool, arguments: target, opened: opened, result: retained,
-                readOnly: act.did == nil || act.did == .looked,
+                sheet: sheet.map { turn.execution?.drawn($0) ?? [] }, readOnly: act.did == nil || act.did == .looked,
                 started: started, dataRoot: dataRoot, command: command)
+            if let steps, steps.turnID == turn.id, id == .string(steps.id), let ask = steps.ask.withLock({ $0 }),
+               things.contains(where: { $0.session == ask.session }) {
+                account["ask"] = ask.json
+                if let looks = turn[SessionStory.Looks.self], looks.turnID == turn.id {
+                    looks.remember(ask, following: turn[SessionStory.Ask.self])
+                }
+            }
             if !things.isEmpty { account[MemoryManagerAct.aboutKey] = .array(things.map(\.json)) }
         }
         account["outcome"] = .object(outcome)

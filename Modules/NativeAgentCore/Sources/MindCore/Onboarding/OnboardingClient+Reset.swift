@@ -38,11 +38,11 @@ extension OnboardingClient {
     private func prepareResetTransactionLocked() async throws -> OnboardingResetTransactionManifest {
         let sentinel = dataRoot.appendingPathComponent(NativeAgentPublicSafety.completionMarkerPath)
         let sentinelSHA256 = try await DurableFiles.withFileLock(sentinel) {
-            try Self.fileHashIfPresent(sentinel, label: ".onboarded")
+            try Self.fileHashIfPresent(sentinel, label: "the record that setup finished")
         }
         let completionManifestSHA256 = try Self.fileHashIfPresent(
             transactionManifestPath,
-            label: "pending onboarding completion"
+            label: "our unfinished setup"
         )
         let manifest = OnboardingResetTransactionManifest(
             schemaVersion: 1,
@@ -52,7 +52,7 @@ extension OnboardingClient {
             completionManifestSHA256: completionManifestSHA256,
             sentinelSHA256: sentinelSHA256
         )
-        try Self.writeTransaction(manifest, to: resetTransactionManifestPath, encodingContext: "onboarding reset transaction")
+        try Self.writeTransaction(manifest, to: resetTransactionManifestPath, encodingContext: "the request to start over")
         return manifest
     }
     private func commitPreparedResetTransaction(
@@ -64,7 +64,7 @@ extension OnboardingClient {
         try Self.ensureResetFileRemoved(
             expectedSHA256: manifest.completionManifestSHA256,
             at: transactionManifestPath,
-            label: "pending onboarding completion"
+            label: "our unfinished setup"
         )
         let sentinel = dataRoot.appendingPathComponent(NativeAgentPublicSafety.completionMarkerPath)
         let expectedSentinelSHA256 = manifest.sentinelSHA256
@@ -72,7 +72,7 @@ extension OnboardingClient {
             try Self.ensureResetFileRemoved(
                 expectedSHA256: expectedSentinelSHA256,
                 at: sentinel,
-                label: ".onboarded"
+                label: "the record that setup finished"
             )
         }
         do {
@@ -80,7 +80,7 @@ extension OnboardingClient {
             try DurableFiles.syncDirectory(resetTransactionManifestPath.deletingLastPathComponent())
         } catch {
             throw OnboardingError.ioFailure(
-                "clear onboarding reset transaction failed: \(error.localizedDescription)"
+                "I couldn’t finish starting over. \(error.localizedDescription)"
             )
         }
         return OnboardingResetResult(ok: true)
@@ -90,12 +90,12 @@ extension OnboardingClient {
         dataRoot: URL
     ) throws -> OnboardingResetTransactionManifest? {
         guard let manifest = try readTransaction(OnboardingResetTransactionManifest.self, at: path,
-                                                 label: "onboarding reset transaction") else { return nil }
+                                                 label: "the request to start over") else { return nil }
         guard manifest.schemaVersion == 1,
               manifest.dataRoot == canonicalPath(dataRoot),
               !manifest.transactionID.isEmpty else {
             throw OnboardingError.ioFailure(
-                "onboarding reset transaction belongs to a different root or schema"
+                "The request to start over belongs to a different folder or version of the app."
             )
         }
         for markerHash in [manifest.completionManifestSHA256, manifest.sentinelSHA256].compactMap({ $0 }) {
@@ -106,7 +106,7 @@ extension OnboardingClient {
                       default: return false
                       }
                   }) else {
-                throw OnboardingError.ioFailure("onboarding reset marker evidence is invalid")
+                throw OnboardingError.ioFailure("I can’t verify the request to start over.")
             }
         }
         return manifest
@@ -116,7 +116,7 @@ extension OnboardingClient {
         do {
             return SHA256Hex.of(try Data(contentsOf: path))
         } catch {
-            throw OnboardingError.ioFailure("read \(label) during reset failed: \(error.localizedDescription)")
+            throw OnboardingError.ioFailure("I couldn’t read \(label) while starting over. \(error.localizedDescription)")
         }
     }
     static func ensureResetFileRemoved(
@@ -129,27 +129,27 @@ extension OnboardingClient {
             return
         }
         guard let expectedSHA256 else {
-            throw OnboardingError.ioFailure("\(label) appeared outside the pending reset transaction")
+            throw OnboardingError.ioFailure("I found \(label) after we started over, so I left it in place.")
         }
         let data: Data
         do {
             data = try Data(contentsOf: path)
         } catch {
-            throw OnboardingError.ioFailure("read \(label) before reset removal failed")
+            throw OnboardingError.ioFailure("I couldn’t read \(label), so I left it in place.")
         }
         guard SHA256Hex.of(data) == expectedSHA256 else {
-            throw OnboardingError.ioFailure("\(label) changed outside the pending reset transaction")
+            throw OnboardingError.ioFailure("I left \(label) in place because it changed while we were starting over.")
         }
         do {
             try FileManager.default.removeItem(at: path)
             try DurableFiles.syncDirectory(path.deletingLastPathComponent())
         } catch {
             throw OnboardingError.ioFailure(
-                "remove \(label) during reset failed: \(error.localizedDescription)"
+                "I couldn’t remove \(label). \(error.localizedDescription)"
             )
         }
         guard try !NativeAgentPublicSafety.onboardingEntryExists(at: path) else {
-            throw OnboardingError.ioFailure("\(label) remained after reset removal")
+            throw OnboardingError.ioFailure("I still see \(label) after trying to remove it.")
         }
     }
 }

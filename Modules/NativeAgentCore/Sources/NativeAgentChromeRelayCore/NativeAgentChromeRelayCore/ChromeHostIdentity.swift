@@ -151,7 +151,7 @@ public enum ChromeHostIdentity {
         }
         let text = "anchor apple generic and identifier \"\(identifier)\" and certificate leaf[subject.OU] = \"\(team)\""
         var requirement: SecRequirement?
-        try requireSuccess(SecRequirementCreateWithString(text as CFString, [], &requirement), "SecRequirementCreateWithString (browser vendor)")
+        try unsafe requireSuccess(SecRequirementCreateWithString(text as CFString, [], &requirement), "SecRequirementCreateWithString (browser vendor)")
         try requireSuccess(SecCodeCheckValidity(code, validationFlags, requirement), "SecCodeCheckValidity (browser vendor \(identifier))")
         return identifier
     }

@@ -476,14 +476,17 @@ extension AppToolExecutor {
         }
         var page = "", pageError: JSONValue?
         if direct, ok {
-            let fresh = await freshChromePage(after: batch.lastTool, tab: tab, sequence: nil, input: batch.input, surface: batch.surface,
-                navigationDocument: sent?["documentId"], navigationURL: sent?["url"], turn: batch.turn, run: run)
+            let fresh = await freshChromePage(after: batch.lastTool, tab: tab, sequence: sent?["userSequence"], input: batch.input,
+                surface: batch.surface, turn: batch.turn, run: run)
             if let before = batch.sent, sent?["tabId"] == before["tabId"] {
                 let after = Self.chromeFollowed(before, snapshot: fresh.snapshot)
                 if after != before {
                     batch.lines.append("Then: " + Self.chromeClickNote(plan.enter == nil ? "Click" : "Enter", after))
                     if let sentAt = batch.receipts.lastIndex(of: .object(before)) { batch.receipts[sentAt] = .object(after) }
                 }
+            }
+            if tab == plan.page.tab, let last = batch.receipts.last?.objectValue {
+                NativeChromeNews.readBack(fresh.snapshot, after: last, page: plan.page, hold: batch.holdID, turn: batch.turn, chrome: chrome())
             }
             page = fresh.text
             pageError = fresh.failure

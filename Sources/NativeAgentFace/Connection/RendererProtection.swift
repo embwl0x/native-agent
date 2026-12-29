@@ -213,7 +213,7 @@ final class RendererProtection {
         }
         if let shotgun { windows[ObjectIdentifier(shotgun)] = shotgun }
         for window in Self.hudWindows { windows[ObjectIdentifier(window)] = window }
-        guard !windows.isEmpty else { return .init(connection: connection, windows: []) }
+        guard !windows.isEmpty else { return .init(connection: connection, processID: ProcessInfo.processInfo.processIdentifier, windows: []) }
         guard let primary = NSScreen.screens.first else {
             throw WireFailure(code: "window_screen_unavailable", message: "The display geometry for this protected window is unavailable.",
                 cause: "Reconnect a display before opening protected entry.", effects: .none)
@@ -232,9 +232,11 @@ final class RendererProtection {
             }
             report.append(.init(number: number,
                 frame: .init(x: frame.minX, y: primary.frame.height - frame.maxY, width: frame.width, height: frame.height),
-                keyHeld: window.isKeyWindow))
+                keyHeld: window.isKeyWindow,
+                name: (window as? HUDPanel).map { HUDController.shared.standing($0) },
+                holdsEntry: held[ObjectIdentifier(window)] != nil))
         }
-        return .init(connection: connection, windows: report.sorted { $0.number < $1.number })
+        return .init(connection: connection, processID: ProcessInfo.processInfo.processIdentifier, windows: report.sorted { $0.number < $1.number })
     }
 
     private func enqueue() throws -> Task<Void, Error> {

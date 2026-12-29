@@ -29,7 +29,6 @@ extension CognitiveSubstrate {
         let fixedAffect = feel ? projectedAffect(at: fixedAt, dynamics: frozenDynamics) : CognitiveAffectState()
         let fixedMood = feel ? derivedMood(at: fixedAt, dynamics: frozenDynamics, affect: fixedAffect)
             : CognitiveMoodReading(valence: 0, basis: 0)
-        let frozenSoundLandingScores = soundLandingScoreSnapshot()
         let frozenPresentationState = capsulePresentationState
         let frozenSuppressions = associationSuppressions
         var copiedField = field
@@ -61,7 +60,6 @@ extension CognitiveSubstrate {
             associationMissingEndpointCount: associations.missingEndpointCount,
             affect: fixedAffect,
             mood: fixedMood,
-            soundLandingScores: frozenSoundLandingScores,
             capsulePresentationState: frozenPresentationState,
             associationSuppressions: frozenSuppressions,
             mindEpoch: mindEpoch,

@@ -241,7 +241,7 @@ public struct ExistingCornersSourceProvider: SenseNativePageSource, SenseSourceW
                 case S_IFREG, S_IFDIR:
                     files[child] = identity.membership
                     if identity.isDirectory {
-                        let directory = openat(fd, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+                        let directory = unsafe openat(fd, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
                         guard directory >= 0 else { throw unreadable(child) }
                         try visit(directory, at: child, expected: identity)
                     }

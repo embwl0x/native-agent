@@ -46,7 +46,7 @@ extension ToolDispatcher {
         for row in rows {
             let fields = try row.opened(), metadata = JSONValue.objectOrEmpty(fields["metadata"])
             let role = row.replayShape.role
-            let words = row.replayShape.isTool ? Self.persistedToolReceiptText(row: fields, metadata: metadata)
+            let words = row.replayShape.isTool ? ChatHistorySearchRow.persistedToolReceiptText(row: fields, metadata: metadata)
                 : try SessionHistoryPromptRenderer.renderable(row, names: names)?.displayContent ?? ""
             guard !words.isEmpty else { continue }
             let stamp = row.recordedDate.map { SessionHistoryPromptRenderer.stamp($0) + " " } ?? ""
@@ -55,8 +55,8 @@ extension ToolDispatcher {
                 label += receipt.confirmed.map { " added, received " + $0 } ?? " added, arrival time only"
             }
             parts.append(stamp + "[" + label + "] " + words)
-            if let peer = Self.persistedHistoryPeer(role: row.role, row: fields) { peers += peer.components(separatedBy: "\n") }
-            for words in Self.persistedHistoryWords(role: row.role, row: fields) where !whose.contains(words) { whose.append(words) }
+            if let peer = ChatHistorySearchRow.persistedHistoryPeer(role: row.role, row: fields) { peers += peer.components(separatedBy: "\n") }
+            for words in ChatHistorySearchRow.persistedHistoryWords(role: row.role, row: fields) where !whose.contains(words) { whose.append(words) }
         }
         if turn.untrustedSteering, try chatHistoryServingSession(turn) != session { throw Self.chatHistoryPrivacyRefusal }
         var moment = SavedMessage(messageID: input.messageID, sessionID: session, timestamp: first.timestamp,

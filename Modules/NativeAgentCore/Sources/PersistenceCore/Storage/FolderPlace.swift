@@ -62,7 +62,7 @@ package final class FolderPlace: Sendable {
             let marks = unsafe UnsafeBufferPointer(start: flags, count: count)
             let lost = FSEventStreamEventFlags(kFSEventStreamEventFlagMustScanSubDirs | kFSEventStreamEventFlagRootChanged
                 | kFSEventStreamEventFlagUnmount)
-            for (name, mark) in unsafe zip(names, marks) {
+            for unsafe (name, mark) in unsafe zip(names, marks) {
                 place.moved(at: unsafe String(cString: name), lost: mark & lost != 0)
             }
         }, &context, [folder.path] as CFArray, FSEventStreamEventId(kFSEventStreamEventIdSinceNow), 0, options)

@@ -141,8 +141,7 @@ public enum SenseDoor {
             if case .app(let bundle) = corner, case .accessibility(let tree)? = served.capturedMaterial {
                 operation.appCapture?.record(bundleID: bundle, tree: tree)
             }
-            try await recordRead(record, registry: registry, turn: operation.turn)
-            var provenance = SenseProvenance(record: record); provenance.uses += 1
+            let provenance = try await recordRead(record, registry: registry, turn: operation.turn)
             SensesHub.shared.didServe(provenance, reads: operation.senseReads)
             SenseDoorViews.shared.remember(page, record: record, scope: scope,
                 materialRef: served.materialRef, readInput: served.readInput, capturedMaterial: served.capturedMaterial,
@@ -207,8 +206,8 @@ public enum SenseDoor {
                                        source: DoorSource) async throws -> JSONValue {
         let result = try await source.rawResult(operation: operation)
         guard isSuccessfulRaw(result) else {
+            if case .fileKind = corner { return rawView(result, reason: "nothing was read") }
             let verdict = result.objectValue?["status"] == .string("refused") ? "refused this read" : "failed on this read"
-            if case .fileKind = corner { return rawView(result, reason: "today's reader " + verdict) }
             return signedRaw(result, line: "raw view · \(record.id) reader " + verdict)
         }
         let page = try await source.page(for: corner, address: address, operation: operation)
@@ -218,9 +217,7 @@ public enum SenseDoor {
                 "effects": .string("none"), "reason": .string("This reading place belongs to a different page; read the held tab again.")]),
                 line: "raw view · captured Chrome page identity disagrees with the requested place; no native page was served")
         }
-        try await recordRead(record, registry: registry, turn: operation.turn)
-        var provenance = SenseProvenance(record: record)
-        provenance.uses += 1
+        let provenance = try await recordRead(record, registry: registry, turn: operation.turn)
         SensesHub.shared.didServe(provenance, reads: operation.senseReads)
         let fullPage: NativePage? = if case .app = corner { try await source.fullPage(operation: operation) } else { nil }
         let captured: SenseMaterial?
@@ -391,8 +388,10 @@ public enum SenseDoor {
         return .object(["raw": result, "sense_provenance": .string(line)])
     }
 
-    private static func recordRead(_ record: SenseRecord, registry: FileSenseRegistry?, turn: Turn?) async throws {
-        try await registry?.recordUse(senseID: record.id, version: record.version, turn: turn)
+    private static func recordRead(_ record: SenseRecord, registry: FileSenseRegistry?, turn: Turn?) async throws -> SenseProvenance {
+        var provenance = SenseProvenance(record: record)
+        provenance.counted(try await registry?.recordUse(senseID: record.id, version: record.version, turn: turn))
+        return provenance
     }
 
     private static func isSuccessfulRaw(_ result: JSONValue) -> Bool {

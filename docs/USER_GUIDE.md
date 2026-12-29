@@ -22,8 +22,8 @@ still being saved, the screen is being pictured) Send is off, the words stay in 
 reason stands under Send. While the input method is choosing a character, Return confirms the
 candidate. Otherwise Return sends the message. One that did not go stays
 where it was sent with why, **Send again**, **Edit** and **Remove**, even when its words were saved;
-Send again keeps one copy. Once I have your message, you can send a correction straight away.
-If I take both messages together, reopening the window won’t start the work again.
+Send again keeps one copy. Once your agent has your message, you can send a correction straight away.
+If your agent takes both messages together, reopening the window won’t start the work again.
 Edit puts its words and attachments
 back in an empty field, or trades places with the draft in it. Drafts and unsent messages keep their
 attachments across a restart. **Show my screen** keeps the original resolution and fits the picture once
@@ -32,13 +32,17 @@ is sent and the words stay in that draft with why. A conversation left scrolled 
 the same window at what was at the top, when that is still loaded and shown; otherwise, and for one
 left at its end, it follows the end.
 
+Sending takes you to the newest message on the Mac and iPhone, even partway through an answer. In
+the HUD, the chat then stays at the end and scrolls as the reply is written. Scroll up to hold your
+place; scroll back down or press the down arrow in the message box to follow again.
+
 While a turn runs, **Stop** stands beside Send; the two never change places. It stops the turn on
 screen and nothing wider ([the Stop law](STOP.md)). Under a sent message, the Mac says **Waiting**
 while a turn is working and the message is saved and waits for its own, and **Stopped partway** once
 its reply was stopped. On the Mac, speech goes at the caret or replaces what you selected when the
 first words appear. When you dictate into Japanese text, the Mac leaves the words together.
 Discard brings back the selection if you haven’t edited the spoken words.
-If I didn’t catch anything, I keep your draft and what you held, even if you pressed Send.
+If dictation picks up no words, your draft and attachments stay in place even if you pressed Send.
 While you write, Page Up and Page Down
 turn the conversation and Up in an empty field brings back the last thing you sent, from here or
 your phone, Telegram or Slack. The Mac composer's model, Think, and Fast controls save the shared
@@ -123,8 +127,9 @@ to save it.
 
 ## Home, Desk, Today, and notifications
 
-`HomeFace` gives the agent its current rooms and places through `app`. On the Mac, open **Desk** for
-work, dependencies, and schedules. **Today** is what the user doesn't know yet: what waits on them,
+`HomeFace` gives the agent its current rooms and places through `app`. On the Mac, open
+**Table** in Simple or **Desk** in Advanced for work, dependencies and schedules.
+**Today** is what the user doesn't know yet: what waits on them,
 the answers they haven't read, what changed (other agents' sessions that ended while they were
 away included), then their day from calendar, reminders and what they said they would do ("I'm
 calling the bank tomorrow"). What they have read leaves by itself, and the agent's own day is one
@@ -137,7 +142,7 @@ decisions. [Desk vocabulary](DESK.md) · [Experience and delivery](EXPERIENCE.md
 
 When the agent finishes a Make piece on a project the user picked back up, **What changed**
 keeps the chosen version across midnight on Mac and iPhone. The row says whether the agent
-checked that version. After the user sees the row, the link stays on the project in **Desk**.
+checked that version. After the user sees it, the link stays in **Inbox** and **Desk**.
 
 In **Desk**, use **New task** on the Mac to start a task. Open an existing item to see its
 dependencies, notes, and progress. **What I made** shows the agent's newest pieces, and an item
@@ -243,17 +248,25 @@ conversation card or the Inbox. `TrustCenter` and `SecurityCenter` own policy ad
 [authority contract](ONE_DOOR.md#authority-and-receipts) owns when actions need a card, including
 what Full Mac grants.
 
-### Turn on Mac computer control and the activity watcher
+### Control your Mac
 
-Open **Control → Trust → This Mac → Controlling your Mac** and choose **Assistant**. Under **Trust →
-macOS grants**, check **Accessibility** for desktop interaction, **Screen Recording** for capture,
+To let your agent read controls, click or type, open **Control → Trust → What I may do →
+Standing**. Those actions, clipboard access and desktop document reads require **Full Mac**.
+Review the whole grant before you choose it.
+Your agent can also send things out, delete files for good and reset macOS privacy permissions
+without asking again. Explicit blocks still apply. Choosing **Assistant** under **This Mac →
+Controlling your Mac** changes your standing and turns off that desktop access.
+
+macOS decides each system permission separately. Under **Trust → macOS grants**, check
+**Accessibility** for desktop interaction, **Screen Recording** for capture,
 and the app-specific **Automation** grant where needed. Use **Ask macOS** for an offered prompt and
 **Open System Settings** for its privacy pane. `SystemPermissionPreflight` specifies which grants
 are waiting for a restart. Restart once when the row says the granted access takes effect on launch.
 
-With Full Mac on, the agent sees the screen as you do. Its pictures are not masked, so a password or
-key that is showing is in them. They go to the model you chose and stay on this Mac for seven days;
-copies of the agent and phone sync leave them out. The text it saves keeps its redaction.
+With Full Mac and screen access, your agent can capture unmasked pictures, including any
+visible password or key. They can reach your model provider. [Local working copies](data-bounds.md)
+are eligible for cleanup after seven days. Backups of your agent and phone sync leave these
+working copies out. Saved text keeps its redaction.
 
 In **macOS grants**, choose one permission to ask for just that access. **Ask for every prompt
 not yet answered** groups unanswered prompts when several remain. A closed app has its own
@@ -279,14 +292,13 @@ moved because of it. [What an act answers](ONE_DOOR.md#authority-and-receipts)
 ## Search, shared folders, and messaging
 
 You can give the agent links to compare or [watch for changes](INTENTIONS.md#watching-a-read).
-On a Mac with Chrome, the agent does its web work there, through its Chrome extension. If the connection
-drops, it says so and shows a **Reconnect Chrome** button. On a Mac without Chrome, it uses your Mac’s own
-browser through Mac access: it reads the window, searches in a new tab and fills in forms.
-For a page you already have open, name the browser if it’s in the background.
+For web search, open **Settings → Reading and search → Search service**. Choose **Find on this Mac**
+to look for a local service. Without a service, search uses Chrome. If neither is available,
+search reports that it has no route.
 
-The Research form uses the search service in **Settings → Reading and search → Search service**.
-Use **Find** there for a service running on your Mac. Without a service, the agent
-searches in a background Chrome tab and closes it afterwards.
+To work in a page you already have open, name the browser and tab. Chrome tries to reconnect on its own.
+If it stays disconnected, choose **Reconnect Chrome**. Using another browser through [Mac control](#control-your-mac)
+requires its own permissions.
 
 Use **Control → Connectors** to share folders or connect a messaging service.
 `TelegramFacade` owns Telegram setup and sender checks. `SlackSocketModeLoop` admits Slack events

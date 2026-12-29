@@ -17,21 +17,23 @@ law](docs/NORTHSTAR.md#first-law--one-structure).
 
 ## Install from source
 
-Use Xcode and XcodeGen on the Mac. `Package.swift` declares Swift tools 6.2. `project.yml` declares
-the Mac app targets and `project.widget.yml` adds the optional widget. The installer builds,
-signs, installs to `~/Applications`, and opens the app through LaunchServices.
+Use Xcode with Swift tools 6.2, XcodeGen and Python 3. Choose a signing mode before
+installing. The installer creates local data and workspace directories, builds and signs
+the app, replaces the copy in `~/Applications` and opens it. It can fetch the embedding
+model if absent.
 
 ```sh
 brew install xcodegen gitleaks
 git clone https://github.com/embwl0x/native-agent.git
 cd native-agent
 bash script/hooks/install.sh
-./script/install_app.sh
 ```
 
-Development signing requires a matching development identity, profile and entitlements. For an
-explicit local ad-hoc build, use `NATIVEAGENT_SIGNING_MODE=adhoc ./script/install_app.sh`. Ad-hoc
-installs have iCloud off. [Signing and products](docs/release_setup.md#local-signing-and-products)
+- For a local installation with iCloud off, run
+  `NATIVEAGENT_SIGNING_MODE=adhoc ./script/install_app.sh`.
+- For development signing (the default), first configure an Apple Development identity,
+  matching profile and entitlements under [Signing and products](docs/release_setup.md#local-signing-and-products).
+  Then run `./script/install_app.sh`.
 
 `script/build_inputs.txt` owns the source and resource inventory used for build identity.
 `script/install_app.sh` verifies the installed app's authenticated readiness against that identity.
@@ -40,13 +42,17 @@ read back documentation-only changes.
 
 ## Review and publication
 
-The pre-commit hook checks staged content for secrets and private material, and that the agent's
-pinned identity lines (`script/identity_pins.tsv`) are unchanged. For staged Swift it also checks
-timer ownership, each file's blueprint row and the agent-ready shape (`script/check_shape.sh`: no
-file past 1,000 lines, no comment but the blueprint row, no personal names); run that script in a
-worktree to check a change before handing it over. `script/check_tracked_privacy.sh` checks the
-tracked and unignored source snapshot before publication. Keep personal runtime state, workspace
-files, credentials, provisioning inputs, and local receipts outside public changes.
+The installed hook scans the entire staged diff for secrets and checks
+`script/identity_pins.tsv` against staged files. Source and policy changes also run
+the relevant architecture, timer and Swift shape checks. The shape check counts
+lines in changed Swift files with additions and flags added line comments except
+Blueprint and Swift tools version lines. Follow the full [source conventions](AGENTS.md#how-we-work)
+when reviewing a change.
+
+`script/check_shape.sh` reads working changes and unignored new Swift files without
+changing the index. Its `--staged` mode checks staged Swift changes. The hook supplies
+the staged policy. `script/check_tracked_privacy.sh` scans current tracked files and
+unignored additions before publication. Keep personal state and credentials out of changes.
 
 In a contribution, name the owning behavior, any shared paths affected, and the verification
 performed. Use the public noreply identity for an authorized public release, and follow [Release

@@ -10,7 +10,7 @@ public struct PKCE {
 
     public static func generate() -> PKCE {
         var bytes = [UInt8](repeating: 0, count: 32)
-        arc4random_buf(&bytes, bytes.count)
+        unsafe arc4random_buf(&bytes, bytes.count)
         let verifier = Data(bytes).base64URLEncodedString()
         let digest = SHA256.hash(data: Data(verifier.utf8))
         let challenge = Data(digest).base64URLEncodedString()

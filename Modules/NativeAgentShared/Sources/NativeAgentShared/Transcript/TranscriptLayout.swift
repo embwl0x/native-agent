@@ -34,7 +34,7 @@ public enum TranscriptParagraph: String {
 
     public static func of(_ paragraph: NSTextParagraph) -> TranscriptParagraph? {
         let text = paragraph.attributedString
-        guard text.length > 0, let raw = text.attribute(TranscriptKey.kind, at: 0, effectiveRange: nil) as? String else { return nil }
+        guard text.length > 0, let raw = unsafe text.attribute(TranscriptKey.kind, at: 0, effectiveRange: nil) as? String else { return nil }
         return TranscriptParagraph(rawValue: raw)
     }
 }
@@ -42,7 +42,7 @@ public enum TranscriptParagraph: String {
 open class TranscriptFragment: NSTextLayoutFragment {
     public final lazy var paragraphAttributes: [NSAttributedString.Key: Any] = {
         guard let paragraph = self.textElement as? NSTextParagraph, paragraph.attributedString.length > 0 else { return [:] }
-        return paragraph.attributedString.attributes(at: 0, effectiveRange: nil)
+        return unsafe paragraph.attributedString.attributes(at: 0, effectiveRange: nil)
     }()
     public final lazy var topGap: CGFloat = (self.paragraphAttributes[TranscriptKey.topGap] as? NSNumber).map { CGFloat($0.doubleValue) } ?? 0
     public final var cachedPath: CGPath?
@@ -98,7 +98,7 @@ open class TranscriptFragment: NSTextLayoutFragment {
               let paragraph = self.textElement as? NSTextParagraph else { return nil }
         let text = paragraph.attributedString
         var largest: TranscriptFont?
-        text.enumerateAttribute(.font, in: NSRange(location: 0, length: text.length)) { value, _, _ in
+        unsafe text.enumerateAttribute(.font, in: NSRange(location: 0, length: text.length)) { value, _, _ in
             if let font = value as? TranscriptFont, transcriptMonospaced(font), font.pointSize > largest?.pointSize ?? 0 { largest = font }
         }
         return largest
@@ -112,9 +112,9 @@ open class TranscriptFragment: NSTextLayoutFragment {
         let user = paragraphAttributes[TranscriptKey.kind] as? String == TranscriptParagraph.user.rawValue
         let left = layoutFragmentFrame.minX
         var grounds: [(rect: CGRect, ink: TranscriptColor)] = []
-        text.enumerateAttribute(.font, in: NSRange(location: 0, length: text.length)) { value, run, _ in
+        unsafe text.enumerateAttribute(.font, in: NSRange(location: 0, length: text.length)) { value, run, _ in
             guard let font = value as? TranscriptFont, transcriptMonospaced(font),
-                  let ink = text.attribute(.foregroundColor, at: run.location, effectiveRange: nil) as? TranscriptColor else { return }
+                  let ink = unsafe text.attribute(.foregroundColor, at: run.location, effectiveRange: nil) as? TranscriptColor else { return }
             let pad = (font.pointSize * 0.2).rounded()
             let block = user && transcriptStandsAlone(run, in: string)
             var whole = CGRect.null
@@ -274,8 +274,16 @@ public final class TranscriptFoldFragment: TranscriptFragment {
 public final class TranscriptLayoutDelegate: NSObject, NSTextContentStorageDelegate, NSTextLayoutManagerDelegate {
     public typealias Make = (NSTextElement, NSTextRange?) -> NSTextLayoutFragment
 
+    var needsPlacement = true
+    var needsSight = true
+    func changed() {
+        needsPlacement = true
+        needsSight = true
+    }
+
     public var openFolds: Set<String> = []
     public var vacant: Set<String> = []
+    var edgeRoom: [String: CGFloat] = [:]
     private let user: Make
     private let code: Make
 
@@ -291,14 +299,15 @@ public final class TranscriptLayoutDelegate: NSObject, NSTextContentStorageDeleg
               let start = textElement.elementRange?.location else { return true }
         let offset = storage.offset(from: storage.documentRange.location, to: start)
         guard offset >= 0, offset < text.length else { return true }
-        if text.attribute(TranscriptKey.liveHidden, at: offset, effectiveRange: nil) as? Bool == true { return false }
-        if !vacant.isEmpty, let id = text.attribute(TranscriptKey.blockID, at: offset, effectiveRange: nil) as? String, vacant.contains(id) { return false }
-        guard let group = text.attribute(TranscriptKey.foldGroup, at: offset, effectiveRange: nil) as? String else { return true }
+        if unsafe text.attribute(TranscriptKey.liveHidden, at: offset, effectiveRange: nil) as? Bool == true { return false }
+        if !vacant.isEmpty, let id = unsafe text.attribute(TranscriptKey.blockID, at: offset, effectiveRange: nil) as? String, vacant.contains(id) { return false }
+        guard let group = unsafe text.attribute(TranscriptKey.foldGroup, at: offset, effectiveRange: nil) as? String else { return true }
         return openFolds.contains(group)
     }
 
     public func textLayoutManager(_ textLayoutManager: NSTextLayoutManager, textLayoutFragmentFor location: any NSTextLocation,
                                   in textElement: NSTextElement) -> NSTextLayoutFragment {
+        changed()
         let made = fragment(textElement)
         if !vacant.isEmpty, let fragment = made as? TranscriptFragment, let start = textElement.elementRange?.location,
            let storage = textLayoutManager.textContentManager as? NSTextContentStorage {
@@ -313,7 +322,7 @@ public final class TranscriptLayoutDelegate: NSObject, NSTextContentStorageDeleg
         var end = min(storage.offset(from: storage.documentRange.location, to: start), text.length)
         while end > 0 {
             let above = text.mutableString.paragraphRange(for: NSRange(location: end - 1, length: 0)).location
-            let attributes = text.attributes(at: above, effectiveRange: nil)
+            let attributes = unsafe text.attributes(at: above, effectiveRange: nil)
             guard let id = attributes[TranscriptKey.blockID] as? String, vacant.contains(id) else { break }
             gap = max(gap, (attributes[TranscriptKey.topGap] as? NSNumber).map { CGFloat($0.doubleValue) } ?? 0)
             end = above
@@ -333,12 +342,16 @@ public final class TranscriptLayoutDelegate: NSObject, NSTextContentStorageDeleg
             return code(textElement, range)
         case .foldHeadline:
             let fragment = TranscriptFoldFragment(textElement: textElement, range: range)
-            if let group = paragraph.attributedString.attribute(TranscriptKey.foldOpens, at: 0, effectiveRange: nil) as? String {
+            if let group = unsafe paragraph.attributedString.attribute(TranscriptKey.foldOpens, at: 0, effectiveRange: nil) as? String {
                 fragment.isOpen = openFolds.contains(group)
             }
             return fragment
         case .quote:
             return TranscriptQuoteFragment(textElement: textElement, range: range)
+        case .reply where !edgeRoom.isEmpty:
+            let fragment = AnswerEdgeFragment(textElement: textElement, range: range)
+            if let id = fragment.paragraphAttributes[TranscriptKey.blockID] as? String { fragment.room = edgeRoom[id] ?? 0 }
+            return fragment
         case .reply, .heading, .listItem, .foldDetail, .gap, .hand, .change, .attachment:
             return TranscriptFragment(textElement: textElement, range: range)
         }

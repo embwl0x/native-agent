@@ -77,7 +77,15 @@ extension AgentConversationStore {
     @discardableResult
     package static func returnNews(_ row: AgentConversationRecord, scope: String, once: String, answering send: String, words: String,
                                    dataRoot: URL, deliveryReceipt: Bool = false) -> Task<Void, Never> {
-        let happening = returnHappening(row, scope: scope, once: once, answering: send, words: words)
+        var news = returnHappening(row, scope: scope, once: once, answering: send, words: words)
+        if !deliveryReceipt {
+            if let queued = row.queued?.first(where: { $0.id == send }) {
+                news.reply = Happening.replyAddress(queued.address?.replyRoute.stringFields, surface: "")
+            } else if row.operationID == send, row.scopeSessionID == scope {
+                news.reply = Happening.replyAddress(row.replyRoute, surface: row.sourceSurface)
+            } else { news.reply = HeldSends(dataRoot: dataRoot).read(send).sent?.reply }
+        }
+        let happening = news
         return retainReplyWrite { _ = await ContactReturns.shared.post(happening, dataRoot: dataRoot, deliveryReceipt: deliveryReceipt) }
     }
 
@@ -159,7 +167,8 @@ extension AgentConversationStore {
     }
 
     static func reaches(_ held: String?, named: Bool, caller: String, peerID: String) throws -> Bool {
-        guard let held, held != caller, let owner = ContactCaller(conversation: held, peer: peerID) else { return true }
+        guard let held, held != caller, held != ContactCaller.shared(peer: peerID) else { return true }
+        guard let owner = ContactCaller(conversation: held, peer: peerID) else { return !named && !BridgeCore.validMCPSession(held) }
         return try !named && !owner.isLive()
     }
 

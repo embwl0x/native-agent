@@ -197,7 +197,7 @@ extension AppToolExecutor {
                     { @Sendable call in try await perform("app", call.input, turn.unseeing, execution) }
                 }
                 let preview: ConversationPanes.Door? = execution.perform.map { perform in
-                    { @Sendable call in try await perform("app", call.input.merging(["preview": .bool(true)]) { $1 }, turn, execution) }
+                    { @Sendable call in try await perform("app", call.input.merging(["preview": .bool(true)]) { $1 }, turn.unseeing, execution) }
                 }
                 let shown = try await panes.show(session: held,
                     id: id, title: input["title"]?.stringValue, face: input["face"], code: input["code"]?.stringValue,
@@ -212,35 +212,8 @@ extension AppToolExecutor {
                     words += Self.differing(shown.looked, design: design, input: input, entry: &entry)
                 }
                 if let tried = shown.tried {
-                    let widths: [JSONValue?] = input["widths"]?.arrayValue?.map { Optional($0) } ?? [input["width"]]
-                    let group = UUID()
-                    entry.tried = true
-                    entry.image = true
-                    var drawings: [PaneEntry.Drawing] = []
-                    for width in widths {
-                        try Task.checkCancellation()
-                        var look: [String: JSONValue] = ["__session_id": .string(held)]
-                        look["width"] = width
-                        let drawn = try await runPaneLook(input: look, turn: turn, execution: execution, preview: (tried, group))
-                        let fields = drawn.objectValue ?? [:]
-                        let imaged = fields["status"] == .string("ok")
-                        if !imaged { entry.image = false }
-                        if widths.count == 1 {
-                            entry.drawnFrom = fields["drawn_from"]?.finiteDoubleValue
-                            entry.drawnTo = fields["drawn_to"]?.finiteDoubleValue
-                            entry.drawnOf = fields["drawn_of"]?.finiteDoubleValue
-                            entry.drawnHasMore = fields["drawn_has_more"]?.boolValue
-                            receipt["next_call"] = fields["next_call"]
-                            words += "\n" + (imaged ? "Attached: " : "Undrawn: ")
-                                + (fields["error"]?.stringValue ?? fields["detail"]?.stringValue ?? "no reason was given.")
-                        } else {
-                            let error = imaged ? nil : fields["error"]?.stringValue ?? fields["detail"]?.stringValue ?? "No drawing came."
-                            let sample = PaneEntry.Drawing(width: width?.finiteDoubleValue, surface: fields["surface"]?.stringValue,
-                                                           name: fields["name"]?.stringValue, nextCall: fields["next_call"], error: error)
-                            drawings.append(sample)
-                        }
-                    }
-                    if !drawings.isEmpty { entry.drawings = drawings }
+                    words += try await drawTriedPane(tried, input: input, session: held, turn: turn, execution: execution,
+                                                     entry: &entry, receipt: &receipt)
                     var requested: [String: JSONValue] = asked.mapValues(JSONValue.double)
                     if !place.isEmpty { requested["place"] = .string(place) }
                     if !requested.isEmpty { entry.requested = .object(requested) }
@@ -295,6 +268,42 @@ extension AppToolExecutor {
     }
 
     static let restsKey = "__rests"
+
+    @MainActor
+    private func drawTriedPane(_ tried: ConversationPanes.Sight, input: [String: JSONValue], session held: String,
+                               turn: Turn, execution: AppActionExecution, entry: inout PaneEntry, receipt: inout [String: JSONValue]) async throws -> String {
+        var words = ""
+        let widths: [JSONValue?] = input["widths"]?.arrayValue?.map { Optional($0) } ?? [input["width"]]
+        let group = UUID()
+        entry.tried = true
+        entry.image = true
+        var drawings: [PaneEntry.Drawing] = []
+        for width in widths {
+            try Task.checkCancellation()
+            var look: [String: JSONValue] = ["__session_id": .string(held)]
+            look["width"] = width
+            let drawn = try await runPaneLook(input: look, turn: turn, execution: execution, preview: (tried, group))
+            let fields = drawn.objectValue ?? [:]
+            let imaged = fields["status"] == .string("ok")
+            if !imaged { entry.image = false }
+            if widths.count == 1 {
+                entry.drawnFrom = fields["drawn_from"]?.finiteDoubleValue
+                entry.drawnTo = fields["drawn_to"]?.finiteDoubleValue
+                entry.drawnOf = fields["drawn_of"]?.finiteDoubleValue
+                entry.drawnHasMore = fields["drawn_has_more"]?.boolValue
+                receipt["next_call"] = fields["next_call"]
+                words += "\n" + (imaged ? "Attached: " : "Undrawn: ")
+                    + (fields["error"]?.stringValue ?? fields["detail"]?.stringValue ?? "no reason was given.")
+            } else {
+                let error = imaged ? nil : fields["error"]?.stringValue ?? fields["detail"]?.stringValue ?? "No drawing came."
+                let sample = PaneEntry.Drawing(width: width?.finiteDoubleValue, surface: fields["surface"]?.stringValue,
+                                               name: fields["name"]?.stringValue, nextCall: fields["next_call"], error: error)
+                drawings.append(sample)
+            }
+        }
+        if !drawings.isEmpty { entry.drawings = drawings }
+        return words
+    }
 
     private static func cardWords(rests: Bool, standing: PaneRoom.Standing?) -> String {
         guard let standing else { return "" }

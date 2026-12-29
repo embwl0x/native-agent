@@ -348,7 +348,7 @@ extension MacFourVerbs {
               let after = context.actSight?.last, after.percept != nil, after.window?.nativeWindow != nil else { return reply }
         return await learned(reply, handle: pictured.target.handle, byPointer: true, before: before, was: pictured.was, context: context)
     }
-    static func unknownVerb(_ rawVerb: String, target: String) -> MacFourVerbsReply? {
+    package static func unknownVerb(_ rawVerb: String, target: String) -> MacFourVerbsReply? {
         var name = parseVerb(rawVerb).0
         if name == "press" { name = pressMeansKey(target) ? "key" : "click" }
         guard MacActVerb(rawValue: name) == nil, PhysicalVerb(rawValue: name) == nil else { return nil }

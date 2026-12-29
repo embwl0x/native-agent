@@ -13,7 +13,7 @@ extension TurnRunner {
         userMessage: String,
         sessionId: String,
         fromUser: Bool,
-        reminders: @escaping CognitiveReminderRead.Reader,
+        history: @escaping CognitiveHistoryRead.Reader,
         turn: Turn
     ) async throws -> (request: CognitiveCapsuleRequest, projection: CognitionAtTurn)? {
         guard let cognitiveRuntime else { return nil }
@@ -35,7 +35,7 @@ extension TurnRunner {
             speaker: speaker
         )
         var projectionTurn = turn
-        projectionTurn[CognitiveReminderRead.self] = reminders
+        projectionTurn[CognitiveHistoryRead.self] = history
         return (request, await cognitiveRuntime.prepareTurnProjection(request, turn: projectionTurn))
     }
 

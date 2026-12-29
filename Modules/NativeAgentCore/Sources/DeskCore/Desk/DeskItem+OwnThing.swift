@@ -23,7 +23,7 @@ extension DeskItem {
     }
 
     func runsDry(_ round: DeskRound) -> Bool {
-        func empty(_ round: DeskRound?) -> Bool { round?.outcome == .nothing && round?.behind == nil }
+        func empty(_ round: DeskRound?) -> Bool { round?.outcome == .nothing && round?.behind == nil && round?.quietTurn == nil }
         return isPursuit && empty(self.round) && empty(round)
     }
 

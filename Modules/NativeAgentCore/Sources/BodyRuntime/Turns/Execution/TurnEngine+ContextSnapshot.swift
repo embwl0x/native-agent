@@ -262,7 +262,7 @@ extension TurnEngine {
 
         if !context.recalled.isEmpty {
             payload["recalled"] = .array(context.recalled
-                .prefix(ContextBudgetPolicy.wideRecallRowLimit).map { hit in
+                .prefix(UserPicture.recallFloorRows).map { hit in
                 var row: [String: JSONValue] = [
                     "preview": .array(snapshotPreview(hit.preview, maxCharacters: 1_200).chunks),
                 ]

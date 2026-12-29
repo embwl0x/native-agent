@@ -11,7 +11,6 @@ public struct ModelCompensationsCheck: TurnEvidenceDoctorCheck {
     private let cache: DoctorScanCache
 
     private static let censusIDs = [
-        "C04",
         "L12", "L13",
         "L22", "L23",
         "T01", "T16", "T17", "T21",

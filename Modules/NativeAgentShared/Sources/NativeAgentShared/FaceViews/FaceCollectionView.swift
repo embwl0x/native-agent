@@ -2,7 +2,7 @@ import Foundation
 import Observation
 import SwiftUI
 import Accessibility
-// Blueprint: | `FaceCollectionView.swift` | Session-held collection continuations, nested item reads (an item read again keeps the reading it has on screen until the new one is here, and releases it then, or when that read fails or is stopped, so an older reading never answers for it; asked with other words it stays drawn, lit by the words it was read for, until theirs is here; the first reading of a collection goes on to the row the user's place names when its first part does not hold it; a collection whose source changed and could not be read again keeps only what the new source says) and a page's list with the item chosen from it (`FaceSelectionView`, in `FaceBeside`): the choice is the session's own (`FaceRecord.open`) unless the page supplies it, a row's link to its own page chooses that row, a chosen row that leaves a whole list gives way to its neighbour, and what a page's search found covers the list, which stays built and in its place beneath it |
+// Blueprint: | `FaceCollectionView.swift` | Revision-bound collection and item demands, restoration and selection once a complete list establishes absence |
 
 @MainActor @Observable public final class FaceCollectionReads {
     struct Collection {
@@ -49,7 +49,7 @@ import Accessibility
     }
 
     func hold(_ sources: [PartFace.Section], items demands: [FaceReadRequest], by viewer: UUID, door: any FaceDoor,
-              anchor: FaceItemID? = nil, itemDoor: ((FaceReadRequest) -> any FaceDoor)? = nil) {
+              anchor: FaceItemID? = nil) {
         holders[viewer] = Set(demands.map(\.key) + sources.map(\.id))
         for source in sources {
             if let held = collections[source.id], held.source == source { continue }
@@ -60,7 +60,7 @@ import Accessibility
                 }
                 continue
             }
-            if let revision = source.revision, held.section.revision == revision {
+            if let revision = source.collectionRevision, held.section.collectionRevision == revision {
                 let firstIDs = Set(source.rows.map(\.id))
                 var section = source
                 if !held.rowScopes.isEmpty {
@@ -88,7 +88,13 @@ import Accessibility
             let previous = items[identity.key]
             let kept = previous?.identity.expectedCall == identity.expectedCall ? previous?.reading : nil
             if let previous { release(previous, keeping: kept) }
-            read(identity, door: itemDoor?(identity) ?? door, keeping: kept)
+            var reader = door
+            for source in sources {
+                guard let scope = scope(section: source, row: identity.key), section(source).containsRow(where: { $0.id == identity.key }) else { continue }
+                reader = door.scoped(to: scope)
+                break
+            }
+            read(identity, door: reader, keeping: kept)
         }
         releaseUnheld()
     }
@@ -169,10 +175,10 @@ import Accessibility
         guard let previous = collections[source.id] else { return }
         let current = starting ?? section(source)
         let request = FaceReadRequest(id: UUID(), key: source.id, expectedCall: source.more?.read ?? current.more?.read,
-                                      revision: cursor == nil ? nil : current.revision ?? current.more?.revision,
+                                      revision: cursor == nil ? nil : current.collectionRevision,
                                       cursor: cursor, anchor: anchor)
         if cursor != nil, request.revision == nil {
-            collections[source.id]?.failure = "The collection owner supplied no revision for its continuation."
+            collections[source.id]?.failure = "The collection needs one consistent revision to read more."
             return
         }
         collections[source.id]?.request = request
@@ -199,11 +205,12 @@ import Accessibility
                         }
                         replacing = true
                         completed = .init(id: UUID(), key: source.id, expectedCall: request.expectedCall,
-                                          anchor: request.anchor, query: request.query)
+                                          query: request.query)
                         toRelease.append((completed, door))
                         face = try await door.readFace(completed)
                     }
                     var accumulated = completed.cursor == nil ? nil : starting
+                    var cursors = replacing ? Set<String>() : Set(previous.leases.compactMap { $0.request.cursor })
                     var scopes: [String: String] = [:]
                     let restoring = minimumRows ?? (completed.cursor == nil && request.cursor != nil ? current.rows.count : 0)
                     while true {
@@ -214,13 +221,18 @@ import Accessibility
                         }
                         var added = next.rows
                         if let previous = accumulated ?? (completed.cursor != nil ? current : nil) {
-                            guard next.revision != nil, next.revision == previous.revision else {
+                            guard let revision = next.collectionRevision, revision == previous.collectionRevision else {
                                 throw PartCallError(code: "collection_changed", message: "The collection changed while restoring this reading.")
+                            }
+                            next.revision = revision
+                            if let cursor = completed.cursor { cursors.insert(cursor) }
+                            if let more = next.more, cursors.contains(more.next) {
+                                throw PartCallError(code: "collection_unconfirmed", message: "The collection owner did not advance its continuation.")
                             }
                             let ids = Set(previous.rows.map(\.id))
                             added = next.rows.filter { !ids.contains($0.id) }
                             next.rows = previous.rows + added
-                            if accumulated != nil, next.more != nil, next.rows.count == previous.rows.count {
+                            if added.isEmpty, next.more != nil {
                                 throw PartCallError(code: "collection_unconfirmed", message: "The continuation supplied no new rows.")
                             }
                             if accumulated == nil { scopes = collections[source.id]?.rowScopes ?? [:] }
@@ -230,11 +242,11 @@ import Accessibility
                             for descendant in row.descendants { scopes[descendant.id] = scope }
                         }
                         accumulated = next
-                        let needsAnchor = starting != nil && anchor.map { id in !next.containsRow { $0.id == id } } == true
+                        let needsAnchor = replacing && anchor.map { id in !next.containsRow { $0.id == id } } == true
                         guard next.rows.count < restoring || needsAnchor, let more = next.more else {
                             return (next, scopes, replacing, nil)
                         }
-                        guard let revision = next.revision ?? more.revision, more.next != completed.cursor else {
+                        guard let revision = next.collectionRevision else {
                             throw PartCallError(code: "collection_unconfirmed", message: "The collection owner did not advance its continuation.")
                         }
                         completed = .init(id: UUID(), key: source.id, expectedCall: more.read, revision: revision,
@@ -356,6 +368,11 @@ public struct FaceSelectionView: View {
     private let cover: (() -> AnyView)?
     private let covered: Bool
     @State private var retainedSelection: PartFace.Row?
+    @State private var previousOrder: [String] = []
+    private struct Listing: Equatable {
+        let ids: [String]
+        let complete: Bool
+    }
     public init(snapshot: PartFaceSnapshot? = nil, drawn: PartFace?, title: String, header: Bool = false, session: FacePageSession,
                 selection: Binding<String?>? = nil, door: any FaceDoor, page: String, leaf: ((PartFace.Block) -> AnyView)? = nil,
                 selectionRows: [PartFace.Row]? = nil, rowFilter: ((PartFace.Row) -> Bool)? = nil, filters: Bool = true,
@@ -367,20 +384,20 @@ public struct FaceSelectionView: View {
         listing = { FaceView(snapshot: snapshot, drawn: drawn, title: title, header: header, door: $0, session: session, leaf: leaf,
                              rowFilter: rowFilter, filters: filters, frame: frame) }
     }
-    private var rows: [PartFace.Row] {
-        guard let source = face.sections.first(where: { $0.id == face.detail?.of }) else { return [] }
-        return session.collections.section(source).rows
+    private var collection: PartFace.Section? {
+        face.sections.first(where: { $0.id == face.detail?.of }).map { session.collections.section($0) }
     }
+    private var rows: [PartFace.Row] { selectionRows ?? collection?.rows ?? [] }
+    private var complete: Bool { selectionRows != nil || (collection != nil && collection?.more == nil) }
     private var selectedRow: PartFace.Row? {
-        if let row = (selectionRows ?? rows).first(where: { $0.id == selection }) { return row }
-        if selectionRows == nil, face.sections.first(where: { $0.id == face.detail?.of })?.more != nil,
-           retainedSelection?.id == selection { return retainedSelection }
+        if let row = rows.first(where: { $0.id == selection }) { return row }
+        if !complete, retainedSelection?.id == selection { return retainedSelection }
         return nil
     }
     private var selectingDoor: ClosureFaceDoor {
         ClosureFaceDoor(open: { link in
             if case .page(let target, item: _?)? = FaceLink(link), target == page,
-               let row = (selectionRows ?? rows).first(where: { $0.open == link }) { selection = row.id }
+               let row = rows.first(where: { $0.open == link }) { selection = row.id }
             else { door.open(link) }
         }, read: { try await door.read($0) }, pageRead: { try await door.readFace($0) },
                         releaseFace: { await door.releaseFace($0) }, scope: { door.scoped(to: $0) }, hand: door.hand, perform: { await door.act($0) })
@@ -402,12 +419,22 @@ public struct FaceSelectionView: View {
             if let selection { detail(selection, selectedRow).id(selection) }
         }
         .onAppear { retainedSelection = selectedRow }
-        .onChange(of: selection) { _, _ in retainedSelection = selectedRow }
-        .onChange(of: (selectionRows ?? rows).map(\.id)) { old, new in
-            guard let selection, old.contains(selection), !new.contains(selection) else { return }
-            guard selectionRows != nil || face.sections.first(where: { $0.id == face.detail?.of })?.more == nil else { return }
-            let index = old.firstIndex(of: selection) ?? 0
-            self.selection = old.dropFirst(index + 1).first { new.contains($0) } ?? new.first
+        .onChange(of: selection) { _, _ in
+            retainedSelection = selectedRow
+            previousOrder = []
+        }
+        .onChange(of: Listing(ids: rows.map(\.id), complete: complete)) { old, new in
+            guard let selection else { return }
+            if new.ids.contains(selection) {
+                retainedSelection = selectedRow
+                previousOrder = []
+                return
+            }
+            let order = old.ids.contains(selection) ? old.ids : previousOrder
+            guard new.complete else { previousOrder = order; return }
+            guard let index = order.firstIndex(of: selection) else { return }
+            let survivors = Set(new.ids)
+            self.selection = order.dropFirst(index + 1).first { survivors.contains($0) } ?? new.ids.first
             AccessibilityNotification.Announcement(rows.first { $0.id == self.selection }?.title ?? "No items in this collection.").post()
         }
     }

@@ -4,7 +4,7 @@ import NativeAgentShared
 import PersistenceCore
 import SenseCore
 import Synchronization
-// Blueprint: | `SavedRow.swift` | `SavedRow`: what is held of one saved row. Its words, who and when, the facts readers choose rows by, whether files stand with it or were shown by it, the views shown in it (each read on its own, one that cannot be read kept as a view whose drawing is missing), what its call came to, the settled line it stands behind, the hash of its line when it was laid as it was read, and the bytes it was found in, those of the notes that lie on it among them; the rest is read from those bytes when someone opens it, and is the row as it is now |
+// Blueprint: | `SavedRow.swift` | `SavedRow`: what is held of one saved row. Its words, who and when, the facts readers choose rows by, whether files stand with it or were shown by it, the views shown in it (each read on its own, one that cannot be read kept as a view whose drawing is missing), what its call came to, the settled line it stands behind, and the bytes it was found in, those of the notes that lie on it among them; the rest is read from those bytes when someone opens it, and is the row as it is now |
 
 final class SavedRow: Sendable {
     enum Source: Sendable {
@@ -13,22 +13,23 @@ final class SavedRow: Sendable {
     }
 
     private struct State: Sendable {
-        var renderings: [(names: [String: String], row: SessionHistoryPromptRenderer.Renderable?)] = []
-        var hash: Data?
+        var renderings: [(address: String?, names: [String: String], row: SessionHistoryPromptRenderer.Renderable?)] = []
         var speech: ReplyText?
         var work: ChatTranscriptEvidenceRendering.Work?
         var settled: (as: String, marks: [UInt64], row: HistoryChatMessage?)?
         var laid = 0
+        var opened = false
     }
 
     private static let marks = Atomic<UInt64>(0)
     private static let factKeys: Set<String> = [
-        "origin", "envelope", "mechanicalKind", "kind", "partial", "runId", "questionRunId", "earlierRunIds", "answerFor", "dotClientUserMessageID", "sendState", "sendFacts",
+        MessageViewpoint.key, CrossedMessage.reading, CrossedMessage.invocation, CrossedMessage.trace,
+        "origin", "envelope", "mechanicalKind", "kind", "partial", "completionState", "runId", "questionRunId", "earlierRunIds", "answerFor", "dotClientUserMessageID", "sendState", "sendFacts",
         "awaitingConsumption", MessageDelivery.key, "byPerson", "unattested", "untrusted_sources", "turnTraceId", "workingCommentaryChars", "resultDelivery",
         "interactionId", "interactionSessionId", "personMessageID", "codexCompletion", "attribution", AnswerGround.key, AnswerGround.readingKey, DraftRevision.key, FramedReply.key,
     ]
     private static let heldFields: [String: Set<String>] = [
-        "envelope": ["surface", "agent", "userId", "chatId", "threadId", "correlationId", "declaredRemote", "senderIsNotOwner"],
+        "envelope": ["surface", "agent", "userId", "chatId", "threadId", "correlationId", "declaredRemote", "senderIsNotOwner", "answerExperienceID"],
         "codexCompletion": ["deliveryId", "requestDigest"],
         DraftRevision.key: ["answer", "version"],
     ]
@@ -62,7 +63,9 @@ final class SavedRow: Sendable {
         id = fields["id"]?.stringValue
         identity = ContactThread.identity(in: fields)
         self.content = content ?? fields["content"]?.stringValue ?? ""
-        savedSession = fields["sessionId"]?.stringValue
+        let recorded = fields["sessionId"]?.stringValue
+        let sharedSession = session.flatMap { name in recorded.map { name.utf8.elementsEqual($0.utf8) } } ?? false
+        savedSession = sharedSession ? session : recorded
         savedSource = fields["source"]?.stringValue
         hasWords = fields["role"]?.stringValue != nil && fields["content"]?.stringValue != nil
         self.session = session ?? savedSession
@@ -74,7 +77,7 @@ final class SavedRow: Sendable {
         shape = .init(role: line.role, fields: fields)
         if case .file(_, let places, _) = source { place = places.first?.range.lowerBound } else { place = nil }
         self.print = print
-        heldBytes = [line.id, self.content, line.timestamp, line.run, savedSession].reduce(1_024) { $0 + ($1?.heldBytes ?? 0) }
+        heldBytes = [line.id, self.content, line.timestamp, line.run, sharedSession ? nil : savedSession].reduce(1_024) { $0 + ($1?.heldBytes ?? 0) }
             + JSONValue.object(line.metadata).heldBytes
         self.source = source
     }
@@ -93,7 +96,11 @@ final class SavedRow: Sendable {
     }
 
     deinit {
-        if case .file(let file, _, _) = source { file.lay(-state.withLock { $0.laid }) }
+        if case .file(let file, _, _) = source {
+            let (laid, opened) = state.withLock { ($0.laid, $0.opened) }
+            if opened { DecodedRows.close(mark) }
+            file.lay(-laid)
+        }
     }
 
     static func value(in bytes: Data) throws -> JSONValue {
@@ -103,9 +110,13 @@ final class SavedRow: Sendable {
     }
 
     private static func facts(_ metadata: [String: JSONValue]) -> [String: JSONValue] {
-        var facts = metadata.filter { factKeys.contains($0.key) }
-        for (key, held) in heldFields {
-            if case .object(let fields)? = facts[key] { facts[key] = .object(fields.filter { held.contains($0.key) }) }
+        var facts: [String: JSONValue] = [:]
+        for (name, value) in metadata {
+            guard let index = factKeys.firstIndex(of: name) else { continue }
+            let key = factKeys[index]
+            if case .object(let fields) = value, let held = heldFields[key] {
+                facts[key] = .object(fields.filter { held.contains($0.key) })
+            } else { facts[key] = value }
         }
         if let malformed = metadata["attachments"], malformed.arrayValue == nil { facts["attachments"] = malformed }
         return facts
@@ -122,7 +133,10 @@ final class SavedRow: Sendable {
         case .file(let file, let places, let isLine):
             if let open = DecodedRows.row(mark) { return open }
             let lines = try file.open(places), value = isLine ? try Self.value(in: lines[0]) : .object(try Self.noted(lines))
-            if keeping { DecodedRows.keep(value, as: mark) }
+            if keeping {
+                state.withLock { $0.opened = true }
+                DecodedRows.keep(value, as: mark)
+            }
             return value
         }
     }
@@ -140,33 +154,20 @@ final class SavedRow: Sendable {
         return isLine ? try file.open(places).first : try saved(keeping: false)?.serializedData(pretty: false)
     }
 
-    func carryHash(of line: Data) {
-        let hash = ChatHistoryIndex.hash(line)
-        lay { state in
-            state.hash = hash
-            return 48
-        }
-    }
-
-    func lineHash() throws -> Data? {
-        if let hash = state.withLock({ $0.hash }) { return hash }
-        return try written().map(ChatHistoryIndex.hash)
-    }
-
     func bound(_ saved: JSONValue?) -> JSONValue? {
         guard let session, session != savedSession, case .object(var fields)? = saved else { return saved }
         fields["sessionId"] = .string(session)
         return .object(fields)
     }
 
-    func rendered(_ names: [String: String], _ build: () throws -> SessionHistoryPromptRenderer.Renderable?) throws
+    func rendered(_ names: [String: String], address: String? = nil, _ build: () throws -> SessionHistoryPromptRenderer.Renderable?) throws
         -> SessionHistoryPromptRenderer.Renderable? {
-        if let known = state.withLock({ $0.renderings.first { $0.names == names } }) { return known.row }
+        if let known = state.withLock({ $0.renderings.first { $0.address == address && $0.names == names } }) { return known.row }
         let row = try build(), bytes = row?.heldBytes ?? 0
         lay { state in
-            guard !state.renderings.contains(where: { $0.names == names }) else { return 0 }
+            guard !state.renderings.contains(where: { $0.address == address && $0.names == names }) else { return 0 }
             let past = state.renderings.count > 1 ? state.renderings.removeFirst().row?.heldBytes ?? 0 : 0
-            state.renderings.append((names: names, row: row))
+            state.renderings.append((address: address, names: names, row: row))
             return bytes - past
         }
         return row

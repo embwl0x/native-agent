@@ -118,7 +118,7 @@ private struct TranscriptViewLive: View {
         let door = appModel.pageDoor(page: page, open: open)
         let presented = FacePageSession.Presented(version: snapshot.version, revision: snapshot.pageRevision, face: ViewPlateRoom.body(face))
         let quiet = levers.quiet.filter { $0.id != "pane.out" || ViewTakeOut.hasPlace(appModel) }
-        ViewPlate(title: levers.title ?? face.title ?? "", line: FaceLineView(face, session: session), dragged: levers.out == nil ? nil : { point in
+        ViewPlate(title: levers.title ?? face.title ?? "", line: FaceLineView(face, session: session), dragged: levers.out == nil ? nil : { @MainActor point in
             if let point { ViewCarry.lift(page, at: point, levers: levers, appModel: appModel) } else { ViewCarry.release(page) }
         }) {
             HStack(spacing: 0) {

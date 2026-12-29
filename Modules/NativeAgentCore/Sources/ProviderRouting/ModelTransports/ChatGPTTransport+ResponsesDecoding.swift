@@ -2,7 +2,7 @@ import Dispatch
 import Foundation
 import NativeAgentCore
 import PersistenceCore
-// Blueprint: | `ChatGPTTransport+ResponsesDecoding.swift` | `ChatGPTTransport`: `consumeResponsesStream`, `incompleteReasonText`, `incompleteNote` |
+// Blueprint: | `ChatGPTTransport+ResponsesDecoding.swift` | Responses stream assembly, terminal reasons and typed refusals for ChatGPT and OpenAI |
 
 extension ChatGPTTransport {
     static func consumeResponsesStream(
@@ -286,11 +286,14 @@ extension ChatGPTTransport {
                 stopReason: reason
             )
             try Task.checkCancellation()
+            if reason == "content_filter" || state.refused {
+                throw ProviderFailure.Diagnostic(cause: .refused, detail: "The provider stopped this response because of its content policy.")
+            }
             if reason == "max_output_tokens" || reason == "max_tokens" {
                 continuation.yield(.toolBoundary(.outputLimit))
                 return
             }
-            throw LLMError.providerError(message: Self.incompleteNote(reason))
+            throw LLMError.providerError(message: "The model did not finish its response. Please try again.")
         }
         let error: Error? = if let failure = state.terminalError {
             failure
@@ -327,14 +330,5 @@ extension ChatGPTTransport {
         let details = response?["incomplete_details"] as? [String: Any]
         if let reason = details?["reason"] as? String, !reason.isEmpty { return reason }
         return "unspecified"
-    }
-
-    static func incompleteNote(_ reason: String) -> String {
-        switch reason {
-        case "content_filter":
-            return "The provider stopped this response because of its content policy."
-        default:
-            return "The model did not finish its response. Please try again."
-        }
     }
 }

@@ -57,7 +57,7 @@ struct ResearchReplyFace: Equatable, Sendable {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return .failure(.blankQuery) }
         do {
-            let value = try FaceWindowReply.value(await client.act(.research(query: trimmed)))
+            let value = try await client.act(.research(query: trimmed)).checkedValue()
             return .success(try await ResearchReplyFace.read(value))
         } catch {
             statusText = error.localizedDescription

@@ -96,7 +96,7 @@ struct InspectorView: View {
                                                 cause: nil, effects: .none))
             }
             if submission.action == "set", let value = submission.value,
-               row.control?.settingCall(value) == submission.expectedCall {
+               submission.expectedCall.matches(row.control?.settingCall(value)) {
                 switch row.id {
                 case "inspector-mode":
                     guard let mode = TurnInspectorStore.Mode(rawValue: value) else {
@@ -116,7 +116,7 @@ struct InspectorView: View {
                 return .init(effects: .known, accepted: true, committed: [.init(id: "value", value: .string(value))])
             }
             guard row.id == "inspector-clear", let action = row.actions?.first, submission.action == action.id,
-                  action.call == submission.expectedCall else {
+                  submission.expectedCall.matches(action.call) else {
                 return .interrupted(WireFailure(code: "inspector_control_changed", message: "The Inspector control changed. Read it again.",
                                                 cause: nil, effects: .none))
             }
@@ -364,12 +364,7 @@ final class TurnInspectorStore {
     }
 
     private func register(_ key: FaceKey, client: any FaceClient, id: UUID) async throws {
-        let reply = try await client.act(.observe(id: id, demand: .key(key)))
-        switch reply {
-        case .observation(let accepted) where accepted == id: return
-        case .failed(let failure), .refused(let failure): throw failure
-        default: throw FaceActionFeedback.unexpected("the Inspector observation identity")
-        }
+        try await client.act(.observe(id: id, demand: .key(key))).checkedObservation(id)
     }
 
     func setMode(_ value: Mode) {

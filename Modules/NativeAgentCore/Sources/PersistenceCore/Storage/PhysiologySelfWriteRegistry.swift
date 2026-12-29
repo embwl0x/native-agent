@@ -49,10 +49,17 @@ public final class PhysiologySelfWriteRegistry: Sendable {
         }
     }
 
+    package typealias Echo = @Sendable (URL, FileGeneration) -> Void
+
+    private struct Stamp: Sendable {
+        let generation: FileGeneration
+        let echo: Echo?
+    }
+
     private struct State {
         var watched: [String: [URL]] = [:]
         var stamp: [String: [FileGeneration]] = [:]
-        var pathStamps: [URL: FileGeneration] = [:]
+        var pathStamps: [URL: Stamp] = [:]
         var mutations: [UUID: Mutation] = [:]
     }
     private let state = Mutex(State())
@@ -61,13 +68,18 @@ public final class PhysiologySelfWriteRegistry: Sendable {
         let done = ScopedWaiter()
         let confirmed = Mutex<[URL: FileGeneration]>([:])
 
-        init(_ paths: [URL]) { self.paths = Set(paths.map(\.standardizedFileURL)) }
+        let echo: Echo?
+
+        init(_ paths: [URL], echo: Echo?) {
+            self.paths = Set(paths.map(\.standardizedFileURL))
+            self.echo = echo
+        }
     }
 
     public init() {}
 
-    package func beginMutation(at paths: [URL]) -> (id: UUID, release: () -> Void) {
-        let id = UUID(), mutation = Mutation(paths)
+    package func beginMutation(at paths: [URL], echo: Echo?) -> (id: UUID, release: () -> Void) {
+        let id = UUID(), mutation = Mutation(paths, echo: echo)
         state.withLock { $0.mutations[id] = mutation }
         return (id, { [self] in
             state.withLock { _ = $0.mutations.removeValue(forKey: id) }
@@ -104,7 +116,7 @@ public final class PhysiologySelfWriteRegistry: Sendable {
                 if state.pathStamps.count >= 1024, state.pathStamps[url] == nil, let first = state.pathStamps.keys.first {
                     state.pathStamps[first] = nil
                 }
-                state.pathStamps[url] = expected
+                state.pathStamps[url] = Stamp(generation: expected, echo: state.mutations[mutation]?.echo)
                 state.mutations[mutation]?.confirmed.withLock { $0[url] = expected }
             }
             return .matched
@@ -126,14 +138,22 @@ public final class PhysiologySelfWriteRegistry: Sendable {
             } else {
                 generation = Self.generation(of: url)
             }
-            if let generation, state.pathStamps[url] == generation { return Observation(generation: generation, isSelfWrite: { true }) }
+            if let generation, let stamp = state.pathStamps[url], stamp.generation == generation {
+                return Observation(generation: generation) {
+                    stamp.echo?(url, generation)
+                    return true
+                }
+            }
             state.pathStamps[url] = nil
             let pending = state.mutations.values.filter { $0.paths.contains(url) }
             return Observation(generation: generation) {
                 guard let generation else { return false }
                 for mutation in pending {
                     await mutation.done.park()
-                    if mutation.confirmed.withLock({ $0[url] == generation }) { return true }
+                    if mutation.confirmed.withLock({ $0[url] == generation }) {
+                        mutation.echo?(url, generation)
+                        return true
+                    }
                 }
                 return false
             }

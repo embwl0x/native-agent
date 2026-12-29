@@ -50,14 +50,8 @@ public enum HumanConversationReader {
     @concurrent static func readSnapshot(sessionID: String, row: [String: JSONValue], dataRoot: URL,
                                          surface: String?) async throws -> HumanConversationSnapshot {
         guard NativeAgentChatSessionID.normalizedPathComponent(sessionID) != nil else { throw CocoaError(.fileReadInvalidFileName) }
-        let transcript = dataRoot.appendingPathComponent(row["messagesArchivePath"]?.stringValue ?? "chat/messages/\(sessionID).jsonl")
-        let parent = transcript.resolvingSymlinksInPath().deletingLastPathComponent()
-        guard ["chat/messages", "chat/archive/messages"].contains(where: {
-            parent.path == dataRoot.appendingPathComponent($0).resolvingSymlinksInPath().path
-        }) else {
-            throw NSError(domain: "NativeAgent.ChatHistory", code: 403, userInfo: [
-                NSLocalizedDescriptionKey: "That conversation's file is outside the folders conversations live in. Its data was left unchanged."])
-        }
+        let archived = row["messagesArchivePath"]?.stringValue.map { dataRoot.appendingPathComponent($0) }
+        let transcript = try SessionHistoryReader(dataRoot: dataRoot).transcriptPath(for: sessionID, transcriptURL: archived)
         let read = try StandingTranscripts.end(sessionID, at: transcript, newest: recentByteLimit).value
         let tail = read.map { $0.newest(recentByteLimit).suffix(recentRowLimit) }
         var decoded: [HistoryChatMessage?] = []

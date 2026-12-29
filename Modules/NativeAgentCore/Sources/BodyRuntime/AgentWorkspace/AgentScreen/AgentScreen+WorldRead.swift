@@ -166,11 +166,9 @@ extension AgentScreen {
                 files(at("bots/definitions")) + shelf.latestEntriesPaths, {
             let definitions = BotDefinitionStore(dataRoot: dataRoot)
             let bots = try definitions.listUnlocked()
-            let entries = try (bots.isEmpty ? [] : shelf.latestEntriesSnapshot(botIDs: Set(bots.map(\.id))))
-            let runs = try (bots.isEmpty ? [:] : shelf.entriesSnapshot(botIDs: Set(bots.map(\.id))))
+            let (latest, runs) = try shelf.entriesSnapshot(botIDs: Set(bots.map(\.id)))
             let standings = bots.map { ($0.id, HelperStanding(runs[$0.id] ?? [], assignment: $0.briefVersion)) }
-            return (bots, Dictionary(entries.map { ($0.botId, $0) }, uniquingKeysWith: { a, _ in a }),
-                    Dictionary(standings, uniquingKeysWith: { a, _ in a }))
+            return (bots, latest, Dictionary(standings, uniquingKeysWith: { a, _ in a }))
         }) { (reading.world.bots, reading.world.latest, reading.world.standings) = bots }
 
         reading.world.trials = reading.part("trials", [at(AbilityStore.runsPath)]) { try TrialLevers.read(dataRoot: dataRoot) } ?? []

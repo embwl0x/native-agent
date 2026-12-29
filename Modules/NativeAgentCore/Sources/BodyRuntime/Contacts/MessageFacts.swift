@@ -1,5 +1,5 @@
 import PersistenceCore
-// Blueprint: | `MessageFacts.swift` | Project acceptance, reach and read evidence for an exact message. |
+// Blueprint: | `MessageFacts.swift` | The acceptance, reach and read evidence held for an exact message; a boundary with none is left out. |
 
 enum MessageFacts {
     static func evidence(_ boundary: String, _ id: String, state: String = "observed") -> JSONValue {
@@ -8,16 +8,7 @@ enum MessageFacts {
 
     static func project(id: String, accepted: JSONValue?, reached: JSONValue? = nil,
                         read: JSONValue? = nil, readWith: JSONValue? = nil) -> JSONValue {
-        var fields: [String: JSONValue] = ["id": .string(id),
-            "accepted": accepted ?? unknown("message_admission", id, "Admission unknown."),
-            "reached": reached ?? unknown("recipient_receipt", id, "No recipient receipt."),
-            "read": read ?? unknown("read_receipt_or_answer", id, "No read receipt or answer.")]
-        fields["read_with"] = readWith
-        return .object(fields)
-    }
-
-    private static func unknown(_ boundary: String, _ id: String, _ reason: String) -> JSONValue {
-        .object(["state": .string("unknown"), "boundary": .string(boundary), "id": .string(id), "reason": .string(reason)])
+        .object(["id": .string(id), "accepted": accepted, "reached": reached, "read": read, "read_with": readWith].compactMapValues { $0 })
     }
 
     static func locator(_ action: String, _ args: [String: JSONValue]) -> JSONValue {

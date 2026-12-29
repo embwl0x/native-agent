@@ -100,7 +100,7 @@ extension Hand {
                 receipt["result"] = returned
                 return receipt
             }
-            let handed = (host?.answer(last) ?? last).objectValue ?? receipt
+            let handed = (host?.answer(last, read: false) ?? last).objectValue ?? receipt
             let own: Set<String> = ["call", "effects"]
             var result = receipt["result"]?.objectValue
             for (key, value) in given where !own.contains(key) && handed[key] != value {

@@ -2,9 +2,28 @@ import Foundation
 import NativeAgentCore
 import PersistenceCore
 import SenseCore
-// Blueprint: | `CognitiveSubstrate+CaresMind.swift` | Care pressure, vector reuse by source and epoch, the stories attention and recall read and eligible cares and their touches for the agent's hour |
+// Blueprint: | `CognitiveSubstrate+CaresMind.swift` | Care pressure, vector reuse by source and epoch, stories for attention and recall, what a thought saw and what can take a free hour |
 
 extension CognitiveSubstrate {
+    package func considered(_ look: CognitiveCare.Look, epoch: UInt64) async throws {
+        await waitForMaintenanceTransition()
+        guard configuration.enabled, !forgettingInFlight, epoch == mindEpoch else { return }
+        try await settleCares(at: dependencies.now()) { cares, _ in
+            guard let id = CognitiveCare.survivorID(for: look.care, among: cares), var care = cares[id], care.fadedAt == nil,
+                  id == look.care || (look.again != nil && look.again == care.again) else { return [] }
+            let now = care.look
+            let seen = CognitiveCare.Look(care: care.id,
+                evidence: now.evidence.intersection(look.evidence.union(care.lastLook?.evidence ?? [])),
+                interests: now.interests.intersection(look.interests.union(care.lastLook?.interests ?? [])))
+            let spent = look.again != nil && look.again == care.again
+            guard spent || seen != care.lastLook && (!seen.evidence.isEmpty || !seen.interests.isEmpty) else { return [] }
+            if spent { care.again = nil }
+            care.lastLook = seen
+            cares[care.id] = care
+            return [care.id]
+        }
+    }
+
     public static let careReleasePressure = 0.35
     static let inwardCareMove = 0.2
     static let dateLedgerCapacity = 16

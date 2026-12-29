@@ -55,7 +55,7 @@ public enum DeviceSyncError: Error, LocalizedError, Sendable {
         case .transient(let m, _): return "transient device sync error: \(m)"
         case .supersededStatusWrite: return "transient device sync error: CloudKit status write was superseded before sending."
         case .underlying(let m): return "device sync error: \(m)"
-        case .pairedElsewhere: return "Your iPhone is paired with another Mac on this Apple Account."
+        case .pairedElsewhere: return "Your \(PhoneDevice.name) is paired with another Mac on this Apple Account."
         }
     }
 }

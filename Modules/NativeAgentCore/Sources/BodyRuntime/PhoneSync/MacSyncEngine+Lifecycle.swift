@@ -148,6 +148,7 @@ extension MacSyncEngine {
         snapshotsOwed = nil
         snapshotsNext = nil
         snapshotDir = nil
+        madeDownload = nil
         NotificationCenter.default.removeObserver(self)
     }
 

@@ -129,7 +129,8 @@ public actor ForPerson {
     package static let finishedPiece = "pursuit_result"
 
     public static func isRow(_ matter: Experience) -> Bool {
-        guard matter.face?.from != finishedPiece else { return false }
+        if matter.known?.onToday == true { return true }
+        guard matter.face?.from != finishedPiece else { return matter.known?.by == .seen }
         return matter.isReminder || matter.notice?.speaks == false || matter.owes["decide"] != nil || matter.face?.row?.tone == .failed || thread(matter) == nil
     }
 
@@ -378,7 +379,7 @@ public actor ForPerson {
                     self.loaded = nil
                     return .failure(error)
                 }
-                Task { for await matter in written { await self.feed(matter) } }
+                Task { for await matter in written { self.feed(matter) } }
                 Task { await self.hearAnswers(rows) }
                 return .success(())
             }

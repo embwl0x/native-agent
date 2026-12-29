@@ -4,7 +4,7 @@ import Foundation
 import Synchronization
 import NativeAgentCore
 import NativeAgentShared
-// Blueprint: | `MacImageCapture+Provenance.swift` | Follow a pictured window without resizing. A click follows a pressable control by native identity, window, document, role, label, size and hit at the same offset outside rows. Check the point at each input and retain the window reading only for a proven button down, moved or stationary. A control renamed by an earlier step can keep its place by app identifier. A coordinate with no recognized control stays a coordinate |
+// Blueprint: | `MacImageCapture+Provenance.swift` | Follow a pictured window without resizing. A click follows a pressable control by native identity, window, document, role, label, size and hit at the same offset outside rows. Check the point at each input and retain the window reading only for a proven button down. After an earlier step a renamed control can be known by native identity or in place by app identifier. A coordinate with no recognized control stays a coordinate |
 
 extension MacImageCapture {
     init(windows: [MacVisualWindowRecord], capturedAt: Date = Date()) {
@@ -41,9 +41,10 @@ extension MacImageCapture {
                     && hit?.title == node.attributes.title ? hit : nil
                 let isInRow = (0...node.path.count).contains { rows.contains(Array(node.path.prefix($0))) }
                 var control: PointTarget.Control?
-                if !isInRow, let window, let verified, verified.enabled == true, verified.actions.contains(kAXPressAction),
+                if !isInRow, let window, let verified,
                    let element = (source as? SystemMacAXActSource)?.element(verified.handle) {
-                    control = .init(element: .init(element: element), window: window)
+                    control = .init(element: .init(element: element), window: window,
+                                    pressable: verified.enabled == true && verified.actions.contains(kAXPressAction))
                 }
                 return PointTarget(control: control, pid: pid, role: verified?.role,
                     labelDigest: labelDigest(verified?.title),
@@ -147,7 +148,7 @@ extension MacImageCapture {
         guard let number, let seat = context.seat, seat.window == number,
               (0...MacLookFrameStore.ttlSeconds).contains(Date().timeIntervalSince(capturedAt)) else { return nil }
         let leaves = controls(at: point, in: number, pid: seat.pid)
-        guard leaves.count == 1, let shown = leaves.first, let control = shown.control else { return nil }
+        guard leaves.count == 1, let shown = leaves.first, let control = shown.control, control.pressable else { return nil }
         let frame = MacAXExecutionLane.sync {
             try? MacAXAttributeRead.checkedFrame(control.element.element, context: context)
         }
@@ -200,17 +201,23 @@ extension MacImageCapture {
         guard let hit = source.elementAtPosition(x: point.x, y: point.y, pid: current.ownerPID, context: context) else {
             return (MacLookFrameStore.ResolveFailure.staleFrame.rawValue, "The control under the image point cannot be read; look again with pixels:true.")
         }
+        let label = Self.labelDigest(hit.title)
+        let mayRename = context.afterOwnStep && label != nil && hit.enabled != false
+        func sameControl(_ shown: PointTarget) -> Bool {
+            guard let control = shown.control, let window = control.window.nativeWindow, window == seat?.element,
+                  let element = source.element(hit.handle), MacAXNativeElementIdentity(element: element) == control.element,
+                  control.window.holdsDocument(context: context),
+                  Self.standsOutsideRows(hit, in: source, window: window, context: context) else { return false }
+            return shown.identity == Self.identity(of: hit, in: source, context: context)
+        }
         if let click, click.frame != click.target.frame || pressing != nil {
             let shown = click.target
             if seat?.window == expected.number, seat?.pid == expected.pid, click.point == point,
                point.isInside(click.frame), hit.frame == click.frame, hit.role == shown.role, hit.enabled == true,
-               hit.actions.contains(kAXPressAction), Self.labelDigest(hit.title) == shown.labelDigest,
-               let control = shown.control, let window = control.window.nativeWindow, window == seat?.element,
-               control.window.holdsDocument(context: context),
-               let element = source.element(hit.handle), MacAXNativeElementIdentity(element: element) == control.element,
-               Self.standsOutsideRows(hit, in: source, window: window, context: context),
-               shown.identity == Self.identity(of: hit, in: source, context: context) {
-                if let pressing, pressing.pid == shown.pid, pressing.before.window.value == window, pressing.before.file != .unread {
+               hit.actions.contains(kAXPressAction), label == shown.labelDigest || mayRename,
+               sameControl(shown) {
+                if label == shown.labelDigest, let pressing, pressing.pid == shown.pid,
+                   pressing.before.window.value == seat?.element, pressing.before.file != .unread {
                     click.proven.withLock { $0 = pressing.before }
                 }
                 return nil
@@ -220,10 +227,12 @@ extension MacImageCapture {
             }
         }
         let here = leaves.filter { $0.role == hit.role && MacAXWindowIdentity.rectsMatch($0.frame, hit.frame) }
-        let isRenamed = context.afterOwnStep && here.contains { $0.identity != nil }
+        if here.contains(where: { $0.labelDigest == label }) { return nil }
+        if mayRename, here.contains(where: sameControl) { return nil }
+        let isRenamed = mayRename && here.contains { $0.identity != nil }
             && Self.identity(of: hit, in: source, context: context).map { identity in here.contains { $0.identity == identity } } == true
             && Self.standsOutsideRows(hit, in: source, context: context)
-        guard isRenamed || here.contains(where: { $0.labelDigest == Self.labelDigest(hit.title) }) else {
+        guard isRenamed else {
             return (MacLookFrameStore.ResolveFailure.staleFrame.rawValue, "The control the image showed at that point is not there now ("
                 + Self.named(hit.role, hit.title) + " is); "
                 + (moved(leaves, from: hit, pid: current.ownerPID, source: source, context: context).map { $0 + ": act there or look again" } ?? "look again")

@@ -21,7 +21,7 @@ extension AppActions {
         let kinds = BoardPainter.shapeKinds.joined(separator: "|")
         return [
         AppAction("make.add", "make", """
-            Save files or words. Optional checked takes this turn’s script reads. Copy checked keys or give dispatch_receipt_id \
+            Save files or words. Optional checked takes this turn’s reads. Copy checked keys or give dispatch_receipt_id \
             for chat.message or files.read text, adding #row (from 0) for trace.receipts or make.read evidence. \
             Use path, content with name or ref, or pane for a live view without checks. Same ref or path adds a version. from keeps sources, changed describes edits. \
             I keep pointers and infer extensions. HTML paths include local assets, gaps in left_out. of defaults to the version I saw this turn. \
@@ -115,7 +115,7 @@ extension AppActions {
                          .init("picture", ["image"], without: ["ref", "path", "format", "version", "from", "changed"]),
                          .init("file", ["path"], without: ["image", "format", "version"]),
                          .init("revision", ["path", "ref"], without: ["image", "format"])],
-                  warn: "image is a picture ID from the last 7 days. path takes a file (workspace unless Full Mac) or sheet://…/N or /all.",
+                  warn: "image: ID (7 days, id for sheet). path: file per Trust, sheet://id whole set, /N one, /all shown.",
                   tool: "make_studio", input: verb("attach"), versionExempt: true, voice: true),
         AppAction("sense.make", "chat", """
             \(DoorActionArguments.choices(senseWays))

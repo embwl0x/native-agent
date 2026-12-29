@@ -91,25 +91,27 @@ public struct ShelfStore: Sendable {
         return entry
     }
 
-    func latestEntriesSnapshot(botIDs: Set<UUID>) throws -> [ShelfEntry] {
-        let entries = try disk.locked {
+    func entriesSnapshot(botIDs: Set<UUID>) throws -> (latest: [UUID: ShelfEntry], runs: [UUID: [ShelfEntry]]) {
+        guard !botIDs.isEmpty else { return ([:], [:]) }
+        let (count, entries) = try disk.locked {
             let (index, pending) = try checkedIndex()
-            return try latestEntries(botIDs: botIDs, index: index, pending: pending)
-        }
-        return try reconciling(entries, persist: false)
-    }
-
-    func entriesSnapshot(botIDs: Set<UUID>) throws -> [UUID: [ShelfEntry]] {
-        let entries: [ShelfEntry] = try disk.locked {
-            let (_, pending) = try checkedIndex()
+            var rows = try latestEntries(botIDs: botIDs, index: index, pending: pending)
+            let count = rows.count
+            let read = Dictionary(uniqueKeysWithValues: rows.filter { $0.id != pending?.entry.id }.map { (indexedPath($0.id).path, $0) })
             var stored: [UUID: ShelfEntry] = [:]
             for path in try disk.files(at: indexedDirectory, extension: "json") {
-                if let entry = try disk.read(Book.self, at: path)?.entry { stored[entry.id] = entry }
+                if let entry = try read[path.path] ?? disk.read(Book.self, at: path)?.entry { stored[entry.id] = entry }
             }
             if let pending { stored[pending.entry.id] = pending.entry }
-            return try stored.values.filter { botIDs.contains($0.botId) }.map { try validate($0); return $0 }
+            for entry in stored.values where botIDs.contains(entry.botId) {
+                try validate(entry)
+                rows.append(entry)
+            }
+            return (count, rows)
         }
-        return Dictionary(grouping: try reconciling(entries, persist: false), by: \.botId)
+        let rows = try reconciling(entries, persist: false)
+        return (Dictionary(uniqueKeysWithValues: rows.prefix(count).map { ($0.botId, $0) }),
+                Dictionary(grouping: rows.dropFirst(count), by: \.botId))
     }
 
     var latestEntriesPaths: [URL] { [indexPath, pendingPath] }

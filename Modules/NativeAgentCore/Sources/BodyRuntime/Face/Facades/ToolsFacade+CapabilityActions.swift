@@ -20,7 +20,7 @@ extension ToolsFacade {
         }
         let turn = Turn(dataRoot: dataRoot).with(\.envelope, .personOnMac("mac_ui:native_action:" + action.id))
         let receipt = try await NativeActionRoutes.runNativeAction(id: action.id, dryRun: dryRun, input: [:], dataRoot: dataRoot,
-            browser: browser, turn: turn, execution: .init(invocation: .init(), deadlines: .init(), turnWork: .init()))
+            browser: browser, turn: turn, execution: .init())
         _ = await refreshNativePower()
         return receipt
     }

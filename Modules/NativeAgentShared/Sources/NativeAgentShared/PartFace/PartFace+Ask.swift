@@ -29,7 +29,7 @@ extension PartFace {
 
         public func button(on door: String) -> Action {
             Action(id: Self.action, label: label ?? "Ask", role: .primary, doors: ["mac"], call: call,
-                   unavailable: held ?? (door != "mac" ? "Runs on your Mac" : call == nil ? "This page carries no asks" : nil))
+                   unavailable: held ?? (door != "mac" ? "Do this on your Mac" : call == nil ? "This page carries no asks" : nil))
         }
     }
 
@@ -49,9 +49,9 @@ extension PartFace {
 
     public func ask(at holder: String, calling call: Call) -> Ask? {
         for section in sections {
-            if let row = section.allRows.first(where: { $0.id == holder && $0.ask?.call == call }) { return row.ask }
+            if let row = section.allRows.first(where: { $0.id == holder && call.matches($0.ask?.call) }) { return row.ask }
             if let block = section.block, block.key == holder,
-               let item = block.canvas?.flat.first(where: { $0.ask?.call == call }) { return item.ask }
+               let item = block.canvas?.flat.first(where: { call.matches($0.ask?.call) }) { return item.ask }
         }
         return nil
     }

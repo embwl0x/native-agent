@@ -11,6 +11,7 @@ extension TurnRunner {
         sessionId: String,
         runId: String?,
         failure: Error? = nil,
+        terminalReason: TurnEngineResult.TerminalReason,
         persona: String?,
         surface: String,
         outcomeContext: TurnContext? = nil,
@@ -39,10 +40,7 @@ extension TurnRunner {
         guard let safeSessionId = NativeAgentChatSessionID.normalizedPathComponent(sessionId) else {
             return
         }
-        let path = dataRoot
-            .appendingPathComponent("chat", isDirectory: true)
-            .appendingPathComponent("messages", isDirectory: true)
-            .appendingPathComponent("\(safeSessionId).jsonl")
+        let path = DataRootPaths.liveTranscript(safeSessionId, in: dataRoot)
         if let runId, !runId.isEmpty, try await Self.answered(runId, at: path) {
             return
         }
@@ -54,7 +52,7 @@ extension TurnRunner {
             attachments: [],
             persona: persona,
             source: ChatThreadKind.transcriptSource(surface: turn.arrivalSurface(authorizing: surface)),
-            outcomeContext: outcomeContext,
+            terminalReason: terminalReason, outcomeContext: outcomeContext,
             outcomeTurnID: outcomeTurnID,
             responseOutcomeStatus: "failed",
             providerRefusal: report?.cause == .refused,

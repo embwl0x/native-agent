@@ -164,25 +164,25 @@ enum ProcessExitObservation {
         guard fcntl(descriptor.raw, F_SETFD, FD_CLOEXEC) == 0 else {
             throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
         }
-        var registration = kevent(ident: UInt(pid), filter: Int16(EVFILT_PROC),
+        var registration = unsafe kevent(ident: UInt(pid), filter: Int16(EVFILT_PROC),
                                   flags: UInt16(EV_ADD | EV_ENABLE | EV_ONESHOT | EV_RECEIPT),
                                   fflags: UInt32(NOTE_EXIT), data: 0, udata: nil)
-        var event = kevent()
-        let registered = kevent(descriptor.raw, &registration, 1, &event, 1, nil)
+        var event = unsafe kevent()
+        let registered = unsafe kevent(descriptor.raw, &registration, 1, &event, 1, nil)
         guard registered >= 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
-        guard registered == 1, event.flags & UInt16(EV_ERROR) != 0 else {
+        guard registered == 1, unsafe event.flags & UInt16(EV_ERROR) != 0 else {
             throw NSError(domain: "NativeAgent.ProcessExit", code: 1,
                           userInfo: [NSLocalizedDescriptionKey: "The kernel did not acknowledge the process-exit observation."])
         }
-        if event.data == Int(ESRCH) { return }
-        guard event.data == 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: event.data) }
+        if unsafe event.data == Int(ESRCH) { return }
+        guard unsafe event.data == 0 else { throw unsafe NSError(domain: NSPOSIXErrorDomain, code: event.data) }
         guard try isCurrent() else { return }
         var observed: Int32
-        repeat { observed = kevent(descriptor.raw, nil, 0, &event, 1, nil) }
+        repeat { observed = unsafe kevent(descriptor.raw, nil, 0, &event, 1, nil) }
         while observed == -1 && errno == EINTR
         guard observed >= 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
-        guard observed == 1, event.filter == Int16(EVFILT_PROC), event.ident == UInt(pid),
-              event.fflags & UInt32(NOTE_EXIT) != 0, event.flags & UInt16(EV_ERROR) == 0 else {
+        guard observed == 1, unsafe event.filter == Int16(EVFILT_PROC), unsafe event.ident == UInt(pid),
+              unsafe event.fflags & UInt32(NOTE_EXIT) != 0, unsafe event.flags & UInt16(EV_ERROR) == 0 else {
             throw NSError(domain: "NativeAgent.ProcessExit", code: 2,
                           userInfo: [NSLocalizedDescriptionKey: "The kernel returned an invalid process-exit event."])
         }

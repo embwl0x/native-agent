@@ -5,11 +5,10 @@ reservations and the table.
 
 ## Items and evidence
 
-`DeskStore` owns the journal and the folded `DeskState`, which it holds in memory.
-`DeskStore.now` is that state, read without a file or a lock. The files are read once
-after launch and again only after a write that failed. A commit takes the
-held state out, saves its rows, folds them on and puts it back, so a reader sees committed
-work or waits for it. Validated operations commit under the store's lock, with earlier
+`DeskStore.now` reads the folded `DeskState` under the `DeskHeld` mutex. A hit needs no journal read.
+A miss waits for the journal file lock and checks again before reading and folding the files.
+A commit withdraws the held value until it publishes the saved changes.
+Validated operations commit under the store's lock, with earlier
 operations in an atomic batch visible to later checks in that batch. A new base is read
 back and compared before it is written. Failure to read required journal evidence leaves
 that reading unavailable.
@@ -85,9 +84,9 @@ Follow the returned offsets. Read a finished item by exact handle with
 `include_archived:true`. Archived rows are in `archives.items` and
 `next_archive_read` carries further archive pages.
 If any archive rows cannot be read, `desk.read` returns `partial` with the cause in
-`archives.issue`. Pages and totals cover the readable rows. A missing match in a partial
-read cannot establish absence. Rewriting the archive or ruling out an earlier filing
-requires a complete read.
+`archives.issue`. Unfiltered pages keep unread rows in place. Filters match only
+readable rows. A partial read cannot rule out an earlier finding. Updating carried
+notes preserves unread lines.
 An exact live handle can also name an Inbox card. `desk.read` reports an
 unreadable Inbox when the handle requires a card lookup. Door pages use the
 same lookup for their supported card aliases and can still serve a visible
@@ -100,16 +99,12 @@ a Desk bucket. In its place, `place` checks a unique project name through
 `Projects.roots` on a trusted Full Mac turn and uses that name as the bucket.
 The Desk keeps no folder inventory.
 
-With a note, reuse needs one equivalent open item whose title, project and
-assignee match ignoring case. An identical last note by the same author stays
-once on reuse. To add another occurrence use `desk.note`. The add receipt gives
-the item, disposition and next move without suggesting a follow-up read.
+With a note or `until`, reuse needs a unique open match on title, project and
+assignee ignoring case. Resolve an ambiguous deferral by handle with `desk.defer`. An identical last note by the same author stays
+once on reuse. To add another occurrence use `desk.note`. The write returns the item from its committed view. Add resolves the
+next move on that view, including on reuse.
 Both actions give the note's timestamp in `note_at`. On a verified note or
 close the receipt identifies the item by number and project.
-
-After a committed write, a failed `ToolDispatcher` confirmation read
-reports `desk_confirmation_unavailable` with `effects:occurred` and the
-handle. Read that handle before repeating the mutation.
 
 A `DeskRef` links an item to evidence such as a transcript, approval or
 artifact. `desk.add_ref` accepts only fields belonging to the selected reference
@@ -131,8 +126,8 @@ asks the user, what the agent is on now with the jobs still running, what it
 made, what is next, what waits or is watched, what is set aside, what could not be read, and what is over, folded by the day it
 ended whatever kind it was, a day saying which jobs on it failed or were
 stopped. A commission opened there stands in the same words `agent.read` uses
-(`AgentJob+Standing.swift`): its small checked answer, what is uncertain, its check,
-and the whole saved answer read from the job. A row in a list shows only the start of an answer.
+(`AgentJob+Standing.swift`), including pending helpers, reports and gaps in sight.
+A result wait follows the job through the last report. Open the row for the full answer and check.
 The acts beside it are the ones `agent.read` offers on that same attempt, each with what it
 does, except the agent's own judgment of the ending. Reminders, timers, the night and the agent's own upkeep end the page.
 Automatic parking requires a successful jobs read. A missing jobs file counts
@@ -154,8 +149,7 @@ row per open step, with what it waits on and what brings it back. Its notes and 
 behind `desk.read {handle}`.
 
 `MyQueue` files a `DeskStep` with `queue.add` and updates its named fields
-with `queue.update`; `text` there replaces the step's words whole. A new `when` on a step another party still holds is saved and the receipt's `timing` says the wait still governs until the step is handed back. The step holds the timing or causal wait, words, habit
-and ending where declared. `desk.close` closes a step as it closes any Desk item; `queue.drop` lets one go by its exact ID.
+with `queue.update`; `text` there replaces the step's words whole. A new `when` on a step another party still holds is saved and the receipt's `timing` says the wait still governs until the step is handed back. The step holds its timing or wait, words, habit, [needs](INTENTIONS.md#what-can-still-be-spent) and ending. `desk.close` closes a step as it closes any Desk item; `queue.drop` lets one go by its exact ID.
 Queue updates, causal waits, and closure recognize the `desk.` number prefix
 regardless of case.
 An explicit close by the agent releases a single eligible return
@@ -188,7 +182,7 @@ Its Desk row opens that conversation, and Details opens the item.
 `comes_back`.
 
 A step that needs more than one look carries an aim and [goes on round after round until it is met](INTENTIONS.md#work-goes-on-until-it-is-what-was-asked).
-The item keeps how its last round ended, what its rounds made and what of it was looked at, and the step the version it chose.
+The item keeps the last outcome, work made and seen, and chosen version. Sheet pictures count only when their pixels reach the model.
 A pursuit is the agent's own piece of that kind: a reason, an aim that says what would make the agent let it go, and its first
 step on the same row, going on while the user is away. Further steps link to it through `lane_of`, and it waits for the
 [last live one to end](INTENTIONS.md#when-the-last-pursuit-step-ends). It has no session budget, expiry, score or limit on
@@ -204,11 +198,8 @@ Use `desk.wait` with the same handle for board work and queue steps.
 |---|---|
 | `"agent"` | Take the item back. Ordinary work goes at once. This replaces a named wait, declared cause or ordinary step timing. Independent dependencies and deferrals still apply. Bound habits, fixed speech, rhythms and card conditions keep their timing. Work the user [stopped](STOP.md#stop-a-piece-of-work) is taken back only in a turn of theirs. |
 | `"owner"` | Put the question in `note`. The agent sees the wait on the user's [next verified message](INTENTIONS.md#the-agents-words-for-it) and judges whether to take it back. An unrelated message leaves the wait in place. |
-| A contact or a conversation | The next message there brings the item back. For the answer to one send, use that send's `wait_on` id. |
-| Any other words | Refused: [nothing in the record could bring it back](INTENTIONS.md#a-wait-is-a-row-that-can-arrive). |
-| A Desk or experience id, or a list | `DeskSequencing` holds the work until the dependencies settle. |
-| `{start:eventID, minutes:-30}`, `{end:eventID}` or `{due:reminderID}` | [Follow one occurrence](INTENTIONS.md#following-an-event-or-reminder). The same Desk item shows the resolved time and why. |
-| `{row}`, `{at}`, `{happening}` or `{desk}` | A [declared cause](INTENTIONS.md#declared-pursuit-waits) replaces a described block on a pursuit, queue step or other carried item and brings it back when that cause arrives. |
+| [A moment](INTENTIONS.md#declared-pursuit-waits) | As in `queue.add` or `queue.update`, give a time, duration, event edge, name, id, subject or event. Use `wait_on` for one send. |
+| A list | The first arrival brings the item back once and names the cause. Use `desk.blocked_on` for all Desk dependencies. |
 
 For a saved handoff that names no single contact, the Desk and `desk.read` say the item cannot
 come back on its own. If the contact list cannot be read, they say so. The handoff stays in place.
@@ -221,12 +212,13 @@ A line of the agent's own that stopped at a card
 waits on that card alone, with no second row for its job. Read an ended job with `agent.read {job}`.
 Complete item detail shows a Desk dependency's number, status and title, and reads an `exp:` one in the
 experience record as open, settled, unresolved or unavailable.
-A card a step waits on settles with its answer; a notification of it whose delivery stayed unknown holds nothing back.
+An offered step stays held if its turn stops or its outcome is uncertain. Check what ran before releasing it.
+Unconfirmed notification delivery holds nothing back.
 `DeskBlockedOnArgs` and `DeskDeferArgs` require strings for `blocked_on` and
 `until`. An explicit empty string clears the corresponding wait. `desk.add`
 and `desk.defer` accept local date words in `until`. An item the agent adds keeps the file limits, steering and
-conversation of the turn that added it, on a step with no words of its own. The item,
-any note and any defer date commit together, including on reuse. `desk.read` accepts the
+conversation of the turn that added it, on a step with no words of its own. Creation or reuse commits
+the item, required step and any note or defer date together. `desk.read` accepts the
 same words in `updated_on`, with week words filtering the whole local week.
 `DeskStore` closes the root and its eligible open descendants in
 one locked journal batch for `desk.close` with `subtree:true`. It checks the
@@ -253,8 +245,7 @@ Title, reference, cadence, notify and ordinary defer writes carry the effect
 verdict and their confirmation alone.
 An owner wait, from `desk.wait` or a `desk.set_status` of
 `waiting on owner`, commits its status and then its note, and one read
-establishes both. A dependency wait commits its blockers, status and note
-together and is read the same way. If saving an owner wait's note throws
+establishes both. If saving an owner wait's note throws
 or is cancelled after its status committed, the receipt is
 `desk_note_unconfirmed` with `effects:occurred`, the status still read back,
 and a `desk.read` of the handle; the note is added again only if that read
@@ -268,9 +259,10 @@ Notification checks read the held Desk. The automatic bundled policy receives it
 unstamped revision under direct or inherited consent, active reminder items and their ancestors.
 With no such items the policy runs only for a reminder mute or to clear records of removed items
 while reminders are enabled. Edited policies, previews and explicit unmute still receive the full read.
-Checks count direct blockers with the same rule as sequencing and look up parents
-by handle. Settlement rechecks both files under the Desk lock, compares the
-observed items and checks the reminder settings before accepting the proposal.
+Admission, sequencing and wait receipts count only live dependencies. Reopening checks restored
+edges for cycles. Reminder checks look up parents by handle. Settlement rechecks both files under the Desk lock, compares the
+observed items and checks the reminder settings. If either changed, the runner reads and proposes again
+without repeating the release of held notices.
 When only the person's delivery record changes or quiet hours end, the runner checks
 for held notices and keeps the next Desk deadline. A held notice the user read
 [is let go](EXPERIENCE.md#delivery-and-face) and counts as told. A change of notification
@@ -280,10 +272,9 @@ policy edits, clock changes and due Desk deadlines take precedence when wakes co
 If a notice or digest still needs a delivery stamp, the next wake reconciles it against
 the Desk. A failed or interrupted policy check also leaves review pending.
 
-`PartRunStore` owns stopped part checkpoints. `DeskStore` keeps
-their reservations on the referenced live items while the checkpoint is
-retained. Ordinary turns and ability inputs hold their own work without
-taking a Desk reservation.
+`PartRunStore` owns stopped part checkpoints. While a checkpoint remains, `DeskStore` checks
+its reservations under the lock for competing edits. Ordinary turns and ability inputs hold
+their own work without Desk reservations.
 
 ## Table and pieces
 
@@ -318,7 +309,7 @@ it was made from ([the version an act saw](ONE_DOOR.md)). A file is kept under t
 have, and a file from a path that was shelved before is that piece's next version. With `content` and no `name`, it keeps the latest version's file type.
 An open board item's `on_the_table` lists the pieces it puts on the table.
 A piece on the Desk page opens the piece itself: in Make on the Mac, as its own page
-(`page:desk/made:<ref>`) on the iPhone, where **What I made** lists them all.
+(`page:desk/made:<ref>`) on the iPhone, where **What I made** lists the newest 200.
 Closed items retain their links in `linked_evidence`.
 New pieces supplied as `content` need `name`; a name with no file type takes one read from the content. `make.read` lists the ref's versions, its unshown takes and what the user said of it.
 `make.remove` moves a piece's folder with every version and take to the Trash. A piece the user changed by hand

@@ -34,12 +34,12 @@ extension ClaudeBridgeRuntime {
             let transmission = AgentContactRoutes.ReplyTransmission(object)
             let wasTerminal = object["execution_terminal"] as? Bool == true
             self.writeJSON(conn, status: status, obj: object, onSent: { [weak self] in
-                settle(true)
-                guard let transmission, let taskID, let self else { return }
+                guard let transmission, let taskID, let self else { settle(true); return }
                 Task {
+                    defer { settle(true) }
                     do {
                         let task = try await self.tasks.get(taskID, owner: principal.id)
-                        await transmission.record(task, tasks: self.tasks, wasTerminal: wasTerminal)
+                        transmission.record(task, tasks: self.tasks, wasTerminal: wasTerminal)
                     } catch { nativeLog("Bridge transmitted reply acknowledgment unavailable for %@: %@", taskID, error.localizedDescription) }
                 }
             }, onFailed: { settle(false) })
@@ -54,7 +54,7 @@ extension ClaudeBridgeRuntime {
         return principal
     }
 
-    func handleTool(conn: NWConnection, body: Data, principal: AgentBridgePrincipal?) {
+    func handleTool(conn: NWConnection, body: Data, lane: String, principal: AgentBridgePrincipal?) {
         guard let json = try? JSONSerialization.jsonObject(with: body) as? [String: Any] else {
             writeJSON(conn, status: 400, obj: ["error": "invalid_json"])
             return
@@ -108,7 +108,7 @@ extension ClaudeBridgeRuntime {
                     guard retained.execute else {
                         guard workLatch.claim() else { return }
                         let receipt = AgentContactRoutes.contactReply(retained.task, requestID: request,
-                            sessionID: context, offset: 0, maxChars: 8000)
+                            sessionID: context, offset: 0, maxChars: 8000, door: "/" + lane + "/reply")
                         self.writeJSON(conn, status: 200, obj: receipt,
                             onSent: AgentContactRoutes.fetched(receipt, task: retained.task, tasks: tasks))
                         return

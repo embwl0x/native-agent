@@ -6,12 +6,13 @@ import CryptoKit
 import NativeAgentCore
 import NativeAgentShared
 import ProviderRouting
-// Blueprint: | `ConversationPrefixSeeding.swift` | Thought, body, capsule, private choice, then the world; private words stay out of sent evidence; on a whole-input-cache route that live text ends the instructions and the user words go out in their replay form |
+// Blueprint: | `ConversationPrefixSeeding.swift` | Thought, body, capsule, private choice, then the world; private words stay out of sent evidence; on ChatGPT live text follows a hidden work input or ends the opening instructions |
 
 enum ConversationPrefixSeeding {
     enum VolatileDelivery: String, Sendable, Equatable {
         case userLeadingBlock
         case instructionsTail
+        case developerAfterUser
         case none
     }
 
@@ -65,11 +66,9 @@ enum ConversationPrefixSeeding {
     }
 
     static func seed(_ ctx: TurnContext, textCatalog: TextMarkerCodec.CatalogSections? = nil) -> Seed {
-        let held = ctx.historyIdentities
-        let historyLeads = ctx.historyReplaySpec?.historyLeads?.select(excluding: held)?.text(besides: ctx.cognitiveReminder?.pointer)
         let catalog = textCatalog?.appended
             ?? ctx.toolSchemas.map(\.volatileCatalogAppendix).filter { !$0.isEmpty }.joined(separator: "\n\n")
-        let trailing = [ctx.historyReplaySpec?.told, historyLeads, catalog].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: "\n\n")
+        let trailing = [ctx.readOnLine, ctx.historyReplaySpec?.told, ctx.brought, catalog].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: "\n\n")
         let split = ctx.splittingVolatileBlock(appending: trailing)
         let block = split.turnVolatileBlock ?? ""
         let liveBlocks: [LLMContentBlock]?
@@ -92,12 +91,18 @@ enum ConversationPrefixSeeding {
         let wholeInputs = ChatGPTTransport.cachesOnlyWholeEarlierInputs(split.providerId)
         let request = SessionRequestMessages.seed(history: split.historyMessages, block: block,
             liveBlocks: wholeInputs ? [] : liveBlocks, model: split.modelId, provider: split.providerId, userText: split.userMessage,
+            address: split.historyReplaySpec?.strand?.here,
             hand: split.historyReplaySpec.flatMap { $0.currentUser.map(\.hand) ?? $0.hiddenHand },
             replayText: wholeInputs ? split.historyReplaySpec?.currentUser?.replayedUserText(words: split.userMessage) : nil,
             images: split.imageBlocks)
-        let delivery: VolatileDelivery = live.isEmpty ? .none : (wholeInputs ? .instructionsTail : .userLeadingBlock)
+        let delivery: VolatileDelivery
+        if live.isEmpty { delivery = .none }
+        else if !wholeInputs { delivery = .userLeadingBlock }
+        else if split.opensWithoutReplayRow, textCatalog == nil, !split.toolSchemas.isEmpty,
+                split.systemSegments?.stable.isEmpty == false { delivery = .developerAfterUser }
+        else { delivery = .instructionsTail }
         return Seed(context: split, messages: request.messages, delivery: delivery,
-            instructionsTail: delivery == .instructionsTail ? live : "",
+            instructionsTail: wholeInputs ? live : "",
             currentUserIndex: request.currentUserIndex,
             textCatalog: textCatalog,
             sentContext: request.sent)

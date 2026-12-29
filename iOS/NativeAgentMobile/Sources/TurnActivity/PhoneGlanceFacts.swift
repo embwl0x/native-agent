@@ -67,6 +67,6 @@ final class PhoneGlanceFacts {
         case .result: .result
         }
         return .now(PhoneGlance(kind: kind, pairing: pairing, since: waits.since, heardAt: heardAt,
-                                link: PhoneGlance.link(waits.place, id: waits.id, pairing: pairing, since: waits.since)))
+                                link: PhoneGlance.link(waits.place, id: waits.id, pairing: pairing, since: waits.since, message: waits.message)))
     }
 }

@@ -26,7 +26,7 @@ extension ShotgunShortcut {
 
 @MainActor
 @Observable
-final class ShotgunController {
+@safe final class ShotgunController {
     static let shared = ShotgunController()
     static let enabledKey = ShotgunPreference.enabledKey
     private(set) var shortcutTaken: ShotgunShortcut?
@@ -44,7 +44,7 @@ final class ShotgunController {
     }
 
     func toggle() {
-        guard hotKeyRef != nil, let acts = appModel?.engine.faceActs else { return }
+        guard unsafe hotKeyRef != nil, let acts = appModel?.engine.faceActs else { return }
         Task {
             if await acts.hasRenderer { forward(.toggleShotgun) }
             else { AppDelegate.requestFaceWindowIfInstalled(destination: .chat) }
@@ -94,14 +94,14 @@ final class ShotgunController {
     }
 
     func applyShortcut() {
-        if let hotKeyRef { UnregisterEventHotKey(hotKeyRef) }
-        hotKeyRef = nil
+        if let hotKeyRef = unsafe hotKeyRef { unsafe UnregisterEventHotKey(hotKeyRef) }
+        unsafe hotKeyRef = nil
         shortcutTaken = nil
         guard let shortcut = ShotgunShortcut.current else { return }
         guard let modifiers = shortcut.carbonModifiers else { return }
         var ref: EventHotKeyRef?
-        let status = AppHotKey.shotgun.register(UInt32(kVK_Space), modifiers: modifiers, into: &ref)
-        guard status == noErr, let ref else {
+        let status = unsafe AppHotKey.shotgun.register(UInt32(kVK_Space), modifiers: modifiers, into: &ref)
+        guard status == noErr, let ref = unsafe ref else {
             shortcutTaken = shortcut
             ModuleLog.app("[Shotgun] %@ could not be registered: %d", shortcut.title, status)
             if toldTaken.insert(shortcut).inserted {
@@ -112,7 +112,7 @@ final class ShotgunController {
             }
             return
         }
-        hotKeyRef = ref
+        unsafe hotKeyRef = ref
     }
 
 }

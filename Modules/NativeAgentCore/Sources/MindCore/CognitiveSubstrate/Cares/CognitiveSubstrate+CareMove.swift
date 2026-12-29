@@ -24,7 +24,9 @@ extension CognitiveSubstrate {
         }
         let generation = caringAppraisalGeneration
         let words = move.care.trimmedNonEmpty
-        let holder = ownCare(named: words, attended: move.attended, forPerson: move.stance == nil)
+        let original = ownCareID(named: words, attended: move.attended, forPerson: move.stance == nil)
+        let shown = original.flatMap { move.shown[$0] } ?? []
+        let holder = original.flatMap { CognitiveCare.survivorID(for: $0, among: cares) }.flatMap { cares[$0] }
         let closes = move.answered != nil || move.rests
         let target: CognitiveCareJudgment.Target
         var next = move.question
@@ -36,8 +38,8 @@ extension CognitiveSubstrate {
             if let repeated { next = repeated.text }
             if closes, move.which != nil || next != nil || !open.isEmpty {
                 let named = if let closing { open.first { $0.id == closing } }
-                    else { Self.careQuestion(named: move.which, repeated: repeated, on: holder) }
-                guard let named else { throw CognitiveCareMoveRefusal.whichQuestion(holder.questionsTold) }
+                    else { Self.careQuestion(for: move, shown: shown, repeated: repeated, on: holder) }
+                guard let named else { throw CognitiveCareMoveRefusal.whichQuestion(holder.id, open) }
                 if named == repeated {
                     guard !move.folds, move.outside == nil else { throw CognitiveCareMoveRefusal.sameQuestion(named.told) }
                     next = nil
@@ -50,16 +52,27 @@ extension CognitiveSubstrate {
         } else if let about = words ?? next.map({ careTitle(from: $0) }) {
             target = .new(about: String(about.prefix(CognitiveCare.aboutCharacters)), between: false)
         } else { return nil }
+        if move.again && (next == nil || holder?.isHeldAlone == false) { throw CognitiveCareMoveRefusal.needsQuestion }
+        let stance = move.stance.map { text in
+            let old = holder?.stance
+            let same = old?.text == String(text.prefix(CognitiveCare.stanceCharacters))
+            return CognitiveCare.Stance(text: text, because: move.because ?? "",
+                wouldChangeMind: move.unless ?? (same ? old?.wouldChangeMind ?? "" : ""))
+        }
         var judgment = CognitiveCareJudgment(
             target: target, moved: move.rests ? -Self.inwardCareMove : Self.inwardCareMove, by: .agent, felt: move.felt,
             note: move.note, open: next, closes: move.answered != nil,
-            stance: move.stance.map { CognitiveCare.Stance(text: $0, because: move.because ?? "", wouldChangeMind: "") },
-            acted: move.answered != nil ? true : nil, understood: move.answered)
+            stance: stance, acted: move.answered != nil ? true : nil, understood: move.answered)
         judgment.rests = move.rests ? true : nil
         judgment.outside = move.outside
         if move.folds { judgment.folding = holder?.questions.map(\.id) }
         judgment.closing = closing
         judgment.move = identity
+        if move.again {
+            if let look = move.look, look.again != nil {
+                judgment.again = holder.map { $0.id == look.care && !$0.look.evidence.isSubset(of: look.evidence) }
+            } else { judgment.again = true }
+        }
         let provenance = CognitiveCareProvenance(speaker: CognitiveCare.ownerKey, trusted: true,
             appAuthored: true, source: move.source, at: dependencies.now())
         do {
@@ -71,27 +84,29 @@ extension CognitiveSubstrate {
         }
     }
 
-    private func ownCare(named words: String?, attended: UUID?, forPerson: Bool) -> CognitiveCare? {
+    private func ownCareID(named words: String?, attended: UUID?, forPerson: Bool) -> UUID? {
         if let words {
             let key = Self.normalizedCareText(words)
-            let named = cares.values.filter { $0.origin != .seed && Self.normalizedCareText($0.about) == key }
+            let named = cares.values.filter { Self.normalizedCareText($0.about) == key }
             let found = named.filter { $0.fadedAt == nil }.max { $0.updatedAt < $1.updatedAt } ?? named.max { $0.updatedAt < $1.updatedAt }
-            if let found { return CognitiveCare.survivorID(for: found.id, among: cares).flatMap { cares[$0] } }
+            if let found { return found.id }
             guard forPerson, let person = cares[careSeedID(Self.personSeed)] else { return nil }
             let names = ["the user", person.about, String(person.about.prefix { $0 != ":" })]
-            return names.map(Self.normalizedCareText).contains(key) ? person : nil
+            return names.map(Self.normalizedCareText).contains(key) ? person.id : nil
         }
-        if let attended, let id = CognitiveCare.survivorID(for: attended, among: cares) { return cares[id] }
-        return caresPressing(for: nil, at: dependencies.now()).first { $0.pressure > 0 && $0.care.origin != .seed }?.care
+        if let attended { return attended }
+        return caresPressing(for: nil, at: dependencies.now()).first { $0.pressure > 0 && $0.care.origin != .seed }?.care.id
     }
 
-    private static func careQuestion(named words: String?, repeated: CognitiveCare.Question?, on care: CognitiveCare) -> CognitiveCare.Question? {
+    private static func careQuestion(for move: CognitiveCareMove, shown: [UUID], repeated: CognitiveCare.Question?,
+                                     on care: CognitiveCare) -> CognitiveCare.Question? {
         let open = care.questions
-        guard let words else { return repeated ?? (open.count == 1 ? open.first : nil) }
-        if let exact = care.openQuestion(saying: words) { return exact }
+        guard let words = move.which else { return repeated ?? (open.count == 1 ? open.first : nil) }
         if let number = Int(words.trimmingCharacters(in: CharacterSet(charactersIn: "#. "))) {
-            return number > 0 && number <= open.count ? open[number - 1] : nil
+            guard number > 0, number <= shown.count else { return nil }
+            return open.first { $0.id == shown[number - 1] }
         }
+        if let exact = care.openQuestion(saying: words) { return exact }
         let key = normalizedCareText(words)
         let part = open.filter { !key.isEmpty && normalizedCareText($0.text).contains(key) }
         return part.count == 1 ? part.first : nil

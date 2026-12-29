@@ -2,6 +2,8 @@ import CoreGraphics
 import Foundation
 import MacNerves
 import NativeAgentCore
+import MindCore
+import PersistenceCore
 import NativeAgentShared
 import DeskCore
 import SenseCore
@@ -19,7 +21,7 @@ extension TurnRunner {
         }
     }
 
-    @concurrent nonisolated static func spotBlocks(_ held: PictureSpot?, limit: PictureLimit?, allowed: Bool) async throws
+    @concurrent nonisolated static func spotBlocks(_ held: PictureSpot?, turn: Turn, limit: PictureLimit?, allowed: Bool) async throws
         -> (blocks: [LLMContentBlock], note: String?) {
         guard let held else { return ([], nil) }
         let spot = held.spot, path = held.path
@@ -35,13 +37,28 @@ extension TurnRunner {
             if case .reel(let stamp) = rendition { matches = try MakeStudio.reelRevision(file, takes: takes) == stamp }
             else { matches = rendition.matches(file) }
             guard matches else { return ([], "I couldn’t open the marked copy.") }
-            let views = try await Sight.look(file, type: type, takes: takes, holding: spot, side: limit.side)
-            guard let marked = LocalToolImage.picture(views.frame, points: 1024, within: limit, outlining: spot.area),
+            let views: (frame: CGImage, detail: CGImage)
+            let area: CGRect, note: String
+            if let choice = ChatGeneratedImageArtifacts.sheetMap(file, dataRoot: turn.dataRoot)?.selection(spot.area) {
+                guard !turn.untrustedSteering,
+                      case .success(let url) = await SecurityCenter.fencedAttachment(choice.original.path, dataRoot: turn.dataRoot, turn: turn) else {
+                    return ([], "I couldn’t open the original for picture \(choice.number) under current access.")
+                }
+                let data = try choice.original.bytes(at: url)
+                area = choice.crop
+                views = try await Sight.look(image: data, holding: area, maximumPixels: LocalToolImage.sourceMaximumPixels)
+                let path = try JSONValue.string(ChatSecretRedactor.redactText(url.path)).serialize(pretty: false)
+                note = "The user points at picture \(choice.number). Original \(path) and marked detail."
+            } else {
+                area = spot.area
+                views = try await Sight.look(file, type: type, takes: takes, holding: spot, side: limit.side)
+                note = "The last two pictures show the user's outlined area in context and alone."
+            }
+            guard let marked = LocalToolImage.picture(views.frame, points: 1024, within: limit, outlining: area),
                   let cropped = LocalToolImage.picture(views.detail, points: .infinity, within: limit) else {
                 return ([], "The area the user points at could not be drawn. files.read {path, crop} may still show it.")
             }
-            return ([marked.block(name: "outlined selection"), cropped.block(name: "selection detail")],
-                    "The last two pictures show the user's outlined area in context and alone.")
+            return ([marked.block(name: "outlined selection"), cropped.block(name: "selection detail")], note)
         } catch is CancellationError { throw CancellationError() } catch {
             return ([], "The area the user points at could not be drawn: \(error.localizedDescription)")
         }

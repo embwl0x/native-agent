@@ -15,6 +15,9 @@ public struct ReelFilm: Sendable {
     static let usualSize = CGSize(width: 1920, height: 1080)
 
     public let reel: Reel
+    public let places: [Reel.Place]
+    public var seconds: Double { places.last?.end ?? 0 }
+    public func place(at moment: Double) -> Reel.Place? { Reel.place(at: moment, in: places) }
     public let size: CGSize
     public let notes: [String: String]
     public let lengths: [String: Double]
@@ -45,10 +48,11 @@ public struct ReelFilm: Sendable {
         }
     }
 
-    @concurrent public static func made(_ reel: Reel, takes: [String: URL]) async throws -> ReelFilm {
+    @concurrent public static func made(_ reel: Reel, takes: [String: URL], names: [String: String] = [:]) async throws -> ReelFilm {
         let places = reel.places
         guard let last = places.last else { throw Empty() }
-        let sources = reel.takes
+        let sounds = reel.sounds
+        let sources = Reel.takes(places, sounds)
         let media = await reached(sources.compactMap { takes[$0.address] })
         var opened: [Reel.Take: Opened] = [:]
         for take in sources {
@@ -67,6 +71,13 @@ public struct ReelFilm: Sendable {
               let films = whole.addMutableTrack(withMediaType: .video, preferredTrackID: kCMPersistentTrackID_Invalid) else { throw Sight.undrawn }
         var instructions: [ReelInstruction] = [], notes: [String: String] = [:], lengths: [String: Double] = [:], unheard: [String] = []
         var voices: AVMutableCompositionTrack?, levels: [CMPersistentTrackID: AVMutableAudioMixInputParameters] = [:]
+
+        func called(_ id: String, _ words: String, _ take: Reel.Take) -> String {
+            let words = PartFace.oneLine(words, limit: 60)
+            if !words.isEmpty { return "\u{201C}\(words)\u{201D} (\(id))" }
+            let file = names[take.address] ?? takes[take.address]?.lastPathComponent ?? take.address
+            return "\(PartFace.oneLine(file, limit: 120)) (\(id))"
+        }
 
         func hear(_ sound: AVAssetTrack, _ range: CMTimeRange, on track: AVMutableCompositionTrack, at start: CMTime, level: Double) throws {
             try track.insertTimeRange(range, of: sound, at: start)
@@ -104,7 +115,7 @@ public struct ReelFilm: Sendable {
                         try hear(sound, heard.range, on: track, at: start + heard.after, level: place.level)
                     } catch {
                         note = note ?? "its sound can\u{2019}t be read"
-                        unheard.append(called(place.id, place.words) + ": its sound can\u{2019}t be read")
+                        unheard.append(called(place.id, place.words, take) + ": its sound can\u{2019}t be read")
                     }
                 }
             }
@@ -117,12 +128,12 @@ public struct ReelFilm: Sendable {
 
         let end = time(last.end)
         var lanes: [(track: AVMutableCompositionTrack, end: CMTime)] = []
-        for sound in reel.sounds.sorted(by: { $0.at < $1.at }) {
+        for sound in sounds.sorted(by: { $0.at < $1.at }) {
             guard let take = sound.take, let seen = opened[take] else { notes[sound.id] = "it names no piece"; continue }
             guard let track = seen.sound else {
                 let wrong = seen.wrong ?? "there is no sound in it"
                 notes[sound.id] = wrong
-                unheard.append(called(sound.id, sound.words) + ": " + wrong)
+                unheard.append(called(sound.id, sound.words, take) + ": " + wrong)
                 continue
             }
             let begins = time(sound.at)
@@ -142,7 +153,7 @@ public struct ReelFilm: Sendable {
                 lengths[sound.id] = (heard.after + heard.range.duration).seconds
             } catch {
                 notes[sound.id] = "it can\u{2019}t be read"
-                unheard.append(called(sound.id, sound.words) + ": it can\u{2019}t be read")
+                unheard.append(called(sound.id, sound.words, take) + ": it can\u{2019}t be read")
             }
         }
 
@@ -155,7 +166,7 @@ public struct ReelFilm: Sendable {
             colorPrimaries: AVVideoColorPrimaries_ITU_R_709_2, colorTransferFunction: AVVideoTransferFunction_ITU_R_709_2,
             colorYCbCrMatrix: AVVideoYCbCrMatrix_ITU_R_709_2, customVideoCompositorClass: ReelCompositor.self,
             frameDuration: CMTime(value: 1000, timescale: CMTimeScale((rate * 1000).rounded())), instructions: instructions, renderSize: size))
-        return ReelFilm(reel: reel, size: size, notes: notes, lengths: lengths, unheard: unheard, film: Built(pictures: pictures, video: video, mix: mixed))
+        return ReelFilm(reel: reel, places: places, size: size, notes: notes, lengths: lengths, unheard: unheard, film: Built(pictures: pictures, video: video, mix: mixed))
     }
 
     @MainActor public func item() -> AVPlayerItem {
@@ -173,7 +184,7 @@ public struct ReelFilm: Sendable {
         let frames = AVAssetImageGenerator(asset: film.pictures)
         frames.videoComposition = film.video
         frames.maximumSize = CGSize(width: side, height: side)
-        return try await Sight.decode(frames, moments, through: reel.seconds, area: area)
+        return try await Sight.decode(frames, moments, through: seconds, area: area)
     }
 
     @concurrent public func write(to file: URL) async throws {
@@ -187,11 +198,6 @@ public struct ReelFilm: Sendable {
 
     private static func time(_ seconds: Double) -> CMTime {
         CMTime(value: CMTimeValue((seconds * Reel.ticks).rounded()), timescale: CMTimeScale(Reel.ticks))
-    }
-
-    private static func called(_ id: String, _ words: String) -> String {
-        let words = PartFace.oneLine(words, limit: 60)
-        return words.isEmpty ? id : "\u{201C}\(words)\u{201D} (\(id))"
     }
 
     private static func even(_ size: CGSize) -> CGSize {
@@ -239,25 +245,25 @@ struct ReelSeen: TimedPictures {
     let unit = "moment"
 
     init(_ film: ReelFilm) throws {
-        guard let shape = ThingShape(.movie, film.size, seconds: film.reel.seconds) else { throw Sight.undrawn }
+        guard let shape = ThingShape(.movie, film.size, seconds: film.seconds) else { throw Sight.undrawn }
         (self.film, self.shape) = (film, shape)
     }
 
     var moments: [Double] {
-        let places = film.reel.places
+        let places = film.places
         return places.count <= Sight.onSheet ? places.map { ($0.at + $0.end) / 2 }
-            : Sight.samples(0..<film.reel.seconds, count: Sight.onSheet)
+            : Sight.samples(0..<film.seconds, count: Sight.onSheet)
     }
-    var count: Int { film.reel.places.count }
-    var extent: String { Reel.clock(film.reel.seconds) }
+    var count: Int { film.places.count }
+    var extent: String { Reel.clock(film.seconds) }
     var first: Double {
-        let places = film.reel.places
+        let places = film.places
         return (places.first { $0.take != nil } ?? places.first).map { ($0.at + $0.end) / 2 } ?? 0
     }
-    func holds(_ at: Double) -> Bool { at >= 0 && at <= film.reel.seconds }
+    func holds(_ at: Double) -> Bool { at >= 0 && at <= film.seconds }
     func name(_ at: Double) -> String {
-        let place = film.reel.place(at: at), words = PartFace.oneLine(place?.words ?? "", limit: 24)
-        return [String(format: "%.3fs", at), words.isEmpty ? place?.id ?? "" : words].joined(separator: " ") + (place.flatMap { film.notes[$0.id] } == nil ? "" : " (missing)")
+        let place = film.place(at: at), words = PartFace.oneLine(place?.words ?? "", limit: 24)
+        return unsafe [String(format: "%.3fs", at), words.isEmpty ? place?.id ?? "" : words].joined(separator: " ") + (place.flatMap { film.notes[$0.id] } == nil ? "" : " (missing)")
     }
 
     @concurrent func frames(at moments: [Double], area: CGRect, side: Int) async throws -> [(image: CGImage, at: Double)] {

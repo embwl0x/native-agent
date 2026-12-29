@@ -44,6 +44,6 @@ struct PhoneCommands: Commands {
         let sync = iCloudSyncEngine.shared
         await sync.refreshLightweightSnapshots()
         await sync.refreshPages()
-        await sync.refreshSnapshotGroup(PhoneRoom.shared.group)
+        if let group = PhoneRoom.shared.group { await sync.refreshSnapshotGroup(group) }
     }
 }

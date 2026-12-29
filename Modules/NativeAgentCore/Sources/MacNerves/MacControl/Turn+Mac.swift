@@ -5,6 +5,7 @@ private enum MacContinuationPart: TurnPart { static let unset: MacWorkContinuati
 private enum FullMacAdmittedPart: TurnPart { static let unset: Bool = false }
 private enum MacActSightPart: TurnPart { static let unset: MacFourVerbs.SightCarry? = nil }
 private enum MacOpenMenusPart: TurnPart { static let unset: MacOpenMenus? = nil }
+private enum MacWindowHolderPart: TurnPart { static let unset: MacWindowHolder? = nil }
 private enum MacRoomPart: TurnPart { static let unset: MacRoom? = nil }
 private enum InjectionCapabilityPart: TurnPart { static let unset: MacInjectionCapability? = nil }
 
@@ -22,11 +23,20 @@ extension Turn {
         return { menus.settle(closing: true) }
     }
 
+    package mutating func openMacWindows(as name: String, answersUser: Bool) -> (@Sendable () -> Void)? {
+        guard macWindows?.turnID != id else { return nil }
+        let windows = MacWindowHolder(turnID: id, name: name, answersUser: answersUser)
+        self[MacWindowHolderPart.self] = windows
+        return { windows.settle() }
+    }
+
     package mutating func openMacRoom() {
         if macRoom?.turnID != id { self[MacRoomPart.self] = MacRoom(turnID: id) }
     }
 
     package var macRoom: MacRoom? { self[MacRoomPart.self] }
+
+    var macWindows: MacWindowHolder? { self[MacWindowHolderPart.self] }
 
     var macMenus: MacOpenMenus? { self[MacOpenMenusPart.self] }
 

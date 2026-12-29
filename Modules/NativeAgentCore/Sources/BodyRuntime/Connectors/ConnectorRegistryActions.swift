@@ -93,7 +93,7 @@ public enum ConnectorRegistryActions {
         }
         let requestedURL = URL(fileURLWithPath: path).standardizedFileURL
         var isDirectory: ObjCBool = false
-        guard FileManager.default.fileExists(atPath: requestedURL.path, isDirectory: &isDirectory), isDirectory.boolValue else {
+        guard unsafe FileManager.default.fileExists(atPath: requestedURL.path, isDirectory: &isDirectory), isDirectory.boolValue else {
             throw workspaceValidationError("Workspace path must be an existing folder.")
         }
         let resolvedURL = requestedURL.resolvingSymlinksInPath().standardizedFileURL

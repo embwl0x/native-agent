@@ -47,17 +47,6 @@ extension PartFace {
             + "as its own small chart on one shared y and x scale (with its references, but no callout, ticks or legend), about one name for a series "
             + "or {<name>: <x>} for its points, and names, labels and axis words one line of at most 80 characters."
         func bad(_ place: Path, _ words: String) { faults.add(place, words, teach: shape) }
-        func words(_ value: JSONValue?) -> Bool {
-            guard case .string(let text)? = value else { return false }
-            return !text.isEmpty && text.count <= Chart.wordLimit && !text.contains(where: \.isNewline)
-        }
-        func number(_ value: JSONValue?) -> Bool {
-            switch value {
-            case .int?: true
-            case .double(let number)?: number.isFinite
-            default: false
-            }
-        }
         for stray in Set(block.keys).subtracting(["kind", "key", "about", "chart"]).sorted() { bad(path[stray], "is not a field of a chart block.") }
         guard case .object(let chart)? = block["chart"] else { return bad(path["chart"], "should be an object.") }
         let at = path["chart"]
@@ -68,17 +57,37 @@ extension PartFace {
         let mark = chart["mark"]?.stringValue ?? ""
         let marked = Chart.marks.contains(mark)
         if !marked { bad(at["mark"], "is " + Chart.marks.joined(separator: ", ") + ".") }
-        for axis in ["x", "y"] where chart[axis] != nil && !words(chart[axis]) { bad(at[axis], "is one line of at most 80 characters.") }
+        for axis in ["x", "y"] where chart[axis] != nil && !chartWords(chart[axis]) { bad(at[axis], "is one line of at most 80 characters.") }
         var series: [JSONValue]?
         if case .array(let given)? = chart["series"], (1...Chart.seriesLimit).contains(given.count) {
             series = given
         } else {
             bad(at["series"], "is a list of 1 to \(Chart.seriesLimit) series.")
         }
+        let labelled = validateSeries(series ?? [], mark: mark, stack: chart["stack"], at: at, faults, bad)
+        validateSeriesDisplay(chart, series: series ?? [], mark: mark, at: at, bad)
+        validateChartAxes(chart, series: series, mark: mark, labelled: labelled, at: at, faults)
+        validateReferences(chart, mark: mark, labelled: labelled, at: at, faults)
+    }
+
+    private static func chartWords(_ value: JSONValue?) -> Bool {
+        guard case .string(let text)? = value else { return false }
+        return !text.isEmpty && text.count <= Chart.wordLimit && !text.contains(where: \.isNewline)
+    }
+    private static func chartNumber(_ value: JSONValue?) -> Bool {
+        switch value {
+        case .int?: true
+        case .double(let number)?: number.isFinite
+        default: false
+        }
+    }
+
+    private static func validateSeries(_ series: [JSONValue], mark: String, stack: JSONValue?, at: Path,
+                                       _ faults: Faults, _ bad: (Path, String) -> Void) -> Bool? {
         var names: Set<String> = []
         var labelled: Bool?
         var banded = false
-        for (index, entry) in (series ?? []).enumerated() {
+        for (index, entry) in series.enumerated() {
             let place = at["series"][index]
             if case .object(let fields) = entry, let ink = fields["ink"] {
                 if mark == "sector" || mark == "cell" {
@@ -102,7 +111,7 @@ extension PartFace {
                 continue
             }
             if Set(fields.keys).subtracting(["ink", "about"]) != ["name", "points"] { bad(place, "holds exactly name and points, or name and bind, and ink if it picks one.") }
-            if !words(fields["name"]) {
+            if !chartWords(fields["name"]) {
                 bad(place["name"], "is one line of at most 80 characters.")
             } else if let name = fields["name"]?.stringValue, !names.insert(name).inserted {
                 bad(place["name"], "Series names are unique.")
@@ -113,7 +122,7 @@ extension PartFace {
             }
             for (spot, point) in points.enumerated() {
                 let here = place["points"][spot]
-                guard case .array(let pair) = point, pair.count == 2 || pair.count == 4, pair.dropFirst().allSatisfy({ number($0) }) else {
+                guard case .array(let pair) = point, pair.count == 2 || pair.count == 4, pair.dropFirst().allSatisfy({ chartNumber($0) }) else {
                     bad(here, "is [x, y] or [x, y, low, high], y, low and high finite numbers.")
                     continue
                 }
@@ -124,7 +133,7 @@ extension PartFace {
                     }
                 }
                 let label = pair[0].stringValue != nil
-                guard label ? words(pair[0]) : number(pair[0]) else {
+                guard label ? chartWords(pair[0]) : chartNumber(pair[0]) else {
                     bad(here, "has an x that is neither a finite number nor one line of at most 80 characters.")
                     continue
                 }
@@ -135,20 +144,25 @@ extension PartFace {
                 labelled = label
             }
         }
-        let stacked = mark == "area" && (series?.count ?? 0) > 1 && chart["stack"]?.stringValue != "grouped"
-        if banded, marked, !Chart.banded.contains(mark) || stacked {
+        let stacked = mark == "area" && series.count > 1 && stack?.stringValue != "grouped"
+        if banded, Chart.marks.contains(mark), !Chart.banded.contains(mark) || stacked {
             bad(at["series"], "A band (low and high) draws around a line, point or area series; a stacked area chart, a bar, sector or "
                 + "cell chart takes none (stack:\"grouped\" lets areas carry one).")
         }
+        return labelled
+    }
+
+    private static func validateSeriesDisplay(_ chart: [String: JSONValue], series: [JSONValue], mark: String,
+                                              at: Path, _ bad: (Path, String) -> Void) {
         if let given = chart["highlight"] {
-            let named = (series ?? []).compactMap { $0.objectValue?["name"]?.stringValue }
+            let named = series.compactMap { $0.objectValue?["name"]?.stringValue }
             if given.stringValue.map({ named.contains($0) }) != true || mark == "sector" || mark == "cell" || named.count < 2 {
                 bad(at["highlight"], "names one of the chart's series, on a line, bar, area or point chart of several: it keeps its hue and "
                     + "every other series turns grey.")
             }
         }
         if let given = chart["link"] {
-            if !words(given) || (given.stringValue?.count ?? 0) > Chart.linkLimit {
+            if !chartWords(given) || (given.stringValue?.count ?? 0) > Chart.linkLimit {
                 bad(at["link"], "is one line of at most \(Chart.linkLimit) characters, the same in every chart whose pointer moves with this one.")
             } else if mark == "sector" || mark == "cell" {
                 bad(at["link"], "links a chart with an x axis; a sector or cell chart has none.")
@@ -162,7 +176,7 @@ extension PartFace {
                     bad(at["multiples"], "draws a line or point chart as small multiples; a bar or area chart takes none, since a renderer "
                         + "that predates them would stack its series into totals that were never given.")
                 }
-                if (series?.count ?? 0) < 2 { bad(at["multiples"], "draws each series of several as its own small chart; this chart has one.") }
+                if series.count < 2 { bad(at["multiples"], "draws each series of several as its own small chart; this chart has one.") }
                 if chart["ticks"] != nil { bad(at["ticks"], "Small multiples draw only their shared y scale's two ends, so they take no ticks.") }
                 if chart["legend"]?.boolValue == true {
                     bad(at["legend"], "Small multiples name each series over its own chart, so they take no legend.")
@@ -174,6 +188,10 @@ extension PartFace {
                 }
             }
         }
+    }
+
+    private static func validateChartAxes(_ chart: [String: JSONValue], series: [JSONValue]?, mark: String,
+                                         labelled: Bool?, at: Path, _ faults: Faults) {
         if mark == "sector", let series {
             let parts = series.first?.objectValue?["points"]?.arrayValue ?? []
             let values = parts.compactMap { $0.arrayValue?.last.flatMap { canvasNumber($0) } }
@@ -193,7 +211,7 @@ extension PartFace {
             }
         }
         if let stack = chart["stack"], !Chart.stacks.contains(stack.stringValue ?? "")
-            || (marked && !["bar", "area"].contains(mark)) || series.map({ $0.count < 2 }) == true {
+            || (Chart.marks.contains(mark) && !["bar", "area"].contains(mark)) || series.map({ $0.count < 2 }) == true {
             faults.add(at["stack"], "A chart's stack is " + Chart.stacks.joined(separator: ", ")
                 + ", for a bar or area chart of several series: stacked sums them (the default), grouped sets bars side by side and "
                 + "lets areas overlap, normalized draws each x as shares of 100%.")
@@ -212,6 +230,9 @@ extension PartFace {
                 faults.add(at["ticks"], counts)
             }
         }
+    }
+
+    private static func validateReferences(_ chart: [String: JSONValue], mark: String, labelled: Bool?, at: Path, _ faults: Faults) {
         guard let given = chart["marks"] else { return }
         guard mark != "sector", mark != "cell" else {
             return faults.add(at["marks"], "A \(mark) chart takes no marks: a reference line or band lies on an axis of numbers, "
@@ -230,7 +251,7 @@ extension PartFace {
                 faults.add(place, "is an object.", teach: references)
                 continue
             }
-            if fields["label"] != nil, !words(fields["label"]) {
+            if fields["label"] != nil, !chartWords(fields["label"]) {
                 faults.add(place["label"], "is no line of at most 80 characters.", teach: references)
             }
             if let tone = fields["tone"], !Chart.tones.contains(tone.stringValue ?? "") {
@@ -238,7 +259,7 @@ extension PartFace {
             }
             let placed = Set(fields.keys).subtracting(["label", "tone", "about", "control"])
             if let control = fields["control"], control.stringValue?.isEmpty != false ||
-                !(placed == ["y"] || (placed == ["x"] && number(fields["x"]))) {
+                !(placed == ["y"] || (placed == ["x"] && chartNumber(fields["x"]))) {
                 faults.add(place["control"], "Only a numeric x or y line takes control, the row id of its slider.", teach: references)
             }
             walkAbout(fields["about"], at: place["about"], faults)
@@ -248,7 +269,7 @@ extension PartFace {
             }
             func across(_ value: JSONValue?) -> Bool {
                 let label = value?.stringValue != nil
-                return (label ? words(value) : number(value)) && labelled.map({ $0 == label }) != false
+                return (label ? chartWords(value) : chartNumber(value)) && labelled.map({ $0 == label }) != false
             }
             if placed == ["x"], !across(fields["x"]) {
                 faults.add(place["x"], "puts x where the chart has none of its kind.", teach: references)
@@ -261,12 +282,12 @@ extension PartFace {
             }
             if placed == ["at"] {
                 let pair = fields["at"]?.arrayValue ?? []
-                if pair.count != 2 || !across(pair.first) || !number(pair.last) {
+                if pair.count != 2 || !across(pair.first) || !chartNumber(pair.last) {
                     faults.add(place["at"], "is [x, y], an x of the chart's own kind and a finite y.", teach: references)
                 }
                 if fields["label"] == nil { faults.add(place["label"], "A callout says its words in label.", teach: references) }
             }
-            for side in placed.sorted() where !["x", "span", "at"].contains(side) && !number(fields[side]) {
+            for side in placed.sorted() where !["x", "span", "at"].contains(side) && !chartNumber(fields[side]) {
                 faults.add(place[side], "is no finite number.", teach: references)
             }
         }

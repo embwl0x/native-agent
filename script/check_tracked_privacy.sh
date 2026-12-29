@@ -12,17 +12,19 @@ snapshot="$(mktemp -d "${TMPDIR:-/tmp}/nativeagent-tracked-privacy.XXXXXX")"
 cleanup() { rm -rf "$snapshot"; }
 trap cleanup EXIT
 
-while IFS= read -r -d '' path; do
-    source_path="$ROOT/$path"
-    if [[ ! -e "$source_path" && ! -L "$source_path" ]]; then
-        # A dirty but intentional deletion is absent from the logical next
-        # tree and therefore has no bytes to scan. This also lets the release
-        # gate validate deletion-led work before a commit exists.
+cd "$ROOT"
+git ls-files --cached --others --exclude-standard --deduplicate -z |
+  python3 -c '
+import os, sys
+for path in sys.stdin.buffer.read().split(b"\0"):
+    if not path:
         continue
-    fi
-    mkdir -p "$snapshot/$(dirname "$path")"
-    cp -pP "$source_path" "$snapshot/$path"
-done < <(git -C "$ROOT" ls-files --cached --others --exclude-standard -z)
+    try:
+        os.lstat(path)
+    except FileNotFoundError:
+        continue
+    sys.stdout.buffer.write(path + b"\0")
+' | tar -cf - --no-recursion --null -T - | tar -xf - -C "$snapshot"
 
 # Scan from inside the snapshot: gitleaks reports paths relative to the scanned
 # directory, and the config's path allowlists are anchored to the repo root.

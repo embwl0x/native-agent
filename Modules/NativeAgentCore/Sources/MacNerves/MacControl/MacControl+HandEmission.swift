@@ -128,22 +128,7 @@ extension MacControl {
         } else { path = nil }
         func checkPointer(_ step: MacHandStep) -> MacControlResult? {
             if let refusal = validate(step) { return refusal }
-            if case .mouse(let event) = step, event.phase == .up { return nil }
-            guard let path, let event = step.pointerEvent else { return injectionRefusal(action: action, error: "target_point_obstructed") }
-            if let error = pointerRefusal(path, event: event, context: context) {
-                return injectionRefusal(action: action, error: error)
-            }
-            guard context.seat == nil else { return nil }
-            let windows = [path.destination?.window, path.source.window].compactMap { $0 }
-            if windows.isEmpty, path.source.target == nil, SystemMacVisualObstructionProbe.onSystemChrome(x: event.x, y: event.y) { return nil }
-            guard let window = windows.first,
-                  let focused = MacAXWindowIdentity.Focus.read(pid: window.pid, context: context)?.window,
-                  windows.contains(where: { $0.pid == window.pid && $0.nativeWindow == focused }) else {
-                return injectionRefusal(action: action, error: "front_window_changed", extra: ["guidance": .string(
-                    "front_window_changed: the window I looked at is no longer its app's focused window, or its identity could not be re-established"
-                        + " (a new document can change identity as it settles). This step was not sent.")])
-            }
-            return nil
+            return emissionRefusal(path, step: step, action: action, context: context)
         }
         let keys = plan.contains { $0.keyEvent?.down == true }
         let pid = context.seat?.pid ?? context.sightedHandWindow?.pid ?? (keys ? actingPID(context: context) : nil)
@@ -236,31 +221,5 @@ extension MacControl {
         if Task.isCancelled { return stopped(cancelled()) }
         if handInputCounts(context: context).posted > start { context.driver?.noteGesture(emitting, named: named) }
         return result(nil)
-    }
-
-    func inputPath(_ first: MacMouseEvent, plan: [MacHandStep], target: MacAXActTarget?,
-                           context: MacOperationContext) -> MacFourVerbs.PointerPath? {
-        guard let pid = actingPID(context: context),
-              let acts = accessibilityActSource(context: context) as? SystemMacAXActSource,
-              var window = acts.focusedWindow(pid: pid, context: context)?.identity,
-              let native = window.nativeWindow, let start = MacPointerPosition(x: first.x, y: first.y) else { return nil }
-        if let observed = context.sightedHandWindow {
-            guard observed.nativeWindow == native else { return nil }
-            window = observed
-        } else {
-            window.document = MacAXExecutionLane.sync { try? MacAXWindowIdentity.readDocument(native.element, context: context) }
-        }
-        func aim(_ point: MacPointerPosition) -> MacFourVerbs.PointerAim? {
-            guard let hit = target ?? acts.elementAtPosition(x: point.x, y: point.y, pid: pid, context: context),
-                  let element = acts.element(hit.handle), let frame = hit.frame else { return nil }
-            return .init(window: window, target: .init(identity: .init(element: element), frame: frame, role: hit.role, label: hit.title,
-                selected: nil))
-        }
-        guard let source = aim(start) else { return nil }
-        if case .mouse(let last)? = plan.last, last.x != first.x || last.y != first.y {
-            guard let end = MacPointerPosition(x: last.x, y: last.y), let destination = aim(end) else { return nil }
-            return .init(source: source, start: start, destination: destination, end: end)
-        }
-        return .init(source: source, start: start, destination: nil, end: nil)
     }
 }

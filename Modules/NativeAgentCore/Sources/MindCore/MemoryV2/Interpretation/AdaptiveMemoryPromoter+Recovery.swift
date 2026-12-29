@@ -220,18 +220,21 @@ extension AdaptiveMemoryPromoter {
                 if observationID == id { observationTail = nil; observationID = nil }
             }
             _ = await previous?.value
-            var attempted = Set<String>()
+            var attempted = Set<String>(), exhausted = false
             while true {
                 if owedDrainAsked {
                     owedDrainAsked = false
                     attempted = []
                 }
                 var more = false
+                exhausted = false
                 if !stopped, !Task.isCancelled, let memory, await isIdle?() ?? true, pendingLiveObservations == 0 {
                     more = await askOwedMoments(memory: memory, door: door, attempted: &attempted)
+                    exhausted = !more
                 }
                 guard more || owedDrainAsked, !stopped, !Task.isCancelled else { break }
             }
+            if exhausted { judgedAll() }
             return AdaptiveMemoryObservation(proposals: [], extraction: .init(candidates: [], semanticStatus: .skipped))
         }
         observationTail = operation
@@ -325,6 +328,7 @@ extension AdaptiveMemoryPromoter {
                 continue
             }
             await settleOwed(moment, turn: turn, meaning: stored, memory: memory, door: door, promiseMatchingHeld: matchingHeld)
+            judged(moment.id)
             return true
         }
         return false

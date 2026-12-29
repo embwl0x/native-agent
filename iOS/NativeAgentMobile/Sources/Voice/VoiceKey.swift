@@ -1,46 +1,63 @@
 import NativeAgentShared
 import SwiftUI
-// Blueprint: | `VoiceKey.swift` | The one voice key in the composer: hold to say one thing, tap to keep the line open and tap to end it, slide away to cancel; lit in the agent's own light by the voice it hears or speaks |
+// Blueprint: | `VoiceKey.swift` | The one voice key in the composer: hold or choose Say one message to say one thing, tap to keep the line open and tap to end it, slide away to cancel; lit in the agent's own light by the voice it hears, or, as a speaker, by the one it speaks until a tap turns it off |
 
 struct VoiceKey: View {
     private static let reach: CGFloat = 70
 
     let box: ChatBox
     private let line = VoiceLine.shared
-    @AppStorage(HazeColor.key) private var light = HazeColor.defaultValue.rawValue
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @GestureState private var isTouched = false
 
     var body: some View {
-        Image(systemName: "waveform")
-            .font(.system(size: 18, weight: .semibold))
-            .foregroundStyle(isLit ? .white : AlivePalette.text)
+        let operation = line.operation
+        let off = operation == .stopVoice
+        let symbol = line.paused != nil ? "power" : off ? "speaker.wave.2.fill" : "waveform"
+        Image(systemName: symbol)
+            .font(.system(size: off ? 16 : 18, weight: .semibold))
+            .contentTransition(reduceMotion ? .identity : .symbolEffect(.replace))
+            .foregroundStyle(operation != nil ? .white : AlivePalette.text)
             .frame(width: 44, height: 44)
             .background {
                 Circle()
-                    .fill(HazeColor(stored: light).control(dark: colorScheme == .dark, labelled: true))
+                    .fill(HazeColor(stored: PhoneLook.shared.haze).control(dark: colorScheme == .dark, labelled: true))
                     .scaleEffect(reduceMotion ? 1 : 0.82 + 0.36 * CGFloat(energy))
-                    .opacity(isLit ? line.isSlidAway ? 0.35 : 1 : 0)
+                    .opacity(operation != nil ? line.isSlidAway ? 0.35 : 1 : 0)
                     .animation(Animation.respecting(NativeAgentMotion.quickCurve, reduceMotion: reduceMotion), value: energy)
             }
             .animation(Animation.respecting(NativeAgentMotion.springCurve, reduceMotion: reduceMotion), value: line.phase)
+            .animation(Animation.respecting(NativeAgentMotion.springCurve, reduceMotion: reduceMotion), value: operation)
             .animation(Animation.respecting(NativeAgentMotion.quickCurve, reduceMotion: reduceMotion), value: line.isSlidAway)
             .contentShape(Circle())
             .gesture(press)
             .onChange(of: isTouched) { _, touched in if !touched { line.touchWasTaken() } }
             .accessibilityElement()
             .accessibilityAddTraits(.isButton)
-            .accessibilityLabel(line.phase == .open ? "Finish talking" : "Talk to \(line.agentName)")
+            .accessibilityLabel(operation?.label ?? "Talk to \(line.agentName)")
             .accessibilityValue(line.status)
-            .accessibilityHint(line.phase == .open ? "Sends what you said and closes the microphone"
-                : "Keeps the microphone open and answers aloud. Touch and hold to say one thing.")
+            .accessibilityHint(hint)
             .accessibilityAction { line.tap(from: box) }
+            .accessibilityActions {
+                if operation == nil, line.permission == nil, !ChatSample.isOn {
+                    Button("Say one message") { line.sayOneMessage(from: box) }
+                }
+            }
     }
 
-    private var isLit: Bool { line.phase != .closed }
+    private var hint: String {
+        switch line.operation {
+        case .stopVoice:
+            return line.paused == nil ? "Closes the microphone and leaves my answer in Chat." : "Keeps the microphone closed after the interruption."
+        case .finish: return "Sends what you said and closes the microphone."
+        case nil:
+            if line.permission != nil { return "Finish setting up voice, then press again." }
+            return VoicePermission.isGiven ? "Tap to keep talking. For one message, choose Say one message, then Finish talking." : "Set up voice, then press again."
+        }
+    }
 
-    private var energy: Float { line.phase == .answering ? line.playback.pulse : line.level }
+    private var energy: Float { line.operation == .stopVoice ? line.playback.pulse : line.level }
 
     private var press: some Gesture {
         DragGesture(minimumDistance: 0, coordinateSpace: .local)

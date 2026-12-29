@@ -7,6 +7,11 @@ import PersistenceCore
 // Blueprint: | `MemoryStorage+Recall.swift` | `MemoryStorage`: the recall snapshot, ranking by a memory's best passage in one score-then-id order, and the canonical recheck of what is delivered |
 
 extension MemoryStorage {
+    private static let recallByID = """
+        SELECT \(memoryProjectionColumns) FROM memories WHERE id = ?
+          AND NOT \(exactTombstoneSQL(content: "memories.content"))
+        """
+
     func currentReplacement(of origin: String, first: String, surface: String) async throws -> (id: String, changes: Int)? {
         do {
             return try await dbPool.read { db -> (id: String, changes: Int)? in
@@ -14,10 +19,7 @@ extension MemoryStorage {
                 var next: String? = first, seen: Set<String> = [origin], changes = 0
                 while let id = next, changes < 32, seen.insert(id).inserted {
                     changes += 1
-                    guard let row = try Row.fetchOne(db, sql: """
-                        SELECT \(Self.memoryProjectionColumns) FROM memories WHERE id = ?
-                          AND NOT \(Self.tombstoneExistsSQL(hash: "memory_tombstone_hash(memories.content)"))
-                        """, arguments: [id]) else { return nil }
+                    guard let row = try Row.fetchOne(db, sql: Self.recallByID, arguments: [id]) else { return nil }
                     let record = MemoryRecord(stored: try Self.decodeMemoryProjection(row))
                     guard record.id == id, MemoryRecordDisclosurePolicy.classify(record, at: now, includingNoncurrent: true)?
                         .permits(surface: surface, personaID: nil) == true,
@@ -38,16 +40,13 @@ extension MemoryStorage {
 
     func exactRecallRecord(id: String, surface: String, includingNoncurrent: Bool) async throws -> MemoryRecord? {
         try await dbPool.read { db -> MemoryRecord? in
-            guard let row = try Row.fetchOne(db, sql: """
-                SELECT \(Self.memoryProjectionColumns) FROM memories WHERE id = ?
-                """, arguments: [id]) else { return nil }
+            guard let row = try Row.fetchOne(db, sql: Self.recallByID, arguments: [id]) else { return nil }
             let record = MemoryRecord(stored: try Self.decodeMemoryProjection(row))
             let now = Date()
             guard record.id == id, includingNoncurrent || MemoryRecallScoring.hasStarted(validFrom: record.validFrom, at: now),
                   let disclosure = MemoryRecordDisclosurePolicy.classify(record, at: now, includingNoncurrent: includingNoncurrent),
                   disclosure.permits(surface: surface, personaID: nil),
-                  MemoryCandidateQuality.isDurableCandidate(text: record.text),
-                  try !Self.isTombstoned(content: record.text, in: db) else { return nil }
+                  MemoryCandidateQuality.isDurableCandidate(text: record.text) else { return nil }
             guard !Self.metadataFlag(record.extras, Self.pendingAdmissionKey) else {
                 throw ToolFailureError("This memory is awaiting admission checks and cannot be recalled yet.", effects: .none,
                     nextCall: ToolFailureError.call("app", ["page": .string("memories")]), code: "memory_admission_pending",

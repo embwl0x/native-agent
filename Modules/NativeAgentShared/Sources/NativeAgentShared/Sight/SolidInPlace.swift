@@ -93,8 +93,8 @@ final class SolidView: SCNView {
 
     override var mouseDownCanMoveWindow: Bool { false }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
-    override func scrollWheel(with event: NSEvent) { nextResponder?.scrollWheel(with: event) }
-    override func magnify(with event: NSEvent) { nextResponder?.magnify(with: event) }
+    override func scrollWheel(with event: NSEvent) { unsafe nextResponder?.scrollWheel(with: event) }
+    override func magnify(with event: NSEvent) { unsafe nextResponder?.magnify(with: event) }
 
     override func mouseDown(with event: NSEvent) { (last, dragged) = (event.locationInWindow, false) }
 

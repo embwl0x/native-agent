@@ -38,7 +38,7 @@ enum CopyLaw {
 
     static let stores: [String] = DeskStore.journalBackupRelativePaths + [
         MemoryStorage.databaseRelativePath, "memory/memory.sqlite-wal", "memory/memory.sqlite-shm", "memory/memory.sqlite-journal",
-        "chat/sessions.json", "chat/messages", "chat/archive/sessions.jsonl", "clock/times.json",
+        "chat/sessions.json", "chat/messages", "chat/archive/sessions.jsonl", "chat/archive/messages", MacChatFiles.held, "clock/times.json",
         "cognition/cognition.sqlite", "experiences/experiences.sqlite", "life-id", CopyHistory.filename, NextLife.marker,
     ]
 
@@ -58,6 +58,7 @@ enum CopyLaw {
     }
 
     static func standing(of path: String) -> Standing {
+        if path.hasPrefix(MacChatFiles.held + "/.") { return .rebuilt }
         if listed(path, in: derived) { return .rebuilt }
         if listed(path, in: thisMac) || inKeyStore(path) { return .stays }
         return namesKey(path) ? .looksLikeKey : .held

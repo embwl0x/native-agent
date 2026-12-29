@@ -59,13 +59,17 @@ struct CopyPlace: Equatable, Sendable {
         return formatter
     }
 
-    func copyFolders() throws -> [(url: URL, date: Date)] {
+    func entries() throws -> [URL] {
         guard try CopyFiles.exists(folder) else { return [] }
         try CopyFiles.requireFolder(folder)
-        return try FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil).compactMap { url in
+        return try FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)
+    }
+
+    static func dated(_ entries: [URL]) throws -> [(url: URL, date: Date)] {
+        try entries.compactMap { url in
             guard let date = Self.date(ofFolder: url.lastPathComponent), try CopyFiles.isFolder(url) else { return nil }
             return (url, date)
-        }.sorted { $0.date > $1.date }
+        }
     }
 
     static func agentName(in root: URL) -> String? {
@@ -76,7 +80,7 @@ struct CopyPlace: Equatable, Sendable {
     }
 
     static func macName() -> String? {
-        let name = (unsafe SCDynamicStoreCopyComputerName(nil, nil)) as String?
+        let name = (SCDynamicStoreCopyComputerName(nil, nil)) as String?
         return name?.isEmpty == false ? name : nil
     }
 }

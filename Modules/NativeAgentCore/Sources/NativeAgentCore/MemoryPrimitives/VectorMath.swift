@@ -61,7 +61,7 @@ public enum VectorMath {
         private static func widen(_ packed: Data, into buffer: inout [Double]) {
             guard !packed.isEmpty else { return }
             if buffer.count != packed.count { buffer = [Double](repeating: 0, count: packed.count) }
-            packed.withUnsafeBytes { bytes in
+            unsafe packed.withUnsafeBytes { bytes in
                 unsafe vDSP_vflt8D(bytes.bindMemory(to: Int8.self).baseAddress!, 1, &buffer, 1, vDSP_Length(bytes.count))
             }
         }
@@ -102,8 +102,14 @@ public enum VectorMath {
             self.mean = mean
         }
 
-        public func standout(_ value: Double, inPlaceOf own: Double) -> Double? {
+        public var deviation: Double { count > 0 ? (squared / count).squareRoot() : 0 }
+
+        public func standout(_ value: Double, inPlaceOf own: Double?) -> Double? {
             guard count >= 3 else { return nil }
+            guard let own else {
+                guard value > mean else { return nil }
+                return squared > 0 ? (value - mean) / deviation : .infinity
+            }
             let delta = own - mean
             let otherMean = mean - delta / (count - 1)
             guard value > otherMean else { return nil }

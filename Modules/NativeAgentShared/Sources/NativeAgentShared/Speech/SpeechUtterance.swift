@@ -84,7 +84,7 @@ public struct SpeechUtterance: Codable, Hashable, Sendable {
         let doubtful = Array(segments.indices.lazy.filter { (segments[$0].confidence ?? 1) < 0.5 }.prefix(24))
         let doubted = doubtful.filter { !edited.contains($0) }.map { segments[$0] }
         let unsure = doubted.map { segment in
-            "\(segment.text.trimmingCharacters(in: .whitespaces)) (\(String(format: "%.2f", segment.confidence ?? 1))"
+            unsafe "\(segment.text.trimmingCharacters(in: .whitespaces)) (\(String(format: "%.2f", segment.confidence ?? 1))"
                 + (segment.alternatives.isEmpty ? ")" : "; or " + segment.alternatives.prefix(3).joined(separator: ", ") + ")")
         }
         if !unsure.isEmpty { lines.append("Unsure words (confidence as reported): " + unsure.joined(separator: ", ")) }

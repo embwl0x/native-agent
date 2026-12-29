@@ -12,11 +12,12 @@ struct MobileRowPage: View {
 
     var body: some View {
         let found = PhoneDestinations.row(row, page: page)
-        let home = QuietToolPage.page(named: page)?.title ?? page
+        let home = QuietToolPage.title(of: page)
         AlivePage(title: found?.row.title ?? home) {
             if let found {
                 FaceView(face: PartFace(sections: [.init(id: found.section.id, style: .list, rows: [found.row.reachable])]), door: door, session: session)
                     .id(page + "/" + row)
+                    .onChange(of: PhoneDestinations.shared.pending?.id, initial: true) { if page == "inbox" { PhoneDestinations.shared.showedRow(row) } }
             } else {
                 Text("This is no longer on \(home).").font(.callout).foregroundStyle(AlivePalette.secondary)
             }

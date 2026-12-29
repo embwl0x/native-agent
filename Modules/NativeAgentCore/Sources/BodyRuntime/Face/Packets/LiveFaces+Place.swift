@@ -32,8 +32,12 @@ extension LiveFaces.Read {
         var outcome = await LiveFaces.Outcome.reading(self, through: door)
         guard action == Self.place, outcome.error == nil, let fields = outcome.value?.objectValue,
               let page = fields["page"]?.stringValue ?? args["page"]?.stringValue else { return outcome }
-        let resolved = fields["resolved"]?.stringValue.flatMap { $0.hasPrefix(page + ".") ? String($0.dropFirst(page.count + 1)) : nil }
-        let item = resolved ?? args["item"]?.stringValue ?? fields["item"]?.stringValue
+        let resolved = fields["resolved"]?.stringValue
+        let item: String?
+        if resolved == page { item = fields["item"]?.stringValue }
+        else if let resolved, resolved.hasPrefix(page + ".") || resolved.hasPrefix(page + "/") {
+            item = String(resolved.dropFirst(page.count + 1))
+        } else { item = fields["item"]?.stringValue ?? args["item"]?.stringValue }
         do { outcome.drawn = try await Self.drawn(page, item, pages: pages, dataRoot: dataRoot) }
         catch let error as PartCallError { return LiveFaces.Outcome(error: error.message, code: error.code) }
         catch { return LiveFaces.Outcome(error: error.localizedDescription) }
@@ -41,11 +45,10 @@ extension LiveFaces.Read {
         return outcome
     }
 
-    private static func drawn(_ page: String, _ named: String?, pages: PartFaces, dataRoot: URL) async throws -> LiveFaces.Drawn? {
+    private static func drawn(_ page: String, _ item: String?, pages: PartFaces, dataRoot: URL) async throws -> LiveFaces.Drawn? {
         _ = await pages.standing(page: page)
         let shown = await pages.shown(page: page), decides = await pages.decides(page: page)
-        guard let named, !named.isEmpty else { return shown.map { LiveFaces.Drawn(page: page, face: $0, line: $0.line, tone: $0.tone, decides: decides) } }
-        let item = await pages.shownItem(page: page, named: named)?.id ?? named
+        guard let item, !item.isEmpty else { return shown.map { LiveFaces.Drawn(page: page, face: $0, line: $0.line, tone: $0.tone, decides: decides) } }
         let row = shown?.allRows.first { $0.id == item }
         let face: PartFace
         if (try? await pages.hasItem(page: page, item: item)) == true {

@@ -16,6 +16,7 @@ struct TodayDay: Sendable {
     var events: DayAgenda?
     var reminders: Reminders?
     var gaps: [String] = []
+    var remedies: [String] = []
 
     @concurrent static func read(dataRoot: URL) async -> Self {
         let allowed: MacIntegrationPermissionStore.Snapshot
@@ -32,7 +33,22 @@ struct TodayDay: Sendable {
             do { day.reminders = try await due(now: now) }
             catch { day.gaps.append("I can't read reminders right now: " + error.localizedDescription) }
         }
+        if allowed.allows(MacIntegrationID.calendar, mode: .read), day.events == nil {
+            day.access(LocalPIMConnectorActions.currentEventKitAuthorization(for: .event), name: "Calendars")
+        }
+        if allowed.allows(MacIntegrationID.reminders, mode: .read), day.reminders == nil {
+            day.access(LocalPIMConnectorActions.currentEventKitAuthorization(for: .reminder), name: "Reminders")
+        }
         return day
+    }
+
+    private mutating func access(_ status: LocalPIMConnectorActions.EventKitAuthorization, name: String) {
+        switch status {
+        case .denied, .limited:
+            remedies.append("To show your \(name.lowercased()) here, give me full access to \(name) in System Settings under Privacy & Security.")
+        case .restricted, .unknown: gaps.append("\(name) access is \(status.rawValue).")
+        case .granted, .notDetermined: break
+        }
     }
 
     @MainActor private static func due(now: Date) async throws -> Reminders? {

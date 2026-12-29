@@ -185,7 +185,7 @@ public enum MacScreenLock {
             AXUIElementSetMessagingTimeout(system, 0.2)
             guard let app = MacAXAttributeRead.copyElement(system, kAXFocusedApplicationAttribute, context: context) else { return false }
             var pid: pid_t = 0
-            guard AXUIElementGetPid(app, &pid) == .success,
+            guard unsafe AXUIElementGetPid(app, &pid) == .success,
                   NSRunningApplication(processIdentifier: pid)?.bundleIdentifier == MacWakeGuard.loginWindowBundleID else { return false }
             AXUIElementSetMessagingTimeout(app, 0.2)
             guard let field = MacAXAttributeRead.copyElement(app, kAXFocusedUIElementAttribute, context: context) else { return false }

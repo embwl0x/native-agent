@@ -16,8 +16,8 @@ final class ChatBox {
 
     private(set) var draft = MobileChatDraft()
     var session: String? { draft.session }
-    private(set) var photos: [PendingPhotoAttachment] = []
-    private(set) var files: [MultimodalAttachment] = []
+    private(set) var photos: [String: ChatPhotoPreview] = [:]
+    private(set) var attachments: [MultimodalAttachment] = []
     var isFocused = false
     var picker: AttachmentPicker?
     var presented: AttachmentSource?
@@ -27,11 +27,11 @@ final class ChatBox {
     var isLoadingPhotos: Bool { draft.preparing == .photos || draft.preparing == .camera }
     var isPreparing: Bool { draft.preparing != nil }
     var hasDraft: Bool {
-        !draft.isEmpty || draft.inHand != nil || !photos.isEmpty || !files.isEmpty || isPreparing
+        !draft.isEmpty || draft.inHand != nil || !attachments.isEmpty || isPreparing
     }
 
     var ready: Bool { isForShown && !store.isSwitchingSession && !isPreparing }
-    var canSend: Bool { ready && (draft.hasText || !photos.isEmpty || !files.isEmpty) }
+    var canSend: Bool { store.currentPairing != nil && ready && (draft.hasText || !attachments.isEmpty) }
 
     var isForShown: Bool { session == store.queueSessionKey(store.selectedSessionID) }
 
@@ -74,13 +74,13 @@ final class ChatBox {
         reload()
     }
 
-    func answer(_ ask: PhoneRoom.Ask, for target: Destination, using client: PairedMacClient) {
+    func answer(_ ask: PhoneRoom.Ask, for target: Destination) {
         switch ask {
         case .about(let held): hold(held, for: target)
         case .attach: choose(.files, for: target)
         case .compose where stillShowing(target): isFocused = true
         case .talk where stillShowing(target): VoiceLine.shared.tap(from: self)
-        case .stop where stillShowing(target): store.stop(client: client)
+        case .stop where stillShowing(target): store.stop()
         case .compose, .talk, .stop:
             store.errorBanner = "I couldn’t do that because the conversation changed."
         }
@@ -96,7 +96,7 @@ final class ChatBox {
         if held != nil, stillShowing(target) { isFocused = true }
     }
 
-    func edit(_ target: Destination, adding prepared: [PendingPhotoAttachment] = [], files added: [MultimodalAttachment] = [],
+    func edit(_ target: Destination, adding prepared: [String: ChatPhotoPreview] = [:], files added: [MultimodalAttachment] = [],
               _ change: (inout ChatDraft) -> Void) {
         guard let place = resolve(target), !ChatSample.isOn else { return }
         var kept = store.draft(in: place) ?? ChatDraft(pairing: target.pairing ?? "", session: place, text: "", attachments: [], controls: .phone)
@@ -113,17 +113,19 @@ final class ChatBox {
     private var visible: ChatDraft? {
         guard !ChatSample.isOn, ready, let session else { return nil }
         return ChatDraft(pairing: store.currentPairing ?? "", session: session, text: draft.text,
-                         attachments: photos.map(\.attachment) + files, controls: .phone, inHand: draft.inHand)
+                         attachments: store.draft(in: session)?.attachments ?? [], controls: .phone, inHand: draft.inHand)
     }
 
-    func lift(for id: UUID) {
-        guard let visible, !visible.isEmpty else { return }
+    func lift(for id: UUID, replyingTo reply: InHand?) {
+        guard var visible else { return }
+        if let reply { visible.inHand = reply }
+        guard !visible.isEmpty else { return }
         store.speakingDrafts.append((id, visible))
         clear()
     }
 
-    func send(using client: PairedMacClient) -> Bool {
-        guard canSend, let visible, case .accepted = store.submit(visible, client: client) else { return false }
+    func send(using client: PairedMacClient, viewpoint: MessageViewpoint?) -> Bool {
+        guard canSend, let visible, case .accepted = store.submit(visible, client: client, viewpoint: viewpoint) else { return false }
         clear()
         return true
     }
@@ -141,11 +143,11 @@ final class ChatBox {
         editors.removeAllObjects()
         draft.changed = nil
         draft = MobileChatDraft()
-        photos = []
-        files = []
+        photos = [:]
+        attachments = []
     }
 
-    func reload(adding prepared: [PendingPhotoAttachment] = [], files added: [MultimodalAttachment] = []) {
+    func reload(adding prepared: [String: ChatPhotoPreview] = [:], files added: [MultimodalAttachment] = []) {
         guard !ChatSample.isOn else { return }
         guard let session else { return restore() }
         let kept = store.draft(in: session)
@@ -153,20 +155,35 @@ final class ChatBox {
         draft.put(kept?.text ?? "")
         draft.inHand = kept?.inHand
         draft.changed = { [store, controls = ChatRuntimeControls.phone] text in store.keepDraft(text, controls: controls, session: session) }
-        var keptPhotos: [PendingPhotoAttachment] = [], keptFiles: [MultimodalAttachment] = []
-        let available = photos + prepared
-        let documents = Set((files + added).map(\.id))
-        for attachment in kept?.attachments ?? [] {
-            if let photo = available.first(where: { $0.id == attachment.id }) {
-                keptPhotos.append(photo)
-            } else if !documents.contains(attachment.id), attachment.type == "image", let bytes = Data(base64Encoded: attachment.base64),
-                      let thumbnail = MobileChatAttachmentPreparation.thumbnail(from: bytes, maxDimension: 240) {
-                keptPhotos.append(PendingPhotoAttachment(id: attachment.id, attachment: attachment, thumbnail: thumbnail))
-            } else {
-                keptFiles.append(attachment)
+        let documents = Set(added.map(\.id))
+        var previews: [String: ChatPhotoPreview] = [:]
+        for attachment in kept?.attachments ?? [] where attachment.type == "image" {
+            let id = attachment.id
+            if let photo = photos[id] ?? prepared[id] {
+                previews[id] = photo
+            } else if !documents.contains(id), !attachments.contains(where: { $0.id == id }) {
+                Task { [weak self] in
+                    let thumbnail = await Task.detached(priority: .userInitiated) {
+                        (try? OutgoingAttachments.data(attachment)).flatMap { MobileChatAttachmentPreparation.thumbnail(from: $0, maxDimension: 240) }
+                    }.value
+                    guard let self, let thumbnail, self.attachments.contains(where: { $0.id == id }) else { return }
+                    self.photos[id] = ChatPhotoPreview(thumbnail: thumbnail)
+                }
             }
         }
-        photos = keptPhotos
-        files = keptFiles
+        photos = previews
+        attachments = kept?.attachments.map(\.withoutBytes) ?? []
+    }
+}
+
+@MainActor @Observable
+final class FirstQuestion {
+    static let shared = FirstQuestion()
+    private(set) var saved: ChatDraft?
+
+    func committed(_ drafts: [ChatDraft]) {
+        guard saved != nil || ChatStore.shared.currentPairing == nil else { return }
+        let question = drafts.first { $0.pairing.isEmpty && $0.session == ChatStore.nilQueueSessionKey }
+        if saved != question { saved = question }
     }
 }

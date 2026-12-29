@@ -125,7 +125,7 @@ public struct ConnectorActions: Sendable {
         let maxEntryChars = try Self.connectorInputInt(input["maxEntryChars"], default: 2_000, min: 500, max: 10_000)
         let path = CodexHandoff.path
         var entry = stat()
-        let exists = stat(path.path, &entry) == 0
+        let exists = unsafe stat(path.path, &entry) == 0
         if !exists, errno != ENOENT {
             throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno), userInfo: [NSFilePathErrorKey: path.path])
         }

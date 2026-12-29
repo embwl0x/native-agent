@@ -1,7 +1,16 @@
+import AppKit
 import Foundation
 import Observation
 import NativeAgentShared
 // Blueprint: | `AppModel+ChatSessions.swift` | Local drafts with attachments held from the moment they arrive, a failed or gone one remembered only while something holds it and replaced by its own name attached again, a conversation spoken in from here never the empty room until nothing sent stands in it or the body counts its messages, and a cleared conversation's marks and sent bubbles from before the clear forgotten, and composer compare-and-set calls |
+
+struct ComposerSubmission {
+    var snapshot: ComposerSnapshot
+    let clips: [String: DictatedSpan]
+    let offer: DraftOffer?
+    let cardShown: String?
+    let viewpoint: MessageViewpoint?
+}
 
 @MainActor
 extension AppModel {
@@ -84,6 +93,7 @@ extension AppModel {
     var heldAttachments: Set<String> {
         var held = Set(chatPendingAttachments.values.joined().lazy.map(\.id))
         for message in chatSent.values.joined() { held.formUnion(message.attachments.lazy.map(\.id)) }
+        for capture in chatCapturing.values { held.formUnion(capture.snapshot.attachments.lazy.map(\.id)) }
         return held
     }
 
@@ -160,6 +170,22 @@ extension AppModel {
         return editFaceComposer(.init(session: session, text: text, attachments: before.attachments,
             expectedRevision: before.revision, expectedEditedAt: before.editedAt, existingAttachmentIDs: before.attachments.map(\.id)))
     }
+
+    func sentFrom(_ session: String) -> MessageViewpoint? {
+        TranscriptTextView.standing(in: NSApp.keyWindow, for: session)?.sentFromHere
+    }
+
+    func submission(in session: String) -> ComposerSubmission {
+        submission(in: session, viewpoint: sentFrom(session))
+    }
+
+    func submission(in session: String, viewpoint: MessageViewpoint?) -> ComposerSubmission {
+        let draft = composerDraft(for: session)
+        return ComposerSubmission(snapshot: readFaceComposer(session: session), clips: draft.clips, offer: draft.untouchedOffer, cardShown: writing.named[session]?.line,
+                                  viewpoint: viewpoint)
+    }
+
+    func capturing(in session: String) -> Bool { chatCapturing.values.contains { $0.snapshot.session == session } }
 
     func readFaceComposer(session: String) -> ComposerSnapshot {
         let draft = composerDraft(for: session)

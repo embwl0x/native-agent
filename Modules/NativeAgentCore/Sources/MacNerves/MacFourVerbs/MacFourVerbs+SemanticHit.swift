@@ -105,7 +105,8 @@ extension MacFourVerbs {
     }
 
     static func byHandOnly(_ once: ActOnce, _ candidate: ActTarget) -> Bool {
-        guard once.holding == nil, once.button == nil, !candidate.isSupplemental, candidate.frame != nil else { return false }
+        guard once.holding == nil, once.button == nil, candidate.frame != nil,
+              !candidate.isSupplemental || (candidate.mark != nil && candidate.sourceAXPath != nil) else { return false }
         switch once.verb {
         case .click: return !candidate.actions.contains("AXPress")
         case .open: return true
@@ -114,22 +115,15 @@ extension MacFourVerbs {
     }
 
     func hitRoute(_ once: ActOnce, sighting: Sighting, candidate: ActTarget, version: String?, turn: Turn, context: MacOperationContext) async -> MacFourVerbsReply? {
+        func supplemental(button: String? = nil) async -> MacFourVerbsReply {
+            await performSupplementalSemantic(once.verb, direction: once.direction, scrollAmount: once.amount,
+                candidate: candidate, target: once.target, text: once.text, holding: once.holding, button: button,
+                attention: once.attention, before: sighting, turn: turn, context: context)
+        }
         let physicalScroll = once.verb == .scroll
             && (once.target.isEmpty || once.amount > 0 || once.direction.isHorizontal || Self.physicalScrollKinds.contains(candidate.kind))
             && (once.amount > 0 || once.direction.isHorizontal || candidate.kind == "web area" || candidate.frame != nil)
-        if physicalScroll {
-            return await performSupplementalSemantic(
-                once.verb,
-                direction: once.direction,
-                scrollAmount: once.amount,
-                candidate: candidate,
-                target: once.target,
-                text: once.text,
-                holding: once.holding,
-                attention: once.attention,
-                before: sighting
-            , turn: turn, context: context)
-        }
+        if physicalScroll { return await supplemental() }
         var learnedPointer = false
         if once.verb == .click, once.holding == nil, once.button == nil, candidate.frame != nil {
             learnedPointer = await pressesByPointer(candidate, in: sighting, ways: once.ways, version: version)
@@ -143,33 +137,12 @@ extension MacFourVerbs {
                     detail: ["error": .string("holding_not_supported_for_type")]
                 )
             }
-            let reply = await performSupplementalSemantic(
-                once.verb,
-                direction: once.direction,
-                scrollAmount: once.amount,
-                candidate: candidate,
-                target: once.target,
-                text: once.text,
-                holding: once.holding,
-                button: pressButton,
-                attention: once.attention,
-                before: sighting,
-                turn: turn, context: context)
+            let reply = await supplemental(button: pressButton)
             guard learnedPointer else { return reply }
             return MacFourVerbsReply(ok: reply.ok, text: reply.text, detail: reply.detail.merging(["route": .string("pointer")]) { _, new in new })
         }
         if candidate.isSupplemental {
-            let reply = await performSupplementalSemantic(
-                once.verb,
-                direction: once.direction,
-                scrollAmount: once.amount,
-                candidate: candidate,
-                target: once.target,
-                text: once.text,
-                holding: once.holding,
-                attention: once.attention,
-                before: sighting
-            , turn: turn, context: context)
+            let reply = await supplemental()
             guard once.reobservedAfterTransientMiss else { return reply }
             var detail = reply.detail
             detail["dynamic_reobserved"] = .bool(true)

@@ -244,11 +244,15 @@ public enum MacScreenViewTextRedaction {
         if let state = attributes.state { object["state"] = .string(state) }
         if let frame = attributes.frame { object["frame"] = frame.toJSON() }
         if let summary = attributes.listSummary { object["list_summary"] = .string(summary) }
-        if let title = attributes.title {
-            object["title"] = redactedLegendString(title, valueChars: valueChars, caption: context.caption(for: title, of: node))
-        }
-        object["value"] = redactedNodeValue(attributes, valueChars: valueChars, caption: context.caption(at: node.path))
+        let text = redactedNodeText(node, valueChars: valueChars, context: context)
+        object["title"] = text.title
+        object["value"] = text.value
         return object
+    }
+
+    static func redactedNodeText(_ node: MacAXNode, valueChars: Int, context: NodeSecretContext) -> (title: JSONValue?, value: JSONValue?) {
+        let title = node.attributes.title.map { redactedLegendString($0, valueChars: valueChars, caption: context.caption(for: $0, of: node)) }
+        return (title, redactedNodeValue(node.attributes, valueChars: valueChars, caption: context.caption(at: node.path)))
     }
 
     static func redactedNodeValue(

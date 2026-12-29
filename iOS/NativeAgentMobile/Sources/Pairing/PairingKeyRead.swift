@@ -16,16 +16,16 @@ enum PairingKeyRead: Equatable, Sendable {
         }
     }
 
-    var line: String? {
+    func line(_ check: String) -> String? {
         switch self {
         case .here, .phoneStorage: nil
         case .notPublished:
-            "I can’t find your Mac’s pairing key in iCloud yet. \(NAPairingConfirmation.noAnswer) Then tap Check for Mac."
-        case .offline: "This iPhone is offline. Connect it to Wi-Fi or cellular, then tap Check for Mac."
+            "Open NativeAgent on your Mac with the same iCloud account. Then tap \(check)."
+        case .offline: "This \(PhoneDevice.name) is offline. Connect it to Wi-Fi or cellular, then tap \(check)."
         case .account:
-            "I can’t use iCloud on this iPhone. In Settings, sign in with your Mac’s Apple Account, then tap Check for Mac."
-        case .installation: "This copy of NativeAgent isn’t allowed to use iCloud. Install the current version on this iPhone."
-        case .service: "iCloud couldn’t give me your Mac’s key. Tap Check for Mac to try again."
+            "I can’t use iCloud on this \(PhoneDevice.name). In Settings, sign in with your Mac’s Apple Account, then tap \(check)."
+        case .installation: "This copy of NativeAgent isn’t allowed to use iCloud. Install the current version on this \(PhoneDevice.name)."
+        case .service: "iCloud couldn’t give me your Mac’s key. Tap \(check) to try again."
         }
     }
 }

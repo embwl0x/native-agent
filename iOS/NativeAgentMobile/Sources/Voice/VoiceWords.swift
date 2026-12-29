@@ -66,11 +66,12 @@ struct VoiceWords: View {
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .accessibilityElement(children: .combine)
-        .accessibilityLabel("You are saying")
+        .accessibilityLabel(line.paused == nil ? "You are saying" : "Voice")
         .accessibilityValue([line.words, caption].compactMap(\.self).joined(separator: ". "))
     }
 
     private var caption: String? {
+        if line.paused != nil { return "Listening paused. Tap to turn voice off." }
         if line.isSlidAway { return "Let go to cancel" }
         if let preparation = line.preparation { return preparation }
         guard line.phase == .answering, !line.words.isEmpty else { return nil }

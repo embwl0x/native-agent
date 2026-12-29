@@ -245,7 +245,7 @@ extension AgentScreen {
     }
 
     private static func size(_ bytes: Int) -> String {
-        bytes < 1024 ? "\(bytes) B" : bytes < 1_048_576 ? "\(bytes / 1024) KB" : String(format: "%.1f MB", Double(bytes) / 1_048_576)
+        bytes < 1024 ? "\(bytes) B" : bytes < 1_048_576 ? "\(bytes / 1024) KB" : unsafe String(format: "%.1f MB", Double(bytes) / 1_048_576)
     }
 
 
@@ -254,15 +254,10 @@ extension AgentScreen {
             return screen(["CODE", "no source checkout on this Mac"], [section("RUNS", runs(dataRoot: dataRoot, now: now))],
                 verbs: [("code.run", "run a shell command in the workspace (text)")])
         }
-        let (status, log): (JSONValue, FileSystemActions.GitRun) = await withCheckedContinuation { continuation in
-            DispatchQueue.global(qos: .utility).async {
-                let context = ConnectorActionContext(repoRoot: repo, fileAccess: ["mode": .string("full")], dataRoot: dataRoot,
-                                                    turn: workspace.turn)
-                continuation.resume(returning: (FileSystemActions.gitStatus([:], context, timeout: 3, captureByteLimit: 65_536),
-                    FileSystemActions.runGit(["log", "-3", "--format=%h %ai %s"], cwd: repo, timeout: 3,
-                        label: "git log", context: context, captureByteLimit: 65_536)))
-            }
-        }
+        let context = ConnectorActionContext(repoRoot: repo, fileAccess: ["mode": .string("full")], dataRoot: dataRoot, turn: workspace.turn)
+        let status = await FileSystemActions.gitStatus([:], context, timeout: 3, captureByteLimit: 65_536)
+        let log = await FileSystemActions.runGit(["log", "-3", "--format=%h %ai %s"], cwd: repo, timeout: 3,
+            label: "git log", context: context, captureByteLimit: 65_536)
         let fields = status.objectValue ?? [:], branch = fields["branch"]?.stringValue ?? ""
         let clean = fields["clean"]?.boolValue
         let lines = Set(["staged", "unstaged", "untracked"].flatMap { fields[$0]?.arrayValue ?? [] }).compactMap(\.stringValue).sorted()

@@ -47,7 +47,7 @@ import PersistenceCore
         }
         func record(mark: Double? = nil) throws {
             window?.renew()
-            if let mark { try io.send(["id": id, "type": "progress", "n": mark]) }
+            if let mark { try io.send(["id": id, "type": SenseWire.progress, "n": mark]) }
         }
     }
 
@@ -80,7 +80,7 @@ import PersistenceCore
         guard let ctx = unsafe ctx, let owner = unsafe owner, let pointer = unsafe JSObjectGetPrivate(owner) else { return nil }
         let runtime = unsafe Unmanaged<JavaScriptProgramRuntime>.fromOpaque(pointer).takeUnretainedValue()
         guard let context = runtime.context,
-              let args, count >= 1, let type = unsafe JSValue(jsValueRef: args[0], in: context)?.toString() else { return nil }
+              let args = unsafe args, count >= 1, let type = unsafe JSValue(jsValueRef: args[0], in: context)?.toString() else { return nil }
         do {
             guard runtime.acceptingCalls, count >= 2 else { throw runtime.failure("bad_input", "Missing bridge argument.") }
             return try unsafe runtime.invoke(type, count: count, args: args, in: context)
@@ -110,12 +110,12 @@ import PersistenceCore
     var bindings: [String: JSValue] = [:]
     var builtinNames: Set<String> = []
     private(set) lazy var namespaceClass: JSClassRef = {
-        var definition = kJSClassDefinitionEmpty
-        definition.finalize = { object in
+        var definition = unsafe kJSClassDefinitionEmpty
+        unsafe definition.finalize = { object in
             if let ptr = unsafe JSObjectGetPrivate(object) { unsafe Unmanaged<Namespace>.fromOpaque(ptr).release() }
         }
-        definition.getProperty = { ctx, object, property, exception in
-            guard let ctx = unsafe ctx, let object = unsafe object, let ptr = unsafe JSObjectGetPrivate(object), let property,
+        unsafe definition.getProperty = { ctx, object, property, exception in
+            guard let ctx = unsafe ctx, let object = unsafe object, let ptr = unsafe JSObjectGetPrivate(object), let property = unsafe property,
                   let name = unsafe JSStringCopyCFString(nil, property) else { return nil }
             let namespace = unsafe Unmanaged<Namespace>.fromOpaque(ptr).takeUnretainedValue()
             guard let runtime = namespace.runtime, runtime.acceptingCalls, let context = runtime.context else { return nil }
@@ -137,6 +137,7 @@ import PersistenceCore
         let fresh: Bool
         let source: String
         let kit: String
+        let faceKit: String?
         let callLines: [String: Int]
 
         init(id: String, program: OwnedProgram, fresh: Bool) throws {
@@ -145,6 +146,7 @@ import PersistenceCore
             self.fresh = fresh
             source = program.entry == .functionBody ? "(function () {" + program.source + "\n})" : program.source
             kit = try JavaScriptProgramRuntime.resource(SenseSandboxProfile.partLibrary)
+            faceKit = program.isPart ? try JavaScriptProgramRuntime.resource(SenseSandboxProfile.faceLibrary) : nil
             if let sealed = program.analysis?.callLines {
                 callLines = sealed
             } else {
@@ -170,20 +172,20 @@ import PersistenceCore
     private var updateInput: JSValue?
     private var view: JSValue?
     private var written: JSValue?
-    private var record: SenseRecord?
+    var record: SenseRecord?
     var id = 0
     var callID = 0
-    private var entryProgress = SenseEntryProgress()
-    private var entryType = ""
-    private var address: String?
-    private struct Material {
+    var entryProgress = SenseEntryProgress()
+    var entryType = ""
+    var address: String?
+    struct Material {
         let json: Data
         let isFile: Bool
         var bytes: NSMutableData?
     }
-    private var initialMaterial: Material?
-    private var published = false
-    private var subscribed = false
+    var initialMaterial: Material?
+    var published = false
+    var subscribed = false
     var logBytes = 0
     private var thrown: JSValue?
     private var latched: SenseFailure?
@@ -296,7 +298,7 @@ import PersistenceCore
         acceptingCalls = false
         _ = CFRunLoopRunInMode(.defaultMode, 0, false)
         initialMaterial = nil
-        JSGarbageCollect(context.jsGlobalContextRef)
+        unsafe JSGarbageCollect(context.jsGlobalContextRef)
         if let failure = Self.memoryFailure() { throw failure }
         if let entryFailure { io.fail(id: id, entryFailure, entry: true) }
         else { try io.send(["id": id, "type": "done"]) }
@@ -351,7 +353,7 @@ import PersistenceCore
         created.exceptionHandler = { [weak self] _, exception in self?.thrown = exception }
         let kind = program.kind
         if kind != .sense {
-            guard let setTimeLimit = unsafe Self.setTimeLimit, Self.clearTimeLimit != nil else {
+            guard let setTimeLimit = unsafe Self.setTimeLimit, unsafe Self.clearTimeLimit != nil else {
                 throw failure("unsupported", "JavaScript execution time limits are unavailable.")
             }
             unsafe setTimeLimit(group, 0.25, Self.expired, progressCell)
@@ -376,9 +378,17 @@ import PersistenceCore
             }
             if let inputJSON { settings["input"] = inputJSON }
             guard let binding else { throw failure("bad_input", "Missing program binding.") }
-            let installer = created.evaluateScript(binding.kit, withSourceURL: URL(string: "part-kit.js"))
+            let installer = created.evaluateScript(binding.kit, withSourceURL: URL(string: SenseSandboxProfile.partLibrary))
             if thrown == nil {
-                let installed = installer?.call(withArguments: [namespace("", created), call, settings])
+                var arguments: [Any] = [namespace("", created), call, settings]
+                if let source = binding.faceKit {
+                    guard let kit = created.evaluateScript(source, withSourceURL: URL(string: SenseSandboxProfile.faceLibrary)),
+                          isFunction(kit, in: created), thrown == nil else {
+                        throw failure("engine_start_failed", "Could not load the drawing kit.")
+                    }
+                    arguments.append(kit)
+                }
+                let installed = installer?.call(withArguments: arguments)
                 guard let names = installed?.objectForKeyedSubscript("names")?.toArray() as? [String],
                       let factory = installed?.objectForKeyedSubscript("member"), isFunction(factory, in: created) else {
                     throw failure("engine_start_failed", "Could not install program bindings: \(thrown?.toString() ?? "missing member factory").")
@@ -635,122 +645,12 @@ import PersistenceCore
         return try jsonValue(data as Data, in: context)
     }
 
-    private func jsonValue(_ data: Data, in context: JSContext) throws(SenseFailure) -> JSValue {
+    func jsonValue(_ data: Data, in context: JSContext) throws(SenseFailure) -> JSValue {
         guard let text = String(data: data, encoding: .utf8),
               let string = unsafe JSStringCreateWithCFString(text as CFString) else { throw failure("bad_frame", "Invalid JSON reply payload.") }
         defer { unsafe JSStringRelease(string) }
         guard let value = unsafe JSValueMakeFromJSONString(context.jsGlobalContextRef, string) else { throw failure("bad_frame", "Invalid reply JSON.") }
         return unsafe JSValue(jsValueRef: value, in: context)
-    }
-
-    func senseCall(_ type: String, fields: JSValue, in context: JSContext) throws -> JSValueRef? {
-        func payload() throws -> Data {
-            let data = try unsafe jsonBytes(fields.jsValueRef, context: context)
-            guard data.count <= 2 * 1024 * 1024 else { throw failure("output_limit", "Sense API call exceeds the 2 MiB JSON limit.") }
-            return data
-        }
-        func header() -> [String: Any] {
-            callID += 1
-            return ["id": id, "callID": callID, "type": type]
-        }
-        guard let record else { throw failure("bad_output", "Sense call has no bound record.") }
-        switch type {
-        case "app_read", "act", "state_get", "state_set", "state_delete", "state_list", "state_cas":
-            let data = try payload()
-            guard type != "act" || entryType == "act" else {
-                throw failure("bad_output", "Sense actions are allowed only while answering an act request.")
-            }
-            let response = type == "app_read" ? "app_reply" : type == "act" ? "act_reply" : "state_reply"
-            return try unsafe replyJSON(exchange(header(), replyType: response, payload: data), in: context).jsValueRef
-        case "publish", "notify", "present":
-            let data = try payload()
-            _ = try exchange(header(), replyType: type + "_reply", payload: data)
-            if type == "publish" { published = true }
-            if type != "present" { try progress.record() }
-        case "source_watch":
-            guard record.mode == .live else { throw failure("bad_output", "Only live senses can subscribe.") }
-            var body = header()
-            body["corner"] = record.corner.key
-            guard try exchange(body, replyType: "source_reply")["subscribed"] as? Bool == true else {
-                throw failure("source_unavailable", "Sense source subscription was not acknowledged.")
-            }
-            subscribed = true
-        case "source_read":
-            let target = fields.objectForKeyedSubscript("address")
-            let requested: String?
-            if target?.isNull == true { requested = address }
-            else if target?.isString == true, let text = target?.toString() {
-                _ = try payload()
-                requested = text
-            } else {
-                let value = try JSONValue.parse(payload()).objectValue?["address"]
-                guard value == .null || value?.stringValue != nil else { throw failure("bad_output", "Sense source address must be a string or null.") }
-                requested = value?.stringValue ?? address
-            }
-            var body = header()
-            let value: JSValue
-            if let supplied = initialMaterial, requested == address {
-                if supplied.isFile, supplied.bytes == nil {
-                    body["type"] = "source_copy"
-                    value = try sourceReply(body, in: context)
-                } else {
-                    value = try materialValue(supplied, in: context)
-                    initialMaterial?.bytes = nil
-                }
-                if entryProgress.read(address: requested) {
-                    try io.send(["id": id, "type": "progress", "readAddress": requested.map { $0 as Any } ?? NSNull()])
-                    try progress.record()
-                }
-            } else {
-                body["corner"] = record.corner.key
-                body["address"] = requested.map { $0 as Any } ?? NSNull()
-                value = try sourceReply(body, in: context)
-                if entryProgress.read(address: requested) { try progress.record() }
-            }
-            return unsafe value.jsValueRef
-        case "progress":
-            let field = fields.objectForKeyedSubscript("n")
-            let n: Double? = field?.isNull == true ? nil : (field?.isNumber == true ? field?.toDouble() : .nan)
-            callID += 1
-            if let mark = try entryProgress.advance(to: n) { try progress.record(mark: mark) }
-        case "log":
-            guard let field = fields.objectForKeyedSubscript("text"), field.isString, let text = field.toString() else {
-                throw failure("bad_output", "Sense log requires text.")
-            }
-            guard logBytes + text.utf8.count <= 2048 else {
-                _ = try payload()
-                throw failure("bad_output", "Sense logs exceed 2 KiB.")
-            }
-            var body = header()
-            body["text"] = text
-            logBytes += text.utf8.count
-            try io.send(body)
-        default: throw failure("bad_output", "Unknown sense API call.")
-        }
-        return unsafe JSValueMakeNull(context.jsGlobalContextRef)
-    }
-
-    private func sourceReply(_ body: [String: Any], in context: JSContext) throws -> JSValue {
-        let reply = try exchange(body, replyType: "source_reply")
-        if let material = reply["material"] as? [String: Any], material["kind"] as? String == "file" {
-            return try materialValue(checkedMaterial(material), in: context)
-        }
-        let result = try replyJSON(reply, in: context)
-        switch result.objectForKeyedSubscript("kind")?.toString() {
-        case "text" where result.objectForKeyedSubscript("text")?.isString == true,
-             "accessibility" where result.hasProperty("tree"), "page" where result.hasProperty("snapshot"):
-            return result
-        default: throw failure("bad_input", "Invalid sense material.")
-        }
-    }
-
-    private func materialValue(_ material: Material, in context: JSContext) throws -> JSValue {
-        let result = try jsonValue(material.json, in: context)
-        if let bytes = material.bytes {
-            let array = try unsafe typed(bytes, context.jsGlobalContextRef)
-            result.setValue(unsafe JSValue(jsValueRef: array, in: context), forProperty: "data")
-        }
-        return result
     }
 
     func exchange(_ body: [String: Any], replyType: String, payload: Data? = nil) throws(SenseFailure) -> [String: Any] {
@@ -773,24 +673,6 @@ import PersistenceCore
         } catch { io.fatal(id: id, error) }
         if let rejected { throw rejected }
         return reply
-    }
-
-    private func checkedMaterial(_ material: [String: Any]) throws -> Material {
-        switch material["kind"] as? String {
-        case "file":
-            guard material["path"] is String, let count = material["bytes"] as? Int, count >= 0, count <= 16 * 1024 * 1024,
-                  let bytes = material["data"] as? NSMutableData, bytes.length == count else {
-                throw failure("bad_input", "File material requires its binary attachment (at most 16 MiB).")
-            }
-        case "text": guard material["text"] is String else { throw failure("bad_input", "Text material requires text.") }
-        case "accessibility": guard material["tree"] != nil else { throw failure("bad_input", "Accessibility material requires tree.") }
-        case "page": guard material["snapshot"] != nil else { throw failure("bad_input", "Page material requires snapshot.") }
-        default: throw failure("bad_input", "Unknown sense material kind.")
-        }
-        var fields = material
-        let bytes = fields["data"] as? NSMutableData
-        if bytes != nil { fields["data"] = NSNull() }
-        return Material(json: try PlugFrame.json(JSONValue(fromFoundation: fields)), isFile: bytes != nil, bytes: bytes)
     }
 
     private func isFunction(_ value: JSValue, in context: JSContext) -> Bool {

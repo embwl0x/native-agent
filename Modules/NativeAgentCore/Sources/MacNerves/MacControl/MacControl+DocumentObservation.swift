@@ -484,17 +484,6 @@ extension MacControl {
         guard document.text.isEmpty else { return nil }
         return document.hasIncompletePageCoverage ? "incomplete_document" : "no_text_in_document"
     }
-
-    static func attachRedaction(
-        _ redaction: MacClipboardRead.Redaction,
-        to output: inout [String: JSONValue]
-    ) {
-        output["redacted"] = .bool(redaction.didRedact)
-        guard redaction.didRedact else { return }
-        output["redactions"] = .array(redaction.redactedLines.map { line in
-            .object(["line": .int(Int64(line.line)), "reason": .string(line.reason)])
-        })
-    }
 }
 
 private enum MacScreenReadStep<Value> {

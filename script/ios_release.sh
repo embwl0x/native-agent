@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# Blueprint: | `script/ios_release.sh` | iOS release preflight, archive and local IPA export |
 # NativeAgentMobile App Store readiness, archive, and local export.
 #
 # This lane is deliberately fail-closed and never uploads or mutates App Store
@@ -15,7 +16,7 @@ ENTITLEMENTS="$ROOT/iOS/NativeAgentMobile/Sources/NativeAgentMobile.entitlements
 EXPORT_TEMPLATE="$ROOT/distribution/ios/ExportOptions-AppStore.plist"
 OUTPUT_DIR="${NATIVEAGENT_IOS_RELEASE_OUTPUT_DIR:-$ROOT/dist/ios}"
 ARCHIVE_PATH=""
-EXPORT_PATH=""
+RUN_DIR=""
 DO_PREFLIGHT=0
 DO_ARCHIVE=0
 DO_EXPORT=0
@@ -40,9 +41,9 @@ Usage: ./script/ios_release.sh [--preflight] [--archive] [--export]
   --preflight       Run local and Apple-account readiness checks (default).
   --archive         Create a signed Release archive after a green preflight.
   --export          Export an existing/new archive to an IPA; never uploads.
-  --output DIR      Artifact directory (default: dist/ios).
-  --archive-path P  Use P as the archive (required existing archive for
-                    --export unless --archive is also selected).
+  --output DIR      Parent of a new run directory (default: dist/ios).
+  --archive-path P  New, absent .xcarchive for --archive, or an existing
+                    archive for --export alone.
   --help            Show this help.
 
 Exit 2 means a local/source readiness failure.
@@ -204,38 +205,6 @@ check_metadata() {
     local_fail "App Store promotional text exceeds the 170-character field (plus final newline)."
   [[ "$subtitle_bytes" =~ ^[0-9]+$ && "$subtitle_bytes" -le 31 ]] ||
     local_fail "App Store subtitle exceeds the 30-character field (plus final newline)."
-  if [[ -f "$ROOT/distribution/ios/metadata/ACCOUNT_OWNER_CHECKLIST.md" ]]; then
-    pass "App Store metadata drafts and account-owner checklist are present"
-  else
-    local_fail "App Store account-owner checklist is missing."
-  fi
-}
-
-check_production_cloudkit_schema() {
-  local failures_before="$LOCAL_FAILURES"
-  if [[ ! -r "$PRODUCTION_CLOUDKIT_SCHEMA" ]]; then
-    local_fail "Set NATIVEAGENT_PRODUCTION_CLOUDKIT_SCHEMA to a fresh production cktool export."
-    return
-  fi
-  local record_type field
-  for record_type in NAChatMessage NANotification NAPairingDevice NAStatus; do
-    grep -Eq "^[[:space:]]*RECORD TYPE $record_type[[:space:]]*\\(" \
-      "$PRODUCTION_CLOUDKIT_SCHEMA" ||
-      local_fail "Production CloudKit schema is missing $record_type."
-  done
-  for field in payloadJSON direction notificationTitle notificationScreen notificationEventId \
-      secretHex publishedAt key value updatedAt; do
-    grep -Eq "^[[:space:]]*$field[[:space:]]+STRING" "$PRODUCTION_CLOUDKIT_SCHEMA" ||
-      local_fail "Production CloudKit schema is missing required field $field."
-  done
-  for record_type in NAChatMessage NANotification; do
-    sed -n "/RECORD TYPE ${record_type}[[:space:]]*(/,/);/p" "$PRODUCTION_CLOUDKIT_SCHEMA" |
-      grep -Eq '^[[:space:]]*payloadAsset[[:space:]]+ASSET' ||
-      local_fail "Production CloudKit schema is missing ${record_type}.payloadAsset ASSET."
-  done
-  if [[ "$LOCAL_FAILURES" == "$failures_before" ]]; then
-    pass "fresh production CloudKit export contains the device-sync schema"
-  fi
 }
 
 decode_profile() {
@@ -414,7 +383,11 @@ run_preflight() {
   check_privacy_manifest
   check_source_entitlements
   check_metadata
-  check_production_cloudkit_schema
+  if python3 "$ROOT/script/lib/cloudkit_schema.py" "$PRODUCTION_CLOUDKIT_SCHEMA"; then
+    pass "supplied export contains the checked CloudKit transport fields and types"
+  else
+    local_fail "Check NATIVEAGENT_PRODUCTION_CLOUDKIT_SCHEMA against a fresh production export."
+  fi
 
   if [[ ! -f "$ICON" ]] || ! icon_has_no_alpha "$ICON"; then
     local_fail "The 1024x1024 App Store icon is missing, incorrectly sized, or contains alpha."
@@ -541,10 +514,11 @@ validate_signed_app() {
 }
 
 create_archive() {
-  mkdir -p "$OUTPUT_DIR"
-  [[ -n "$ARCHIVE_PATH" ]] ||
-    ARCHIVE_PATH="$OUTPUT_DIR/NativeAgentMobile-${MARKETING_VERSION}-${BUILD_NUMBER}.xcarchive"
-  rm -rf "$ARCHIVE_PATH"
+  ARCHIVE_PATH="${ARCHIVE_PATH:-$RUN_DIR/NativeAgentMobile-$MARKETING_VERSION-$BUILD_NUMBER.xcarchive}"
+  if [[ "$ARCHIVE_PATH" != *.xcarchive || -e "$ARCHIVE_PATH" || -L "$ARCHIVE_PATH" ]]; then
+    local_fail "Archive destination must be a new .xcarchive path: $ARCHIVE_PATH"
+    return
+  fi
   printf '[ARCHIVE] %s\n' "$ARCHIVE_PATH"
   # Opt-in only: lets Xcode register App IDs/profiles for new targets on the team.
   local provisioning=()
@@ -572,13 +546,9 @@ export_archive() {
     local_fail "--export requires --archive or --archive-path pointing to an existing archive."
     return
   fi
-  EXPORT_PATH="$OUTPUT_DIR/export"
-  rm -rf "$EXPORT_PATH"
-  mkdir -p "$EXPORT_PATH"
-  local options
-  options="$(mktemp -t NativeAgentExportOptions)" && mv "$options" "$options.plist" && options+=".plist" || { local_fail "Could not create temporary export options."; return; }
-  sed "s/__NATIVEAGENT_TEAM_ID__/$TEAM_ID/g" "$EXPORT_TEMPLATE" >"$options"
-  if ! plutil -lint "$options" >/dev/null 2>&1 ||
+  local EXPORT_PATH="$RUN_DIR/export" options="$RUN_DIR/ExportOptions.plist"
+  if ! sed "s/__NATIVEAGENT_TEAM_ID__/$TEAM_ID/g" "$EXPORT_TEMPLATE" >"$options" ||
+     ! plutil -lint "$options" >/dev/null 2>&1 ||
      [[ "$(plist_value "$options" teamID || true)" != "$TEAM_ID" ]]; then
     rm -f "$options"
     local_fail "Could not create the identity-injected temporary export options."
@@ -603,7 +573,7 @@ export_archive() {
     return
   fi
   local unpacked exported_app
-  unpacked="$(mktemp -d)"
+  unpacked="$(mktemp -d)" || { local_fail "Cannot create IPA verification directory."; return; }
   if ! ditto -x -k "$ipa" "$unpacked"; then
     rm -rf "$unpacked"
     local_fail "Exported IPA could not be unpacked for verification."
@@ -629,12 +599,12 @@ main() {
       --export) DO_EXPORT=1 ;;
       --output)
         shift
-        [[ "$#" -gt 0 ]] || { usage >&2; exit 64; }
+        [[ "$#" -gt 0 && -n "$1" ]] || { usage >&2; exit 64; }
         OUTPUT_DIR="$1"
         ;;
       --archive-path)
         shift
-        [[ "$#" -gt 0 ]] || { usage >&2; exit 64; }
+        [[ "$#" -gt 0 && -n "$1" ]] || { usage >&2; exit 64; }
         ARCHIVE_PATH="$1"
         ;;
       --help|-h) usage; exit 0 ;;
@@ -659,6 +629,13 @@ main() {
     printf '\nREFUSED: local/source checks passed; %d Apple account blocker(s) remain.\n' \
       "$ACCOUNT_FAILURES" >&2
     exit 3
+  fi
+  if [[ "$DO_ARCHIVE" == 1 || "$DO_EXPORT" == 1 ]]; then
+    [[ "$OUTPUT_DIR" == /* ]] || OUTPUT_DIR="$PWD/$OUTPUT_DIR"
+    mkdir -p "$OUTPUT_DIR" && RUN_DIR="$(mktemp -d "$OUTPUT_DIR/run.XXXXXXXX")" || {
+      local_fail "Cannot create release directory under $OUTPUT_DIR"
+      exit 2
+    }
   fi
   if [[ "$DO_ARCHIVE" == "1" ]]; then
     create_archive

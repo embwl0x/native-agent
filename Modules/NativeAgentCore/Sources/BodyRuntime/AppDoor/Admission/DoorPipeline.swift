@@ -7,7 +7,7 @@ import NativeAgentCore
 import PersistenceCore
 import DeskCore
 import ProviderRouting
-// Blueprint: | `DoorPipeline.swift` | File ceiling, Trust, exact replay and approval settlement for each call |
+// Blueprint: | `DoorPipeline.swift` | Judge a bound call under the file ceiling, Trust, replay and approvals |
 
 public struct DoorPolicy: Sendable {
     let fileAccess: String
@@ -63,10 +63,6 @@ public struct DoorPipeline: ToolDispatchClient {
         return await endpoint.preApprovalRefusal(turn: turn, invocation: scoped, tool: tool, input: input, surface: surface)
     }
 
-    public func approvalCardReason(tool: String, input: [String: JSONValue], surface: String) async -> String? {
-        await endpoint.approvalCardReason(tool: tool, input: input, surface: surface)
-    }
-
     static func sharedFileAccess(_ requested: String) -> String {
         let saved = UserDefaults.standard.string(forKey: "chatFileAccess") ?? "auto"
         guard let savedMode = ICloudChatFileAccessPolicy.Mode(saved) else { return "invalid saved chatFileAccess: \(saved)" }
@@ -97,15 +93,22 @@ public struct DoorPipeline: ToolDispatchClient {
         }
         turn[PermissionLaw.BoundPersonCall.self] = nil
         do {
-            if let error = try PermissionLaw.requestFileAccessRefusal(tool: tool, input: input, turn: turn) { throw error }
+            if let refusal = try await fileCeilingRefusal(tool: tool, input: input, surface: surface, turn: turn) { return refusal }
             return try await canonicalize(tool: tool, input: input, surface: surface, turn: turn, invocation: invocation)
         } catch {
             guard ChatToolDispatchTracer.abilityName(tool: tool, input: input) != nil else { throw error }
-            var refusal = ChatToolOutcome.failure(error: error, tool: tool).objectValue ?? [:]
-            refusal["checker"] = .string("request_file_access")
             return await ChatToolDispatchTracer.traceUndispatched(turn: turn, tool: tool, input: input, surface: surface,
-                result: .object(refusal), dataRoot: dataRoot)
+                result: ChatToolOutcome.failure(error: error, tool: tool), dataRoot: dataRoot)
         }
+    }
+
+    func fileCeilingRefusal(tool: String, input: [String: JSONValue], surface: String, turn: Turn) async throws -> JSONValue? {
+        guard let error = try PermissionLaw.requestFileAccessRefusal(tool: tool, input: input, turn: turn) else { return nil }
+        guard ChatToolDispatchTracer.abilityName(tool: tool, input: input) != nil else { throw error }
+        var refusal = ChatToolOutcome.failure(error: error, tool: tool).objectValue ?? [:]
+        refusal["checker"] = .string("request_file_access")
+        return await ChatToolDispatchTracer.traceUndispatched(turn: turn, tool: tool, input: input, surface: surface,
+            result: .object(refusal), dataRoot: dataRoot)
     }
 
     func audit(_ envelope: SecurityToolEnvelope, turn: Turn) async {
@@ -138,7 +141,7 @@ public struct DoorPipeline: ToolDispatchClient {
         return result
     }
 
-    func dispatchNormalized(tool: String, input: [String: JSONValue], surface: String, turn: Turn, work: ChatTurnWork) async throws -> JSONValue {
+    func judgeCall(tool: String, input: [String: JSONValue], surface: String, turn: Turn, work: ChatTurnWork) async throws -> JSONValue {
         let approvedBody = work.authoredCall?.tool == tool && turn.personAct?.admitsBody(tool: tool, input: input) == true
         let turn = PermissionLaw.admitting(tool: tool, input: input, turn: turn)
         if let refusal = await endpoint.unrecognizedAppActionRefusal(tool: tool, input: input, surface: surface,

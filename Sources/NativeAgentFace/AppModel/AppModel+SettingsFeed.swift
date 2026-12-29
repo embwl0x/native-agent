@@ -12,12 +12,7 @@ extension AppModel {
         }
     }
     func committedFaceAct(_ act: FaceAct) async throws -> CommittedResult {
-        let reply = try await checkedFaceAct(act)
-        let result: CommittedResult
-        switch reply {
-        case .committed(let value): result = value
-        default: throw PartCallError(code: "unconfirmed_reply", message: "I have not confirmed this operation's committed result.")
-        }
+        let result = try await checkedFaceAct(act).confirmedCommit()
         if let failure = result.publicationFailure { setFailureStatus(failure, action: "publish the saved result") }
         return result
     }

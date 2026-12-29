@@ -81,10 +81,7 @@ enum CommandPaletteInventory {
     }
 
     static func conversations(_ sessions: [NativeAgentShared.ChatSession]) -> [PaletteCandidate] {
-        sessions.filter { $0.archived != true }.sorted {
-            let lhs = $0.updatedAt ?? $0.createdAt, rhs = $1.updatedAt ?? $1.createdAt
-            return lhs == rhs ? $0.id < $1.id : lhs > rhs
-        }.map { conversation($0, detail: ChatShellConversationRow.preview(for: $0)) }
+        sessions.filter { $0.archived != true }.recentFirst { $0.id < $1.id }.map { conversation($0, detail: ChatShellConversationRow.preview(for: $0)) }
     }
 
     static func conversation(_ session: NativeAgentShared.ChatSession, detail: String) -> PaletteCandidate {

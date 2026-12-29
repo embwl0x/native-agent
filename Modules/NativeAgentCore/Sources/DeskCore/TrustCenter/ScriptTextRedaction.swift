@@ -57,7 +57,8 @@ struct ScriptTextRedaction {
     func shown(_ source: String) -> String? {
         let bytes = Array(source.utf8)
         guard let (tokens, comments) = Self.tokens(bytes) else { return nil }
-        guard let texts = placed(tokens) else { return nil }
+        var placement = Placement(rules: self, tokens: tokens)
+        guard let texts = placement.placed() else { return nil }
         let hidden = texts.filter { !$0.safe }
         let long = hidden.map { tokens[$0.token].text }.filter { $0.count >= 4 }
         let short = Set(hidden.filter(\.secret).map { tokens[$0.token].text }.filter { $0.count < 4 && $0.contains(where: Self.isLetter) })
@@ -93,7 +94,9 @@ struct ScriptTextRedaction {
         return !secret && (text.count <= 3 && !text.contains(where: Self.isLetter) || isAction(text))
     }
 
-    private func placed(_ tokens: [Token]) -> [Text]? {
+    private struct Placement {
+        let rules: ScriptTextRedaction
+        let tokens: [Token]
         var frames = [Frame(shape: .block, open: -1)]
         var texts: [Text] = []
         var uses: [String: Bool] = [:]
@@ -105,144 +108,151 @@ struct ScriptTextRedaction {
             tokens.indices.contains(index) && tokens[index].kind == .mark && tokens[index].text == value
         }
         func isOpen(_ name: String) -> Bool {
-            guard let frame = frames.last, frame.door, !secretNames.contains(name) else { return false }
-            return frame.action.map { takes($0, name) } ?? argumentNames.contains(name)
+            guard let frame = frames.last, frame.door, !rules.secretNames.contains(name) else { return false }
+            return frame.action.map { rules.takes($0, name) } ?? rules.argumentNames.contains(name)
         }
         func endsValue(_ index: Int) -> Bool {
             guard tokens.indices.contains(index) else { return true }
             let next = tokens[index]
             return next.kind == .word ? !["in", "instanceof"].contains(next.text) : [";", ",", "}"].contains(next.text)
         }
-        func used(_ name: String, safe: Bool) {
+        mutating func used(_ name: String, safe: Bool) {
             uses[name] = (uses[name] ?? true) && safe
-            if frames[frames.count - 1].secret || secretNames.contains(name) && frames[frames.count - 1].naming { typed.insert(name) }
+            if frames[frames.count - 1].secret || rules.secretNames.contains(name) && frames[frames.count - 1].naming { typed.insert(name) }
         }
-        func close(_ shape: Set<Shape>, at index: Int) -> Frame? {
+        mutating func close(_ shape: Set<Shape>, at index: Int) -> Frame? {
             guard frames.count > 1, let frame = frames.last, shape.contains(frame.shape) else { return nil }
             frames.removeLast()
             return frame
         }
 
-        for (index, token) in tokens.enumerated() {
-            let safe = frames[frames.count - 1].safe, secret = frames[frames.count - 1].secret
-            switch token.kind {
-            case .number:
-                chain = nil
-                texts.append(Text(token: index, safe: !secret, secret: secret, name: named(tokens, literal: index, after: index + 1, ends: endsValue)))
-            case .pattern:
-                chain = nil
-                let read = isMark(index + 1, ".") && text(index + 2).map { ["test", "exec"].contains($0) } != true
-                texts.append(Text(token: index, safe: !secret && !read || plain(token.text, secret: true)))
-            case .word:
-                if isMark(index - 1, ".") || isMark(index - 1, "?.") {
-                    chain?.append(token.text)
-                    continue
-                }
-                chain = [token.text]
-                if frames[frames.count - 1].naming {
-                    if isMark(index + 1, ":") { continue }
-                    if isMark(index + 1, ",") || isMark(index + 1, "}") {
-                        used(token.text, safe: isOpen(token.text))
+        mutating func placed() -> [Text]? {
+            for (index, token) in tokens.enumerated() {
+                let safe = frames[frames.count - 1].safe, secret = frames[frames.count - 1].secret
+                switch token.kind {
+                case .number:
+                    chain = nil
+                    texts.append(Text(token: index, safe: !secret, secret: secret, name: rules.named(tokens, literal: index, after: index + 1, ends: endsValue)))
+                case .pattern:
+                    chain = nil
+                    let read = isMark(index + 1, ".") && text(index + 2).map { ["test", "exec"].contains($0) } != true
+                    texts.append(Text(token: index, safe: !secret && !read || rules.plain(token.text, secret: true)))
+                case .word:
+                    if isMark(index - 1, ".") || isMark(index - 1, "?.") {
+                        chain?.append(token.text)
                         continue
                     }
-                }
-                if let kind = text(index - 1), tokens[index - 1].kind == .word, ["const", "let", "var"].contains(kind) { continue }
-                used(token.text, safe: safe)
-            case .string:
-                chain = nil
-                if frames[frames.count - 1].naming, isMark(index + 1, ":") {
-                    let known = argumentNames.contains(token.text) || secretNames.contains(token.text)
-                    let nested = frames[frames.count - 1].door && frames[frames.count - 1].action == nil
-                    texts.append(Text(token: index, safe: known || nested || plain(token.text, secret: false)))
-                    continue
-                }
-                var kept = safe || plain(token.text, secret: secret)
-                if frames[frames.count - 1].shape == .index, isMark(index - 1, "["), isMark(index + 1, "]") { kept = true }
-                if index >= 3, tokens[index - 1].kind == .mark, Self.compared.contains(tokens[index - 1].text),
-                   tokens[index - 2].kind == .word, isMark(index - 3, ".") || isMark(index - 3, "?.") {
-                    kept = kept || !secretNames.contains(tokens[index - 2].text)
-                }
-                texts.append(Text(token: index, safe: kept, secret: secret, name: named(tokens, literal: index, after: index + 1, ends: endsValue)))
-            case .piece:
-                texts.append(Text(token: index, safe: safe || plain(token.text, secret: secret), secret: secret))
-            case .mark:
-                let before = chain
-                chain = nil
-                switch token.text {
-                case ".", "?.": chain = before
-                case "(":
-                    var frame = Frame(shape: .group, open: index)
-                    if let before, let root = before.first, Self.doors.contains(root) {
-                        frame = Frame(shape: .call, open: index, door: true, action: before.dropFirst().joined(separator: "."))
-                        if frame.action == "call", tokens.indices.contains(index + 1), tokens[index + 1].kind == .string { frame.action = tokens[index + 1].text }
+                    chain = [token.text]
+                    if frames[frames.count - 1].naming {
+                        if isMark(index + 1, ":") { continue }
+                        if isMark(index + 1, ",") || isMark(index + 1, "}") {
+                            used(token.text, safe: isOpen(token.text))
+                            continue
+                        }
                     }
-                    frames.append(frame)
-                case "[":
-                    let parent = frames[frames.count - 1]
-                    if index > 0, Self.endsOperand(tokens[index - 1]) {
-                        frames.append(Frame(shape: .index, open: index, chain: before))
-                    } else {
-                        frames.append(Frame(shape: .array, open: index, door: parent.safe, safe: parent.safe, secret: parent.secret))
-                    }
-                case "{":
-                    let parent = frames[frames.count - 1]
-                    guard index > 0, [.mark, .word].contains(tokens[index - 1].kind), Self.openers.contains(tokens[index - 1].text) else {
-                        frames.append(Frame(shape: .block, open: index))
+                    if let kind = text(index - 1), tokens[index - 1].kind == .word, ["const", "let", "var"].contains(kind) { continue }
+                    used(token.text, safe: safe)
+                case .string:
+                    chain = nil
+                    if frames[frames.count - 1].naming, isMark(index + 1, ":") {
+                        let known = rules.argumentNames.contains(token.text) || rules.secretNames.contains(token.text)
+                        let nested = frames[frames.count - 1].door && frames[frames.count - 1].action == nil
+                        texts.append(Text(token: index, safe: known || nested || rules.plain(token.text, secret: false)))
                         continue
                     }
-                    let given = parent.shape == .call && (isMark(index - 1, "(") || isMark(index - 1, ","))
-                    frames.append(Frame(shape: .object, open: index, door: given || parent.safe, under: parent.secret, secret: parent.secret,
-                                        action: given ? parent.action : nil, naming: true))
-                case "`": frames.append(Frame(shape: .template, open: index, safe: safe, secret: secret))
-                case "``": guard close([.template], at: index) != nil else { return nil }
-                case "${": frames.append(Frame(shape: .index, open: index, safe: safe, secret: secret))
-                case "$}": guard close([.index], at: index) != nil else { return nil }
-                case ")": guard close([.call, .group], at: index) != nil else { return nil }
-                case "]":
-                    guard let frame = close([.array, .index], at: index) else { return nil }
-                    if frame.shape == .index {
-                        if index == frame.open + 2, tokens[index - 1].kind == .string { chain = frame.chain.map { $0 + [tokens[index - 1].text] } }
-                    } else { taken(from: frame.open, next: index + 1) }
-                case "}":
-                    guard let frame = close([.object, .block], at: index) else { return nil }
-                    if frame.shape == .object { taken(from: frame.open, next: index + 1) }
-                case ":":
-                    guard frames[frames.count - 1].naming else { continue }
-                    let name = tokens[index - 1]
-                    frames[frames.count - 1].naming = false
-                    let open = [.word, .string, .number].contains(name.kind) && isOpen(name.text)
-                    frames[frames.count - 1].safe = open
-                    if secretNames.contains(name.text) || !open && frames[frames.count - 1].action?.isEmpty == false { frames[frames.count - 1].secret = true }
-                case "=": frames[frames.count - 1].safe = false
-                case ",":
-                    if frames[frames.count - 1].shape == .object {
-                        frames[frames.count - 1].naming = true
-                        frames[frames.count - 1].safe = false
-                        frames[frames.count - 1].secret = frames[frames.count - 1].under
+                    var kept = safe || rules.plain(token.text, secret: secret)
+                    if frames[frames.count - 1].shape == .index, isMark(index - 1, "["), isMark(index + 1, "]") { kept = true }
+                    if index >= 3, tokens[index - 1].kind == .mark, ScriptTextRedaction.compared.contains(tokens[index - 1].text),
+                       tokens[index - 2].kind == .word, isMark(index - 3, ".") || isMark(index - 3, "?.") {
+                        kept = kept || !rules.secretNames.contains(tokens[index - 2].text)
                     }
-                case "...": frames[frames.count - 1].naming = false
-                default: break
+                    texts.append(Text(token: index, safe: kept, secret: secret, name: rules.named(tokens, literal: index, after: index + 1, ends: endsValue)))
+                case .piece:
+                    texts.append(Text(token: index, safe: safe || rules.plain(token.text, secret: secret), secret: secret))
+                case .mark:
+                    guard mark(token, at: index, safe: safe, secret: secret) else { return nil }
                 }
             }
+
+            guard frames.count == 1 else { return nil }
+            for index in texts.indices {
+                guard let name = texts[index].name else { continue }
+                if typed.contains(name) {
+                    texts[index].secret = true
+                    texts[index].safe = rules.plain(tokens[texts[index].token].text, secret: true)
+                } else if uses[name] == true { texts[index].safe = true }
+            }
+            return texts
         }
 
-        func taken(from open: Int, next: Int) {
+        mutating func mark(_ token: Token, at index: Int, safe: Bool, secret: Bool) -> Bool {
+            let before = chain
+            chain = nil
+            switch token.text {
+            case ".", "?.": chain = before
+            case "(":
+                var frame = Frame(shape: .group, open: index)
+                if let before, let root = before.first, ScriptTextRedaction.doors.contains(root) {
+                    frame = Frame(shape: .call, open: index, door: true, action: before.dropFirst().joined(separator: "."))
+                    if frame.action == "call", tokens.indices.contains(index + 1), tokens[index + 1].kind == .string { frame.action = tokens[index + 1].text }
+                }
+                frames.append(frame)
+            case "[":
+                let parent = frames[frames.count - 1]
+                if index > 0, ScriptTextRedaction.endsOperand(tokens[index - 1]) {
+                    frames.append(Frame(shape: .index, open: index, chain: before))
+                } else {
+                    frames.append(Frame(shape: .array, open: index, door: parent.safe, safe: parent.safe, secret: parent.secret))
+                }
+            case "{":
+                let parent = frames[frames.count - 1]
+                guard index > 0, [.mark, .word].contains(tokens[index - 1].kind), ScriptTextRedaction.openers.contains(tokens[index - 1].text) else {
+                    frames.append(Frame(shape: .block, open: index))
+                    return true
+                }
+                let given = parent.shape == .call && (isMark(index - 1, "(") || isMark(index - 1, ","))
+                frames.append(Frame(shape: .object, open: index, door: given || parent.safe, under: parent.secret, secret: parent.secret,
+                                    action: given ? parent.action : nil, naming: true))
+            case "`": frames.append(Frame(shape: .template, open: index, safe: safe, secret: secret))
+            case "``": guard close([.template], at: index) != nil else { return false }
+            case "${": frames.append(Frame(shape: .index, open: index, safe: safe, secret: secret))
+            case "$}": guard close([.index], at: index) != nil else { return false }
+            case ")": guard close([.call, .group], at: index) != nil else { return false }
+            case "]":
+                guard let frame = close([.array, .index], at: index) else { return false }
+                if frame.shape == .index {
+                    if index == frame.open + 2, tokens[index - 1].kind == .string { chain = frame.chain.map { $0 + [tokens[index - 1].text] } }
+                } else { taken(from: frame.open, next: index + 1) }
+            case "}":
+                guard let frame = close([.object, .block], at: index) else { return false }
+                if frame.shape == .object { taken(from: frame.open, next: index + 1) }
+            case ":":
+                guard frames[frames.count - 1].naming else { return true }
+                let name = tokens[index - 1]
+                frames[frames.count - 1].naming = false
+                let open = [.word, .string, .number].contains(name.kind) && isOpen(name.text)
+                frames[frames.count - 1].safe = open
+                if rules.secretNames.contains(name.text) || !open && frames[frames.count - 1].action?.isEmpty == false { frames[frames.count - 1].secret = true }
+            case "=": frames[frames.count - 1].safe = false
+            case ",":
+                if frames[frames.count - 1].shape == .object {
+                    frames[frames.count - 1].naming = true
+                    frames[frames.count - 1].safe = false
+                    frames[frames.count - 1].secret = frames[frames.count - 1].under
+                }
+            case "...": frames[frames.count - 1].naming = false
+            default: break
+            }
+            return true
+        }
+
+        mutating func taken(from open: Int, next: Int) {
             guard isMark(next, ".") || isMark(next, "?.") || isMark(next, "[") else { return }
             for index in texts.indices.reversed() {
                 guard texts[index].token > open else { break }
-                if [.string, .piece].contains(tokens[texts[index].token].kind), !plain(tokens[texts[index].token].text, secret: false) { texts[index].safe = false }
+                if [.string, .piece].contains(tokens[texts[index].token].kind), !rules.plain(tokens[texts[index].token].text, secret: false) { texts[index].safe = false }
             }
         }
-
-        guard frames.count == 1 else { return nil }
-        for index in texts.indices {
-            guard let name = texts[index].name else { continue }
-            if typed.contains(name) {
-                texts[index].secret = true
-                texts[index].safe = plain(tokens[texts[index].token].text, secret: true)
-            } else if uses[name] == true { texts[index].safe = true }
-        }
-        return texts
     }
 
     private func named(_ tokens: [Token], literal: Int, after: Int, ends: (Int) -> Bool) -> String? {

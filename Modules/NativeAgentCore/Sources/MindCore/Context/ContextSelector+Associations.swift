@@ -4,43 +4,35 @@ import NativeAgentCore
 // Blueprint: | `ContextSelector+Associations.swift` | Verified indirect context pointers and their selection receipt |
 
 extension ContextSelector {
-    struct SelectionUnit {
-        let stableKey: String
-        let atoms: [ContextStoredAtom]
-    }
+    struct Places: Sendable {
+        var remaining: Int
+        let memoryLimit: Int
+        var sourceCounts: [ContextSourceID: Int] = [:]
+        var kindCounts: [ContextAtomKind: Int] = [:]
+        var hasMemoryRoom: Bool { remaining > 0 && kindCounts[.memory, default: 0] < memoryLimit }
 
-    func quotaAllows(
-        _ unit: SelectionUnit,
-        sourceCounts: [ContextSourceID: Int],
-        kindCounts: [ContextAtomKind: Int],
-        memoryAtomRowLimit: Int?
-    ) -> Bool {
-        for atom in unit.atoms {
-            let kind = atom.draft.kind
-            let memoryLane = Self.memoryKinds.contains(kind)
-            if sourceCounts[atom.draft.sourceID, default: 0] + 1
-                > (memoryLane ? configuration.maximumMemoryAtomsPerSource : configuration.maximumAtomsPerSource) { return false }
-            var cap = configuration.maximumAtoms(forKind: memoryLane ? .memory : kind)
-            if memoryLane, let memoryAtomRowLimit {
-                cap = min(cap, memoryAtomRowLimit)
-            }
-            let used = memoryLane
-                ? Self.memoryKinds.reduce(0) { $0 + kindCounts[$1, default: 0] }
-                : kindCounts[kind, default: 0]
-            if used + 1 > cap { return false }
+        mutating func take(_ pointer: ContextAtomPointer) {
+            remaining -= 1
+            sourceCounts[pointer.sourceID, default: 0] += 1
+            kindCounts[ContextSelector.memoryKinds.contains(pointer.kind) ? .memory : pointer.kind, default: 0] += 1
         }
-        return true
     }
 
-    func hasAssociationRoom(in packet: ContextPacket, rowLimit: Int?) -> Bool {
-        let dynamic = packet.selectedItems.filter { !$0.mandatory }
-        let memories = dynamic.filter { Self.memoryKinds.contains($0.pointer.kind) }
-        return dynamic.count < configuration.maximumDynamicAtoms && packet.expandablePointers.count < configuration.maximumDynamicAtoms
-            && memories.count < min(rowLimit ?? Int.max, configuration.maximumAtoms(forKind: .memory))
-            && packet.characterCount < packet.budget.characterLimit
+    func quotaAllows(_ atom: ContextStoredAtom, in places: Places) -> Bool {
+        let kind = atom.draft.kind
+        let memory = Self.memoryKinds.contains(kind)
+        let limit = memory ? configuration.maximumMemoryAtomsPerSource : configuration.maximumAtomsPerSource
+        guard places.remaining > 0,
+              places.sourceCounts[atom.draft.sourceID, default: 0] < limit else { return false }
+        return memory ? places.hasMemoryRoom : places.kindCounts[kind, default: 0] < configuration.maximumAtoms(forKind: kind)
     }
 
-    func addingAssociations(to packet: ContextPacket, seeds: [ContextAtomID], rowLimit: Int?, graph: ContextAssociationGraph,
+    func hasAssociationRoom(in packet: ContextPacket, places: Places) -> Bool {
+        places.hasMemoryRoom
+            && packet.expandablePointers.count < configuration.maximumDynamicAtoms && packet.characterCount < packet.budget.characterLimit
+    }
+
+    func addingAssociations(to packet: ContextPacket, seeds: [ContextAtomID], places: Places, graph: ContextAssociationGraph,
                             verified: Set<ContextAtomID>, studioAllowed: Bool, need: NeedSignal, generation: ContextStoredGeneration) -> ContextPacket {
         let eligible = Set(packet.receipt.eligibility.filter(\.eligible).map(\.atomID)).subtracting(packet.receipt.withheldAgreements.keys)
         let degraded = Set(packet.degradedSources.map(\.sourceID))
@@ -72,19 +64,16 @@ extension ContextSelector {
         let start = DispatchTime.now().uptimeNanoseconds
         let hits = graph.walk(seeds: seeds, partitions: partitions, relations: relations, studio: studio, indirect: indirect)
         let elapsed = Int((DispatchTime.now().uptimeNanoseconds - start) / 1_000)
+        let telling = need.tellingWords
         var receipt = packet.receipt
         var pointers = packet.expandablePointers
-        let dynamic = packet.selectedItems.filter { !$0.mandatory }
-        var sourceCounts = Dictionary(grouping: dynamic, by: \.pointer.sourceID).mapValues(\.count)
-        var kindCounts = Dictionary(grouping: dynamic, by: \.pointer.kind).mapValues(\.count)
+        var places = places
         var used = packet.characterCount, added = 0
         for hit in hits {
-            guard dynamic.count + added < configuration.maximumDynamicAtoms, pointers.count < configuration.maximumDynamicAtoms else { break }
-            guard let atom = generation.atoms(id: hit.atom).first,
-                  quotaAllows(SelectionUnit(stableKey: hit.atom.rawValue, atoms: [atom]), sourceCounts: sourceCounts,
-                              kindCounts: kindCounts, memoryAtomRowLimit: rowLimit) else { continue }
-            let pointer = ContextAtomPointer(atom: atom, generationID: packet.generationID, scent: hit.scent)
-            let cost = pointer.lazyLine.count + (added == 0 ? "\n\n# Deeper context\n".count : 1)
+            guard places.hasMemoryRoom, pointers.count < configuration.maximumDynamicAtoms else { break }
+            guard let scent = hit.scent, Self.isTold(scent, by: telling), let atom = generation.atoms(id: hit.atom).first, quotaAllows(atom, in: places) else { continue }
+            let pointer = ContextAtomPointer(atom: atom, generationID: packet.generationID, scent: scent)
+            let cost = ContextPacket.associationCost(pointer, first: added == 0)
             guard cost <= need.characterBudget - used else { continue }
             var why = ContextMemoryRecallScore(atomID: hit.atom, relevance: nil,
                 reachability: need.memoryReachability[hit.atom] ?? MemoryStrength.unusedReachability, passed: false)
@@ -94,8 +83,7 @@ extension ContextSelector {
             pointers.append(pointer)
             used += cost
             added += 1
-            sourceCounts[pointer.sourceID, default: 0] += 1
-            kindCounts[pointer.kind, default: 0] += 1
+            places.take(pointer)
         }
         if added > 0 {
             receipt.budget = ContextBudgetUsage(characterLimit: need.characterBudget, usedCharacters: used,

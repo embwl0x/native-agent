@@ -6,6 +6,7 @@ struct ConversationRoom: Equatable, Sendable {
     struct Growing: Equatable, Sendable {
         let run: String
         let line: String?
+        var invocation: String?
         var at: Date
     }
 
@@ -32,6 +33,8 @@ struct ConversationRoom: Equatable, Sendable {
     var lastName: String?
     private(set) var hasOlder = false
     private(set) var readingLimit: Int?
+    private var continuousFrom = 0
+    var consecutiveMessages: ArraySlice<ChatMessage> { messages[continuousFrom...] }
     var readError: String?
 
     init(readError: String? = nil) { self.readError = readError }
@@ -40,16 +43,18 @@ struct ConversationRoom: Equatable, Sendable {
         self.hasOlder = hasOlder
         var previous: String? = hasOlder ? nil : ""
         for piece in pieces {
-            if !piece.isUntaken {
-                let missing = piece.follows.map { previous != nil && $0 != previous } ?? false
-                if readingLimit == nil, missing || piece.record == nil || piece.record?.role.isEmpty == true { readingLimit = records.count }
-                previous = piece.name
-            }
             if let state = piece.asked { asked[piece.id.uuidString] = state }
             if piece.isUntaken {
                 untaken += piece.messages
                 continue
             }
+            let missing = piece.follows.map { previous != nil && $0 != previous } ?? false
+            let incomplete = piece.record?.role.isEmpty != false
+            if missing || incomplete {
+                if readingLimit == nil { readingLimit = records.count }
+                continuousFrom = messages.count + (incomplete ? piece.messages.count : 0)
+            }
+            previous = piece.name
             messages += piece.messages
             if let growing = piece.growing { self.growing[piece.id] = growing }
             guard let record = piece.record else { continue }
@@ -92,7 +97,6 @@ struct ConversationPiece: Sendable {
     let id: UUID
     let name: String
     let follows: String?
-    let seal: String
     let isUntaken: Bool
     var messages: [ChatMessage] = []
     var record: ChatMessageRecord?
@@ -114,7 +118,6 @@ struct ConversationPiece: Sendable {
         id = UUID(uuidString: named) ?? TranscriptMessageID.derived(named)
         name = thing.name
         follows = body.follows
-        seal = thing.seal
         isUntaken = thing.pen == .user
         guard body.withdrawn != true else { return nil }
         if let row = body.row, let line = body.growing {
@@ -123,7 +126,7 @@ struct ConversationPiece: Sendable {
             answer.at = body.times.firstWord
             answer.kept = line.kept
             messages = [answer]
-            growing = row.runId.map { .init(run: $0, line: line.line, at: thing.at) }
+            growing = row.runId.map { .init(run: $0, line: line.line, invocation: line.invocation, at: thing.at) }
         } else if let row = body.row {
             let whole = try ChatMessageRecord.canonical(row)
             messages = try ChatMessage.projectChatRecords([whole])

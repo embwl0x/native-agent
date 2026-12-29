@@ -267,6 +267,8 @@ private struct PageSheetStaging: ViewModifier {
 }
 
 private struct PageSheetStageHost: ViewModifier {
+    @Environment(\.faceDrawing) private var drawing
+    @State private var beneath = FaceStage(shown: false)
     let stage: PageSheetStage
     @Environment(\.chatStage) private var chatStage
     @State private var room = PageSheetRoom()
@@ -276,6 +278,8 @@ private struct PageSheetStageHost: ViewModifier {
         let covered = top != nil
         return content
             .environment(\.pageSheetRoom, room)
+            .environment(\.faceDrawing, beneath)
+            .onChange(of: drawing.shown && !covered, initial: true) { _, now in beneath.shown = now }
             .disabled(covered)
             .opacity(covered ? 0 : 1)
             .allowsHitTesting(!covered)

@@ -1,7 +1,7 @@
 // Blueprint: | `page-agent+waits.js` | A wait held by one element, one region or one text, answered by the page's own changes |
 
 globalThis.__nativeAgentWaits = (page, fields) => {
-  const { requireActionableSnapshotNode, requireSnapshot, controlIdentity, elementKind, accessibleName, snapshotText, safeValue, checkedState,
+  const { requireActionableSnapshotNode, snapshotTab, controlIdentity, elementKind, accessibleName, snapshotText, safeValue, checkedState,
     linkURL, isVisible, isEffectivelyDisabled, stableElementPath, composedElementWalk, reading, normalizedText, contentKey, bounded,
     nextTask, pageError, activeRuns, cancelledActions, elementLimit } = page;
   const { protectedField, readText } = fields;
@@ -59,9 +59,10 @@ globalThis.__nativeAgentWaits = (page, fields) => {
 
   function waitForNodeState(message) {
     const element = requireActionableSnapshotNode(message.snapshotId, message.nodeId, "wait");
-    if (requireSnapshot(message.snapshotId).tabId !== message.tabId) throw pageError("tab_not_owned", "The node wait stopped: tab_not_owned.");
+    if (snapshotTab(message.snapshotId) !== message.tabId) throw pageError("tab_not_owned", "The node wait stopped: tab_not_owned.");
     const began = { element, control: controlIdentity(element), label: controlLabel(element), path: stableElementPath(element),
-      content: rowContent(element), region: regionContent(element), since: performance.now(),
+      ...(message.state === "changed" ? { content: rowContent(element) } : {}),
+      ...(message.state === "settled" ? { region: regionContent(element), since: performance.now() } : {}),
       present: new WeakSet(composedElementWalk(document, elementLimit).elements.filter(other => other.localName === element.localName)) };
     lastWait = { began, message };
     const roots = [];

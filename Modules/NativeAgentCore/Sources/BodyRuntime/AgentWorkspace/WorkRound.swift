@@ -1,5 +1,6 @@
 import DeskCore
 import Foundation
+import MacNerves
 import MindCore
 import NativeAgentCore
 import NativeAgentShared
@@ -8,7 +9,8 @@ import SenseCore
 // Blueprint: | `WorkRound.swift` | How a round of a piece of work ended, read from its own acts: it made something, or what came back to it has not been looked at yet, it was a fresh look, what it set going is still running, or it landed nothing, with the outputs it promised and what it looked at; and what a turn that closes aimed work says it has seen of it, in its answer and on the Desk row: what it made itself and whether it opened that after, and what nobody has opened as it stands |
 
 enum WorkRound {
-    static func read(_ session: String, turn known: String?, as kind: Kind?, stopped: Bool, halt: String? = nil, dataRoot: URL) async -> DeskRound {
+    static func read(_ session: String, turn known: String?, as kind: Kind?, stopped: Bool, halt: String? = nil,
+                     silent: Bool = false, dataRoot: URL) async -> DeskRound {
         do {
             var turn = known
             if turn == nil { turn = try await last(session, dataRoot: dataRoot) }
@@ -21,6 +23,20 @@ enum WorkRound {
             if made.outcome == .made { return made }
             let running = try await behind(session, dataRoot: dataRoot)
             guard running.isEmpty else { return DeskRound(.behind, behind: running.prefix(3).joined(separator: ", "), seen: seen) }
+            if silent, halt == nil {
+                var reads = MemoryManagerAct.reads(in: acts).filter { thing in
+                    if let id = thing.session { return id != session }
+                    guard thing.name.hasPrefix("/"), !thing.isScratch,
+                          !thing.name.hasPrefix(dataRoot.standardizedFileURL.path + "/") else { return false }
+                    if DeskThing.file(URL(fileURLWithPath: thing.name)) != nil { return true }
+                    return !thing.absent && thing.revision != nil && (try? DeskThing.missing(thing.name)) != nil
+                }
+                for thing in item?.round?.reads ?? [] where thing.name.hasPrefix("/") && !reads.contains(where: { $0.name == thing.name }) {
+                    let url = URL(fileURLWithPath: thing.name)
+                    if VerifiedImageRead.isImagePath(url), let now = DeskThing.file(url) { reads.append(now) }
+                }
+                return DeskRound(.nothing, seen: seen, quietTurn: turn, reads: reads)
+            }
             if kind == .look, halt == nil { return DeskRound(.looked, seen: seen) }
             let unseen = kind != nil && item?.opensLook == true || kind == .result && item?.round?.outcome == .behind
             return unseen && halt == nil ? DeskRound(.made, seen: seen) : DeskRound(.nothing, behind: halt, seen: seen)
@@ -110,7 +126,7 @@ enum WorkRound {
 
     static func acts(_ turn: String, session: String, dataRoot: URL) async throws -> [MemoryManagerAct] {
         try await (TurnTraceContext.bus ?? .shared).flush(turnId: turn)
-        return try await AdaptiveMemoryPromoter.acts(of: turn, session: session, surface: "chat", dataRoot: dataRoot)
+        return try await MemoryManagerAct.acts(of: turn, session: session, surface: "chat", dataRoot: dataRoot)
     }
 
     private static func behind(_ session: String, dataRoot: URL) async throws -> [String] {

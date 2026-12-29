@@ -12,12 +12,13 @@ public struct ContextTurnRequest: Sendable, Equatable {
     public let recallSubject: String?
     public let personaIDHint: String?
     public let sessionID: String?
-    public let recentTurns: [String]
     public let activeTask: String?
     public let unresolvedQuestion: String?
     public let goal: String?
-    public let cognitiveActivation: [ContextAtomID: Double]
+    public let sourceActivation: [ContextSourceID: Double]
+    public let suppressedSourceIDs: Set<ContextSourceID>
     public let suppressedAtomIDs: Set<ContextAtomID>
+    public let exchangesInFront: Set<String>
     public let queryEmbedding: ContextQueryEmbeddingValue?
     public let allowedPrivacy: Set<ContextPrivacy>
     public let permissionLabels: Set<String>
@@ -31,7 +32,8 @@ public struct ContextTurnRequest: Sendable, Equatable {
     public let packetAtomExpandThresholdChars: Int
     public let memoryAtomRowLimit: Int?
     public let turnTime: Date
-    package let pointsBack: Bool
+    package let saysLittle: Bool
+    package let wordRarity: [String: Double]
     package var served = ServedAsks.Near()
 
     public init(
@@ -41,13 +43,15 @@ public struct ContextTurnRequest: Sendable, Equatable {
         recallSubject: String? = nil,
         personaIDHint: String? = nil,
         sessionID: String? = nil,
-        recentTurns: [String] = [],
-        pointsBack: Bool = false,
+        saysLittle: Bool = false,
+        wordRarity: [String: Double] = [:],
         activeTask: String? = nil,
         unresolvedQuestion: String? = nil,
         goal: String? = nil,
-        cognitiveActivation: [ContextAtomID: Double] = [:],
+        sourceActivation: [ContextSourceID: Double] = [:],
+        suppressedSourceIDs: Set<ContextSourceID> = [],
         suppressedAtomIDs: Set<ContextAtomID> = [],
+        exchangesInFront: Set<String> = [],
         queryEmbedding: ContextQueryEmbeddingValue? = nil,
         allowedPrivacy: Set<ContextPrivacy> = [.localPrivate, .trustedRemote, .publicSafe],
         permissionLabels: Set<String> = [],
@@ -68,13 +72,15 @@ public struct ContextTurnRequest: Sendable, Equatable {
         self.recallSubject = recallSubject
         self.personaIDHint = personaIDHint
         self.sessionID = sessionID
-        self.recentTurns = recentTurns
-        self.pointsBack = pointsBack
+        self.saysLittle = saysLittle
+        self.wordRarity = wordRarity
         self.activeTask = activeTask
         self.unresolvedQuestion = unresolvedQuestion
         self.goal = goal
-        self.cognitiveActivation = cognitiveActivation
+        self.sourceActivation = sourceActivation
+        self.suppressedSourceIDs = suppressedSourceIDs
         self.suppressedAtomIDs = suppressedAtomIDs
+        self.exchangesInFront = exchangesInFront
         self.queryEmbedding = queryEmbedding
         self.allowedPrivacy = allowedPrivacy
         self.permissionLabels = permissionLabels
@@ -91,5 +97,25 @@ public struct ContextTurnRequest: Sendable, Equatable {
         self.packetAtomExpandThresholdChars = max(0, packetAtomExpandThresholdChars)
         self.memoryAtomRowLimit = memoryAtomRowLimit.map { max(0, $0) }
         self.turnTime = turnTime
+    }
+
+    func attention(in generation: ContextStoredGeneration, learned: [ContextAtomID: Double])
+        -> (suppressed: Set<ContextAtomID>, activation: [ContextAtomID: Double]) {
+        var suppressed = suppressedAtomIDs
+        for source in suppressedSourceIDs {
+            for atom in generation.atoms(sourceID: source) where atom.validToGeneration == nil { suppressed.insert(atom.draft.id) }
+        }
+        if !exchangesInFront.isEmpty {
+            for atom in generation.atoms where atom.validToGeneration == nil && atom.draft.entities.contains(where: {
+                $0.kind == ContextEntity.exchangeKind && exchangesInFront.contains($0.id)
+            }) { suppressed.insert(atom.draft.id) }
+        }
+        var activation = learned
+        for (source, weight) in sourceActivation {
+            for atom in generation.atoms(sourceID: source) where atom.validToGeneration == nil {
+                activation[atom.draft.id] = max(activation[atom.draft.id] ?? 0, weight)
+            }
+        }
+        return (suppressed, activation)
     }
 }

@@ -331,9 +331,7 @@ extension MacControl {
             return .refused(injectionRefusal(action: "act", error: "renderer_classification_unavailable", status: 409,
                 extra: ["guidance": .string(error.localizedDescription), "posted_events": .int(0)]))
         }
-        let identityPercept = MacPerceptionCompiler.compile(
-            snapshot: identityScoped.snapshot,
-            secretContext: MacScreenViewTextRedaction.nodeSecretContext(identityScoped.snapshot.nodes),
+        let identityPercept = MacPerceptionCompiler.compile(.init(identityScoped.snapshot),
             app: identityScoped.app,
             windowTitle: identityScoped.rootTitle,
             focusPath: identityScoped.focusPath,

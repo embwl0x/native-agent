@@ -75,7 +75,7 @@ public enum NativeAgentPublicSafety {
             if code == ENOENT { return false }
             throw markerError(at: path, detail: POSIXError(POSIXErrorCode(rawValue: code) ?? .EIO).localizedDescription)
         }
-        defer { unsafe close(fd) }
+        defer { close(fd) }
         var info = stat()
         guard unsafe fstat(fd, &info) == 0 else {
             let code = errno

@@ -3,7 +3,7 @@ import NativeAgentShared
 import GRDB
 import NativeAgentCore
 import PersistenceCore
-// Blueprint: | `MemoryStorage+Tombstones.swift` | `MemoryStorage`: forget by both fingerprints across saved copies, close rejections and owed vectors |
+// Blueprint: | `MemoryStorage+Tombstones.swift` | `MemoryStorage`: forget exact copies and refuse repeats, close rejections and owed vectors |
 
 extension MemoryStorage {
 
@@ -65,7 +65,7 @@ extension MemoryStorage {
             try db.execute(sql: """
                 INSERT OR IGNORE INTO forgotten_memory_ids (record_id)
                 SELECT memory_context_id(id) FROM memories
-                WHERE \(Self.tombstoneExistsSQL(hash: "memory_tombstone_hash(memories.content)", matching: Self.forgottenMemorySQL));
+                WHERE \(Self.exactTombstoneSQL(content: "memories.content", matching: Self.forgottenMemorySQL));
                 DELETE FROM memories WHERE memory_context_id(id) IN (SELECT record_id FROM forgotten_memory_ids);
                 """)
             try Self.removeForgottenProposals(in: db)
@@ -108,20 +108,22 @@ extension MemoryStorage {
                              forgottenMemoryReason, forgottenMemoryReason])
     }
 
-    public func isTombstoned(content: String) async throws -> Bool {
+    public func repeatsTombstone(content: String) async throws -> Bool {
         try await dbPool.read { db in
-            try Self.isTombstoned(content: content, in: db)
+            try Self.repeatsTombstone(content: content, in: db)
         }
     }
 
-    static func isTombstoned(content: String, in db: Database) throws -> Bool {
-        try Bool.fetchOne(db, sql: """
-            SELECT EXISTS(SELECT 1 FROM tombstones WHERE content_hash = ? OR words_hash = ?)
-            """, arguments: [contentHash(content), canonicalHash(content)]) == true
+    static func repeatsTombstone(content: String, in db: Database) throws -> Bool {
+        try Bool.fetchOne(db, sql: "SELECT \(repeatTombstoneSQL(content: ":content"))", arguments: ["content": content]) == true
     }
 
-    static func tombstoneExistsSQL(hash: String, matching predicate: String = "1") -> String {
-        "EXISTS (SELECT 1 FROM tombstones WHERE content_hash = \(hash) AND (\(predicate)))"
+    static func repeatTombstoneSQL(content: String) -> String {
+        "EXISTS (SELECT 1 FROM tombstones WHERE content_hash = memory_tombstone_hash(\(content)) OR words_hash = canonical_hash(\(content)))"
+    }
+
+    static func exactTombstoneSQL(content: String, matching predicate: String = "1") -> String {
+        "EXISTS (SELECT 1 FROM tombstones WHERE content_hash = memory_tombstone_hash(\(content)) AND (\(predicate)))"
     }
 
     func tombstonesOwingVectors(limit: Int) async throws -> [(hash: String, content: String)] {
@@ -148,7 +150,7 @@ extension MemoryStorage {
     }
 
     static func requireNotTombstoned(_ memory: StoredMemory, in db: Database) throws {
-        if try isTombstoned(content: memory.content, in: db) { throw MemoryStorageError.tombstoned(memory.id) }
+        if try repeatsTombstone(content: memory.content, in: db) { throw MemoryStorageError.tombstoned(memory.id) }
     }
 
     package static let closeRejectionKey = "close_rejection"

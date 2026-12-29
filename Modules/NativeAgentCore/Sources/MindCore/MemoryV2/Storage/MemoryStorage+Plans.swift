@@ -11,6 +11,7 @@ public struct MemoryPlan: Sendable, Equatable {
     public let ends: String
     public let move: String?
     public let due: MemoryDueDateStamp.Due?
+    package let expires: Date?
     public let speaker: String?
     public let saidAt: Date?
     public let said: String?
@@ -31,14 +32,18 @@ extension MemoryStorage {
         try await plans { MemoryRecord(stored: $0).hasEnded() }.filter { $0.ended.map { calendar.isDate($0.at, inSameDayAs: day) } == true }
     }
 
+    static let planPredicate = """
+        status = 'active' AND CASE WHEN json_valid(metadata_json) THEN
+            \(MemoryStorage.missingRoots) OR json_type(metadata_json, '$.\(MemoryDueDateStamp.dueAtKey)') IS NOT NULL
+            OR json_type(metadata_json, '$.\(MemoryDueDateStamp.dueWordsKey)') IS NOT NULL
+        ELSE 1 END
+        """
+
     private func plans(where holds: @escaping @Sendable (StoredMemory) -> Bool) async throws -> [MemoryPlan] {
         try await dbPool.read { db in
             try Row.fetchAll(db, sql: """
                 SELECT \(Self.memoryProjectionColumns) FROM memories
-                WHERE status = 'active' AND CASE WHEN json_valid(metadata_json) THEN
-                    \(Self.missingRoots) OR json_type(metadata_json, '$.\(MemoryDueDateStamp.dueAtKey)') IS NOT NULL
-                    OR json_type(metadata_json, '$.\(MemoryDueDateStamp.dueWordsKey)') IS NOT NULL
-                ELSE 1 END
+                WHERE \(Self.planPredicate)
                 """).compactMap { row -> MemoryPlan? in
                 let memory = try Self.decodeMemoryProjection(row)
                 guard MemoryLifecycle.isRecallEligible(memory.lifecycle), !Self.metadataFlag(memory.metadata, Self.pendingAdmissionKey),
@@ -50,7 +55,7 @@ extension MemoryStorage {
                 let words = named ?? memory.content
                 return MemoryPlan(id: memory.id, statement: memory.content, words: words,
                     ends: fields[MemoryDueDateStamp.endsKey]?.nonemptyString ?? words, move: fields[MemoryDueDateStamp.moveKey]?.nonemptyString,
-                    due: due, speaker: evidence?["speaker"]?.stringValue,
+                    due: due, expires: memory.validTo.flatMap(MemoryRecallScoring.parseTimestamp), speaker: evidence?["speaker"]?.stringValue,
                     saidAt: memory.observedAt.flatMap(MemoryRecallScoring.parseTimestamp),
                     said: session.map { session in message.map { "message:" + session + "/" + $0 } ?? "chat:" + session },
                     broke: MemoryEnding.broke(in: memory.metadata), ended: MemoryEnding.fromTheWorld(in: memory.metadata))

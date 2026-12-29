@@ -53,7 +53,7 @@ public actor MindStream: AttentionStream {
         let id = UUID()
         let task = Task {
             await body()
-            await self.retire(id)
+            self.retire(id)
         }
         work[id] = task
         await withTaskCancellationHandler { await task.value } onCancel: { task.cancel() }

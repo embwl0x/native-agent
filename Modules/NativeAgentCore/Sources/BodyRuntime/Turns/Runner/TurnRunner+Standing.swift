@@ -66,10 +66,11 @@ extension TurnRunner {
         }
     }
 
-    func move(_ turn: inout Turn, _ resumed: inout ResumedRows, to admission: ModelAdmission, session: String) async throws {
+    func move(_ turn: inout Turn, _ resumed: inout ResumedRows, to admission: ModelAdmission, session: String,
+              progress: TurnCheckpoint?) async throws {
         turn.admission = admission
-        guard let root = engine.remPinsDataRoot,
-              var record = try TurnCheckpoint.read(dataRoot: root, sessionId: session, turnId: turn.id), record.runId == turn.run else { return }
+        guard let root = engine.remPinsDataRoot, var record = progress else { return }
+        guard record.sessionId == session, record.turnId == turn.id, record.runId == turn.run else { throw DeskContinuationError.conflict }
         record.modelAdmission = admission
         _ = TurnCheckpointWriter.persist(record, dataRoot: root)
         guard record.log?.isEmpty == false else {

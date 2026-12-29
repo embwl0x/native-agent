@@ -2,7 +2,7 @@ import Foundation
 import CoreFoundation
 import Darwin
 import NativeAgentShared
-// Blueprint: | `NativeAgentBuildIdentity.swift` | checked process-cached current app stamps; incomplete identity unavailable; `writeLaunchStamp` refuses it |
+// Blueprint: | `NativeAgentBuildIdentity.swift` | checked process-cached current app stamps; `writeLaunchStamp` returns the preceding version and refuses incomplete identity |
 
 public struct NativeAgentBuildIdentity: Sendable, Equatable {
     public let version: String
@@ -92,7 +92,7 @@ public struct NativeAgentBuildIdentity: Sendable, Equatable {
 
     public static let launchStampFilename = "build_launch.json"
 
-    public func writeLaunchStamp(root: URL, at: Date = Date()) throws {
+    @discardableResult public func writeLaunchStamp(root: URL, at: Date = Date()) throws -> String? {
         let prior = try readLaunchStamp(root: root, at: at)
         let path = root.appendingPathComponent(Self.launchStampFilename)
         let writtenAt = NativeTimestampFormat.plainZulu(at)
@@ -103,19 +103,20 @@ public struct NativeAgentBuildIdentity: Sendable, Equatable {
             "sourceDirty": sourceDirty.map { $0 as Any } ?? NSNull(),
             "sourceContentID": sourceContentID ?? NSNull(),
             "writtenAt": writtenAt,
-            "firstLaunchedAt": prior?.text ?? writtenAt,
+            "firstLaunchedAt": prior?.first?.text ?? writtenAt,
             "pid": Int(ProcessInfo.processInfo.processIdentifier),
         ]
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         try JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys])
             .write(to: path, options: .atomic)
+        return prior?.version
     }
 
     public func firstLaunch(root: URL, at: Date) throws -> Date? {
-        try readLaunchStamp(root: root, at: at)?.date
+        try readLaunchStamp(root: root, at: at)?.first?.date
     }
 
-    private func readLaunchStamp(root: URL, at: Date) throws -> (text: String, date: Date)? {
+    private func readLaunchStamp(root: URL, at: Date) throws -> (version: String, first: (text: String, date: Date)?)? {
         if let unavailableReason {
             throw NSError(domain: "NativeAgentBuildIdentity", code: 1, userInfo: [NSLocalizedDescriptionKey: unavailableReason])
         }
@@ -142,10 +143,10 @@ public struct NativeAgentBuildIdentity: Sendable, Equatable {
 
         if stampedVersion != version || stampedBuild != build
             || (revision != nil && revision != sourceRevision) || (content != nil && content != sourceContentID) {
-            return nil
+            return (stampedVersion, nil)
         }
         guard revision != nil, content != nil, date <= at else { throw invalid }
-        return (text, date)
+        return (stampedVersion, (text, date))
     }
 
     private static func launchObjectID(_ value: Any?, legacy: Bool, invalid: CocoaError) throws -> String? {

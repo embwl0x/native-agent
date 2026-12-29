@@ -129,6 +129,17 @@ extension MemoryManagerAct {
         }
     }
 
+    package static func reads(in acts: [Self]) -> [DeskThing] {
+        let deeds = acts.compactMap { Deed($0.record) }.flatMap(\.single).sorted { $0.order > $1.order }
+        var seen = Set<String>(), reads: [DeskThing] = []
+        for deed in deeds where deed.checks && deed.action != "files.list" {
+            for thing in deed.about where !thing.changed && (thing.revision != nil || thing.absent) {
+                if seen.insert(thing.name).inserted { reads.append(thing) }
+            }
+        }
+        return reads
+    }
+
     package static func checks(in acts: [Self], for item: DeskItem?, outputs: [String], newest: String?) -> [DeskThing] {
         let previous = item?.round
         var names = Set((previous?.owed ?? []) + outputs)
@@ -210,7 +221,7 @@ extension MemoryManagerAct {
         var query = ExperienceStore.DetailQuery(kinds: ["tool.dispatch"], through: item.closedAt.flatMap(DeskClock.parseISO))
         query.conversation = item.workSession
         query.about = target.name
-        let retained = try await AdaptiveMemoryPromoter.acts(matching: query, excluding: turn, dataRoot: dataRoot)
+        let retained = try await MemoryManagerAct.acts(matching: query, excluding: turn, dataRoot: dataRoot)
         let prior = Checks(retained.compactMap { Deed($0.record) }.flatMap(\.single), names: [target.name])
         return prior.seen.first { $0.shows(target) }
     }

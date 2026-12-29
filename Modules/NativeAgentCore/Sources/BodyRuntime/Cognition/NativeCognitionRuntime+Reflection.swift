@@ -64,11 +64,12 @@ extension NativeCognitionRuntime {
         case .skipped(let detail, _, _), .failed(let detail):
             throw PersistenceCoreError.ioFailure("dream reflection awaits replay: \(detail)")
         }
+        let tickStart = ContinuousClock.now
         let outcome = await runReflectionIfDue(
             llm: NativeAgentEngine.makeSharedLLMClient(dataRoot: dataRoot, cognitionRuntime: self),
             reason: reason, material: material.merging(rem) { dream, _ in dream }, retainForDream: true, epoch: epoch)
         if case .skipped = outcome {} else { rem = [:] }
-        await reportLoopOutcome(loopId: "cognition_reflection", outcome: outcome)
+        await reportLoopOutcome(loopId: "cognition_reflection", outcome: outcome, since: tickStart)
         if let receipt = await substrate.reflectionReceiptSnapshot().first(where: {
             $0.request.reason == reason && !$0.cancelled && $0.judgment != nil
         }) {
@@ -110,6 +111,7 @@ extension NativeCognitionRuntime {
     private func runEventDrivenReflection(reason: String, material: ReplayReflectionMaterial) async {
         defer { reflectionEventTask = nil }
         guard !isAdmissionClosed, !Task.isCancelled else { return }
+        let tickStart = ContinuousClock.now
         let outcome = await runReflectionIfDue(
             llm: NativeAgentEngine.makeSharedLLMClient(dataRoot: dataRoot, cognitionRuntime: self),
             reason: reason,
@@ -118,7 +120,7 @@ extension NativeCognitionRuntime {
         if case .skipped = outcome, await substrate.forgettingEpochs().mind == material.epoch {
             retainReflectionMaterial(material, replacingConflicts: false)
         }
-        await reportLoopOutcome(loopId: "cognition_reflection", outcome: outcome)
+        await reportLoopOutcome(loopId: "cognition_reflection", outcome: outcome, since: tickStart)
     }
 
     @discardableResult

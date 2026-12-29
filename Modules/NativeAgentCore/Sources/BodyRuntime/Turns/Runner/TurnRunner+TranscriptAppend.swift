@@ -23,6 +23,7 @@ extension TurnRunner {
         recalledMemoryIds: [String] = [],
         canonicalAssistantCompletion: Bool = false,
         outcomeResult: TurnEngineResult? = nil,
+        terminalReason: TurnEngineResult.TerminalReason? = nil,
         outcomeContext: TurnContext? = nil,
         outcomeTurnID: String? = nil,
         responseOutcomeStatus: String? = nil,
@@ -36,6 +37,8 @@ extension TurnRunner {
         agentConversationSendID: String? = nil,
         agentConversationSendByPerson: Bool = false,
         answerFor: String? = nil,
+        returnedAnswer: HistoryChatMessage? = nil,
+        beforeAppend: (@Sendable () async throws -> Void)? = nil,
         proactiveSpeechIdempotencyKey: String? = nil,
         awaitingConsumption: Bool = false,
         messageId: String = UUID().uuidString,
@@ -48,9 +51,7 @@ extension TurnRunner {
         let partial = responseOutcomeStatus == "partial" || responseOutcomeStatus == "cancelled"
         let messageSource = ChatThreadKind.normalizedSource(source)
         let messageSurface = ChatThreadKind.surface(transcriptSource: messageSource)
-        let sessionsPath = dataRoot
-            .appendingPathComponent("chat", isDirectory: true)
-            .appendingPathComponent("sessions.json")
+        let sessionsPath = DataRootPaths.chatSessionIndex(in: dataRoot)
         let sessions = try SessionConversation(rows: partial ? [] : ChatSessionIndexFile.loadObjectRowsForMutation(at: sessionsPath))
         let sessionKind: ChatThreadKind
         if turn.rows.ownedSessionID == sessionId, let declared = turn.rows.threadKind {
@@ -59,10 +60,7 @@ extension TurnRunner {
             sessionKind = sessions.kind(sessionId) ?? turn.rows.threadKind
                 ?? ChatThreadKind.inferred(fromSource: messageSource)
         }
-        let path = dataRoot
-            .appendingPathComponent("chat", isDirectory: true)
-            .appendingPathComponent("messages", isDirectory: true)
-            .appendingPathComponent("\(safeSessionId).jsonl")
+        let path = DataRootPaths.liveTranscript(safeSessionId, in: dataRoot)
         let persistedAt = clock()
         let createdAt = role == "user"
             ? turn.rows.importedMessageCreatedAt ?? NativeTimestampFormat.fractionalZulu(persistedAt)
@@ -80,13 +78,19 @@ extension TurnRunner {
             messageId: messageId, onNotice: onNotice, turn: turn, safeSessionId: safeSessionId, partial: partial,
             messageSource: messageSource, messageSurface: messageSurface, sessionsPath: sessionsPath,
             sessionKind: sessionKind, path: path, persistedAt: persistedAt, createdAt: createdAt)
-        try await composeTranscriptRow(&call)
+        try await composeTranscriptRow(&call, terminalReason: terminalReason)
+        if let returnedAnswer, answerFor != nil, let sources = returnedAnswer.facts["untrusted_sources"]?.arrayValue {
+            let current = call.metadata["untrusted_sources"]?.arrayValue ?? []
+            call.metadata["untrusted_sources"] = .array(current + sources.filter { !current.contains($0) })
+            call.metadata[AnswerGround.key] = returnedAnswer.facts[AnswerGround.key]
+        }
         await stampTranscriptProvenance(&call, outboundReply: outboundReply)
         let messageRow: JSONValue = .object(call.record)
         ChatSessionIndexFile.beginTranscriptIndexSync(at: path)
         defer { ChatSessionIndexFile.endTranscriptIndexSync(at: path) }
         let (appended, replacedTurnTraceID, existingUserOrigin): (Bool, String?, AfterTurnOrigin?) = try await DurableFiles.withFileLock(path) {
-            try await Self.lockedTranscriptWrite(messageRow, path: path, sessionId: sessionId, role: role, content: content,
+            try await beforeAppend?()
+            return try await Self.lockedTranscriptWrite(messageRow, path: path, sessionId: sessionId, role: role, content: content,
                 runId: runId, agentConversationSendID: agentConversationSendID,
                 agentConversationSendByPerson: agentConversationSendByPerson, awaitingConsumption: awaitingConsumption,
                 answerFor: answerFor, expectedLastMessageID: expectedLastMessageID,
@@ -98,7 +102,7 @@ extension TurnRunner {
         return origin
     }
 
-    private func composeTranscriptRow(_ call: inout TranscriptAppend) async throws {
+    private func composeTranscriptRow(_ call: inout TranscriptAppend, terminalReason: TurnEngineResult.TerminalReason?) async throws {
         let (sessionId, role, content, runId) = (call.sessionId, call.role, call.content, call.runId)
         let (attachments, messageId, turn, responseOutcomeStatus) = (call.attachments, call.messageId, call.turn, call.responseOutcomeStatus)
         let (responseFailure, canonicalAssistantCompletion, outcomeResult, outcomeContext) = (call.responseFailure, call.canonicalAssistantCompletion, call.outcomeResult, call.outcomeContext)
@@ -139,7 +143,20 @@ extension TurnRunner {
                 : turn.workingHelper.map { .helper(id: $0.id.uuidString) } ?? .myself
             metadata["attribution"] = try JSONValue.fromEncodable(MessageAttribution(author, relay: .init(surface: messageSurface)))
         }
+        if role == "assistant", canonicalAssistantCompletion, responseStatus == "persisted",
+           terminalReason == .replyCompleted, outcomeResult?.completionState == .completed,
+           outcomeTurnID == turn.id, !ChatTurnSteering.hasPersonWaiting(sessionId) {
+            if let edge = outcomeResult?.answerEdge, edge.matches(content) {
+                metadata["answerEdge"] = try JSONValue.fromEncodable(edge)
+            }
+            if let choice = outcomeResult?.readOn, choice.matches(content), choice.question == turn.rows.pinnedUserMessageID {
+                metadata["readOn"] = try JSONValue.fromEncodable(choice)
+            }
+        }
         if role == "user", let inHand = turn.rows.inHand { metadata["inHand"] = try JSONValue.fromEncodable(inHand) }
+        if role == "user", turn.messageAttribution?.speaker == .owner, let view = turn.rows.viewpoint?.checked(in: sessionId) {
+            metadata[MessageViewpoint.key] = try JSONValue.fromEncodable(view)
+        }
         if role == "user", let heardTo = turn.rows.heardTo { metadata[HeardTo.key] = try JSONValue.fromEncodable(heardTo) }
         if role == "user", let draft = turn.rows.draftRevision { metadata[DraftRevision.key] = try JSONValue.fromEncodable(draft) }
         if role == "user", let frame = turn[FramedReply.Held.self], content.utf8.starts(with: frame.content.utf8) {
@@ -155,7 +172,11 @@ extension TurnRunner {
             metadata["cancelled"] = .bool(cancelled)
             if let responseFailure { metadata["error"] = .string(responseFailure) }
             metadata["completionState"] = .string("incomplete")
-            metadata["terminalState"] = .string((cancelled ? TurnEngineResult.TerminalState.stopped : .failed).rawValue)
+        }
+        if let reason = terminalReason ?? outcomeResult?.resolvedTerminalReason(dataRoot: dataRoot) {
+            metadata["terminalState"] = .string(reason.state.rawValue)
+            metadata["terminalReason"] = .string(reason.rawValue)
+            if outcomeResult == nil { metadata["completionState"] = .string("incomplete") }
         }
         if role == "user", turn[MessageDelivery.Taken.self] {
             metadata[MessageDelivery.key] = MessageDelivery.receipt(turn: turn.id, run: turn.run)
@@ -285,7 +306,6 @@ extension TurnRunner {
         }
         if role == "assistant", let result = outcomeResult {
             metadata["completionState"] = .string(result.completionState == .incomplete ? "incomplete" : "completed")
-            metadata["terminalState"] = .string(result.resolvedTerminalReason(dataRoot: dataRoot).state.rawValue)
             if turn.canReadAccountBalance { metadata[AnswerGround.readingKey] = outcomeContext?.accountReading?.delivered }
             metadata[AnswerGround.key] = await AnswerGround.made(by: outcomeTurnID ?? turn.id, on: turnTraceBus, dataRoot: dataRoot)
             if !turn.careWakes.isEmpty, result.afterReply?.recordsMemory == true { metadata["careMomentOwed"] = .bool(true) }
@@ -316,9 +336,14 @@ extension TurnRunner {
         agentConversationSendID: String?, agentConversationSendByPerson: Bool, awaitingConsumption: Bool,
         answerFor: String?, expectedLastMessageID: String?, canonicalAssistantCompletion: Bool, turn: Turn
     ) async throws -> (Bool, String?, AfterTurnOrigin?) {
-        if let answerFor, role == "assistant", try await StandingTranscripts.saved(at: path).rows.contains(where: {
-            $0.role == "assistant" && $0.facts["answerFor"] == .string(answerFor)
-        }) { return (false, nil, nil) }
+        var messageRow = messageRow
+        if let answerFor, role == "assistant" {
+            let saved = try await StandingTranscripts.saved(at: path)
+            if saved.rows.contains(where: { $0.role == "assistant" && $0.facts["answerFor"] == .string(answerFor) }) {
+                return (false, nil, nil)
+            }
+            if let missing = saved.transcript?.replay.missing { throw missing }
+        }
         if let sendID = agentConversationSendID {
             let saved = try await StandingTranscripts.saved(at: path)
             let matches = saved.rows.filter { $0.facts["dotClientUserMessageID"] == .string(sendID) }
@@ -332,9 +357,20 @@ extension TurnRunner {
         }
         if role == "user", let runId {
             let saved = try await StandingTranscripts.saved(at: path)
-            let submitted = saved.rows.filter { $0.role == "user" && $0.row.savedSession == sessionId && $0.savedRunID == runId }
-            if let row = submitted.first {
-                guard submitted.count == 1, row.says(content) else {
+            messageRow = CrossedMessage.withOutcome(messageRow, in: sessionId, among: saved)
+            let fields = messageRow.objectValue, id = fields?["id"]?.stringValue
+            var submitted: HistoryChatMessage?, identified: HistoryChatMessage?
+            var repeatedRun = false, repeatedID = false
+            for row in saved.rows {
+                if row.role == "user", row.row.savedSession == sessionId, row.savedRunID == runId {
+                    if submitted == nil { submitted = row } else { repeatedRun = true }
+                }
+                if let id, row.row.identity == id {
+                    if identified == nil { identified = row } else { repeatedID = true }
+                }
+            }
+            if let row = submitted {
+                guard !repeatedRun, row.says(content) else {
                     throw ChatOrchestrationError
                         .underlying("This input run already has a different or repeated saved user row; repair its transcript before resuming")
                 }
@@ -346,14 +382,12 @@ extension TurnRunner {
                 }
                 return (false, nil, origin)
             }
-            let rows = saved.rows
-            if let fields = messageRow.objectValue, let id = fields["id"]?.stringValue, let index = rows.firstIndex(where: { $0.row.identity == id }) {
-                guard rows[index].role == "user", rows[index].row.savedSession == sessionId, rows[index].says(content),
-                      !rows[(index + 1)...].contains(where: { $0.row.identity == id }) else {
+            if let fields, let row = identified {
+                guard !repeatedID, row.role == "user", row.row.savedSession == sessionId, row.says(content) else {
                     throw ChatOrchestrationError.underlying("This message's identity already has different words; repair its transcript before sending.")
                 }
-                if let standing = try MessageDelivery.standing(rows[index], among: rows, root: turn.dataRoot) { throw standing }
-                try await saved.add(fields, insteadOf: rows[index])
+                if let standing = try MessageDelivery.standing(row, among: saved.rows, root: turn.dataRoot) { throw standing }
+                try await saved.add(fields, insteadOf: row)
                 return (true, nil, nil)
             }
         }
@@ -394,21 +428,36 @@ extension TurnRunner {
                     && runId != nil && ExchangeLineage.Receipt(row.facts)?.run == runId
             }
             let place = try rows[(index + 1)...].firstIndex { try !heardByRetry($0) && !ownRetryReceipt($0) } ?? rows.endIndex
-            let answered = rows[index]
-            guard var replacement = messageRow.objectValue else { throw CocoaError(.coderInvalidValue) }
-            if let question = answered.facts["questionRunId"]?.stringValue ?? answered.savedRunID {
-                var metadata = replacement["metadata"]?.objectValue ?? [:]
-                metadata["questionRunId"] = .string(question)
-                let earlier = (answered.facts["earlierRunIds"]?.arrayValue?.compactMap(\.stringValue) ?? []) + [answered.savedRunID].compactMap { $0 }
-                metadata["earlierRunIds"] = .array(earlier.filter { $0 != question }.map(JSONValue.string))
-                replacement["metadata"] = .object(metadata)
+            guard place == rows.endIndex, let replay = saved.transcript?.replay,
+                  let answer = replay.messages.lastIndex(where: { $0.savedMessageID == replacementID }),
+                  let retry = replay.retry(in: sessionId, through: answer + 1), retry.answer == answer,
+                  let first = retry.questions.first, let questionID = replay.messages[first].savedMessageID,
+                  turn.rows.replacementUserMessageID == questionID else {
+                throw ChatOrchestrationError.underlying("The conversation changed. I kept the original answer.")
             }
-            try await saved.add(replacement, insteadOf: answered, after: rows[place - 1])
+            let answered = rows[index]
+            try await saved.add(try Self.answeringAgain(messageRow, after: answered), insteadOf: answered, after: rows[place - 1])
             return (true, OutcomeTraceIdentity.normalized(answered.facts["turnTraceId"]?.stringValue), nil)
         } else {
-            try await ContactThread.append(messageRow, to: path)
+            var row = messageRow
+            if role == "assistant", let replaced = turn.rows.replacementAssistantMessageID?.trimmedNonEmpty,
+               let answered = try await StandingTranscripts.saved(at: path).rows.last(where: { $0.row.identity == replaced }) {
+                row = .object(try Self.answeringAgain(row, after: answered))
+            }
+            try await ContactThread.append(row, to: path)
             return (true, nil, nil)
         }
+    }
+
+    private static func answeringAgain(_ row: JSONValue, after answered: HistoryChatMessage) throws -> [String: JSONValue] {
+        guard var fields = row.objectValue else { throw CocoaError(.coderInvalidValue) }
+        guard let question = answered.facts["questionRunId"]?.stringValue ?? answered.savedRunID else { return fields }
+        var metadata = fields["metadata"]?.objectValue ?? [:]
+        metadata["questionRunId"] = .string(question)
+        let earlier = (answered.facts["earlierRunIds"]?.arrayValue?.compactMap(\.stringValue) ?? []) + [answered.savedRunID].compactMap { $0 }
+        metadata["earlierRunIds"] = .array(earlier.filter { $0 != question }.map(JSONValue.string))
+        fields["metadata"] = .object(metadata)
+        return fields
     }
 
     private func publishTranscriptRow(_ call: TranscriptAppend, replacedTurnTraceID: String?) async -> AfterTurnOrigin? {
@@ -528,7 +577,7 @@ extension TurnRunner {
 
     public func lastMessageID(sessionId: String) throws -> String? {
         guard let safe = NativeAgentChatSessionID.normalizedPathComponent(sessionId) else { return nil }
-        return try Self.lastMessageID(at: dataRoot.appendingPathComponent("chat/messages/\(safe).jsonl"))
+        return try Self.lastMessageID(at: DataRootPaths.liveTranscript(safe, in: dataRoot))
     }
 
 }

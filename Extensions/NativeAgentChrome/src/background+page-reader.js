@@ -1,5 +1,5 @@
 import { ProtocolError } from "./protocol-error.js";
-import { PAGE_READER, activeSnapshotReads, readyPageFrames, pageReadinessObservers, READABLE_DOCUMENT, installingReaders, pageLoads, workspace, changesReady, requireActiveRequest, sendEvent } from "./background.js";
+import { pageReader, activeSnapshotReads, readyPageFrames, pageReadinessObservers, READABLE_DOCUMENT, installingReaders, pageLoads, workspace, changesReady, requireActiveRequest, sendEvent } from "./background.js";
 import { drainSiteChanges } from "./background+page-changes.js";
 // Blueprint: | `background+page-reader.js` | Document reader injection, readiness and request transport |
 
@@ -9,9 +9,10 @@ export function installPageReader(tab) {
   const installed = (async () => {
     try {
       await changesReady;
+      const { files } = await pageReader;
       const current = await workspace.requireTab(tab.tabId);
       if (!READABLE_DOCUMENT.test(current.url)) { installingReaders.delete(tab.tabId); return; }
-      const frames = await chrome.scripting.executeScript({ target: { tabId: tab.tabId, allFrames: true }, files: PAGE_READER, injectImmediately: true });
+      const frames = await chrome.scripting.executeScript({ target: { tabId: tab.tabId, allFrames: true }, files, injectImmediately: true });
       if (retireReaderIfNotHers(tab.tabId)) return;
       if (!frames.some(frame => frame.frameId === 0)) throw new ProtocolError("top_frame_unavailable", "Chrome installed no top reader.");
       for (const frame of frames) await observeOwnedPage(tab, frame.frameId, frame);
@@ -35,7 +36,9 @@ function retireReaderIfNotHers(tabId) {
 export async function readDocument(tabId, frameId, documentId, url) {
   if (!READABLE_DOCUMENT.test(url) && frameId === 0) return;
   try {
-    await chrome.scripting.executeScript({ target: { tabId, documentIds: [documentId] }, files: PAGE_READER, injectImmediately: true });
+    const { files } = await pageReader;
+    if (!workspace.tabForId(tabId)) return;
+    await chrome.scripting.executeScript({ target: { tabId, documentIds: [documentId] }, files, injectImmediately: true });
     if (retireReaderIfNotHers(tabId)) return;
     if (readyPageFrames.get(tabId)?.get(frameId)?.documentId !== documentId) {
       await observeOwnedPage(workspace.tabForId(tabId), frameId, { documentId });

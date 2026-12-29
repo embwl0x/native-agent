@@ -4,7 +4,7 @@ import SwiftUI
 // Blueprint: | `ComposerHand.swift` | `ComposerHand`: a composer's field with what the user holds in the conversation it sends to on one quiet line over it, inside the same box: words while the field is typed in, a thing taken by name or from another app at once, a picture as itself; pressing the line goes to its place, or opens the made piece it names, a thing from outside has no place to go to, × lets go, and it comes and goes with the box's own height. Over that line stand the files that go with the message (`files`, the place that holds them, nil where the recipient takes none), and what is dropped or pasted here (`composerTakes`) joins them |
 
 extension EnvironmentValues {
-    @Entry var composerTakes: (([NSItemProvider]) -> Void)? = nil
+    @Entry var composerTakes: FaceAction<[NSItemProvider]>? = nil
 }
 
 struct ComposerHand<Field: View>: View {
@@ -36,7 +36,7 @@ struct ComposerHand<Field: View>: View {
                 }
                 .transition(NativeAgentMotion.reveal(reduceMotion: reduceMotion, anchor: .bottomLeading))
             }
-            field.environment(\.composerTakes, files.map { taking($0) })
+            field.faceAction(\.composerTakes, files.map { taking($0) })
         }
         .modifier(ChatAttachmentDropTarget(isEnabled: files != nil) { providers in
             guard let files else { return false }
@@ -46,7 +46,7 @@ struct ComposerHand<Field: View>: View {
         .animation(Animation.respecting(NativeAgentMotion.springCurve, reduceMotion: reduceMotion), value: shown == nil)
     }
 
-    private func taking(_ place: String) -> ([NSItemProvider]) -> Void {
+    private func taking(_ place: String) -> @MainActor @Sendable ([NSItemProvider]) -> Void {
         { [appModel] in ChatAttachmentTypeResolver.attachProviders($0, appModel: appModel, sessionId: place) }
     }
 

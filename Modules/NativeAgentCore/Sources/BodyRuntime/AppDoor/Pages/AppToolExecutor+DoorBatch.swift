@@ -78,13 +78,13 @@ extension AppToolExecutor {
     private static func doorManyAdmit(_ run: DoorManyRun) async -> Bool {
         if run.tally.stopped || Task.isCancelled { run.tally.stopped = true; return false }
         let turn = run.turn
-        let arrival: WaitingArrival? = if let session = turn.verifiedSessionID ?? turn.session {
-            await ChatTurnSteering.shared.waitingArrival(in: session)
+        let arrival: (kind: WaitingArrival, crossed: Bool)? = if let session = turn.verifiedSessionID ?? turn.session {
+            await ChatTurnSteering.shared.batchArrival(in: session, for: turn)
         } else { nil }
         let withdrawn = await doorManyWithdrawn(turn)
         if Task.isCancelled { run.tally.stopped = true; return false }
         if let arrival {
-            run.tally.handedBack = .arrival(arrival)
+            run.tally.handedBack = .arrival(arrival.kind, crossed: arrival.crossed)
             return false
         }
         if withdrawn { run.tally.handedBack = .ownerWithdrawal; return false }
@@ -290,8 +290,8 @@ extension AppToolExecutor {
                 result["remedy"] = nil
             }
             let (reason, why, next): (String, String, String) = switch handedBack {
-            case .arrival(let arrival):
-                ("person_arrival", " A \(arrival.subject) is waiting.", " Read the \(arrival.subject) before deciding what to do next.")
+            case .arrival(let arrival, let crossed):
+                ("person_arrival", " A \(arrival.subject) is waiting.", crossed ? "" : " Read the \(arrival.subject) before deciding what to do next.")
             case .ownerWithdrawal:
                 ("owner_withdrawal", " The user withdrew unstarted work.", "")
             }
@@ -365,7 +365,7 @@ private struct DoorManyTally: Sendable {
     var titles: [String] = []
     var stopped = false
     enum HandBack: Sendable {
-        case arrival(WaitingArrival)
+        case arrival(WaitingArrival, crossed: Bool)
         case ownerWithdrawal
     }
     var handedBack: HandBack?

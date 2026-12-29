@@ -1,9 +1,8 @@
-Use this release with NativeAgent 0.6.31 on your Mac. To update from 0.6.30, choose NativeAgent → Check for updates… on the Mac.
+• While you type, the newest line of a reply stays above the keyboard.
+• Answer again sends the photos and files that came with your question, too.
+• Photos and files go in the order you attached them.
+• Talk and Shortcuts can find a reply beyond the latest messages.
+• Items you share from other apps keep coming in when you switch conversations.
+• When you take back a message on a slow connection, it stays in view until your phone knows whether your agent already has it.
 
-• Select a line of an answer and choose Reply to selection. Type your question or ask aloud.
-• Hold the voice key and release to send, or tap to keep the microphone open. Continue reading lets you resume an interrupted reading when the words still match.
-• Search messages and attachment names in the drawer, even when you’re offline.
-• Send a link, photo or file from the Share sheet without opening NativeAgent.
-• See your code while the device asks to pair. The phone tells you when the Mac confirms your request is waiting.
-
-Keep the Mac awake and online with NativeAgent open for new replies.
+Use this release with NativeAgent 0.6.31 on your Mac. Keep the Mac awake and online with NativeAgent open for new replies.

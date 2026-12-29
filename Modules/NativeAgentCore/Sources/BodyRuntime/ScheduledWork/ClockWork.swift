@@ -7,11 +7,6 @@ import DeskCore
 // Blueprint: | `ClockWork.swift` | Settle dream and REM cycles and deliver their matters |
 
 public struct ClockWork: Sendable {
-    struct DreamDiarySnippet: Sendable {
-        let title: String
-        let summary: String
-    }
-
     let root: URL
     let attentionRouter: @Sendable () -> AttentionRouter
 
@@ -21,33 +16,22 @@ public struct ClockWork: Sendable {
     }
 
 
-    public func surfaceDreamResult(_ output: JSONValue) async throws -> JSONValue {
-        let row = try JSONRow(output)
-        guard let entries = try row.optionalInt("entriesWritten"), try row.optionalInt("sessionsProcessed") != nil,
-              let disabled = try row.optionalBool("disabled") else { throw JSONRow.Malformed.field("dream result") }
-        var errors = try row.strings("errors")
-        let stopped = try row.optionalString("status") == "stopped"
-        if stopped { errors = [] }
-        guard !disabled, try row.optionalString("skipReason") != "already_running",
-              entries > 0 || !errors.isEmpty else { return .object([:]) }
-        let failedWithoutEntry = entries <= 0 && !errors.isEmpty
-        guard let dateKey = try row.optionalString("entryDate") else {
-            throw PersistenceCoreError.ioFailure("The dream result has no entry date; its presentation remains owed.")
-        }
-        let entriesForToday: [DreamDiarySnippet]
-        do { entriesForToday = try await Self.dreamEntriesForToday(dataRoot: root, dateKey: dateKey, written: entries) }
-        catch {
-            entriesForToday = []
-            errors.append("The dream result is retained, but its diary presentation is unavailable: \(error.localizedDescription)")
-        }
+    func surfaceDreamResult(_ report: DreamReport, date: String) async throws -> JSONValue {
+        let stopped = report.stopped
+        let errors = stopped ? [] : report.errors
+        guard !report.disabled, report.skipReason != "already_running",
+              report.entriesWritten > 0 || !errors.isEmpty else { return .object([:]) }
+        let sections = report.sections.reversed()
+        let failedWithoutEntry = sections.isEmpty && !errors.isEmpty
+        let dateKey = sections.first?.date ?? date
         let agentName = NotificationDefaults.agentDisplayName(dataRoot: root)
         let title = failedWithoutEntry ? "\(agentName)'s dream didn't finish" : "\(agentName) dreamed"
-        let message = Self.dreamInboxMessage(entriesWritten: entries, errors: errors, entries: entriesForToday)
+        let message = Self.dreamInboxMessage(errors: errors, entries: sections.compactMap(\.snippet), published: !sections.isEmpty)
             + (stopped ? "\n\nI was stopped before I had finished telling you about it." : "")
         let itemId = "dream-cycle-\(dateKey)-\(UUID().uuidString.lowercased())"
         let delivery = try await tell(Matter(id: itemId, form: failedWithoutEntry ? .wentWrong : .done,
             from: "dream_cycle", title: title, summary: String((failedWithoutEntry ? "My dream stopped before I could write it down." : message).prefix(500)), words: message,
-            symbol: "moon.stars.fill", open: entriesForToday.isEmpty ? nil : "page:dreams/" + dateKey))
+            symbol: "moon.stars.fill", open: sections.isEmpty ? nil : "page:dreams/" + dateKey))
         var receipt: [String: JSONValue] = [
             "inboxItemId": .string(itemId), "delivery": delivery
         ]

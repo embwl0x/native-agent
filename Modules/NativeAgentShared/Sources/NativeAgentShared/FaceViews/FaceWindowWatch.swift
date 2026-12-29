@@ -1,22 +1,23 @@
 #if os(macOS)
 import AppKit
 import SwiftUI
-// Blueprint: | `FaceWindowWatch.swift` | `FaceWindowWatch`: tells a face block whether its window is shown and uncovered, read when the block joins a window and each time the window's occlusion changes, never polled |
+// Blueprint: | `FaceWindowWatch.swift` | `FaceWindowWatch`: tells a face block whether its window is ordered in and whether it is seen, read when the block joins a window and each time the window's occlusion changes, never polled |
 
 public struct FaceWindowWatch: NSViewRepresentable {
-    @Binding var shown: Bool
+    private let changed: (Bool, Bool) -> Void
 
-    public init(shown: Binding<Bool>) { _shown = shown }
+    public init(changed: @escaping (Bool, Bool) -> Void) { self.changed = changed }
+    public init(shown: Binding<Bool>) { self.init { _, seen in shown.wrappedValue = seen } }
 
-    public func makeNSView(context: Context) -> Watch { Watch { shown = $0 } }
-    public func updateNSView(_ view: Watch, context: Context) { view.changed = { shown = $0 } }
+    public func makeNSView(context: Context) -> Watch { Watch(changed: changed) }
+    public func updateNSView(_ view: Watch, context: Context) { view.changed = changed }
     public static func dismantleNSView(_ view: Watch, coordinator: ()) { view.stop() }
 
     public final class Watch: NSView {
-        var changed: (Bool) -> Void
+        var changed: (Bool, Bool) -> Void
         private var observer: NSObjectProtocol?
 
-        init(changed: @escaping (Bool) -> Void) {
+        init(changed: @escaping (Bool, Bool) -> Void) {
             self.changed = changed
             super.init(frame: .zero)
         }
@@ -26,7 +27,7 @@ public struct FaceWindowWatch: NSViewRepresentable {
         public override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
             stop()
-            if let window {
+            if let window = unsafe window {
                 observer = NotificationCenter.default.addObserver(forName: NSWindow.didChangeOcclusionStateNotification, object: window,
                                                                   queue: .main) { [weak self] _ in
                     Task { @MainActor [weak self] in self?.report() }
@@ -41,7 +42,8 @@ public struct FaceWindowWatch: NSViewRepresentable {
         }
 
         private func report() {
-            changed(window?.isVisible == true && window?.occlusionState.contains(.visible) == true)
+            let ordered = unsafe window?.isVisible == true
+            unsafe changed(ordered, ordered && window?.occlusionState.contains(.visible) == true)
         }
     }
 }

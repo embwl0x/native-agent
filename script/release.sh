@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
+# Blueprint: | `script/release.sh` | Build and notarize the release DMG and optionally publish the update feed |
 # Production release script for NativeAgent.
 # Usage:
 #   ./script/release.sh               — full notarized release
 #   ./script/release.sh --dry-run     — sign the selected mode, skip notarization
-#   ./script/release.sh --artifact-only — accepted spelling for the release receipt path
 #   ./script/release.sh --appcast          — also generate+sign the Sparkle appcast
 #                                            locally (uploads nothing)
 #   ./script/release.sh --publish-appcast  — generate+sign AND publish the feed;
@@ -33,8 +33,11 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 source "$ROOT/script/lib/sparkle_tools.sh"
 # shellcheck source=lib/release_quarantine.sh
 source "$ROOT/script/lib/release_quarantine.sh"
+source "$ROOT/script/lib/release_receipt.sh"
 # shellcheck source=lib/provisioning_profile_contract.sh
 source "$ROOT/script/lib/provisioning_profile_contract.sh"
+# shellcheck source=lib/nested_signing.sh
+source "$ROOT/script/lib/nested_signing.sh"
 # shellcheck source=lib/release_bundle_gates.sh
 source "$ROOT/script/lib/release_bundle_gates.sh"
 # shellcheck source=lib/release_symbols.sh
@@ -150,7 +153,6 @@ for arg in "$@"; do
   fi
   case "$arg" in
     --dry-run) DRY_RUN=true ;;
-    --artifact-only) ;;
     --appcast) GENERATE_APPCAST=true ;;
     --publish-appcast) GENERATE_APPCAST=true; PUBLISH_APPCAST=true ;;
     --notes) _expect_notes_file=true ;;
@@ -640,8 +642,10 @@ BUILT_APP="$DERIVED_DATA/Build/Products/Release/$NATIVEAGENT_PRODUCT/$APP_NAME.a
 # Ship-ready names stay absent until generate_appcast.sh verifies the live feed and DMG.
 STAGE_DIR="$ROOT/dist"
 mkdir -p "$STAGE_DIR"
-QUARANTINE_DIR="$ROOT/dist/.pending-publish"
 if [[ "$PUBLISH_APPCAST" == "true" ]]; then
+  pending="$ROOT/dist/.pending-publish/$VERSION/$NATIVEAGENT_SOURCE_REVISION"
+  mkdir -p "$pending"
+  QUARANTINE_DIR="$(mktemp -d "$pending/run.XXXXXXXX")"
   echo "==> --publish-appcast: building into $QUARANTINE_DIR until the feed is verified live"
   release_quarantine_init "$QUARANTINE_DIR" "release v$VERSION: appcast publish + live verification pending"
   STAGE_DIR="$QUARANTINE_DIR"
@@ -790,32 +794,12 @@ for release_executable in \
 done
 
 echo "==> Codesigning..."
-sign_nested_plain() {
-  local identity="$1"
-  local timestamp_arg="${2:---timestamp}"
-  [[ -d "$BUNDLE/Contents/Helpers/NativeAgentFace.app" ]] \
-    || { echo 'ERROR: Missing NativeAgentFace renderer' >&2; return 1; }
-  local face_sparkle="$BUNDLE/Contents/Helpers/NativeAgentFace.app/Contents/Frameworks/Sparkle.framework"
-  [[ -d "$face_sparkle" ]] \
-    || { echo 'ERROR: Missing NativeAgentFace Sparkle framework' >&2; return 1; }
-  codesign --force --deep --sign "$identity" --options runtime "$timestamp_arg" "$face_sparkle"
-  codesign --force --sign "$identity" --options runtime "$timestamp_arg" \
-    "$BUNDLE/Contents/Helpers/NativeAgentFace.app"
+sign_nested() {
+  nativeagent_sign_nested "$BUNDLE" "$1" "$2"
   if [[ -d "$BUNDLE/Contents/PlugIns/NativeAgentWidget.appex" ]]; then
-    codesign --force --sign "$identity" --options runtime "$timestamp_arg" \
+    codesign --force --sign "$1" --options runtime "$2" \
       --generate-entitlement-der --entitlements "$RELEASE_WIDGET_WORK/widget.entitlements" \
       "$BUNDLE/Contents/PlugIns/NativeAgentWidget.appex"
-  fi
-  codesign --force --sign "$identity" --identifier nativeagent-link \
-    --options runtime "$timestamp_arg" "$BUNDLE/Contents/MacOS/nativeagent-link"
-  codesign --force --sign "$identity" --identifier NativeAgentChromeRelay \
-    --options runtime "$timestamp_arg" "$BUNDLE/Contents/MacOS/NativeAgentChromeRelay"
-  codesign --force --sign "$identity" --identifier NativeAgentSenseHost \
-    --options runtime "$timestamp_arg" --entitlements "$ROOT/Config/NativeAgentSenseHost.entitlements" \
-    "$BUNDLE/Contents/MacOS/NativeAgentSenseHost"
-  if [[ -d "$BUNDLE/Contents/Frameworks/Sparkle.framework" ]]; then
-    codesign --force --deep --sign "$identity" --options runtime $timestamp_arg \
-      "$BUNDLE/Contents/Frameworks/Sparkle.framework"
   fi
 }
 if [[ "$DRY_RUN" == "true" ]]; then
@@ -825,7 +809,7 @@ if [[ "$DRY_RUN" == "true" ]]; then
     echo "ERROR: $DRY_RUN_ENTITLEMENTS not found; dry-run signing must use ad-hoc entitlements." >&2
     exit 1
   fi
-  sign_nested_plain "$SIGN_ID" "--timestamp=none"
+  sign_nested "$SIGN_ID" --timestamp=none
   codesign --sign "$SIGN_ID" \
     --options runtime \
     --generate-entitlement-der \
@@ -850,7 +834,7 @@ if [[ -n "$NATIVEAGENT_PROVISIONING_PROFILE" ]]; then
   # mode 0600 and make the packaged app fail the release/launch boundary.
   chmod 0644 "$BUNDLE/Contents/embedded.provisionprofile"
 fi
-sign_nested_plain "$NATIVEAGENT_DEVELOPER_ID" "--timestamp"
+sign_nested "$NATIVEAGENT_DEVELOPER_ID" --timestamp
 echo "[release] signing with entitlements: $NATIVEAGENT_RELEASE_ENTITLEMENTS (iCloud build=$NATIVEAGENT_ICLOUD_BUILD)"
 codesign --sign "$NATIVEAGENT_DEVELOPER_ID" \
   --options runtime \
@@ -913,51 +897,7 @@ fi
 # The named artifact gate has passed on the final bytes. Its only completion
 # record is published atomically beside that artifact, never before the gate.
 assert_full_release_source_unchanged
-STAGED_TEST_RECEIPT="$STAGE_DIR/$APP_NAME-$VERSION.test-receipt.json"
-receipt_tmp="$STAGED_TEST_RECEIPT.tmp.$$"
-jq -n --arg revision "$NATIVEAGENT_SOURCE_REVISION" \
-  --arg completed_at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
-  --arg name "$(basename "$DMG_PATH")" \
-  --arg sha256 "$(shasum -a 256 "$DMG_PATH" | awk '{print $1}')" \
-  --argjson bytes "$(stat -f %z "$DMG_PATH")" \
-  '{schema_version:1, source_revision:$revision, source_dirty:false,
-    canonical_gate:"script/release.sh --artifact-only", ios_required:false,
-    ios_result:"not_run", completed_at:$completed_at,
-    artifact:{name:$name, sha256:$sha256, byte_length:$bytes}}' > "$receipt_tmp"
-if [[ -n "$NATIVEAGENT_PUBLISH_MODEL_ASSET" ]]; then
-  jq --slurpfile model "$STAGE_DIR/$APP_NAME-$VERSION.embedding.json" \
-    '. + {model_asset:$model[0]}' "$receipt_tmp" > "$receipt_tmp.model"
-  mv "$receipt_tmp.model" "$receipt_tmp"
-fi
-chmod 0644 "$receipt_tmp"
-mv -f "$receipt_tmp" "$STAGED_TEST_RECEIPT"
-RELEASE_ATTESTATION="$STAGE_DIR/$APP_NAME-$VERSION.release-attestation.json"
-if [[ "${NATIVEAGENT_SKIP_DMG_SIGN:-0}" == "1" ]]; then
-  DMG_SIGNATURE_REQUIRED=false
-  DMG_NOTARIZED=false
-  DMG_STAPLED=false
-else
-  DMG_SIGNATURE_REQUIRED=true
-  DMG_NOTARIZED=true
-  DMG_STAPLED=true
-fi
-"$ROOT/script/create_release_attestation.sh" \
-  --dmg "$DMG_PATH" \
-  --test-receipt "$STAGED_TEST_RECEIPT" \
-  --source-revision "$NATIVEAGENT_SOURCE_REVISION" \
-  --version "$VERSION" \
-  --short-version "$EFFECTIVE_SHORT_VERSION" \
-  --dmg-signature-required "$DMG_SIGNATURE_REQUIRED" \
-  --dmg-notarized "$DMG_NOTARIZED" \
-  --dmg-stapled "$DMG_STAPLED" \
-  --out "$RELEASE_ATTESTATION"
-if [[ -n "$NATIVEAGENT_PUBLISH_MODEL_ASSET" ]]; then
-  jq --slurpfile model "$STAGE_DIR/$APP_NAME-$VERSION.embedding.json" \
-    '. + {model_asset:$model[0]}' "$RELEASE_ATTESTATION" > "$RELEASE_ATTESTATION.tmp"
-  mv -f "$RELEASE_ATTESTATION.tmp" "$RELEASE_ATTESTATION"
-fi
-export NATIVEAGENT_PUBLISH_ATTESTATION="$RELEASE_ATTESTATION"
-export NATIVEAGENT_PUBLISH_TEST_RECEIPT="$STAGED_TEST_RECEIPT"
+nativeagent_record_release "$STAGE_DIR" "$APP_NAME-$VERSION" "$DMG_PATH" "$NATIVEAGENT_SOURCE_REVISION" "$EFFECTIVE_SHORT_VERSION"
 
 # Sign the appcast after notarizing and stapling so it covers the final download bytes.
 if [[ "$GENERATE_APPCAST" == "true" ]]; then
@@ -975,7 +915,7 @@ if [[ "$GENERATE_APPCAST" == "true" ]]; then
     echo "    the Sparkle update dialog for this build will have no description."
   fi
   if [[ "$PUBLISH_APPCAST" == "true" ]]; then
-    APPCAST_ARGS+=( --publish )
+    APPCAST_ARGS+=( --publish --out "$QUARANTINE_DIR/appcast" )
   else
     # Rehearsal: the app in this DMG deliberately carries no feed URL, so the
     # bundle<->feed cross-checks cannot apply. Every signature, version, URL and

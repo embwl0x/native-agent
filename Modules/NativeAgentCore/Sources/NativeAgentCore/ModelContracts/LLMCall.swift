@@ -26,6 +26,7 @@ public struct LLMCall: Sendable {
     public var systemSegments: SystemPromptSegments?
     public var memoryPolicyScope: MemoryPolicyScope?
     public var currentUserIndex: Int?
+    package var developerAfterUser = false
     public var sealedMessageCount: Int?
     public var preview = false
     public var traceDataRoot: URL?

@@ -219,7 +219,7 @@ public enum MacActClosedLoop {
     }
 
     static func rectText(_ frame: MacAXFrame) -> String {
-        func short(_ value: Double) -> String { String(format: "%.0f", value) }
+        func short(_ value: Double) -> String { unsafe String(format: "%.0f", value) }
         return "\(short(frame.x)),\(short(frame.y)) \(short(frame.w))×\(short(frame.h))"
     }
 

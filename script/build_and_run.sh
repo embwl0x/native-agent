@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# Blueprint: | `script/build_and_run.sh` | Build and sign a development app in dist and optionally launch it |
 set -euo pipefail
 # Report the failing command and line.
 trap 'echo "[build_and_run.sh] FAILED line $LINENO: $BASH_COMMAND" >&2' ERR
@@ -6,6 +7,8 @@ trap 'echo "[build_and_run.sh] FAILED line $LINENO: $BASH_COMMAND" >&2' ERR
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 # shellcheck source=lib/provisioning_profile_contract.sh
 source "$ROOT/script/lib/provisioning_profile_contract.sh"
+# shellcheck source=lib/nested_signing.sh
+source "$ROOT/script/lib/nested_signing.sh"
 # shellcheck source=lib/development_bundle_signing.sh
 source "$ROOT/script/lib/development_bundle_signing.sh"
 source "$ROOT/script/lib/development_bundle_validation.sh"
@@ -123,6 +126,19 @@ esac
 # touched until the POINT OF NO RETURN below (DOWNTIME GUARD 2026-07-02).
 DERIVED_DATA="$ROOT/DerivedData"
 BUILD_SOURCE_CONTENT_ID="$(nativeagent_source_content_id "$ROOT")"
+# A build that never finished leaves files compiled against older types, and an
+# incremental compile does not look at those again. BUILD_BEFORE is the state it
+# started from: still there means unfinished, so this build starts from it.
+BUILD_BEFORE="$DERIVED_DATA/Build.before"
+if [[ -d "$BUILD_BEFORE" ]]; then
+  rm -rf "$DERIVED_DATA/Build"
+  mv "$BUILD_BEFORE" "$DERIVED_DATA/Build"
+fi
+mkdir -p "$DERIVED_DATA/Build"
+# clonefile copies the whole folder in one step; cp -c takes ten times as long.
+ruby -rfiddle -e 'exit Fiddle::Function.new(Fiddle.dlopen(nil)["clonefile"],
+  [Fiddle::TYPE_VOIDP, Fiddle::TYPE_VOIDP, Fiddle::TYPE_INT], Fiddle::TYPE_INT).call(*ARGV, 0) == 0' \
+  "$DERIVED_DATA/Build" "$BUILD_BEFORE"
 compile_start=$SECONDS
 xcodebuild -quiet \
   -project "$ROOT/$APP_NAME.xcodeproj" -scheme "$APP_NAME" -configuration "$XCODE_CONFIG" \
@@ -140,6 +156,7 @@ xcodebuild -quiet \
   NATIVEAGENT_DEVICE_SYNC="$NATIVEAGENT_DEVICE_SYNC" \
   NATIVEAGENT_RELEASE_PAGE_URL="$NATIVEAGENT_RELEASE_PAGE_URL" \
   build
+rm -rf "$BUILD_BEFORE"
 compile_end=$SECONDS
 BUILT_APP="$DERIVED_DATA/Build/Products/$XCODE_CONFIG/$NATIVEAGENT_PRODUCT/$APP_NAME.app"
 [[ "$(nativeagent_source_content_id "$ROOT")" == "$BUILD_SOURCE_CONTENT_ID" ]] \

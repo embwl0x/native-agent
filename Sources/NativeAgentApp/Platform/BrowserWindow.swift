@@ -123,7 +123,6 @@ final class BrowserWindowController: NSObject, ObservableObject, NSWindowDelegat
     private var window: NSWindow?
     private var webView: WKWebView?
     private var navDelegate = BrowserNavDelegate()
-    fileprivate var navigationInProgress: Bool { navDelegate.onFinish != nil }
     private var activeNavigationID: String?
     private var browserOwnerID: String?
     private var pendingWebKitWait: (id: UUID, interrupt: @MainActor (Error) -> Void)?
@@ -369,7 +368,6 @@ extension BrowserActionRoutes {
 }
 
 private struct AppBrowserRouteEffects: BrowserIPCWindowEffects {
-    @MainActor var navigationInProgress: Bool { BrowserWindowController.shared.navigationInProgress }
     @MainActor func click(selector: String) async throws { try await BrowserWindowController.shared.click(selector: selector) }
     @MainActor func fill(selector: String, text: String) async throws { try await BrowserWindowController.shared.fill(selector: selector, text: text) }
     @MainActor func showWindow() { BrowserWindowController.shared.showWindow() }

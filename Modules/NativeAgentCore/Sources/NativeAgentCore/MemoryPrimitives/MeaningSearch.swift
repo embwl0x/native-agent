@@ -120,7 +120,9 @@ public struct MeaningSearch: Sendable {
         package func closest(_ prepare: MeaningSearch.Prepare) async throws -> [[Place]] {
             let near = zip(self.near, crowded).map { rows, crowded in crowded ? rows.filter { $0.rank.shared > 0 } : rows }
             var indices: [String: Int] = [:], texts: [String] = []
-            for row in near.joined() where indices[row.text] == nil {
+            var repeated: Set<Int> = []
+            for row in near.joined() {
+                if let index = indices[row.text] { repeated.insert(index); continue }
                 indices[row.text] = texts.count
                 texts.append(row.text)
             }
@@ -128,10 +130,12 @@ public struct MeaningSearch: Sendable {
             let search = try await prepare(questions)
             let scores = try await search.embed(texts)
             try Task.checkCancellation()
+            let shared = Dictionary(uniqueKeysWithValues: repeated.map { ($0, Set(RecallLexicalNormalization.memoryWords(texts[$0]))) })
             return near.enumerated().map { i, rows in
                 rows.map { row -> (place: Place, score: Double) in
-                    let cosine = indices[row.text].map { scores[$0][i] } ?? -1
-                    let words = Set(RecallLexicalNormalization.memoryWords(row.text))
+                    let index = indices[row.text]!
+                    let cosine = scores[index][i]
+                    let words = shared[index] ?? Set(RecallLexicalNormalization.memoryWords(row.text))
                     return (row.place, search.questions[i].match(cosine, words: words, standout: true).score)
                 }.sorted { $0.score > $1.score }.prefix(MeaningSearch.suggestions).map { $0.place }
             }

@@ -71,7 +71,7 @@ actor LiveFaces {
         let gate = sights[page] ?? LatestRead()
         sights[page] = gate
         let pages = self.pages
-        await gate.read({ await pages.seen(page) }, publish: { seen in
+        _ = await gate.read({ await pages.seen(page) }, publish: { seen in
             if seen { arm(page) } else { disarm(page) }
         })
     }
@@ -146,7 +146,7 @@ actor LiveFaces {
         order += 1
         let id = Self.clockID(page, name), at = order, until = Date().addingTimeInterval(seconds)
         let clock = OneClock.at(dataRoot)
-        Task { await clock.hold(id, until: until, order: at) { [weak self] _, _ in await self?.tick(page, name) } }
+        Task { [weak self] in await clock.hold(id, until: until, order: at) { [weak self] _, _ in await self?.tick(page, name) } }
     }
 
     private func tick(_ page: String, _ name: String) async {
@@ -168,7 +168,7 @@ actor LiveFaces {
         answers[key] = gate
         let tools = self.tools, pages = self.pages, root = dataRoot
         var news: (changed: Changed, update: Update)?
-        await gate.read({
+        _ = await gate.read({
             await read.answer(pages: pages, dataRoot: root) { call in try await tools.pageReply(call, envelope: .native("background:page-read")) }
         }, publish: { answer in
             guard answers[key] === gate, var current = served[page], current.reads[name] == read else { return }

@@ -13,6 +13,6 @@ enum CallExecution: ToolInvocationPart {
 extension ChatToolInvocation {
     var callExecution: AppActionExecution {
         if let held = self[CallExecution.self] { return held.receiving(self) }
-        return AppActionExecution(invocation: self, deadlines: deadlines, turnWork: .init(toolInvocation: self))
+        return AppActionExecution(turnWork: .init(toolInvocation: self))
     }
 }

@@ -487,7 +487,6 @@ function history(threadID, limit, before, fromMe, since, schema) {
         if (!chats.length) return unavailable("exact_thread_not_found", unmatched);
         chatID = chats[0][0];
     }
-    const unread = schema.unread;
     const identifier = key => `CASE WHEN typeof(m.${key}) = 'text' AND instr(m.${key}, char(0)) = 0 AND length(m.${key}) BETWEEN 1 AND 256 THEN m.${key} END`;
     const columns = `SELECT m.ROWID AS id, substr(h.id, 1, 256) AS sender, substr(m.text, 1, 4096) AS plain, ${archived} AS archive,
                m.date, m.is_from_me,
@@ -533,16 +532,21 @@ function history(threadID, limit, before, fromMe, since, schema) {
             ORDER BY m.ROWID DESC`;
         params = [chatID, before, pageSize];
     }
-    let found;
+    let found, stoppedForBudget;
     try {
         if (fromMe !== null && before !== null && !once("SELECT 1 FROM message WHERE ROWID = ?1", [before]).length) {
             return unavailable("invalid_history_cursor", WORDS.invalid_history_cursor);
         }
         const page = host.files.query({path: DB, sql: "WITH " + currentMessages(schema) + " " + sql, params, limit: pageSize});
+        stoppedForBudget = page.truncated === true;
         found = page.rows.map(values => Object.fromEntries(page.columns.map((key, i) => [key, values[i]])));
     } catch (error) { return readFailure(error, notes); }
+    return historyPage(found, stoppedForBudget, pageSize, fromMe, since, schema.unread);
+}
+
+function historyPage(found, stoppedForBudget, pageSize, fromMe, since, unread) {
     const messages = [];
-    let remainingBytes = 16 * 1024, oldest = null, stoppedForBudget = false, total = null;
+    let remainingBytes = 16 * 1024, oldest = null, total = null;
     let metadataBytes = 16 * 1024 - 2 * found.length;
     for (const row of found) {
         if (fromMe !== null) {

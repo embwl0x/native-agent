@@ -12,6 +12,7 @@ extension MindStream {
         let item: DeskItem
         let answer: (session: String, route: TurnEnvelope)?
         var step: DeskStep? { item.step }
+        var occurrence: Bool { !item.takesRounds && step?.standingOccurrence == true }
     }
 
     private static var seats: Int {
@@ -50,16 +51,34 @@ extension MindStream {
         guard let handle = WorkConversation.handle(session),
               let item = try await DeskStore(dataRoot: dataRoot).liveState().items.first(where: { $0.handle == handle }) else { return nil }
         try await WorkConversation.open(item, dataRoot: dataRoot)
-        return WorkAtHand(item: item, answer: WorkConversation.answerOwed(item, at: Date(), dataRoot: dataRoot))
+        return WorkAtHand(item: item, answer: WorkConversation.answerRoute(item, at: Date(), dataRoot: dataRoot))
     }
 
-    static func wake(_ happenings: [Happening], of work: WorkAtHand) -> WorkConversation.Wake {
-        let moment = happenings.first { MyQueue.isCausalMoment($0) } ?? happenings.first { $0.kind == .moment }
-        let trigger = MyQueue.isCausalMoment(moment) ? work.step?.causalWait?.trigger : nil
+    static func wake(_ happenings: [Happening], records: [Experience], of work: WorkAtHand) -> WorkConversation.Wake {
+        let answered = work.step?.causalWait.flatMap { wait in
+            let prefix = MyQueue.causalPrefix(work.item.handle, wait)
+            return happenings.first { $0.kind == .moment && $0.once.hasPrefix(prefix) }
+        }
+        let moment = answered ?? happenings.first { MyQueue.isCausalMoment($0) } ?? happenings.first { $0.kind == .moment }
+        var trigger = answered == nil ? nil : work.step?.causalWait?.trigger
+        if case .first(let choices)? = trigger, let moment,
+           let record = records.first(where: { $0.happening?.once == moment.once }) {
+            let key = record.evidence.first { $0.source == "causal-result" }?.id
+            if let key, key.hasPrefix("first:"), let index = Int(key.dropFirst(6)), choices.indices.contains(index) {
+                trigger = choices[index]
+            } else if key == "row" {
+                trigger = choices.first { ($0.time == nil) == record.cause.contains(where: { $0 != moment.cause }) }
+            }
+        }
         let words = [work.step?.words.trimmedNonEmpty ?? work.item.plainTitle, trigger?.words]
+        let repeated = work.step?.rhythm != nil && work.step?.action == nil && work.step?.say == nil
+            && work.item.round?.quietTurn != nil && work.item.handledThrough.map { $0 >= work.item.updatedAt } == true
+            && !happenings.isEmpty && happenings.allSatisfy {
+                $0.kind == .moment && $0.subject == "queue:" + work.item.handle && !MyQueue.isCausalMoment($0) && $0.matures == nil
+            }
         return WorkConversation.Wake(item: work.item, kind: moment?.kind ?? .returned, trigger: trigger,
-            pursuitReturn: moment.flatMap { MyQueue.isPursuitReturn($0) ? $0 : nil }, answerOwed: work.answer != nil,
-            subject: words.compactMap { $0 }.joined(separator: "\n"))
+            pursuitReturn: moment.flatMap { MyQueue.isPursuitReturn($0) ? $0 : nil },
+            repeatingRead: repeated, subject: words.compactMap { $0 }.joined(separator: "\n"))
     }
 
     static func independentlyRequested(_ rows: [Experience], in item: DeskItem?) -> Bool {
@@ -124,6 +143,10 @@ extension MindStream {
                     continue
                 } else if stopped(item, after: experience) {
                     ending.append((experience, .cancelled))
+                } else if item.waitsForChange, !MyQueue.isCausalMoment(experience.happening),
+                          let handled = item.handledThrough.flatMap(DeskClock.parseISO),
+                          let once = experience.happening?.once, let offered = MyQueueCarried.occurrenceDate(once), offered <= handled {
+                    ending.append((experience, .expired))
                 } else if Self.isHour([experience]) {
                     do {
                         if try await Self.hourStillOffered(experience, dataRoot: dataRoot), !item.waitsOnParty, !refiled(item, after: experience),
@@ -139,6 +162,11 @@ extension MindStream {
                 } else if MyQueue.isCausalMoment(experience.happening) {
                     if let happening = experience.happening, MyQueue.causalStep(item, in: items, for: happening, at: now) != nil {
                         guard index.plan.byHandle[key]?.isReady == true else { continue }
+                        if MyQueue.isRoomLoss(happening) {
+                            guard let stands = await QueueSourceTime.lossStands(item, items: items, root: dataRoot),
+                                  revision == DeskStore.currentRevision else { continue }
+                            guard stands else { ending.append((experience, .expired)); continue }
+                        }
                         current.append(experience)
                     } else { ending.append((experience, .abandoned)) }
                 } else if item.waitsOnParty || item.step?.causalWait != nil || refiled(item, after: experience) {

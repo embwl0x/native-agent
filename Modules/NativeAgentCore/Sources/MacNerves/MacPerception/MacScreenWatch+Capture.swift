@@ -21,6 +21,7 @@ extension MacScreenWatch {
         let now = ProcessInfo.processInfo.systemUptime
         state.withLock { state in
             guard state.ended == nil, !state.spent, state.secrets != nil else { return }
+            state.captured += 1
             state.pending = Capture(buffer: MacScreenCaptureValue(value: buffer), window: window, at: now)
             guard state.inspectionTask == nil else { return }
             state.inspectionTask = Task.detached { [weak self] in
@@ -67,7 +68,7 @@ extension MacScreenWatch {
         guard row >= line, let base = unsafe CVPixelBufferGetBaseAddress(buffer) else { return nil }
         let geometry = MacScreenViewGeometry(bounds: region, pixelWidth: width, pixelHeight: height)
         return unsafe [UInt8](unsafeUninitializedCapacity: line * height) { bytes, initialized in
-            let destination = unsafe bytes.baseAddress!
+            let destination = bytes.baseAddress!
             for y in 0..<height { unsafe memcpy(destination + y * line, base + y * row, line) }
             var color = UInt32(0xff141414).littleEndian
             for secret in secrets {
@@ -75,7 +76,7 @@ extension MacScreenWatch {
                 let x = Int(mask.x.rounded(.down)), right = min(width, Int((mask.x + mask.w).rounded(.up)))
                 let bottom = min(height, Int((mask.y + mask.h).rounded(.up)))
                 for y in Int(mask.y.rounded(.down))..<bottom {
-                    memset_pattern4(destination + y * line + x * 4, &color, (right - x) * 4)
+                    unsafe memset_pattern4(destination + y * line + x * 4, &color, (right - x) * 4)
                 }
             }
             initialized = bytes.count

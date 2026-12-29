@@ -81,7 +81,11 @@ public struct TurnEnvelope: Sendable, Equatable {
         return copy
     }
 
-    private var senderSigned: Bool? { approvedReplay == nil ? commandSignatureVerified : approvedReplay?.senderSigned }
+    private var recordedSenderSigned: Bool?
+    private var senderSigned: Bool? {
+        if let approvedReplay { return approvedReplay.senderSigned }
+        return recordedSenderSigned ?? commandSignatureVerified
+    }
 
     public var otherSender: String? {
         guard senderIsNotOwner == true else { return nil }
@@ -99,7 +103,6 @@ public struct TurnEnvelope: Sendable, Equatable {
     package func persistedApprovalOrigin(sessionID: String?) -> JSONValue {
         var fields = persistedFields(approvalOrigin: true)
         fields["sessionId"] = sessionID.trimmedNonEmpty.map(JSONValue.string)
-        fields["senderSigned"] = senderSigned.map(JSONValue.bool)
         return .object(fields)
     }
 
@@ -111,6 +114,7 @@ public struct TurnEnvelope: Sendable, Equatable {
             object[key] = .string(value)
         }
         put("agent", agent.trimmedNonEmpty)
+        object["senderSigned"] = senderSigned.map(JSONValue.bool)
         if let declaredRemote { object["declaredRemote"] = .bool(declaredRemote) }
         put("workIdentity", workIdentity)
         put("answerExperienceID", approvalOrigin ? answerExperienceID.trimmedNonEmpty : answerExperienceID)
@@ -166,7 +170,7 @@ public struct TurnEnvelope: Sendable, Equatable {
             correlationId: read("correlationId"),
             requesterUserId: read("requesterUserId") ?? (approvalSurface == nil ? read("userId") : nil)
         )
-        return TurnEnvelope(
+        var envelope = TurnEnvelope(
             surface: surface,
             agent: read("agent"),
             verifiedChatId: read("chatId"),
@@ -177,6 +181,8 @@ public struct TurnEnvelope: Sendable, Equatable {
             answerExperienceID: read("answerExperienceID"),
             senderIsNotOwner: senderIsNotOwner
         )
+        if case .bool(let signed)? = object["senderSigned"] { envelope.recordedSenderSigned = signed }
+        return envelope
     }
 
     public static func current(turn: Turn?, surface: String) -> TurnEnvelope {

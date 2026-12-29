@@ -62,6 +62,18 @@ public struct SessionHistoryReadResult: Sendable {
         guard lines > 0 else { return nil }
         return .init(errorDescription: "\(lines) of its saved lines do not read (\(stats.damageEvidence.joined(separator: "; "))); every other line is here.")
     }
+
+    func retry(in session: String, through count: Int? = nil) -> ExchangeRuns.Retry? {
+        guard let retry = ExchangeRuns.retry(messages, in: session, through: count), let first = retry.questions.first,
+              stats.rowsSinceUnread.map({ $0 >= messages.count - first }) ?? true else { return nil }
+        return retry
+    }
+
+    func question(before answer: String) -> HistoryChatMessage? {
+        guard let session = messages.last?.session, let retry = retry(in: session),
+              messages[retry.answer].savedMessageID == answer else { return nil }
+        return retry.questions.first.map { messages[$0] }
+    }
 }
 
 public actor SessionHistoryReader {
@@ -92,15 +104,11 @@ public actor SessionHistoryReader {
             throw SessionTranscriptError(
                 errorDescription: "Conversation history has an invalid session id. Select a valid conversation before continuing.")
         }
-        return try await StandingTranscripts.now(safeId, at: Self.liveTranscript(safeId, in: dataRoot), laying: true)
-    }
-
-    nonisolated static func liveTranscript(_ safeId: String, in dataRoot: URL) -> URL {
-        dataRoot.appendingPathComponent("chat/messages/\(safeId).jsonl")
+        return try await StandingTranscripts.now(safeId, at: DataRootPaths.liveTranscript(safeId, in: dataRoot), laying: true)
     }
 
     package nonisolated func transcriptPath(for safeId: String, transcriptURL: URL?) throws -> URL {
-        let path = transcriptURL ?? Self.liveTranscript(safeId, in: dataRoot)
+        let path = transcriptURL ?? DataRootPaths.liveTranscript(safeId, in: dataRoot)
         let parent = path.resolvingSymlinksInPath().deletingLastPathComponent()
         guard ["chat/messages", "chat/archive/messages"].contains(where: {
             parent.path == dataRoot.appendingPathComponent($0).resolvingSymlinksInPath().path

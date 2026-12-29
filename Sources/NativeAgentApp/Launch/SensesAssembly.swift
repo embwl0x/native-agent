@@ -5,7 +5,6 @@ import BodyRuntime
 import SenseCore
 import PersistenceCore
 import NativeAgentCore
-import MindCore
 import MacNerves
 import DeskCore
 
@@ -54,8 +53,6 @@ enum SensesAssembly {
                             code: "news_unavailable",
                             message: "Private sense news storage could not be installed: " + (detail ?? "binding unavailable"))
                     }
-                    let memory = try await MemoryStore.resolvedStorage(dataRoot: dataRoot)
-                    SensesHub.shared.installMemoryProvenanceSink(memory)
                     try await BuiltInSenses.registerAll()
                     try Task.checkCancellation()
                     NotificationCenter.default.post(SensesHub.DidBecomeReady())

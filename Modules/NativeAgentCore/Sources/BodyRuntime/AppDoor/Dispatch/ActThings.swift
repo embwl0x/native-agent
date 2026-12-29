@@ -1,4 +1,5 @@
 import DeskCore
+import MacNerves
 import Foundation
 import NativeAgentShared
 import PersistenceCore
@@ -9,7 +10,7 @@ enum ActThings {
     private static let limit = 48
     static let finders: Set<String> = ["files.info", "files.list", "files.grep", "files.spotlight"]
 
-    static func named(action: String, arguments: [String: JSONValue], opened: String?, result: JSONValue, readOnly: Bool, started: Date,
+    static func named(action: String, arguments: [String: JSONValue], opened: String?, result: JSONValue, sheet: [FileSystemActions.Original]?, readOnly: Bool, started: Date,
                       dataRoot: URL, command: Launch?) -> [DeskThing] {
         let outer = result.objectValue ?? [:], inner = outer["result"]?.objectValue ?? [:]
         let ran = outer["exit_code"] != nil || inner["exit_code"] != nil, finds = readOnly && finders.contains(action)
@@ -47,6 +48,12 @@ enum ActThings {
         func account() -> [DeskThing] {
             Array((things.filter(\.changed) + things.filter { !$0.changed }).prefix(limit))
         }
+        if let sheet {
+            for original in sheet {
+                if let thing = file(URL(fileURLWithPath: original.path), since: nil), original.stands { keep(thing) }
+            }
+            return account()
+        }
         if let command {
             guard ran, arguments[ShellArgs.cmdField.name] != nil else { return [] }
             for path in command.paths.files.sorted() {
@@ -79,6 +86,18 @@ enum ActThings {
             }
         }
         func locates(_ key: String) -> Bool { !readOnly || key.contains("path") || key.contains("file") || key == "destination" }
+        if action == "files.read" || action == "read_file",
+           arguments["paths"] != nil || inner["pending_pictures"] != nil || outer["pending_pictures"] != nil {
+            for row in (inner["files"] ?? outer["files"])?.arrayValue ?? [] {
+                guard let member = row.objectValue?["result"], let result = member.objectValue,
+                      result["pending_pictures"] == nil, result["result"]?.objectValue?["pending_pictures"] == nil,
+                      result["ok"] == .bool(true) || result["status"] != nil || result["image_pixels"] == .bool(true),
+                      ChatToolOutcome.hasReadEvidence(member),
+                      let path = result["path"]?.stringValue ?? row.objectValue?["name"]?.stringValue else { continue }
+                place(path, given: false)
+            }
+            return account()
+        }
         for text in strings(.object(arguments.filter { locates($0.key) })) {
             place(text, given: action.hasPrefix("files.") && ["path", "destination"].contains { arguments[$0]?.stringValue == text })
         }
@@ -96,7 +115,7 @@ enum ActThings {
         if ran, !readOnly, let base, isFolder(base) { changes(in: base).forEach(keep) }
         if AppActionBinding.declaredBinding(action)?.page == "agents" {
             for fields in [arguments] + answers + answers.compactMap({ $0["picked"]?.objectValue }) {
-                for id in ["session", "thread"].compactMap({ CodexSessions.identifier(fields[$0]) }) { keep(.session(id, read: started)) }
+                for id in ["session", "thread"].compactMap({ SessionStory.identifier(fields[$0]) }) { keep(.session(id, read: started)) }
             }
         } else if action == "web.read", let address = arguments["url"]?.nonblankString, address.utf8.count <= 512,
                   ChatSecretRedactor.redactText(address) == address {

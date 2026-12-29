@@ -27,7 +27,7 @@ nativeagent_publish_appcast_and_verify() {
       NATIVEAGENT_PUBLISH_VERSION="$version" \
       NATIVEAGENT_APPCAST_REHEARSAL="$rehearsal" \
       bash -c "$publish_cmd"; then
-    NATIVEAGENT_APPCAST_PUBLISH_VERIFY_REASON="publish command failed; the feed was NOT published."
+    NATIVEAGENT_APPCAST_PUBLISH_VERIFY_REASON="publish command failed. Remote state unknown."
     return 3
   fi
 
@@ -51,7 +51,7 @@ nativeagent_verify_published_appcast() {
 
   curl_bin="$(command -v curl || true)"
   if [[ -z "$curl_bin" ]]; then
-    NATIVEAGENT_APPCAST_PUBLISH_VERIFY_REASON="curl is not available, so the publish cannot be VERIFIED. Refusing to claim a feed is live on the strength of an exit code alone. Install curl (or publish from a host that has it) and re-run."
+    NATIVEAGENT_APPCAST_PUBLISH_VERIFY_REASON="curl is not available, so the publish cannot be VERIFIED. Refusing to claim a feed is live on the strength of an exit code alone."
     return 2
   fi
 

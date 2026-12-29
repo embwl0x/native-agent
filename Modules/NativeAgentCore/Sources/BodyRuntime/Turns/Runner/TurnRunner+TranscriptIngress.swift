@@ -31,6 +31,7 @@ extension TurnRunner {
         attachments: [MultimodalAttachment] = [],
         cancelled: Bool,
         failure: Error? = nil,
+        terminalReason: TurnEngineResult.TerminalReason? = nil,
         source: String,
         outcomeContext: TurnContext? = nil,
         replyRowID: String?,
@@ -50,7 +51,8 @@ extension TurnRunner {
         }
         do {
             try await appendMessage(sessionId: sessionId, role: "assistant", content: visibleText,
-                runId: runId, attachments: attachments, source: source, outcomeContext: outcomeContext,
+                runId: runId, attachments: attachments, source: source,
+                terminalReason: terminalReason ?? (cancelled ? .cancelled : .executionFailed), outcomeContext: outcomeContext,
                 responseOutcomeStatus: cancelled ? "cancelled" : "partial",
                 responseFailure: cancelled ? nil : failure.map { ProviderFailure.report($0)?.userDescription ?? "The reply could not be completed." },
                 providerRefusal: refused,
@@ -58,7 +60,7 @@ extension TurnRunner {
                 onNotice: onNotice, turn: turn)
         } catch {
             await Self.reportTranscriptWriteFailure(label: "persistPartialIfNeeded",
-                path: dataRoot.appendingPathComponent("chat/messages/\(safeSessionId).jsonl"),
+                path: DataRootPaths.liveTranscript(safeSessionId, in: dataRoot),
                 error: error,
                 userText: "Couldn't save this turn's partial reply - it may be missing when the conversation reloads.",
                 onNotice: onNotice, turn: turn)
@@ -127,11 +129,11 @@ extension TurnRunner {
     }
 
     public func appendAnswerForAskingChat(sessionID: String, text: String, attachments: [MultimodalAttachment],
-                                          surface: String, deliveryID: String,
+                                          surface: String, deliveryID: String, original: HistoryChatMessage? = nil,
                                           mechanicalRow: CognitiveMechanicalRowKind? = nil, turn: Turn) async throws {
         try await appendMessage(sessionId: sessionID, role: "assistant", content: text, runId: UUID().uuidString,
                                 attachments: attachments, source: ChatThreadKind.transcriptSource(surface: surface), mechanicalRow: mechanicalRow,
-                                answerFor: deliveryID, turn: turn)
+                                answerFor: deliveryID, returnedAnswer: original, turn: turn)
     }
 
     public func enqueueUserMessage(
@@ -177,9 +179,7 @@ extension TurnRunner {
               let saved = try TurnEngine.continuation(dataRoot: root, runId: turn.run, sessionId: sessionId, surface: surface,
                   userMessage: message, fileAccess: fileAccess, capabilityProfile: continuationCapabilityProfile, turn: turn) else { return }
         let checkpoint = try TurnEngine.checkpoint(saved, turnId: turn.id, sessionId: sessionId)
-        if let unwritten = TurnCheckpointWriter.persist(checkpoint, dataRoot: root) {
-            throw ChatOrchestrationError.underlying(unwritten)
-        }
+        _ = TurnCheckpointWriter.persist(checkpoint, dataRoot: root)
     }
 
     static func clearQueueMarker(of row: HistoryChatMessage, in saved: StandingTranscripts.Saved, reader: String?) async throws {
@@ -203,7 +203,7 @@ extension TurnRunner {
 
         func stillMissing(sessionID: String, runID: String, dataRoot: URL?) -> Bool {
             guard self.runID == runID, let safe = NativeAgentChatSessionID.normalizedPathComponent(sessionID),
-                  path == (dataRoot ?? PersistenceCore.defaultDataRoot()).appendingPathComponent("chat/messages/\(safe).jsonl")
+                  path == DataRootPaths.liveTranscript(safe, in: dataRoot ?? PersistenceCore.defaultDataRoot())
             else { return false }
             return SnapshotTailOpLog.fileStamp(path) == revision
         }
@@ -211,7 +211,7 @@ extension TurnRunner {
 
     func consumeEnqueuedMessage(sessionId: String, runId: String, reader: String?, hidden: Bool = false) async throws
         -> (origin: AfterTurnOrigin?, cleared: Bool, missing: HiddenInputWithoutRow?) {
-        let path = dataRoot.appendingPathComponent("chat/messages/\(sessionId).jsonl")
+        let path = DataRootPaths.liveTranscript(sessionId, in: dataRoot)
         return try await DurableFiles.withFileLock(path) {
             let before = hidden ? SnapshotTailOpLog.fileStamp(path) : nil
             let saved = try await StandingTranscripts.saved(at: path)
@@ -269,7 +269,7 @@ extension TurnRunner {
         dataRoot: URL
     ) async throws -> (committed: Bool, origin: Result<AfterTurnOrigin?, any Error>) {
         let resolvedSession = try resolveSessionId(sessionId)
-        let path = dataRoot.appendingPathComponent("chat/messages/\(resolvedSession).jsonl")
+        let path = DataRootPaths.liveTranscript(resolvedSession, in: dataRoot)
         return try await DurableFiles.withFileLock(path) {
             let saved = try await StandingTranscripts.saved(at: path)
             let committed = saved.rows.contains { row in

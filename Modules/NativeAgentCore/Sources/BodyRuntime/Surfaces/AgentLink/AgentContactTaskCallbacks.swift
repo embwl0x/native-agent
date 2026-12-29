@@ -9,16 +9,16 @@ import CoreFoundation
 import CryptoKit
 import SQLite3
 import SenseCore
-// Blueprint: | `AgentContactTaskCallbacks.swift` | Durable callbacks, each with its own last failure on its task's row, and the pickup at launch of what was accepted before a restart, one task at a time |
+// Blueprint: | `AgentContactTaskCallbacks.swift` | Install and deliver each task callback in order, retaining its last state and failure. |
 extension AgentContactTasks {
     func push(operation: String, owner: String, parameters: JSONValue) async throws -> JSONValue {
         guard let params = parameters.foundationObject as? [String: Any],
               let taskID = params["taskId"] as? String else { throw AgentContactPushConfig.invalid }
-        _ = try get(taskID, owner: owner)
+        var task = try get(taskID, owner: owner)
         switch operation {
         case "CreateTaskPushNotificationConfig":
             let config = try await AgentContactPushConfig.parse(parameters, taskID: taskID)
-            _ = try get(taskID, owner: owner)
+            task = try get(taskID, owner: owner)
             guard pushConfigs[taskID]?[config.id] == nil else {
                 throw AgentContactFailure(code: -32602, message: "That push configuration already exists")
             }
@@ -26,15 +26,19 @@ extension AgentContactTasks {
                 throw AgentContactFailure(code: -32004, message: "Too many push notification configurations")
             }
             try config.keep()
-            try updateCallbacks(taskID, owner: owner) { $0[config.id] = config.callback }
-            pushConfigs[taskID, default: [:]][config.id] = config
+            var callbacks = task.callbacks ?? [:]
+            callbacks[config.id] = config.callback
+            task.callbacks = callbacks
+            try saveCallbacks(task)
+            install(config, for: task)
             return try config.value
         case "GetTaskPushNotificationConfig":
             guard let id = params["id"] as? String, let config = pushConfigs[taskID]?[id] else { throw AgentContactFailure.missing }
             return try config.value
         case "DeleteTaskPushNotificationConfig":
             guard let id = params["id"] as? String, !id.isEmpty else { throw AgentContactPushConfig.invalid }
-            try updateCallbacks(taskID, owner: owner) { $0[id] = nil }
+            task.callbacks?[id] = nil
+            try saveCallbacks(task)
             if let config = pushConfigs[taskID]?.removeValue(forKey: id) { try AgentPeerCredentials.deleteSecret(account: config.account) }
             let key = taskID + ":" + id
             if let delivery = pushDeliveries.removeValue(forKey: key) {
@@ -68,8 +72,11 @@ extension AgentContactTasks {
         do { guard try DataRootLife.isCurrent(task.lifeID, in: dataRoot) else { return } }
         catch { callbackFailed(task.id, "life", error); return }
         guard let configs = pushConfigs[task.id]?.filter({ owed?.contains($0.key) ?? true }), !configs.isEmpty else { return }
-        let event: [String: Any] = ["taskId": task.id, "contextId": task.context,
-                                   "status": ["state": task.state.rawValue]]
+        var event: [String: Any] = ["taskId": task.id, "contextId": task.context,
+                                    "status": ["state": task.state.rawValue]]
+        if !task.state.terminal, let read = NativeAgentA2AWire.read(task.id, version: "1.0") {
+            event["metadata"] = ["detail": read.pending(held: false), "read_with": read.call]
+        }
         let payload: Data
         do {
             let canonical = try NativeAgentA2AWire.project(event, version: "1.0")
@@ -111,16 +118,15 @@ extension AgentContactTasks {
         }
         catch { callbackFailed(sent.id, "outcome", error) }
     }
-    private func updateCallbacks(_ taskID: String, owner: String, _ change: (inout [String: AgentContactCallback]) -> Void) throws {
-        var task = try get(taskID, owner: owner)
-        var callbacks = task.callbacks ?? [:]
-        change(&callbacks)
-        task.callbacks = callbacks
+    private func install(_ config: AgentContactPushConfig, for task: AgentContactTask) {
+        pushConfigs[task.id, default: [:]][config.id] = config
+        if task.callbacks?[config.id]?.delivered != task.state.rawValue { notifyPush(task, only: [config.id]) }
+    }
+    private func saveCallbacks(_ task: AgentContactTask) throws {
         try retain(task)
-        records[taskID]?.task = task
+        records[task.id]?.task = task
     }
     func restoreCallbacks(_ task: AgentContactTask) {
-        var owed: Set<String> = []
         guard bridgeIsActive else { return }
         do { guard try DataRootLife.isCurrent(task.lifeID, in: dataRoot) else { return } }
         catch { callbackFailed(task.id, "life", error); return }
@@ -128,13 +134,11 @@ extension AgentContactTasks {
             if task.state.terminal, callback.delivered == task.state.rawValue { continue }
             do {
                 let config = try AgentContactPushConfig.restored(callback, id: id, taskId: task.id)
-                pushConfigs[task.id, default: [:]][id] = config
-                if callback.delivered != task.state.rawValue { owed.insert(id) }
+                install(config, for: task)
             } catch {
                 recordRestorationFailure(task, id: id, account: callback.account, error: error)
             }
         }
-        if !owed.isEmpty { notifyPush(task, only: owed) }
     }
 
     private func recordRestorationFailure(_ sent: AgentContactTask, id: String, account: String, error: Error) {
@@ -155,64 +159,5 @@ extension AgentContactTasks {
 
     private func callbackFailed(_ taskID: String, _ stage: String, _ error: Error) {
         nativeLog("Contact task %@: its callback %@ was not saved: %@", taskID, stage, error.localizedDescription)
-    }
-
-    public func redeliverOwedCallbacks() async {
-        var open: [AgentContactTask] = []
-        do { open = try retainedTasksAwaitingRecovery() }
-        catch {
-            nativeLog("Contact tasks accepted before the restart could not be read: %@",
-                error.localizedDescription)
-        }
-        var backlog: [AgentContactTask] = []
-        for (session, tasks) in Dictionary(grouping: open.filter { !$0.state.terminal && $0.canonicalRunID != nil }, by: { $0.canonicalSession ?? "" })
-            where !session.isEmpty {
-            let inputs: [CodexCompletionTranscriptEvidence.SavedTurnInput]
-            do { inputs = try await CodexCompletionTranscriptEvidence.savedTurnInputs(dataRoot: dataRoot, sessionId: session) }
-            catch {
-                let detail = "The app restarted before the turn finished, and its conversation could not be read: \(error.localizedDescription) "
-                    + "How far it got is not known. Do not resend automatically."
-                for task in tasks { unrestored[task.id] = detail }
-                continue
-            }
-            let place = Dictionary(inputs.enumerated().map { ($1.runId, $0) }, uniquingKeysWith: { first, _ in first })
-            let said = tasks.filter { place[$0.canonicalRunID ?? ""] != nil }.sorted { place[$0.canonicalRunID!]! < place[$1.canonicalRunID!]! }
-            var queued: [String: AgentContactTurn] = [:]
-            for task in said {
-                let input = inputs[place[task.canonicalRunID!]!]
-                guard input.awaitingConsumption else { continue }
-                do {
-                    guard let turn = try queuedTurn(task, input: input) else {
-                        throw AgentContactFailure(code: -32603, message: "Its exact sender, words or files are not there.")
-                    }
-                    queued[task.id] = turn
-                } catch {
-                    unrestored[task.id] = "The app restarted before this message was taken up, and it could not be picked up again: "
-                        + error.localizedDescription + " Nothing ran. Send it again."
-                }
-            }
-            await TurnAdmission.shared.restore(sessionID: session, runs: said.compactMap(\.canonicalRunID))
-            restoredInput.merge(queued) { _, current in current }
-            backlog += said
-        }
-        launchRecovered = true
-        await TurnAdmission.shared.restorationComplete()
-        for (id, record) in records where record.worker == nil && record.task.detail == Self.recovering {
-            records.removeValue(forKey: id); order.removeAll { $0 == id }
-        }
-        for task in open {
-            do { _ = try get(task.id, owner: task.owner) }
-            catch {
-                let why = error.localizedDescription
-                nativeLog("Contact task %@ is not picked up yet: %@", task.id, why)
-                if records[task.id] == nil { waitingPickup[task.id] = why }
-            }
-        }
-        for task in backlog where !resuming.contains(task.id) {
-            await TurnAdmission.shared.withdraw(sessionID: task.canonicalSession!, runID: task.canonicalRunID!)
-        }
-        restoredInput = restoredInput.filter { waitingPickup[$0.key] != nil }
-        unrestored = unrestored.filter { waitingPickup[$0.key] != nil }
-        Fault.moved(.contacts)
     }
 }

@@ -103,16 +103,16 @@ extension ToolDispatcher {
             travelTimeBasis: "MKRoute.expectedTravelTime estimates travel under ideal conditions, without live traffic. No traffic-aware ETA was requested.",
             stepDistanceBasis: "Each distance_meters is the route segment associated with that step, not the length of the turn or exit manoeuvre itself.")
         if let fraction {
-            let points = route.polyline.points(), count = route.polyline.pointCount
+            let points = unsafe route.polyline.points(), count = route.polyline.pointCount
             guard count > 1 else { throw AutonomyGateError.toolDenied(reason: "The route has no usable geometry for a fractional point.") }
-            let lengths = (1..<count).map { points[$0 - 1].distance(to: points[$0]) }
+            let lengths = (1..<count).map { unsafe points[$0 - 1].distance(to: points[$0]) }
             var remaining = lengths.reduce(0, +) * fraction
-            var point = points[count - 1]
+            var point = unsafe points[count - 1]
             for index in 1..<count {
                 let length = lengths[index - 1]
                 if remaining <= length, length > 0 {
                     let ratio = remaining / length
-                    point = MKMapPoint(x: points[index - 1].x + (points[index].x - points[index - 1].x) * ratio,
+                    point = unsafe MKMapPoint(x: points[index - 1].x + (points[index].x - points[index - 1].x) * ratio,
                         y: points[index - 1].y + (points[index].y - points[index - 1].y) * ratio)
                     break
                 }
@@ -193,6 +193,8 @@ extension ToolDispatcher {
             ]))
         }
         let bridge = integrationBridge.serving(turn: turn.with(\.fullMacAdmitted, admitted), context: invocation.macContext(dataRoot: dataRoot))
+        let question = integration == MacIntegrationID.calendar
+            ? await QueueSourceTime.CalendarQuestion.ask(tool: tool, input: input, turn: turn, root: dataRoot) : nil
         let result: JSONValue
         switch tool {
         case "mac_calendar_list_upcoming":
@@ -237,6 +239,7 @@ extension ToolDispatcher {
         case "scheduler_cancel_job": result = try await bridge.schedulerCancelJob(input: input)
         default: throw ToolFailureError("Mac integration action has no backend: \(tool)", effects: .none)
         }
+        if let question { return await question.answering(result, turn: turn, root: dataRoot) }
         if integration == MacIntegrationID.messages, case .object(var fields) = result,
            fields["reason"] == .string("database_unavailable") || fields["history_reason"] == .string("database_unavailable") {
             fields["remedy"] = SystemPermissionPreflight.remedy("full_disk_access")

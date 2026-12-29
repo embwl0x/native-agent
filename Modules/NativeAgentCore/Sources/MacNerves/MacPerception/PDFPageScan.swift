@@ -230,7 +230,7 @@ struct PDFPageScan {
         guard scale.isFinite, scale > 0,
               let width = Int(exactly: ceil(rect.width * scale)), let height = Int(exactly: ceil(rect.height * scale)),
               width > 0, height > 0,
-              let context = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
+              let context = unsafe CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
                                       space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGImageAlphaInfo.none.rawValue)
         else { throw MacDocumentRead.ExtractionFailure.unreadableDocument }
         context.setFillColor(gray: 1, alpha: 1)

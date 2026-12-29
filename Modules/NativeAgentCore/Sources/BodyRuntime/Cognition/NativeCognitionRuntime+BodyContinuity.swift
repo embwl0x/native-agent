@@ -57,7 +57,9 @@ extension NativeCognitionRuntime {
         let save = Task {
             _ = await earlier?.value
             organismSaveWaiting = nil
-            return await saveOrganismContinuity(reason: reason)
+            let saved = await saveOrganismContinuity(reason: reason)
+            organismSaveFailed = !saved
+            return saved
         }
         organismSaveWaiting = save
         organismSave = save

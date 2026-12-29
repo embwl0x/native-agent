@@ -45,7 +45,7 @@ extension NativeAgentEngine {
                 keys["memory:" + record.id] = Self.memoryKey(record)
                 if memoryLevers[record.id] == nil {
                     memoryOrder.append(record.id)
-                    let excerpt = TodayWords.line(ContextSecretContentPolicy.redactedFragment(record.text), limit: 96)
+                    let excerpt = TodayWords.line(ContextSecretContentPolicy.redactedFragment(record.wording), limit: 96)
                     memoryLevers[record.id] = .init(id: "memory:" + record.id, title: excerpt.isEmpty ? "An empty note" : excerpt,
                         actions: [Self.forgetLever(record.id)])
                 }
@@ -81,7 +81,7 @@ extension NativeAgentEngine {
         do {
             let waiting = try await memory.proposals(status: "pending").filter { permitsProposal($0, surface: surface) }
             facts["waiting"] = .object(["state": .string("available"), "proposals": .array(waiting.map { proposal -> JSONValue in
-                let title = ContextSecretContentPolicy.redactedFragment(proposal.content)
+                let title = ContextSecretContentPolicy.redactedFragment(proposal.wording)
                 let row = MemoriesFaceTarget.proposal(proposal.id)
                 proposalLevers.append(.init(id: row.row, title: title, at: ContextSecretContentPolicy.redactedFragment(proposal.createdAt),
                     tone: .attention, open: surface == nil ? row.link : nil, actions: Self.reviewLevers(proposal.id)))
@@ -174,19 +174,19 @@ extension NativeAgentEngine {
     }
 
     nonisolated static func memoryFact(waiting proposal: ProposalRecord) -> JSONValue {
-        .object(["id": .string(proposal.id), "content": .string(proposal.content), "createdAt": .string(proposal.createdAt),
+        .object(["id": .string(proposal.id), "content": .string(proposal.wording), "createdAt": .string(proposal.createdAt),
                  "kind": faceText(proposal.metadata?.objectValue?["kind"]?.stringValue),
                  "close": faceText(proposal.metadata?.objectValue?[MemoryStorage.closeRejectionKey]?.stringValue)])
     }
 
     nonisolated static func memoryFact(rejected proposal: ProposalRecord) -> JSONValue {
-        .object(["id": .string(proposal.id), "content": .string(proposal.content), "createdAt": .string(proposal.createdAt)])
+        .object(["id": .string(proposal.id), "content": .string(proposal.wording), "createdAt": .string(proposal.createdAt)])
     }
 
     func memoriesFact(_ record: MindCore.MemoryRecord, trust: PeerDataTaint.TrustRead, person: String?, now: Date) -> JSONValue {
         let ordered = KeptMemories.time(of: record)
         return .object([
-            "id": .string(record.id), "text": .string(record.text), "pinned": .bool(record.pinned == true),
+            "id": .string(record.id), "text": .string(record.wording), "pinned": .bool(record.pinned == true),
             "lifecycle": .string(MemoryLifecycle.normalized(record.lifecycle)),
             "orderSeconds": ordered.map { JSONValue.double($0.timeIntervalSince1970) } ?? .null,
             "when": .string(KeptMemories.Span(of: ordered, now: now).rawValue),

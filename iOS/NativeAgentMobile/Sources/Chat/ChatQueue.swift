@@ -5,6 +5,7 @@ import UIKit
 
 struct ChatQueue: View {
     let box: ChatBox
+    let transcript: MobileTranscriptHandle
     private let store = ChatStore.shared
     @Environment(PairedMacClient.self) private var client
 
@@ -68,17 +69,25 @@ struct ChatQueue: View {
     }
 
     @ViewBuilder private func queuedActions(_ send: OutgoingSend, title: String, remove: String) -> some View {
-        Button {
-            if store.belongsElsewhere(send) { store.submitSavedSendToCurrentPairing(send.id, from: box, client: client) }
-            else { store.sendQueuedNow(send.id) }
-        } label: { Label(title, systemImage: "arrow.up") }
+        if send.withdrawal == .failed {
+            Button("Retry save") { store.retryWithdrawal(send.id) }
+        } else if send.withdrawal == nil && !send.isHeldBack {
+            Button {
+                if store.belongsElsewhere(send) {
+                    store.submitSavedSendToCurrentPairing(send.id, from: box, client: client) { transcript.goToLatest() }
+                } else if store.sendQueuedNow(send.id) { transcript.goToLatest() }
+            } label: { Label(title, systemImage: "arrow.up") }
+            Button(role: .destructive) { store.removeQueuedSend(send.id) } label: { Label(remove, systemImage: "xmark") }
+        }
         if !send.text.isEmpty {
             Button { UIPasteboard.general.string = send.text } label: { Label("Copy", systemImage: "doc.on.doc") }
         }
-        Button(role: .destructive) { store.removeQueuedSend(send.id) } label: { Label(remove, systemImage: "xmark") }
     }
 
     private func queueLabel(_ next: OutgoingSend, of count: Int) -> String {
+        if next.withdrawal == .failed { return "Save failed" }
+        if next.pull == .away { return "Removing…" }
+        if next.withdrawal == .saving { return "Stopping…" }
         if store.belongsElsewhere(next) { return next.pairingFingerprint.isEmpty ? "Saved" : "Earlier pairing" }
         if next.pull == .aside { return "Stopping…" }
         if next.isSetDown { return "Not sent" }

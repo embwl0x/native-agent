@@ -146,11 +146,22 @@ extension MacFourVerbs {
             return MacFourVerbsReply(ok: false, text: refusal.text,
                                      detail: refusal.detail.merging(Self.operationDetail(opened)) { current, _ in current })
         }
-        func afterOpening(_ reply: MacFourVerbsReply) -> MacFourVerbsReply {
-            var detail = reply.detail
-            detail["effects_may_have_occurred"] = .bool(true)
-            if detail["effects"] == .string("none") { detail["effects"] = .string("partial") }
-            return .init(ok: false, text: reply.text, detail: detail)
+        func afterOpening(_ reply: MacFourVerbsReply, cleanup: MacFourVerbsReply? = nil) -> MacFourVerbsReply {
+            var detail = reply.detail, text = reply.text
+            var delivery = InputDelivery()
+            delivery.add(Self.object(opened.output))
+            delivery.add(reply.detail)
+            if let cleanup {
+                delivery.add(cleanup.detail)
+                if !cleanup.ok { text += " Cleanup: " + cleanup.text }
+                detail["popup_cleanup"] = .object(cleanup.detail)
+            }
+            delivery.publish(into: &detail)
+            if !reply.ok {
+                detail["effects_may_have_occurred"] = .bool(true)
+                if detail["effects"] == .string("none") { detail["effects"] = .string("partial") }
+            }
+            return .init(ok: reply.ok, text: text, detail: detail)
         }
         let open: Sighting
         switch await sight(part: nil, turn: turn, context: context) {
@@ -158,8 +169,8 @@ extension MacFourVerbs {
         case .blind(let reply):
             let unseen = fail("Clicked \(Self.name(popup)) but couldn't see whether it opened. " + reply.text,
                               "popup_unobserved", screen: "")
-            return MacFourVerbsReply(ok: false, text: unseen.text,
-                                     detail: reply.detail.merging(["status": .string("acted_unobserved")]) { _, new in new })
+            return afterOpening(.init(ok: false, text: unseen.text,
+                detail: reply.detail.merging(["status": .string("acted_unobserved")]) { _, new in new }))
         }
         guard let pid = open.pid, pid == before.pid else {
             return afterOpening(fail("The popup's app changed during observation; no selection or cleanup key was sent.",
@@ -172,26 +183,22 @@ extension MacFourVerbs {
             Self.addAttention(attention, to: &cleanup)
             let dismissed = await performHand(body: cleanup, description: "Sent Escape to the observed popup.",
                 attention: attention, before: open, confirm: false, turn: turn, context: context)
-            func cleanupResult(_ reply: MacFourVerbsReply) -> MacFourVerbsReply {
-                afterOpening(MacFourVerbsReply(ok: reply.ok, text: reply.text + (dismissed.ok ? "" : " Cleanup: " + dismissed.text),
-                    detail: reply.detail.merging(["popup_cleanup": .object(dismissed.detail)]) { _, new in new }))
-            }
             let offered = items.compactMap { $0.enabled == true ? $0.label : nil }.filter { !$0.isEmpty }
             let words = "\(Self.name(popup)) has no \"\(option)\" to choose"
                 + (offered.isEmpty ? "." : "; it offers: " + offered.joined(separator: ", ") + ".")
             switch await sight(part: nil, turn: turn, context: context) {
             case .blind(let reply):
-                return cleanupResult(fail(words + " I couldn't confirm that the popup closed. " + reply.text,
-                            "popup_dismissal_unverified", screen: ""))
+                return afterOpening(fail(words + " I couldn't confirm that the popup closed. " + reply.text,
+                            "popup_dismissal_unverified", screen: ""), cleanup: dismissed)
             case .seen(let after):
                 let closed = dismissed.ok && after.pid == open.pid && after.percept?.truncated == false
                     && !after.targets.contains { $0.kind == "menu item" }
                     && rereadPopup(in: after) != nil
-                return cleanupResult(fail(
+                return afterOpening(fail(
                     words + (closed ? " The popup is closed; I didn't select an option."
                                     : " I couldn't confirm that the popup closed; I didn't select an option."),
                     closed ? "option_not_offered" : "popup_dismissal_unverified", screen: after.render
-                ))
+                ), cleanup: dismissed)
             }
         }
         let carry = SightCarry()
@@ -227,13 +234,13 @@ extension MacFourVerbs {
         detail["matched"] = .string(wanted)
         if let after {
             if Self.judgedBySight(&detail, saw: Self.saw(before: before, after: after)) {
-                return MacFourVerbsReply(ok: true, text: "Selected \"\(wanted)\" in \(Self.name(popup)).\n" + screen, detail: detail)
+                return afterOpening(.init(ok: true, text: "Selected \"\(wanted)\" in \(Self.name(popup)).\n" + screen, detail: detail))
             }
         }
         let words = verdict.status == "acted" ? "Chose \"\(wanted)\" in \(Self.name(popup))."
             : "Sent the selection of \"\(wanted)\". The original popup did not confirm the selection."
-        return MacFourVerbsReply(ok: verdict.status != "acted_mismatch",
-            text: words + (verdict.status == "acted_mismatch" ? verdict.note.map { " " + $0 } ?? "" : "") + "\n" + screen, detail: detail)
+        return afterOpening(.init(ok: verdict.status != "acted_mismatch",
+            text: words + (verdict.status == "acted_mismatch" ? verdict.note.map { " " + $0 } ?? "" : "") + "\n" + screen, detail: detail))
     }
 
     struct MenuLookup {

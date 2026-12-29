@@ -34,7 +34,7 @@ extension FaceCanvasScene {
         }
 
         func words(for value: Double) -> String {
-            let fixed = String(format: "%.\(decimals)f", abs(value))
+            let fixed = unsafe String(format: "%.\(decimals)f", abs(value))
             let parts = fixed.split(separator: ".", omittingEmptySubsequences: false)
             var whole = String(parts[0])
             if grouped {

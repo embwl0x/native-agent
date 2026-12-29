@@ -37,7 +37,7 @@ extension ZoneHand {
         }
         if row.state == "waiting" {
             record.clearLetter()
-            if record.kind.isAsk, eligible.count > 1 {
+            if record.kind.isAsk, record.devices.count > 1 {
                 try record.address(PhoneRequest(withdrawing: id), secret: road.secret)
             }
         }

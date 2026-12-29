@@ -11,7 +11,7 @@ public enum MemoryBringBack {
     public static let originKey = "brought_back_from"
     public static let defaultName = "Agent"
     static let carriedKeys = ["kind", "tags", "importance", "confidence", "pinned", "privacy", "permittedSurfaces",
-                              "correction_subject", "context_topics",
+                              "correction_subject", "context_topics", MemoryLimit.key,
                               MemoryStorage.explicitValidityKey] + MemoryDueDateStamp.carriedKeys + MemoryReplacement.keys
 
     public struct Memory: Sendable {
@@ -140,7 +140,7 @@ public enum MemoryBringBack {
     static func copied(_ from: URL, to copy: URL) throws -> URL {
         let files = FileManager.default
         var folder: ObjCBool = false
-        guard files.fileExists(atPath: from.path, isDirectory: &folder) else { throw PartCallError(code: "missing", message: "nothing is there") }
+        guard unsafe files.fileExists(atPath: from.path, isDirectory: &folder) else { throw PartCallError(code: "missing", message: "nothing is there") }
         try files.createDirectory(at: copy, withIntermediateDirectories: true)
         if !folder.boolValue, from.pathExtension.lowercased() == "zip" {
             let unzipped = copy.appendingPathComponent("unzipped", isDirectory: true)

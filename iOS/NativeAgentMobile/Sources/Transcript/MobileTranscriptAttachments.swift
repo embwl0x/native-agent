@@ -122,14 +122,14 @@ enum TranscriptAttachmentModel: Equatable {
                     self = .matter(card)
                 }
             } else {
-                self = Self.said(matter, in: data) ?? .unavailable("This card hasn\u{2019}t reached this phone yet.")
+                self = Self.said(matter, in: data) ?? .unavailable("This card hasn\u{2019}t reached this \(PhoneDevice.name) yet.")
             }
         case .approval(let id):
-            self = data.asked[id].flatMap { Self.said($0, in: data) } ?? .unavailable("What I asked here hasn\u{2019}t reached this phone yet.")
+            self = data.asked[id].flatMap { Self.said($0, in: data) } ?? .unavailable("What I asked here hasn\u{2019}t reached this \(PhoneDevice.name) yet.")
         case .table(let table):
             self = .table(table, TranscriptTableContents(table))
         case .image(let messageID, let index):
-            self = Self.piece(messageID, index, in: data).map { Self.image($0) } ?? .unavailable("This picture hasn\u{2019}t reached this phone yet.")
+            self = Self.piece(messageID, index, in: data).map { Self.image($0) } ?? .unavailable("This picture hasn\u{2019}t reached this \(PhoneDevice.name) yet.")
         case .voice(let messageID, let index):
             self = Self.piece(messageID, index, in: data).flatMap { piece in
                 data.messages[messageID].map { message in
@@ -137,16 +137,16 @@ enum TranscriptAttachmentModel: Equatable {
                     return Self.voice(piece, transcript: utterance?.correctedText ?? utterance?.text ?? message.text,
                                       isOwn: message.role == .user)
                 }
-            } ?? .unavailable("This voice note hasn\u{2019}t reached this phone yet.")
+            } ?? .unavailable("This voice note hasn\u{2019}t reached this \(PhoneDevice.name) yet.")
         case .file(let messageID, let index):
-            self = Self.piece(messageID, index, in: data).map { Self.file($0) } ?? .unavailable("This file hasn\u{2019}t reached this phone yet.")
+            self = Self.piece(messageID, index, in: data).map { Self.file($0) } ?? .unavailable("This file hasn\u{2019}t reached this \(PhoneDevice.name) yet.")
         case .envelope(let messageID):
-            self = data.rowContent[messageID].map { Self.envelope($0) } ?? .unavailable("This reply hasn\u{2019}t reached this phone yet.")
+            self = data.rowContent[messageID].map { Self.envelope($0) } ?? .unavailable("This reply hasn\u{2019}t reached this \(PhoneDevice.name) yet.")
         case .view(let message, let view):
             self = data.views[view.showing].map { Self.view($0, message: message) } ?? .viewElsewhere(view.title)
         case .images(let messageID, let indices):
             let found = indices.compactMap { Self.piece(messageID, $0, in: data) }
-            self = found.isEmpty ? .unavailable("These pictures haven\u{2019}t reached this phone yet.") : .images(found)
+            self = found.isEmpty ? .unavailable("These pictures haven\u{2019}t reached this \(PhoneDevice.name) yet.") : .images(found)
         case .shown, .open, .settings:
             self = .unavailable("I showed this on your Mac.")
         case .trouble:
@@ -279,7 +279,7 @@ struct TranscriptViewDrawing: View {
                          if case .url(let url)? = FaceLink(link) { openURL(url) }
                      }), session: session, filters: false)
                 .environment(\.faceHoldsDocuments, false)
-                .environment(\.drawingQuestion, composer == nil ? nil : ask)
+                .faceAction(\.drawingQuestion, composer == nil ? nil : ask)
                 .environment(\.drawingAttachment, attachment)
             if let point = session.attention.heldPoint {
                 let held = InHand(.view, line: point.line, message: message, start: .init(block: TranscriptBlockID.view(drawing.view.showing)),

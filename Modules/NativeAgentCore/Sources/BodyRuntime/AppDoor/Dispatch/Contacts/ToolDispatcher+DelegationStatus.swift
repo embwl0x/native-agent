@@ -11,7 +11,20 @@ extension ToolDispatcher {
     func impl_delegation_status(context: ActionContext, input: DelegationStatusArgs) async throws -> JSONValue {
         let turn = context.turn, invocation = context.invocation
         let agent = try Self.delegationStatusAgentFilter(conversation: invocation.conversation, input.agent, dataRoot: dataRoot)
-        if input.detail?.trimmedNonEmpty?.lowercased() == "now" || input.project != nil {
+        let detail = input.detail?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let detail, AgentJob.isID(detail) || detail.range(of: #"^job-[0-9a-f]{8}$"#, options: .regularExpression) != nil {
+            guard input.project == nil, input.limit == nil, input.offset == nil else {
+                throw ToolFailureError("For one job omit project, limit and offset.", argumentPath: "detail", effects: .none, status: .refused)
+            }
+            let workspace = ChatWorkspaceBinding.operation(turn: turn, invocation: invocation, jobs: jobStore)
+            return try await AgentJobs.answer(tool: "agent_read", id: detail, agent: agent, destination: nil, surface: context.surface,
+                turn: turn, audience: .init(workspace, scope: turn.verifiedSessionID, root: dataRoot), dataRoot: dataRoot)
+        }
+        let mode = detail?.lowercased()
+        guard mode == nil || ["now", "compact", "full"].contains(mode ?? "") else {
+            throw ToolFailureError("detail takes now, compact, full or a job ID.", argumentPath: "detail", effects: .none, code: "invalid_input", status: .refused)
+        }
+        if mode == "now" || input.project != nil {
             let workspace = ChatWorkspaceBinding.operation(turn: turn, invocation: invocation, jobs: jobStore)
             let audience = AgentScreen.WorkAudience(workspace, scope: turn.verifiedSessionID, root: dataRoot).opened
             guard Presences.shown(to: turn) else {
@@ -27,7 +40,7 @@ extension ToolDispatcher {
         let reach = turn.reach
         let page = try WorkGiven.read(store: jobStore, dataRoot: dataRoot, turn: turn, agent: agent,
             limit: reach.rows(input.limit, usual: 8, most: 12), offset: max(0, input.offset ?? 0), reach: reach,
-            whole: input.detail?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "full")
+            settled: mode != nil, whole: mode == "full")
         return try page.answer(status: page.status)
     }
 

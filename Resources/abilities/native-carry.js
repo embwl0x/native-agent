@@ -193,7 +193,8 @@ function act(input, steps, view) {
     }
     const detail = plain(answer.detail);
     const came = !page ? detail.step_outcomes || []
-        : [answer.outcome === "succeeded" ? "done" : answer.outcome === "refused" || answer.outcome === undefined && answer.effects === "none" ? "failed" : "not_known"];
+        : [answer.outcome === "succeeded" && ["verified", "satisfied"].includes(answer.verification) ? "done"
+            : answer.outcome === "refused" || answer.outcome === undefined && answer.effects === "none" ? "failed" : "not_known"];
     const went = detail.effects_may_have_occurred === true || came.some(outcome => outcome === "done" || outcome === "not_known");
     if (!went && ["sighted_window_changed", "sighted_window_closed"].includes(detail.error))
         return {gate: "The window I read is not the one in front of " + input.app + " any more, so nothing was sent."};

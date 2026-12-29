@@ -11,7 +11,7 @@ import NativeAgentShared
 
 extension TurnRunner {
     static func transcriptRef(_ session: String, _ messageID: String) -> Experience.Ref {
-        .init(source: "chat/messages/\(session).jsonl", id: messageID)
+        .init(source: DataRootPaths.transcriptSource(session), id: messageID)
     }
 
     static func face(_ words: String, _ attachments: [MultimodalAttachment], from: String? = nil) -> Experience.Face {
@@ -58,7 +58,7 @@ extension TurnRunner {
         sessionId: String,
         surface: String,
         context: TurnContext?,
-        result: TurnEngineResult,
+        result: TurnEngineResult, terminalReason: TurnEngineResult.TerminalReason,
         turn: Turn
     ) -> TurnTraceEvent {
         var failed = 0, expansions = 0, discovery = 0
@@ -74,7 +74,6 @@ extension TurnRunner {
                 discovery += 1
             }
         }
-        let terminalReason = result.resolvedTerminalReason(dataRoot: dataRoot)
         var payload: [String: JSONValue] = [
             "schema": .string("metacognition.observed.v1"),
             "status": .string(terminalReason.state.rawValue),
@@ -104,7 +103,7 @@ extension TurnRunner {
         }
         return TurnTraceEvent(
             turnId: turnId,
-            kind: "turn.terminal",
+            kind: terminalReason.traceKind,
             sessionId: sessionId,
             surface: surface,
             payload: .object(payload),
@@ -112,12 +111,7 @@ extension TurnRunner {
         )
     }
 
-    func turnFailedEvent(
-        turnId: String, sessionId: String, surface: String, error: Error,
-        observation: ToolLoopTraceObservation? = nil,
-        turn: Turn
-    ) -> TurnTraceEvent {
-        let reason = (error as? LocalizedError)?.errorDescription ?? String(describing: error)
+    private func failureReason(_ error: Error) -> TurnEngineResult.TerminalReason {
         let terminalReason: TurnEngineResult.TerminalReason
         if [.authExpired, .codexCLISessionExpired, .routingUnavailable, .modelUnavailable, .noModel].contains(ProviderFailure.classify(error)) {
             terminalReason = .providerRequired
@@ -126,13 +120,22 @@ extension TurnRunner {
         } else {
             terminalReason = .executionFailed
         }
+        return terminalReason
+    }
+
+    func turnFailedEvent(
+        turnId: String, sessionId: String, surface: String, error: Error, terminalReason: TurnEngineResult.TerminalReason,
+        observation: ToolLoopTraceObservation? = nil,
+        turn: Turn
+    ) -> TurnTraceEvent {
+        let reason = (error as? LocalizedError)?.errorDescription ?? String(describing: error)
         var payload = observation?.tracePayload ?? [:]
         payload["reason"] = .string(String(reason.prefix(200)))
-        payload["status"] = .string(TurnEngineResult.TerminalState.failed.rawValue)
+        payload["status"] = .string(terminalReason.state.rawValue)
         payload["terminalReason"] = .string(terminalReason.rawValue)
         return TurnTraceEvent(
             turnId: turnId,
-            kind: "turn.failed",
+            kind: terminalReason.traceKind,
             sessionId: sessionId,
             surface: surface,
             payload: .object(payload),
@@ -150,7 +153,7 @@ extension TurnRunner {
         payload["terminalReason"] = .string(TurnEngineResult.TerminalReason.cancelled.rawValue)
         payload["where"] = .string(location)
         return TurnTraceEvent(
-            turnId: turnId, kind: "turn.cancelled", sessionId: sessionId,
+            turnId: turnId, kind: TurnEngineResult.TerminalReason.cancelled.traceKind, sessionId: sessionId,
             surface: surface, payload: .object(payload),
             turn: turn
         )
@@ -171,7 +174,7 @@ extension TurnRunner {
                 surface: surface, payload: .object(["reason": .string("restart")]), turn: turn)
             do { try await turnTraceBus.deliverDurably(event) }
             catch {
-                nativeLog("Turn interruption could not be saved; checkpoint retained: %@", String(describing: error))
+                nativeLog("Turn interruption could not be saved: %@", String(describing: error))
                 await noticeSink("turn_settlement_failed", "I couldn't save this turn's interruption record." + (DiskRoom.full(error) ? " " + DiskRoom.remedy : ""))
             }
             var response = ChatResponse(runId: runId, model: model, reasoningEffort: reasoningEffort,
@@ -180,10 +183,10 @@ extension TurnRunner {
             return .success(StructuredChatExecution(response: response, turn: .failure(error)))
         }
         let stopReadFailure = ChatCancelFlag.readFailure(cancelFlagPath).map(TurnTraceRedactor.redactText)
-        let state = StructuredSettlementState(terminal: structuredTerminalEvent(
+        let state = structuredTerminalEvent(
             outcome, observation: observation, sessionId: resolvedSession, turnId: boundTurnId,
             surface: surface, turn: turn
-        ))
+        )
         if let stopReadFailure {
             await noticeSink("stop_marker_unreadable", stopReadFailure)
         }
@@ -211,7 +214,7 @@ extension TurnRunner {
         } catch {
             if state.terminal.kind != "turn.cancelled" {
                 state.terminal = turnFailedEvent(turnId: boundTurnId, sessionId: resolvedSession, surface: surface,
-                    error: error, observation: observation, turn: turn)
+                    error: error, terminalReason: failureReason(error), observation: observation, turn: turn)
             }
             nativeLog("Turn reply settlement failed: %@", String(describing: error))
             let reason = DiskRoom.full(error) ? DiskRoom.remedy : DiskRoom.shortage(at: dataRoot)
@@ -234,7 +237,7 @@ extension TurnRunner {
                 stopReadFailure: stopReadFailure, heardID: state.answerSubmitted ? nil : heardID, sessionId: resolvedSession, runId: runId,
                 turn: turn.with(\.observation, observation), response: response)
         } catch {
-            nativeLog("Turn terminal could not be saved; checkpoint retained: %@", String(describing: error))
+            nativeLog("Turn terminal could not be saved: %@", String(describing: error))
             let full = DiskRoom.full(error)
             let alreadyTold = if case .failure(let first) = settled { full && DiskRoom.full(first) } else { false }
             if !alreadyTold {
@@ -281,7 +284,9 @@ extension TurnRunner {
         var answerSubmitted = false
         var promotionStarted = false
 
-        init(terminal: TurnTraceEvent) {
+        let reason: TurnEngineResult.TerminalReason
+        init(terminal: TurnTraceEvent, reason: TurnEngineResult.TerminalReason) {
+            self.reason = reason
             self.terminal = terminal
         }
     }
@@ -289,20 +294,23 @@ extension TurnRunner {
     private func structuredTerminalEvent(
         _ outcome: Result<ProducedChatTurn, any Error>, observation: ToolLoopTraceObservation,
         sessionId resolvedSession: String, turnId boundTurnId: String, surface: String, turn: Turn
-    ) -> TurnTraceEvent {
-        var terminal: TurnTraceEvent
+    ) -> StructuredSettlementState {
+        let reason: TurnEngineResult.TerminalReason
+        let terminal: TurnTraceEvent
         switch outcome {
         case .success(let produced):
+            reason = produced.result.resolvedTerminalReason(dataRoot: dataRoot)
             terminal = metacognitiveTerminalEvent(turnId: boundTurnId, sessionId: resolvedSession,
-                surface: surface, context: produced.context, result: produced.result, turn: turn)
+                surface: surface, context: produced.context, result: produced.result, terminalReason: reason, turn: turn)
         case .failure(let error):
+            reason = error is CancellationError ? .cancelled : failureReason(error)
             terminal = error is CancellationError
                 ? turnCancelledEvent(turnId: boundTurnId, sessionId: resolvedSession, surface: surface,
                                      location: "structured_chat", observation: observation, turn: turn)
                 : turnFailedEvent(turnId: boundTurnId, sessionId: resolvedSession, surface: surface,
-                                  error: error, observation: observation, turn: turn)
+                                  error: error, terminalReason: reason, observation: observation, turn: turn)
         }
-        return terminal
+        return StructuredSettlementState(terminal: terminal, reason: reason)
     }
 
     private func settleProducedChatReply(
@@ -317,7 +325,7 @@ extension TurnRunner {
         let reply = result.reply
         let transcriptRow = TurnSettle.transcriptRow(for: reply, turn: turn)
         let generatedAttachments = produced.attachments
-        let answerState = result.resolvedTerminalReason(dataRoot: dataRoot).state
+        let answerState = state.reason.state
         var response = ChatResponse(
             runId: runId,
             model: result.modelUsed,
@@ -352,7 +360,7 @@ extension TurnRunner {
                 source: ChatThreadKind.transcriptSource(surface: turn.arrivalSurface(authorizing: surface)),
                 recalledMemoryIds: result.recalledIds,
                 canonicalAssistantCompletion: true,
-                outcomeResult: result,
+                outcomeResult: result, terminalReason: state.reason,
                 outcomeContext: providerCtx,
                 outcomeTurnID: boundTurnId,
                 mechanicalRow: transcriptRow.mechanicalRow,
@@ -386,11 +394,14 @@ extension TurnRunner {
             response.runtimeStatus = runtimeExecution?.waitingForApproval == true ? "waiting for approval"
                 : runtimeExecution?.waitingForInteraction == true ? "waiting on you" : response.terminalState?.rawValue
         }
-        response.statusDetail = runtimeExecution?.waitingForApproval == true ? "Answer the approval card in this conversation."
-            : runtimeExecution?.waitingForInteraction == true
-                ? (runtimeExecution?.waitingInteraction?.title).map { "\($0) — answer it in the conversation." }
-                    ?? "Waiting on your answer in the conversation."
-            : turn.tokenBudget?.refusal?.errorDescription ?? result.providerFailure
+        if runtimeExecution?.waitingForApproval == true {
+            response.statusDetail = "Answer the approval card in this conversation."
+        } else if runtimeExecution?.waitingForInteraction == true {
+            response.statusDetail = (runtimeExecution?.waitingInteraction?.title).map { "\($0) — answer it in the conversation." }
+                ?? "Waiting on your answer in the conversation."
+        } else {
+            response.statusDetail = turn.tokenBudget?.refusal?.errorDescription ?? result.providerFailure
+        }
         response.statusDetail = runtimeExecution?.statusDetail(response.statusDetail)
         if let stopReadFailure { response.statusDetail = stopReadFailure }
         response.pendingApprovalID = runtimeExecution?.pendingApprovalID
@@ -422,22 +433,21 @@ extension TurnRunner {
         let prose = if cancelled, observed.isEmpty, let resumed = turn.resumingCheckpoint,
                        resumed.turnId == boundTurnId, resumed.runId == runId { resumed.keptProse } else { observed }
         let partial = ToolCallParser.visiblePrefix(in: ToolCallParser.stripToolUseMarkers(prose))
-        let attachments = ChatGeneratedImageArtifacts.attachments(
-            from: observation.toolDispatches, shown: shown, dataRoot: dataRoot)
+        let attachments = ChatGeneratedImageArtifacts.attachments(shown)
         let saved = try await persistPartialIfNeeded(
             sessionId: resolvedSession, runId: runId, text: partial, attachments: attachments,
-            cancelled: cancelled, failure: error, source: ChatThreadKind.transcriptSource(surface: turn.arrivalSurface(authorizing: surface)),
+            cancelled: cancelled, failure: error, terminalReason: state.reason, source: ChatThreadKind.transcriptSource(surface: turn.arrivalSurface(authorizing: surface)),
             outcomeContext: context,
             replyRowID: answerID, onNotice: noticeSink, turn: turn)
         state.savedReply = saved
         if saved == nil, !cancelled, Self.shouldPersistFailureMessage(surface: surface) {
             try await appendFailureMessageIfNeeded(sessionId: resolvedSession, runId: runId,
-                failure: error, persona: persona, surface: surface,
+                failure: error, terminalReason: state.reason, persona: persona, surface: surface,
                 outcomeContext: context, outcomeTurnID: boundTurnId, turn: turn)
         }
         var response = ChatResponse(runId: runId, model: model, reasoningEffort: reasoningEffort,
             output: saved ?? "", sessionId: resolvedSession, attachments: saved == nil ? nil : attachments)
-        response.terminalState = cancelled ? .stopped : .failed
+        response.terminalState = state.reason.state
         response.runtimeStatus = response.terminalState?.rawValue
         response.statusDetail = (error as? TurnTokenBudget.Spent)?.errorDescription
             ?? (cancelled ? (saved == nil ? "Stopped." : "Stopped. What was produced has been saved.") : String(describing: error))

@@ -54,15 +54,15 @@ public struct GrokLinkCredential: Codable, Sendable {
             if let helperPath {
                 var app: SecTrustedApplication?
                 var helper: SecTrustedApplication?
-                guard SecTrustedApplicationCreateFromPath(nil, &app) == errSecSuccess,
-                      SecTrustedApplicationCreateFromPath(helperPath, &helper) == errSecSuccess,
+                guard unsafe SecTrustedApplicationCreateFromPath(nil, &app) == errSecSuccess,
+                      unsafe SecTrustedApplicationCreateFromPath(helperPath, &helper) == errSecSuccess,
                       let app, let helper else { throw Failure.unavailable }
                 var access: SecAccess?
-                guard SecAccessCreate("NativeAgent Grok reply" as CFString, [app, helper] as CFArray, &access) == errSecSuccess,
+                guard unsafe SecAccessCreate("NativeAgent Grok reply" as CFString, [app, helper] as CFArray, &access) == errSecSuccess,
                       let access else { throw Failure.unavailable }
                 add[kSecAttrAccess as String] = access
             }
-            guard unsafe SecItemAdd(add as CFDictionary, nil) == errSecSuccess else { throw Failure.unavailable }
+            guard SecItemAdd(add as CFDictionary, nil) == errSecSuccess else { throw Failure.unavailable }
         } else if status != errSecSuccess { throw Failure.unavailable }
     }
     public static func delete(peer: String) throws {

@@ -21,8 +21,8 @@ enum DoctorWindowFloor {
         let horizon = now.addingTimeInterval(-ExperienceStore.detailHorizon)
         let floor = max(launched, horizon)
         let words = launched >= horizon
-            ? "since this build first launched at \(NativeTimestampFormat.plainZulu(launched))"
-            : "over the evidence kept since \(NativeTimestampFormat.plainZulu(floor)) (this build first launched at \(NativeTimestampFormat.plainZulu(launched)))"
+            ? "since this build first launched at \(NativeTimestampFormat.local(launched))"
+            : "over the evidence kept since \(NativeTimestampFormat.local(floor)) (this build first launched at \(NativeTimestampFormat.local(launched)))"
         return DoctorMeasurementWindow(floor: floor, describedAs: words)
     }
 }

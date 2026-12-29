@@ -42,6 +42,7 @@ public struct AgentBridgeCompletionRoute: Sendable, Equatable, Codable {
   public let correlationId: String?
   public let turnSessionId: String?
   public let requesterUserId: String?
+  package var completedReportOnly: Bool?
 
   public init(
     surface: String,

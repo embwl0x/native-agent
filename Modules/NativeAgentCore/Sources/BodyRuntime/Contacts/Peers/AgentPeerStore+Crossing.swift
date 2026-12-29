@@ -8,7 +8,9 @@ extension AgentPeerContact {
         var person = AgentPeerContact(id: id, name: name, endpoint: endpoint, transport: transport, credentialKey: credentialKey,
                                       conversationLabel: conversationLabel)
         person.who = who
+        person.earlierTranscripts = earlierTranscripts
         person.handles = handles
+        person.alsoCalled = alsoCalled
         person.ability = ability
         person.acpWorkingDirectory = acpWorkingDirectory
         person.hostWorkspace = hostWorkspace

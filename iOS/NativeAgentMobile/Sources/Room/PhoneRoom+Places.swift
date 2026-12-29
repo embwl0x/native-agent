@@ -5,8 +5,8 @@ import UIKit
 extension PhoneRoom {
     var router: FaceRouter { FaceRouter { PhoneRoom.shared.follow($0) } }
 
-    func follow(_ link: String) -> String? {
-        switch PhoneReach.place(link) {
+    func follow(_ place: PhoneReach.Place) -> String? {
+        switch place {
         case .conversation(let chat): converse(chat)
         case .asked(let destination): PhoneDestinations.shared.open(destination)
         case .thing(let thing): open(thing)
@@ -27,13 +27,13 @@ extension PhoneRoom {
         case .hold:
             guard iCloudSyncEngine.shared.pairingStore?.material == .removed, !destinations.hasShownWait else { return }
             destinations.showedWait()
-            SystemToastCenter.shared.push(info: "Pair this iPhone with your Mac to open that.")
+            SystemToastCenter.shared.push(info: "Pair this \(PhoneDevice.name) with your Mac to open that.")
             return
         case .reading: return
         case .wait:
             guard !destinations.hasShownWait else { return }
             destinations.showedWait()
-            SystemToastCenter.shared.push(info: "That hasn't reached this iPhone yet. It opens when your Mac sends it.")
+            SystemToastCenter.shared.push(info: "That hasn't reached this \(PhoneDevice.name) yet. It opens when your Mac sends it.")
             return
         case .page(let screen):
             guard let thing = Self.thing(screen: screen) else {
@@ -51,10 +51,9 @@ extension PhoneRoom {
             }
         case .desk(let destination): return open(PhoneThing(.page(destination))) { destinations.arrived(move.id) }
         case .inbox(let destination):
-            guard destinations.hasShownWait else {
-                return open(PhoneThing(.page(destination))) { destinations.arrived(move.id) }
+            return open(PhoneThing(.page(destination))) {
+                if destinations.pending?.event == nil { destinations.arrived(move.id) }
             }
-            SystemToastCenter.shared.push(info: "What you opened has arrived. It's in your Inbox.")
         case .ended(let words): SystemToastCenter.shared.push(info: words)
         }
         destinations.arrived(move.id)

@@ -25,8 +25,7 @@ extension ContextSelector {
             part = MemoryTextClip.sentenceClip(statement, cap: memoryRecallPreviewCap)
         }
         guard let part else {
-            var whole = plannedItems(for: SelectionUnit(stableKey: "atom:\(atom.draft.id.rawValue)", atoms: [atom]), generationID: generationID,
-                                     remainingCharacters: remainingCharacters)?.first
+            var whole = plannedItem(for: atom, generationID: generationID, remainingCharacters: remainingCharacters)
             whole?.closeTo = closeTo
             return whole
         }

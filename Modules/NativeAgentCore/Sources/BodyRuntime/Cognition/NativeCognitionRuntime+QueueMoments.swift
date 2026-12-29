@@ -52,6 +52,8 @@ extension NativeCognitionRuntime {
             let admission = MomentAdmission(moment: moment, revision: revision, index: index, owed: owed)
             guard currentMomentRead(admission) else { break }
             guard await admits(admission) else { continue }
+            if moment.pursuitReturn == nil, !moment.isRevisit,
+               HeardPromises.hold(moment.item, in: root, release: { [weak self] in await self?.startPursuitRefresh() }) { continue }
             let own = moment.item.isOwnWork && moment.pursuitReturn == nil && !MyQueueReady.isReminder(moment.item)
             if own {
                 guard let owed, !owed.contains("queue:" + moment.item.handle) else { continue }

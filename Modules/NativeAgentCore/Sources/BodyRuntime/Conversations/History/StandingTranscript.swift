@@ -5,7 +5,7 @@ import NativeAgentShared
 import PersistenceCore
 import SenseCore
 import Synchronization
-// Blueprint: | `StandingTranscript.swift` | `StandingTranscript`: the one reader of a conversation's file: its saved rows as they are now, each with the notes written over it since laid on it (`TranscriptLay`), session-bound, with the damage among them (every reading keeps each row that reads, and counts and places the lines that do not). It stands for the whole file or for the end of it from one line on, and takes in more both ways: what was added since (`next`) and what came before (`end`). Only the lines a reading takes in are read, and only a row a new note lies on is another row. Rows are laid for the turn that replays them, as they are decoded or, when they already stood, all at once, and what its moments come to in other rooms (`SessionStrand.Told`) is held beside them |
+// Blueprint: | `StandingTranscript.swift` | `StandingTranscript`: the one reader of a conversation's file: its saved rows as they are now, each with the notes written over it since laid on it (`TranscriptLay`), session-bound, with the damage among them (every reading keeps each row that reads, and counts and places the lines that do not). It stands for the whole file or for the end of it from one line on, and takes in more both ways: what was added since (`next`) and what came before (`end`). Lines are decoded in batches in file order, and only a row a new note lies on is another row. Rows are laid for the turn that replays them, as they are decoded or, when they already stood, all at once, and what its moments come to in other rooms (`SessionStrand.Told`) is held beside them |
 
 final class StandingTranscript: Sendable {
     typealias Taking = @Sendable (HistoryChatMessage, JSONValue) throws -> Void
@@ -51,8 +51,6 @@ final class StandingTranscript: Sendable {
         var noted: [Int] = []
     }
 
-    static let opening: Taking = { message, value in DecodedRows.keep(value, as: message.mark) }
-
     let session: String
     let stamp: SnapshotTailOpLog.FileStamp
     let bytes: Int
@@ -69,13 +67,15 @@ final class StandingTranscript: Sendable {
     let telling: Mutex<(told: SessionStrand.Told, isNow: Bool)?>
 
     var moments: [SettledMoment] {
-        get throws {
-            let held = settling.withLock { $0 }
-            if let held, held.isNow { return held.moments }
-            let read = try SettledMoment.all(in: replay.messages, after: held?.moments ?? [])
-            settling.withLock { $0 = (moments: read, isNow: true) }
-            return read
-        }
+        get throws { try moments(using: ExchangeRuns(replay.messages)) }
+    }
+
+    func moments(using runs: @autoclosure () -> ExchangeRuns) throws -> [SettledMoment] {
+        let held = settling.withLock { $0 }
+        if let held, held.isNow { return held.moments }
+        let read = try SettledMoment.all(in: replay.messages, exchanges: runs(), after: held?.moments ?? [])
+        settling.withLock { $0 = (moments: read, isNow: true) }
+        return read
     }
 
     private var lastTold: SessionStrand.Told? { telling.withLock { $0?.told } }
@@ -154,17 +154,16 @@ final class StandingTranscript: Sendable {
     private static func reading(_ now: Opened, after held: StandingTranscript?, of session: String, laying: Bool = false,
                                 taking: Taking?) throws -> StandingTranscript {
         let kept = held?.entries.filter(\.closed) ?? [], start = kept.last?.end ?? held?.from ?? 0
-        let data = now.size > start ? try now.file.bytes(in: start..<now.size) : Data()
-        let fresh = try rows(in: data, from: start).inParallel { try decoded($0, in: session, of: now.file, laying: laying, taking: taking) }
-        return try StandingTranscript(session, kept, adding: fresh, from: held?.from ?? 0, at: now, broughtBytes: data.count,
+        let fresh = try decoded(start..<now.size, in: session, of: now.file, laying: laying, taking: taking)
+        return try StandingTranscript(session, kept, adding: fresh, from: held?.from ?? 0, at: now, broughtBytes: now.size - start,
                                       laying: laying, taking: taking, after: held)
     }
 
     private func back(to boundary: Int, taking: Taking?) throws -> StandingTranscript {
-        let (start, data) = try Self.earlier(in: file, before: from, to: boundary)
-        let fresh = try Self.rows(in: data, from: start).inParallel { [session, file] in try Self.decoded($0, in: session, of: file, taking: taking) }
+        let start = try Self.lineStart(in: file, at: boundary)
+        let fresh = try Self.decoded(start..<from, in: session, of: file, taking: taking)
         return try StandingTranscript(session, entries, adding: fresh, before: true, from: start, at: (file, stamp, bytes),
-                                      broughtBytes: data.count, taking: taking, after: self)
+                                      broughtBytes: from - start, taking: taking, after: self)
     }
 
     private func stands(in now: Opened) -> Bool {
@@ -209,32 +208,35 @@ final class StandingTranscript: Sendable {
         return (try TranscriptFile.of(handle, info), SnapshotTailOpLog.FileStamp(info), size)
     }
 
-    private static func earlier(in file: TranscriptFile, before end: Int, to boundary: Int) throws -> (start: Int, data: Data) {
-        var chunks: [Data] = [], start = end
-        reading: while start > 0 {
+    private static func lineStart(in file: TranscriptFile, at boundary: Int) throws -> Int {
+        var end = boundary
+        while end > 0 {
             try Task.checkCancellation()
-            let offset = max(0, start > boundary ? boundary : start - 64 * 1024), chunk = try file.bytes(in: offset..<start)
-            start = offset
-            if offset > 0, offset <= boundary {
-                for index in chunk.indices.reversed() where chunk[index] == ContactThread.transcriptLineFeed && offset + index + 1 <= boundary {
-                    chunks.append(chunk[(index + 1)...])
-                    start = offset + index + 1
-                    break reading
-                }
+            let start = max(0, end - 64 * 1024)
+            if let newline = try file.bytes(in: start..<end).lastIndex(of: ContactThread.transcriptLineFeed) {
+                return start + newline + 1
             }
-            chunks.append(chunk)
+            end = start
         }
-        return (start, chunks.reversed().reduce(into: Data(capacity: end - start)) { $0.append($1) })
+        return 0
     }
 
     private typealias Row = (bytes: Data, start: Int, end: Int, closed: Bool)
 
-    private static func rows(in data: Data, from start: Int) -> [Row] {
-        var rows: [Row] = []
-        ContactThread.visitPhysicalRows(in: data) { row, end, closed in
-            rows.append((row, start + row.startIndex - data.startIndex, start + end - data.startIndex, closed))
+    private static func decoded(_ range: Range<Int>, in session: String, of file: TranscriptFile, laying: Bool = false,
+                                taking: Taking?) throws -> [Entry] {
+        var entries: [Entry] = []
+        try ContactThread.visitBatches(in: range, read: { portion in
+            try Task.checkCancellation()
+            return try file.bytes(in: portion)
+        }) { data, start in
+            var rows: [Row] = []
+            ContactThread.visitPhysicalRows(in: data) { row, after, closed in
+                rows.append((row, start + row.startIndex - data.startIndex, start + after - data.startIndex, closed))
+            }
+            entries += try rows.inParallel { try decoded($0, in: session, of: file, laying: laying, taking: taking) }
         }
-        return rows
+        return entries
     }
 
     private static func decoded(_ row: Row, in session: String, of file: TranscriptFile, laying: Bool = false, taking: Taking? = nil) throws -> Entry {
@@ -254,7 +256,7 @@ final class StandingTranscript: Sendable {
             }
             guard case .object(let fields) = value else { return entry(.loose) }
             guard let note = TranscriptNote(fields) else {
-                let message = try Self.message(fields, value, of: file, [place], isLine: true, print: place.print, in: session, laying: laying, taking: taking) { row.bytes }
+                let message = try Self.message(fields, value, of: file, [place], isLine: true, print: place.print, in: session, laying: laying, taking: taking)
                 return Entry(place: place, end: row.end, closed: row.closed, lay: .init(row: message.row.identity), row: message,
                              fault: message.row.isMessage ? nil : Fault(.misshapen, row.bytes))
             }
@@ -262,9 +264,7 @@ final class StandingTranscript: Sendable {
                 key != "metadata" || value.objectValue?.keys.contains { $0 != SentTurnContext.metadataKey } ?? true
             }
             let message = try note.row.map { fields in
-                try Self.message(fields, .object(fields), of: file, [place], isLine: false, print: place.print, in: session, laying: laying, taking: taking) {
-                    try JSONValue.object(fields).serializedData(pretty: false)
-                }
+                try Self.message(fields, .object(fields), of: file, [place], isLine: false, print: place.print, in: session, laying: laying, taking: taking)
             }
             return Entry(place: place, end: row.end, closed: row.closed, lay: .init(note), isShown: isShown, row: message,
                          fault: message?.row.isMessage == false ? Fault(.misshapen, row.bytes) : nil)
@@ -272,12 +272,11 @@ final class StandingTranscript: Sendable {
     }
 
     private static func message(_ fields: [String: JSONValue], _ value: JSONValue, of file: TranscriptFile, _ places: [TranscriptFile.Place], isLine: Bool,
-                                print: UInt64, in session: String, laying: Bool, taking: Taking?, bytes: () throws -> Data) throws -> HistoryChatMessage {
+                                print: UInt64, in session: String, laying: Bool, taking: Taking?) throws -> HistoryChatMessage {
         let message = HistoryChatMessage(SavedRow(fields, in: session, from: .file(file, places, isLine: isLine), print: print))
         guard message.row.isMessage else { return message }
         if laying {
             try SessionHistoryPromptRenderer.lay(message, from: message.row.bound(value))
-            if message.role != "tool" { message.row.carryHash(of: try bytes()) }
         }
         try taking?(message, value)
         return message
@@ -301,9 +300,7 @@ final class StandingTranscript: Sendable {
         try autoreleasepool {
             let places = [entry.place] + notes.map(\.place), fields = try SavedRow.noted(file.open(places))
             let print = notes.reduce(entry.place.print) { $1.isShown ? $0 &* 31 &+ $1.place.print : $0 }
-            let message = try Self.message(fields, .object(fields), of: file, places, isLine: false, print: print, in: session, laying: laying, taking: taking) {
-                try JSONValue.object(fields).serializedData(pretty: false)
-            }
+            let message = try Self.message(fields, .object(fields), of: file, places, isLine: false, print: print, in: session, laying: laying, taking: taking)
             var entry = entry
             entry.row = message
             entry.fault = message.row.isMessage ? nil : try Fault(.misshapen, JSONValue.object(fields).serializedData(pretty: false))

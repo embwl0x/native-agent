@@ -20,8 +20,12 @@ extension CognitiveCare {
         }
     }
 
-    public var questionsTold: [String] {
-        questions.count > 1 ? questions.enumerated().map { "\($0.offset + 1). \($0.element.told)" } : questions.map(\.told)
+    public var questionsTold: [String] { Self.told(questions, on: id, numberedBy: nil) }
+
+    package static func told(_ open: [Question], on care: UUID, numberedBy binding: CareNumbers?) -> [String] {
+        let numbers = binding?.show(care, open) ?? open.indices.map { $0 + 1 }
+        if numbers == [1] { return open.map(\.told) }
+        return zip(numbers, open).map { number, question in "\(number). \(question.told)" }
     }
 
     func openQuestion(saying words: String) -> Question? {
@@ -51,6 +55,7 @@ extension CognitiveCare {
 
     var unconsidered: Self {
         var care = self
+        care.lastLook = nil
         care.questions = questions.map { var question = $0; question.consideredAt = nil; return question }
         return care
     }

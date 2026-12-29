@@ -134,6 +134,75 @@ public enum ContextReceipts {
         calls: [[String: JSONValue]] = [],
         previousHistoryBytes: Int? = nil
     ) throws -> ComposerContextReceipt {
+        let (source, model, hits) = try validateReceipt(payload, calls: calls)
+        let sizes = try measureReceipt(payload, source: source, first: calls.first)
+        let (personaBytes, fedBytes, toolBytes) = (sizes.persona, sizes.fed, sizes.tools)
+        let historyBytes = int(payload, "historyMessageBytes")
+        let userBytes = int(payload, "userMessageBytes")
+        let imagePayloadBytes = int(payload, "imagePayloadBytes")
+        let imageFree = imagePayloadBytes == 0
+        let imageBytes = imagePayloadBytes.flatMap { $0 > 0 ? $0 : nil }
+        let assembled = [sizes.system, sizes.brief, toolBytes, historyBytes, userBytes, imagePayloadBytes]
+            .reduce(Optional(0), addingBytes)
+
+        let firstTokens = calls.first.flatMap(inputTokens)
+        let lastTokens = calls.last.flatMap(inputTokens)
+        let tokensPerByte: Double? = {
+            guard let firstTokens, let assembled, assembled > 0, imageFree else { return nil }
+            return Double(firstTokens) / Double(assembled)
+        }()
+        func tokens(_ bytes: Int?) -> Int? {
+            guard let bytes, let tokensPerByte else { return nil }
+            return Int(exactly: (Double(bytes) * tokensPerByte).rounded())
+        }
+        let historyGrowth: Int? = {
+            guard let historyBytes, let previousHistoryBytes,
+                  previousHistoryBytes >= 0, historyBytes > previousHistoryBytes else { return nil }
+            return tokens(historyBytes - previousHistoryBytes)
+        }()
+
+        let rowsBySource: [ComposerContextReceiptRow] = [
+            .init(kind: .system, label: "System and persona", detail: personaDetail(payload, tokens: tokens), bytes: personaBytes),
+            .init(kind: .fed, label: "Fed this turn",
+                  detail: fedBytes == nil ? "volatileBlockBytes unavailable" : "recalled memories, current activity, inner state and the clock",
+                  bytes: fedBytes),
+            .init(kind: .memory, label: "Memory recall", detail: recallDetail(payload), bytes: nil, count: hits),
+            .init(kind: .tools, label: "Tools", detail: toolDetail(payload, asText: sizes.toolsAsText), bytes: toolBytes),
+            .init(kind: .history, label: "Conversation history",
+                  detail: historyDetail(payload, pointedMidTurn: pointedMidTurn, growth: historyGrowth), bytes: historyBytes),
+            .init(kind: .message, label: "Your message", detail: nil, bytes: userBytes),
+            .init(kind: .images, label: "Images", detail: imageDetail(payload), bytes: imageBytes),
+        ]
+        var rows = rowsBySource.filter { $0.bytes != nil || $0.detail != nil }
+        if imageFree, let firstTokens {
+            let bytes = [personaBytes, fedBytes, toolBytes, historyBytes, userBytes]
+            assign(firstTokens, across: &rows, bytes: bytes.reduce(Optional(0), addingBytes))
+        }
+
+        if let firstTokens, let lastTokens, lastTokens > firstTokens, calls.count > 1 {
+            let more = calls.count - 1
+            rows.append(ComposerContextReceiptRow(
+                kind: .toolRounds,
+                label: "Tool rounds this turn",
+                detail: more == 1 ? "1 more request, provider count" : "\(more) more requests, provider count",
+                bytes: nil,
+                tokens: lastTokens - firstTokens,
+                measured: true
+            ))
+        }
+
+        return ComposerContextReceipt(
+            model: calls.last?["model"]?.nonemptyString ?? model,
+            provider: calls.last?["provider"]?.nonemptyString,
+            ranAt: ranAt,
+            rows: rows,
+            assembledBytes: assembled,
+            lastRequestTokens: lastTokens,
+            bytesPerToken: tokensPerByte.flatMap { $0 > 0 ? 1 / $0 : nil }
+        )
+    }
+
+    private static func validateReceipt(_ payload: [String: JSONValue], calls: [[String: JSONValue]]) throws -> (JSONRow, String, Int?) {
         let source = try JSONRow(.object(payload))
         for key in ["systemTotalBytes", "dynamicBytes", "userMessageBytes", "imagePayloadBytes",
                     "toolSchemaMaterialBytes", "personaSourceBytes", "toolSchemaCount"] {
@@ -163,10 +232,15 @@ public enum ContextReceipts {
                 if let count = try row.optionalInt(key), count < 0 { throw JSONRow.Malformed.field(key) }
             }
         }
+        return (source, model, ["hits", "contextFlow", "zeroHits"].contains(recallOutcome) ? count : nil)
+    }
+
+    private static func measureReceipt(_ payload: [String: JSONValue], source: JSONRow, first: [String: JSONValue]?) throws
+        -> (system: Int?, brief: Int?, persona: Int?, fed: Int?, tools: Int?, toolsAsText: Bool) {
         let catalogInSystem = int(payload, "toolCatalogSystemBytes")
         let catalogInBrief = int(payload, "toolCatalogBriefBytes")
         let toolsAsText = catalogInSystem != nil
-            || calls.first.flatMap { int($0, "tools.wireSchemaBytes") } == 0
+            || first.flatMap { int($0, "tools.wireSchemaBytes") } == 0
         if toolsAsText {
             guard catalogInSystem != nil else { throw JSONRow.Malformed.field("toolCatalogSystemBytes") }
             guard catalogInBrief != nil else { throw JSONRow.Malformed.field("toolCatalogBriefBytes") }
@@ -182,125 +256,39 @@ public enum ContextReceipts {
         }
         let dynamicBytes = int(payload, "dynamicBytes")
         let ridesBrief = int(payload, "volatileBlockBytes").map { $0 > 0 && $0 == dynamicBytes } == true
-        let endsInstructions = try source.optionalString("volatileDelivery")
-            == ConversationPrefixSeeding.VolatileDelivery.instructionsTail.rawValue
+        let delivery = try source.optionalString("volatileDelivery").flatMap(ConversationPrefixSeeding.VolatileDelivery.init(rawValue:))
+        let inSystem = delivery == .instructionsTail || delivery == .developerAfterUser
         let stableBytes = int(payload, "stableBytes")
-        let personaBytes = endsInstructions ? stableBytes
+        let personaBytes = inSystem ? stableBytes
             : ridesBrief ? systemBytes
             : dynamicBytes.flatMap { dynamic in systemBytes.flatMap { difference($0, dynamic) } }
-        let fedBytes = endsInstructions ? int(payload, "systemTotalBytes").flatMap { total in stableBytes.flatMap { difference(total, $0) } }
+        let fedBytes = inSystem ? int(payload, "systemTotalBytes").flatMap { total in stableBytes.flatMap { difference(total, $0) } }
             : ridesBrief ? briefBytes
             : dynamicBytes.flatMap { dynamic in briefBytes.flatMap { sum(dynamic, $0) } }
-        let historyBytes = int(payload, "historyMessageBytes")
-        let userBytes = int(payload, "userMessageBytes")
-        let imagePayloadBytes = int(payload, "imagePayloadBytes")
-        let imageFree = imagePayloadBytes == 0
-        let imageBytes = imagePayloadBytes.flatMap { $0 > 0 ? $0 : nil }
-        let assembled = [systemBytes, endsInstructions ? 0 : briefBytes, toolBytes, historyBytes, userBytes, imagePayloadBytes]
-            .reduce(Optional(0)) { total, bytes in total.flatMap { total in bytes.flatMap { sum(total, $0) } } }
+        return (systemBytes, inSystem ? 0 : briefBytes, personaBytes, fedBytes, toolBytes, toolsAsText)
+    }
 
-        let firstTokens = calls.first.flatMap(inputTokens)
-        let lastTokens = calls.last.flatMap(inputTokens)
-        let tokensPerByte: Double? = {
-            guard let firstTokens, let assembled, assembled > 0, imageFree else { return nil }
-            return Double(firstTokens) / Double(assembled)
-        }()
-        func tokens(_ bytes: Int?) -> Int? {
-            guard let bytes, let tokensPerByte else { return nil }
-            return Int(exactly: (Double(bytes) * tokensPerByte).rounded())
-        }
-        let historyGrowth: Int? = {
-            guard let historyBytes, let previousHistoryBytes,
-                  previousHistoryBytes >= 0, historyBytes > previousHistoryBytes else { return nil }
-            return tokens(historyBytes - previousHistoryBytes)
-        }()
+    private static func addingBytes(_ total: Int?, _ bytes: Int?) -> Int? {
+        guard let total, let bytes else { return nil }
+        return sum(total, bytes)
+    }
 
-        var rows = [
-            ComposerContextReceiptRow(
-                kind: .system,
-                label: "System and persona",
-                detail: personaDetail(payload, tokens: tokens),
-                bytes: personaBytes
-            ),
-            ComposerContextReceiptRow(
-                kind: .fed,
-                label: "Fed this turn",
-                detail: fedBytes == nil ? "volatileBlockBytes unavailable" : "recalled memories, current activity, inner state and the clock",
-                bytes: fedBytes
-            ),
-            ComposerContextReceiptRow(
-                kind: .memory,
-                label: "Memory recall",
-                detail: recallDetail(payload),
-                bytes: nil,
-                count: ["hits", "contextFlow", "zeroHits"].contains(recallOutcome) ? count : nil
-            ),
-            ComposerContextReceiptRow(
-                kind: .tools,
-                label: "Tools",
-                detail: toolDetail(payload, asText: toolsAsText),
-                bytes: toolBytes
-            ),
-            ComposerContextReceiptRow(
-                kind: .history,
-                label: "Conversation history",
-                detail: historyDetail(payload, pointedMidTurn: pointedMidTurn, growth: historyGrowth),
-                bytes: historyBytes
-            ),
-            ComposerContextReceiptRow(
-                kind: .message,
-                label: "Your message",
-                detail: nil,
-                bytes: userBytes
-            ),
-            ComposerContextReceiptRow(
-                kind: .images,
-                label: "Images",
-                detail: imageDetail(payload),
-                bytes: imageBytes
-            ),
-        ].filter { $0.bytes != nil || $0.detail != nil }
-
-        let partitionBytes = [personaBytes, fedBytes, toolBytes, historyBytes, userBytes]
-            .reduce(Optional(0)) { total, bytes in total.flatMap { total in bytes.flatMap { sum(total, $0) } } }
-        if let firstTokens, let partitionBytes, partitionBytes > 0, imageFree {
-            var prefix = 0
-            var assigned = 0
-            rows = rows.map { row in
-                var row = row
-                guard let bytes = row.bytes, let next = sum(prefix, bytes), next <= partitionBytes else { return row }
-                prefix = next
-                let product = UInt(firstTokens).multipliedFullWidth(by: UInt(prefix))
-                let cumulative = UInt(partitionBytes).dividingFullWidth(product).quotient
-                if let boundary = Int(exactly: cumulative) {
-                    row.tokens = boundary - assigned
-                    assigned = boundary
-                }
-                return row
+    private static func assign(_ firstTokens: Int, across rows: inout [ComposerContextReceiptRow], bytes: Int?) {
+        guard let partitionBytes = bytes, partitionBytes > 0 else { return }
+        var prefix = 0
+        var assigned = 0
+        rows = rows.map { row in
+            var row = row
+            guard let bytes = row.bytes, let next = sum(prefix, bytes), next <= partitionBytes else { return row }
+            prefix = next
+            let product = UInt(firstTokens).multipliedFullWidth(by: UInt(prefix))
+            let cumulative = UInt(partitionBytes).dividingFullWidth(product).quotient
+            if let boundary = Int(exactly: cumulative) {
+                row.tokens = boundary - assigned
+                assigned = boundary
             }
+            return row
         }
-
-        if let firstTokens, let lastTokens, lastTokens > firstTokens, calls.count > 1 {
-            let more = calls.count - 1
-            rows.append(ComposerContextReceiptRow(
-                kind: .toolRounds,
-                label: "Tool rounds this turn",
-                detail: more == 1 ? "1 more request, provider count" : "\(more) more requests, provider count",
-                bytes: nil,
-                tokens: lastTokens - firstTokens,
-                measured: true
-            ))
-        }
-
-        return ComposerContextReceipt(
-            model: calls.last?["model"]?.nonemptyString ?? model,
-            provider: calls.last?["provider"]?.nonemptyString,
-            ranAt: ranAt,
-            rows: rows,
-            assembledBytes: assembled,
-            lastRequestTokens: lastTokens,
-            bytesPerToken: tokensPerByte.flatMap { $0 > 0 ? 1 / $0 : nil }
-        )
     }
 
     private static func inputTokens(_ call: [String: JSONValue]) -> Int? {
@@ -404,7 +392,7 @@ public enum ContextReceipts {
         if count < 1_000 {
             text = "\(count)"
         } else if count < 100_000 {
-            text = String(format: "%.1fk", Double(count) / 1_000)
+            text = unsafe String(format: "%.1fk", Double(count) / 1_000)
         } else {
             text = "\(Int((Double(count) / 1_000).rounded()))k"
         }
@@ -439,7 +427,7 @@ public enum ComposerContextReceiptPresentation {
         let percent = fraction * 100
         if percent <= 0 { return "0%" }
         if percent < 0.1 { return "<0.1%" }
-        if percent < 10 { return String(format: "%.1f%%", percent) }
+        if percent < 10 { return unsafe String(format: "%.1f%%", percent) }
         guard let whole = Int(exactly: percent.rounded()) else { return nil }
         return "\(whole)%"
     }
@@ -461,7 +449,7 @@ public enum ComposerContextReceiptPresentation {
         guard let window = receipt.windowTokens, window > 0 else { return nil }
         var line = "of your \(exact(window))-token window"
         if let perToken = receipt.bytesPerToken {
-            line += String(format: " · ~ split by size at %.1f B/token", perToken)
+            unsafe line += String(format: " · ~ split by size at %.1f B/token", perToken)
         }
         return line
     }

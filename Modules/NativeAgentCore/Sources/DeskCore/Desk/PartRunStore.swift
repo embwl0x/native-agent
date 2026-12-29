@@ -47,9 +47,11 @@ public enum PartRunStore {
         catch { throw failure("run_cleanup_failed", "Checkpoint cleanup at \(url.path) failed: \(error.localizedDescription).", at: url) }
     }
 
+    static func directory(root: URL) -> URL { file("", root: root).deletingLastPathComponent() }
+
     private static func retainedFiles(root: URL) throws -> [URL] {
         let paths: [URL]
-        let directory = file("", root: root).deletingLastPathComponent()
+        let directory = Self.directory(root: root)
         do { paths = try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil) }
         catch let error as CocoaError where error.code == .fileReadNoSuchFile || error.code == .fileNoSuchFile { return [] }
         catch { throw failure("run_inventory_unavailable", "Saved-run inventory at \(directory.path) could not be read: \(error.localizedDescription).",

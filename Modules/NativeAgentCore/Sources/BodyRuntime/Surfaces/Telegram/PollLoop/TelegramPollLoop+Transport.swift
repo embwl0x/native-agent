@@ -4,7 +4,7 @@ import NativeAgentCore
 import PersistenceCore
 import UniformTypeIdentifiers
 import ImageIO
-// Blueprint: | `TelegramPollLoop+Transport.swift` | Checked Bot API calls; one send per admission; server-prescribed pacing and per-chat serialization |
+// Blueprint: | `TelegramPollLoop+Transport.swift` | Checked Bot API calls for messages, files, chat actions, callbacks and commands |
 
 extension TelegramPollLoop {
     func answerRecordedCallback(
@@ -26,22 +26,6 @@ extension TelegramPollLoop {
         }
     }
 
-    static func _tgDestinationFields(_ destination: TelegramDestination) -> [String: JSONValue] {
-        var fields: [String: JSONValue] = ["chat_id": .int(Int64(destination.chatId))]
-        if let threadId = destination.threadId {
-            fields["message_thread_id"] = .int(Int64(threadId))
-        }
-        return fields
-    }
-
-    static func _tgDestinationBody(_ destination: TelegramDestination) -> [String: Any] {
-        var body: [String: Any] = ["chat_id": destination.chatId]
-        if let threadId = destination.threadId {
-            body["message_thread_id"] = threadId
-        }
-        return body
-    }
-
     public static let defaultSendRichMessageDraft: @Sendable (
         String, TelegramDestination, Int, TelegramInputRichMessage
     ) async throws -> Void = {
@@ -53,7 +37,7 @@ extension TelegramPollLoop {
                 resultType: Bool.self,
                 validateResult: { $0 }
             ) {
-                var draftFields = _tgDestinationFields(destination)
+                var draftFields = destination.fields
                 draftFields["draft_id"] = .int(Int64(draftId))
                 draftFields["rich_message"] = richMessage.jsonValue
                 return try JSONValue.object(draftFields).serializedData(pretty: false)
@@ -61,32 +45,13 @@ extension TelegramPollLoop {
         }
     }
 
-    public static let defaultSendRichMessage: @Sendable (
-        String, TelegramDestination, TelegramInputRichMessage
-    ) async throws -> Int = {
-        token, destination, richMessage in
-        return try await _tgSendInChatLane(chatId: destination.chatId) {
-            let result = try await _tgPostJSON(
-                token: token,
-                method: "sendRichMessage",
-                resultType: TelegramAPIMessageResult.self
-            ) {
-                var richFields = _tgDestinationFields(destination)
-                richFields["rich_message"] = richMessage.jsonValue
-                return try JSONValue.object(richFields).serializedData(pretty: false)
-            }
-            return try result.value.messageId
-        }
-    }
-
-    public static let defaultSendSilentRichMessage: @Sendable (
-        String, TelegramDestination, TelegramInputRichMessage
-    ) async throws -> Int = { token, destination, richMessage in
-        return try await _tgSendInChatLane(chatId: destination.chatId) {
+    static func sendRichMessage(_ token: String, _ destination: TelegramDestination,
+                                _ richMessage: TelegramInputRichMessage, silent: Bool) async throws -> Int {
+        try await _tgSendInChatLane(chatId: destination.chatId) {
             let result = try await _tgPostJSON(token: token, method: "sendRichMessage", resultType: TelegramAPIMessageResult.self) {
-                var fields = _tgDestinationFields(destination)
+                var fields = destination.fields
                 fields["rich_message"] = richMessage.jsonValue
-                fields["disable_notification"] = .bool(true)
+                if silent { fields["disable_notification"] = .bool(true) }
                 return try JSONValue.object(fields).serializedData(pretty: false)
             }
             return try result.value.messageId
@@ -117,7 +82,7 @@ extension TelegramPollLoop {
                     method: "sendMessage",
                     resultType: TelegramAPIMessageResult.self
                 ) {
-                    var cardFields = _tgDestinationFields(destination)
+                    var cardFields = destination.fields
                     cardFields["text"] = .string(text)
                     cardFields["reply_markup"] = replyMarkup
                     return try JSONValue.object(cardFields).serializedData(pretty: false)
@@ -187,34 +152,17 @@ extension TelegramPollLoop {
     }
 
     public static let defaultSendMessage: @Sendable (String, TelegramDestination, String) async throws -> Void = { token, destination, text in
-        try await sendMessage(
-            token: token,
-            chatId: destination.chatId,
-            text: text,
-            threadId: destination.threadId
-        )
-    }
-
-    static func sendMessage(
-        token: String,
-        chatId: Int,
-        text: String,
-        threadId: Int? = nil,
-        sleep: @escaping @Sendable (UInt64) async throws -> Void = { try await Task.sleep(nanoseconds: $0) }
-    ) async throws {
         for chunk in try _tgChunkMessage(text, limit: 4000) {
-            try await _tgSendInChatLane(chatId: chatId, sleep: sleep) {
+            try await _tgSendInChatLane(chatId: destination.chatId) {
                 _ = try await _tgPostJSON(
                     token: token,
                     method: "sendMessage",
                     resultType: TelegramAPIMessageResult.self,
                     session: replySendSession
                 ) {
-                    var body = _tgDestinationBody(
-                        TelegramDestination(chatId: chatId, threadId: threadId)
-                    )
-                    body["text"] = chunk
-                    return try JSONSerialization.data(withJSONObject: body)
+                    var body = destination.fields
+                    body["text"] = .string(chunk)
+                    return try JSONValue.object(body).serializedData(pretty: false)
                 }
             }
         }
@@ -262,17 +210,11 @@ extension TelegramPollLoop {
             req.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
 
             var body = Data()
-            _tgAppendMultipartField(name: "chat_id", value: String(destination.chatId), boundary: boundary, to: &body)
+            for (name, value) in destination.address {
+                _tgAppendMultipartField(name: name, value: String(value), boundary: boundary, to: &body)
+            }
             if silent {
                 _tgAppendMultipartField(name: "disable_notification", value: "true", boundary: boundary, to: &body)
-            }
-            if let threadId = destination.threadId {
-                _tgAppendMultipartField(
-                    name: "message_thread_id",
-                    value: String(threadId),
-                    boundary: boundary,
-                    to: &body
-                )
             }
             _tgAppendMultipartFile(
                 name: kind.field,
@@ -509,9 +451,9 @@ extension TelegramPollLoop {
                 validateResult: { $0 },
                 timeoutInterval: 5
             ) {
-                var body = _tgDestinationBody(destination)
-                body["action"] = action
-                return try JSONSerialization.data(withJSONObject: body)
+                var body = destination.fields
+                body["action"] = .string(action)
+                return try JSONValue.object(body).serializedData(pretty: false)
             }
         }
     }
@@ -565,103 +507,6 @@ extension TelegramPollLoop {
             )
         }
     }
-}
-
-actor TelegramChatSendLane {
-    static let shared = TelegramChatSendLane()
-
-    private struct Waiter {
-        let id: UUID
-        let done: ScopedWaiter
-    }
-
-    private var busy: Set<Int> = []
-    private var waiting: [Int: [Waiter]] = [:]
-    private var cooldownUntil: [Int: Date] = [:]
-
-    func run<T: Sendable>(
-        chatId: Int,
-        sleep: @escaping @Sendable (UInt64) async throws -> Void,
-        operation: @escaping @Sendable () async throws -> T
-    ) async throws -> T {
-        try await acquire(chatId)
-        defer { release(chatId) }
-        try Task.checkCancellation()
-        if let wait = try cooldownNanoseconds(chatId) {
-            try await sleep(wait)
-        }
-        do {
-            return try await operation()
-        } catch let error as TelegramAPIFailure {
-            if error.httpStatus == 429 || error.errorCode == 429,
-               let seconds = error.parameters?.retryAfter, seconds > 0 {
-                try noteRetryAfter(chatId, seconds: seconds)
-            }
-            throw error
-        }
-    }
-
-    private func acquire(_ chatId: Int) async throws {
-        guard busy.contains(chatId) else {
-            busy.insert(chatId)
-            return
-        }
-        let waiterId = UUID()
-        let done = ScopedWaiter()
-        waiting[chatId, default: []].append(Waiter(id: waiterId, done: done))
-        await done.park()
-        if let index = waiting[chatId]?.firstIndex(where: { $0.id == waiterId }) {
-            waiting[chatId]?.remove(at: index)
-            if waiting[chatId]?.isEmpty == true { waiting[chatId] = nil }
-            throw CancellationError()
-        }
-    }
-
-    private func release(_ chatId: Int) {
-        guard var queue = waiting[chatId], !queue.isEmpty else {
-            waiting[chatId] = nil
-            busy.remove(chatId)
-            return
-        }
-        let next = queue.removeFirst()
-        waiting[chatId] = queue.isEmpty ? nil : queue
-        next.done.resume()
-    }
-
-    private func cooldownNanoseconds(_ chatId: Int) throws -> UInt64? {
-        guard let until = cooldownUntil[chatId] else { return nil }
-        let remaining = until.timeIntervalSinceNow
-        guard remaining > 0 else {
-            cooldownUntil[chatId] = nil
-            return nil
-        }
-        return try _tgDurationNanoseconds(remaining)
-    }
-
-    private func noteRetryAfter(_ chatId: Int, seconds: Int) throws {
-        _ = try _tgDurationNanoseconds(TimeInterval(seconds))
-        let until = Date().addingTimeInterval(TimeInterval(seconds))
-        guard cooldownUntil[chatId].map({ $0 < until }) ?? true else { return }
-        cooldownUntil[chatId] = until
-    }
-}
-
-func _tgSendInChatLane<T: Sendable>(
-    chatId: Int? = nil,
-    sleep: @escaping @Sendable (UInt64) async throws -> Void = { try await Task.sleep(nanoseconds: $0) },
-    operation: @escaping @Sendable () async throws -> T
-) async throws -> T {
-    guard let chatId else { return try await operation() }
-    return try await TelegramChatSendLane.shared.run(chatId: chatId, sleep: sleep, operation: operation)
-}
-
-private func _tgDurationNanoseconds(_ seconds: TimeInterval) throws -> UInt64 {
-    guard seconds.isFinite, seconds >= 0,
-          let value = UInt64(exactly: (seconds * 1_000_000_000).rounded(.up)) else {
-        throw TelegramAPIFailure(kind: .invalidDuration, operation: "retry_after",
-                                 telegramDescription: "Server retry duration cannot be represented by the transport timer")
-    }
-    return value
 }
 
 private func _tgAppendMultipartField(

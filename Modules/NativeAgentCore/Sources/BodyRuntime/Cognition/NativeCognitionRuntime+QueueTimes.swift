@@ -86,6 +86,7 @@ extension NativeCognitionRuntime {
             times[id] = time.disposable ? nil : time
             guard let owed = time.owed else { return }
             let notes = Set(item.notes.compactMap(\.carriedOccurrence))
+            let checked = item.step?.question == nil ? nil : MyQueueReady.lastCheck(item)
             for instant in owed {
                 let once = MyQueueReady.once(item, instant)
                 let delivery = entry.flatMap { entry in
@@ -95,7 +96,7 @@ extension NativeCognitionRuntime {
                    let last = context?.lastMoment("queue:" + item.handle), last >= max(instant, entry.step.filedAt.flatMap(DeskClock.parseISO) ?? instant),
                    !MyQueueReady.carriesDirectly(item) {
                     times[id]?.accept(instant)
-                } else if notes.contains(delivery) {
+                } else if notes.contains(delivery) || checked.map({ $0 >= instant }) == true {
                     times[id]?.accept(instant)
                 } else {
                     lookFor(once, id: id, due: instant)

@@ -355,7 +355,6 @@ public actor REMConsolidator {
         return report
     }
 
-    @discardableResult
     private func persistRunReport(
         outcome: REMRunReportPayload.Outcome,
         reason: String? = nil,

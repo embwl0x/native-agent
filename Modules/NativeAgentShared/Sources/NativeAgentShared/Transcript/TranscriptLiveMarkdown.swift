@@ -78,25 +78,26 @@ struct TranscriptLiveMarkdown {
     }
 
     static func line(_ paragraphs: [TranscriptRenderedParagraph], rowID: String, text: String, streaming: Bool) -> TranscriptLiveLine {
-        var result: [String: [TranscriptRevealCut]] = [:]
-        var things: [String: TranscriptRevealCut] = [:]
-        var glyphs = ""
+        var line = TranscriptLiveLine(rowID: rowID, text: text, streaming: streaming)
+        line.append(paragraphs)
+        return line
+    }
+}
+
+extension TranscriptLiveLine {
+    mutating func append(_ paragraphs: [TranscriptRenderedParagraph]) {
         for paragraph in paragraphs {
-            guard paragraph.block.id.hasPrefix(paragraph.block.messageID + "#") else {
-                if case .attachment = paragraph.block.kind {
-                    things[paragraph.block.id] = TranscriptRevealCut(utf8End: glyphs.utf8.count,
-                        utf16End: paragraph.body.characters.reduce(0) { $0 + $1.utf16.count }, markdownEnd: paragraph.block.source.utf8.count)
-                }
-                continue
+            let block = paragraph.block
+            let end = parts.last?.end ?? 0
+            if block.id.hasPrefix(block.messageID + "#"), case .mapped(let cuts) = paragraph.mapping, let glyphs = paragraph.rendered {
+                parts.append(Part(id: block.id, base: end == 0 ? 0 : end + 2, glyphs: glyphs, cuts: cuts))
+            } else if !block.id.hasPrefix(block.messageID + "#"), case .attachment = block.kind {
+                let cut = TranscriptRevealCut(utf8End: 0, utf16End: paragraph.body.characters.reduce(0) { $0 + $1.utf16.count },
+                                              markdownEnd: block.source.utf8.count)
+                parts.append(Part(id: block.id, base: end, glyphs: nil, cuts: [cut]))
+            } else {
+                parts.append(Part(id: block.id, base: end, glyphs: nil, cuts: []))
             }
-            guard case .mapped(let cuts) = paragraph.mapping, let rendered = paragraph.rendered else { continue }
-            if !glyphs.isEmpty { glyphs += "\n\n" }
-            let offset = glyphs.utf8.count
-            result[paragraph.block.id] = cuts.map { cut in
-                TranscriptRevealCut(utf8End: offset + cut.utf8End, utf16End: cut.utf16End, markdownEnd: cut.markdownEnd)
-            }
-            glyphs += rendered
         }
-        return TranscriptLiveLine(rowID: rowID, text: text, glyphs: glyphs, streaming: streaming, cuts: result, things: things)
     }
 }

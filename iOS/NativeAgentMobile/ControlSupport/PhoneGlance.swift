@@ -13,12 +13,20 @@ struct PhoneGlance: Codable, Equatable, Sendable {
     var heardAt: Date?
     var link: URL?
 
-    static func link(_ place: String, id: String, pairing: String, since: Date?) -> URL? {
+    static let voiceLink = PhoneGlance.link("page", id: "chat", pairing: nil, since: nil)
+
+    var destination: URL? {
+        kind == .rest ? Self.link("page", id: "inbox", pairing: pairing, since: nil) : link
+    }
+
+    static func link(_ place: String, id: String, pairing: String?, since: Date?, message: String? = nil) -> URL? {
         var link = URLComponents()
         link.scheme = linkScheme
         link.host = place
-        link.queryItems = [URLQueryItem(name: "id", value: id), URLQueryItem(name: "pairing", value: pairing)]
-            + (since.map { [URLQueryItem(name: "since", value: String($0.timeIntervalSince1970))] } ?? [])
+        link.queryItems = [URLQueryItem(name: "id", value: id)]
+        if let pairing { link.queryItems?.append(URLQueryItem(name: "pairing", value: pairing)) }
+        if let since { link.queryItems?.append(URLQueryItem(name: "since", value: String(since.timeIntervalSince1970))) }
+        if let message { link.queryItems?.append(URLQueryItem(name: "message", value: message)) }
         return link.url
     }
 

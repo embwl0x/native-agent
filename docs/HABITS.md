@@ -15,16 +15,15 @@ On an eligible occurrence, `NativeCognitionRuntime` asks `PartWakeCoordinator` t
 action as a gated self-call. The call carries step provenance and the admitted model binding. The
 habit runs before any fixed words. A refusal, failure, pending decision, unknown effect, a
 read-only gathering run without an authored action or a [watch](INTENTIONS.md#watching-a-read), or a returned `needs_me` leaves a moment for
-judgment with the existing receipt. Completed handling can leave a note and close a `once` step,
-even on a rhythm. A standing step or one with a future cutoff stays open.
+judgment with the existing receipt. Completed handling can leave a note. [Until](INTENTIONS.md#until)
+decides whether the step closes.
 
 `MyQueueCarried` saves an unknown-outcome receipt before any effect, and `NativeCognitionRuntime` settles it with what was
 observed, even when readiness changed meanwhile. Missing output never calls for running the habit again: an interruption keeps
 what is uncertain for reconciliation, a handback (`already_looked`) is awaited under the same occurrence and leaves out the
 instruction to act, and a clipped receipt leads with the status, the effects and what is still uncertain. Owed notes and closure
-are kept once for each occurrence, and a rebind is a separate one. A moment for spent speech carries its delivery's verdict; a
-once-only step with fixed speech and no habit or rhythm has one delivery however often it comes back
-([Intentions](INTENTIONS.md#moments)).
+are kept once for each occurrence, and a rebind is a separate one. For speech already delivered see
+[fixed speech](INTENTIONS.md#fixed-speech).
 
 ## A hand
 
@@ -53,9 +52,8 @@ body's (`Hand.swift`, `Parts+Save.swift`). One verb has one hand; a second is re
   written down, and the `ability.save` call that makes it a hand, begun with the refused call and the last good one. A failure of the
   world (a page gone, a window moved) offers nothing. Refusals in one result share one reading of the lessons' records.
   Trials for lessons and hands start at the first failure with a recorded code. Desk looks across all time for a hand's first success.
-- **How it earns its place** (`KnowHow+Hands.swift`). By [the count a lesson has](SURPRISE.md#the-agent-learns-from-surprise): how often the act
-  failed that way in the hand, against without one, each call the agent made counted once. The dream sees it, the reading after the dream says once when a
-  hand does not help, and Abilities shows it under **In my hands** with what it does, since when, how often it stood in, off and remove.
+- **How it earns its place.** `KnowHow+Hands.swift` applies [the lesson proof](SURPRISE.md#a-lesson-earns-its-place).
+  Abilities shows use and controls under **In my hands**.
 
 After an update the body reads the agent's own standing abilities against the build (`Parts+AfterUpdate.swift`) and, when a line
 names an act, an argument or an answer field it no longer has, owes one happening with those lines and what has their place. The
@@ -87,28 +85,29 @@ stores only what the record does not hold: the ask's vector and what the opening
   many; the nearest eight are what it has met before. The same ask again, the same vector at the byte a dimension
   the store keeps, is always near, however few the others are. The trace `meeting.opened` says how many it stood among, how
   many were near and how close the closest was. An ask whose words say next to nothing by themselves ("do that again"; each word is
-  weighed by how rarely it was ever said, `ChatHistoryIndex.pointsBack`) carries no
+  weighed by how rarely it was ever said, `ChatHistoryIndex.telling`) carries no
   likeness of its own and is met as an ask with nothing near. The agent's own thoughts are not asks.
 - **The offer comes from life.** With something near, the opening offers what those asks used and what the agent's
   latest asks used, most used first, and whatever the ask names. Likeness to the catalogue's words is for `find` and
   for an ask with nothing near it. An offer that reached the model and was not used is a pass; passes fade by half in
   about half a day, and an action rests while it has been passed over as often as it was used. Using
   it ends that. An offer the authored opening left out is no pass.
-- **The way comes with it.** The opening says what the last such ask took and names the ability that did it
-  or was made from it. When the user challenged a particular act, the agent remembers which one. Only the
+- **The way comes with it.** Among nearby meetings with calls, `Met.way` prefers the newest
+  completed one, otherwise the newest with calls. It names an ability used or made from that work.
+  When the user challenged a particular act, the agent remembers which one. Only the
   later successful act that changed the same typed object can supply the revised method, in that conversation
   under the same audience, even after other asks. A bare ID, another act alongside the repair and a method
-  itself corrected earn no credit. When no ability did the work and the method took two
-  different acts, it says that `ability.save` can keep those calls and quotes the earlier asks, whose differences
-  are the inputs. All of it is told as what happened: nothing in it has run, and a call that changed something is
+  itself corrected earn no credit. Without an ability, offer `ability.save` only for at least two
+  distinct acts when the action is available and the offer is not resting. Differences between
+  quoted asks suggest inputs. This is evidence only. Nothing here has run, and a call that changed something is
   not made again because it stands there.
 - **Whose ask it was.** A meeting carries its speaker and everyone who steered it, and is met only by an ask with
   exactly that audience. A turn an untrusted agent steers meets nothing and keeps nothing. Clearing a conversation
   takes its meetings along and keeps them from being made again.
-- **After a turn, while nobody waits,** `Met.keep` gives the asks of the last five weeks their vectors at utility
-  priority, newest first, once; a new embedding model makes them again. The vector is of the ask's own words, by
-  `AgentBridgeSurface.message(inTurn:)` for another agent's ask or reply, never of the header its door put before
-  them; the live turn's is of the same words.
+- **Backfill.** When idle, `Met.keep` embeds the last five weeks of asks **and older asks
+  referenced by [served](MEMORY_SYSTEM_MAP.md#where-it-has-served)**, newest first. A new model
+  renews vectors. For another agent's ask or reply use `AgentBridgeSurface.message(inTurn:)`
+  to exclude the door's header on both live and backfilled readings.
 
 Only the work counts for offers, credit and the night. A conversation alone leaves no method. Automatic calls,
 including the after-turn digest, stay in the record. An older digest needs an explicit invocation or a step under

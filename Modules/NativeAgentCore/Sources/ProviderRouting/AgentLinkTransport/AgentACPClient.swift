@@ -15,40 +15,6 @@ public actor AgentACPClient {
     package typealias PermissionVerdict = (allowed: Bool, settleDelivery: (@Sendable (PermissionDelivery) async -> Void)?)
     package typealias Permission = @Sendable (JSONValue) async throws -> PermissionVerdict
     package typealias Update = @Sendable (JSONValue) async -> Void
-    package enum Ending: String, Sendable {
-        case endTurn = "end_turn"
-        case maxTokens = "max_tokens"
-        case maxTurnRequests = "max_turn_requests"
-        case refusal, cancelled
-        case permissionDenied = "permission_denied"
-        case readback = "dry_run"
-
-        fileprivate init?(peerReason: String) {
-            guard let ending = Self(rawValue: peerReason), ending != .permissionDenied, ending != .readback else { return nil }
-            self = ending
-        }
-
-        package var conversationStatus: String {
-            switch self {
-            case .endTurn, .readback: "replied"
-            case .refusal: "failed"
-            case .cancelled, .maxTokens, .maxTurnRequests, .permissionDenied: rawValue
-            }
-        }
-    }
-
-    package struct Reply: Sendable {
-        package let sessionID: String
-        package let text: String
-        package let ending: Ending
-        package let continued: Bool
-        package var truncated = false
-        package var prompt: String? = nil
-        package var place: Int? = nil
-        package var model: String? = nil
-        package var peerEnding: Ending? = nil
-        package var completed: Bool { ending == .endTurn }
-    }
     public enum Failure: String, Error, LocalizedError {
         case unavailable, executableChanged, interrupted, appQuit, invalidResponse, timedOut, tooLarge, busy, sessionUnavailable, signInRequired
         case initializationTimedOut, sessionStartupTimedOut, modeSetupTimedOut, inputLimit
@@ -140,19 +106,7 @@ public actor AgentACPClient {
     package var currentSessionID: String? { sessionID }
     private var newSessionRequestID: Int64?
     private var failure: (any Error)?
-    private var text = ""
-    private var textDropped = 0
-
-    private func keep(_ chunk: String) {
-        guard textDropped == 0, text.utf8.count + chunk.utf8.count <= AgentLineProcess.lineLimit else { textDropped += chunk.utf8.count; return }
-        text += chunk
-    }
-    private var keptText: String {
-        textDropped == 0 ? text
-            : text + "\n[The answer went on for \(textDropped) more bytes that were not kept; ask for the rest in parts or as a file.]"
-    }
-    private var replayedPrompt: String?
-    private var prompts: Int?
+    private var transcript = Transcript()
     private var peerCredential: String?
     private var permission: Permission?
     private var update: Update?
@@ -175,10 +129,8 @@ public actor AgentACPClient {
     private var deniedPermission = false
     private var prompting = false
     package private(set) var delivered = false
-    package var said: String { keptText }
+    package var said: String { transcript.keptText }
     private var active = false
-    private var restoredHistory = false
-    private var replayingPrompt = false
     private var initialized: JSONValue?
     private var advertised: [String]?
 
@@ -210,7 +162,8 @@ public actor AgentACPClient {
             if let lifeID { self.life?.detach(lifeID) }
             self.life = nil; lifeID = nil
         }
-        text = ""; textDropped = 0; replayedPrompt = nil; deniedPermission = false; restoredHistory = false; replayingPrompt = false
+        transcript.beginTurn()
+        deniedPermission = false
         requiredMode = nil; delivered = false
         startupTimeout = .initializationTimedOut
         self.permission = permission
@@ -238,19 +191,19 @@ public actor AgentACPClient {
                 guard method != nil else { throw Failure.sessionUnavailable }
                 if let method {
                     sessionID = conversationID
-                    prompts = 0
+                    transcript.prompts = 0
                     do {
                         let candidate = try await request(method, params.merging(["sessionId": .string(conversationID)]) { _, new in new })
                         if let returnedID = candidate.objectValue?["sessionId"], returnedID != .string(conversationID) {
                             throw Failure.sessionUnavailable
                         }
-                        guard !requireVerifiedRestore || restoredHistory || candidate.objectValue?["sessionId"] == .string(conversationID) ||
+                        guard !requireVerifiedRestore || transcript.restoredHistory || candidate.objectValue?["sessionId"] == .string(conversationID) ||
                             candidate.objectValue?["_meta"]?.objectValue?["hermes"]?.objectValue?[
                                 "sessionProvenance"]?.objectValue?["acpSessionId"] == .string(conversationID) else {
                             throw Failure.sessionUnavailable
                         }
                         restored = candidate
-                        if !restoredHistory { prompts = nil }
+                        if !transcript.restoredHistory { transcript.prompts = nil }
                     } catch {
                         try Task.checkCancellation()
                         if let failure { throw failure }
@@ -268,7 +221,7 @@ public actor AgentACPClient {
                 id = conversationID
             } else {
                 sessionID = nil
-                prompts = 0
+                transcript.prompts = 0
                 session = try await request("session/new", params)
                 guard case .string(let newID)? = session.objectValue?["sessionId"] else { throw Failure.invalidResponse }
                 id = newID
@@ -281,7 +234,7 @@ public actor AgentACPClient {
             let modes = session.objectValue?["modes"]
             let current = modes?.objectValue?["currentModeId"]?.stringValue
             if let current { currentMode = .string(current) }
-            try await sessionOpened(id, prompts.map { $0 + 1 })
+            try await sessionOpened(id, transcript.prompts.map { $0 + 1 })
             startupTimeout = .modeSetupTimedOut
             if message != nil || conversationID == nil {
                 let phase = "mode_validation"
@@ -311,19 +264,19 @@ public actor AgentACPClient {
                 }
             }
             guard let message else {
-                return Reply(sessionID: id, text: keptText, ending: .readback, continued: continued, truncated: textDropped > 0,
-                             prompt: replayedPrompt, place: prompts)
+                return Reply(sessionID: id, text: transcript.keptText, ending: .readback, continued: continued, truncated: transcript.truncated,
+                             prompt: transcript.replayedPrompt, place: transcript.prompts)
             }
-            text = ""; textDropped = 0
+            transcript.clearReply()
             prompting = true; delivered = true
-            prompts = prompts.map { $0 + 1 }
+            transcript.prompts = transcript.prompts.map { $0 + 1 }
             let response = try await request("session/prompt", ["sessionId": .string(id),
                 "prompt": .array([.object(["type": .string("text"), "text": .string(message)])])])
             guard case .string(let reason)? = response.objectValue?["stopReason"],
                   let ending = Ending(peerReason: reason) else { throw Failure.invalidResponse }
             try Task.checkCancellation()
-            return Reply(sessionID: id, text: keptText, ending: deniedPermission ? .permissionDenied : ending,
-                continued: continued, truncated: textDropped > 0, model: model, peerEnding: ending)
+            return Reply(sessionID: id, text: transcript.keptText, ending: deniedPermission ? .permissionDenied : ending,
+                continued: continued, truncated: transcript.truncated, model: model, peerEnding: ending)
         } onCancel: { Task { await self.stopConnection(CancellationError()) } }
         deadlineGeneration += 1
         deadline?.cancel(); deadline = nil
@@ -506,29 +459,13 @@ public actor AgentACPClient {
                             return
                         }
                     }
-                    guard prompting else {
-                        let user = ours && event.objectValue?["sessionUpdate"] == .string("user_message_chunk")
-                        defer { if ours { replayingPrompt = user } }
-                        if user {
-                            restoredHistory = true; text = ""; textDropped = 0
-                            if !replayingPrompt { prompts = prompts.map { $0 + 1 } }
-                            let content = event.objectValue?["content"]?.objectValue
-                            let chunk = content?["type"] == .string("text") ? content?["text"]?.stringValue : nil
-                            replayedPrompt = replayingPrompt ? [replayedPrompt, chunk].compactMap { $0 }.joined() : chunk
-                        } else if ours, restoredHistory, event.objectValue?["sessionUpdate"] == .string("agent_message_chunk"),
-                                  let content = event.objectValue?["content"]?.objectValue,
-                                  content["type"] == .string("text"), case .string(let chunk)? = content["text"] {
-                            keep(chunk)
-                        }
+                    guard ours else {
+                        if prompting { throw Failure.invalidResponse }
                         return
                     }
-                    guard ours else { throw Failure.invalidResponse }
-                    if event.objectValue?["sessionUpdate"] == .string("agent_message_chunk"),
-                       let content = event.objectValue?["content"]?.objectValue,
-                       content["type"] == .string("text"), case .string(let chunk)? = content["text"] {
-                        keep(chunk)
+                    if let display = transcript.receive(event, live: prompting, peerCredential: peerCredential) {
+                        await update?(display)
                     }
-                    await update?(liveEvent(event))
                 } else if let id = object["id"] {
                     switch id {
                     case .string, .int: try handleRequest(method, id: id, params: params)
@@ -567,28 +504,6 @@ public actor AgentACPClient {
                 complete(request, .failure(Failure.invalidResponse))
             }
         } catch { fail(error) }
-    }
-
-    private func liveEvent(_ event: JSONValue) -> JSONValue {
-        guard case .object(var event) = event else { return event }
-        func redacted(_ value: JSONValue) -> JSONValue {
-            guard case .string(let value) = value else { return value }
-            return .string(AgentPeerHTTP.redactLiveText(value, token: peerCredential))
-        }
-        if event["sessionUpdate"] == .string("agent_message_chunk"),
-           case .object(var content)? = event["content"], content["type"] == .string("text") {
-            content["text"] = .string(AgentPeerHTTP.redactLiveText(text, token: peerCredential))
-            event["content"] = .object(content)
-        } else if event["sessionUpdate"] == .string("tool_call"), let title = event["title"] {
-            event["title"] = redacted(title)
-        } else if event["sessionUpdate"] == .string("plan"), case .array(let entries)? = event["entries"] {
-            event["entries"] = .array(entries.map { entry in
-                guard case .object(var entry) = entry, let content = entry["content"] else { return entry }
-                entry["content"] = redacted(content)
-                return .object(entry)
-            })
-        }
-        return .object(event)
     }
 
     private func handleRequest(_ method: String, id: JSONValue, params: [String: JSONValue]) throws {

@@ -47,15 +47,15 @@ struct ChatCompletionsStreamDecoder {
         var ttftMs: Int?
         var reply: String? = replay?.keepsReply == true ? "" : nil
         do {
-            try await consumeFrames(events, providerID: providerID) { frame in
-                if ttftMs == nil, frame.content != nil || frame.hasToolDelta {
+            try await consumeFrames(events, providerID: providerID) { content, input in
+                if ttftMs == nil {
                     ttftMs = Int((DispatchTime.now().uptimeNanoseconds &- started) / 1_000_000)
                 }
-                if let content = frame.content {
+                if let content {
                     reply?.append(content)
                     continuation.yield(.textDelta(content))
                 }
-                if let input = frame.callInput { continuation.yield(.callInput(input)) }
+                if let input { continuation.yield(.callInput(input)) }
             }
         } catch {
             try Task.checkCancellation()
@@ -99,15 +99,10 @@ struct ChatCompletionsStreamDecoder {
         if let streamError { throw streamError }
     }
 
-    private struct DecodedFrame {
-        var content: String?
-        var hasToolDelta = false
-        var callInput: LLMStreamCallInput?
-    }
+    private typealias Progress = (String?, LLMStreamCallInput?) -> Void
 
-    private mutating func consume(_ event: SSEEvent, providerID: String) throws -> DecodedFrame {
-        var frame = DecodedFrame()
-        if event.payload.isEmpty { return frame }
+    private mutating func consume(_ event: SSEEvent, providerID: String, progress: Progress) throws {
+        if event.payload.isEmpty { return }
         guard let root = try? JSONSerialization.jsonObject(with: event.payload) as? [String: Any] else {
             throw ProviderFailure.Diagnostic(cause: .malformedResponse,
                 detail: "\(providerLabel): malformed Chat Completions stream frame")
@@ -122,7 +117,7 @@ struct ChatCompletionsStreamDecoder {
         try throwIfChatCompletionsProviderError(root, provider: providerID)
         guard let choices = root["choices"] as? [[String: Any]],
               let choice = choices.first else {
-            return frame
+            return
         }
         try throwIfChatCompletionsProviderError(choice, provider: providerID)
         if let reason = choice["finish_reason"] as? String {
@@ -131,21 +126,21 @@ struct ChatCompletionsStreamDecoder {
             if reason == "content_filter" { terminalBoundaryReason = .refusal }
         }
         guard let delta = choice["delta"] as? [String: Any] else {
-            return frame
+            return
         }
         if mode == .content, let thought = delta["reasoning_content"] as? String { reasoning += thought }
         if mode == .details, let blocks = delta["reasoning_details"] as? [[String: Any]] {
             for block in blocks { appendDetail(block.mapValues(JSONValue.init(fromFoundation:))) }
         }
-        if let content = delta["content"] as? String, !content.isEmpty {
-            frame.content = content
-        }
+        var content = (delta["content"] as? String).flatMap { $0.isEmpty ? nil : $0 }
         if let refusal = delta["refusal"] as? String, !refusal.isEmpty {
             refusalText += refusal
-            frame.content = (frame.content ?? "") + refusal
+            content = (content ?? "") + refusal
         }
-        if let calls = delta["tool_calls"] as? [[String: Any]] {
-            frame.hasToolDelta = !calls.isEmpty
+        let calls = delta["tool_calls"] as? [[String: Any]]
+        if let content, !sawContent { sawContent = content.contains(where: { !$0.isWhitespace }) }
+        if content != nil || calls?.isEmpty == false { progress(content, nil) }
+        if let calls {
             for raw in calls {
                 let index = try slot(for: raw)
                 if toolAccum[index] == nil {
@@ -176,11 +171,10 @@ struct ChatCompletionsStreamDecoder {
                     toolAccum[index, default: Accum()].extra.merge(extra.mapValues(JSONValue.init(fromFoundation:))) { $1 }
                 }
                 if let call = toolAccum[index], !call.name.isEmpty {
-                    frame.callInput = LLMStreamCallInput(name: call.name, input: call.arguments.utf8)
+                    progress(nil, LLMStreamCallInput(name: call.name, input: call.arguments.utf8))
                 }
             }
         }
-        return frame
     }
 
     private mutating func appendDetail(_ block: [String: JSONValue]) {
@@ -232,7 +226,7 @@ struct ChatCompletionsStreamDecoder {
     }
 
     private mutating func consumeFrames<Events: AsyncSequence>(
-        _ events: Events, providerID: String, onFrame: (DecodedFrame) -> Void = { _ in }
+        _ events: Events, providerID: String, progress: Progress = { _, _ in }
     ) async throws where Events.Element == SSEEvent {
         for try await event in events {
             try Task.checkCancellation()
@@ -240,11 +234,7 @@ struct ChatCompletionsStreamDecoder {
                 sawDone = true
                 break
             }
-            let frame = try consume(event, providerID: providerID)
-            if let content = frame.content, !sawContent {
-                sawContent = content.contains(where: { !$0.isWhitespace })
-            }
-            onFrame(frame)
+            try consume(event, providerID: providerID, progress: progress)
         }
     }
 

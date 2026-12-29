@@ -19,7 +19,7 @@ public enum AgentBridgeRuntime {
         let path = expectedHelperPath(
             named: name, dataRoot: dataRoot, bundleResourceRoot: bundleResourceRoot)
         var isDirectory: ObjCBool = false
-        guard fileManager.fileExists(atPath: path.path, isDirectory: &isDirectory),
+        guard unsafe fileManager.fileExists(atPath: path.path, isDirectory: &isDirectory),
               !isDirectory.boolValue,
               fileManager.isReadableFile(atPath: path.path),
               (try? path.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) != true else {
@@ -105,7 +105,7 @@ public enum AgentBridgeRuntime {
     private static func firstExecutable(_ candidates: [URL], fileManager: FileManager) -> URL? {
         for candidate in unique(candidates).map(\.standardizedFileURL) {
             var isDirectory: ObjCBool = false
-            guard fileManager.fileExists(atPath: candidate.path, isDirectory: &isDirectory),
+            guard unsafe fileManager.fileExists(atPath: candidate.path, isDirectory: &isDirectory),
                   !isDirectory.boolValue,
                   fileManager.isExecutableFile(atPath: candidate.path) else {
                 continue

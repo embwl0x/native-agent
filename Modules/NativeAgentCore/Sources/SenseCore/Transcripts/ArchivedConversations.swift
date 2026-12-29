@@ -76,14 +76,15 @@ package struct ArchivedConversations: Sendable {
     }
 
     private static func read(_ index: URL, dataRoot: URL) throws -> ArchivedConversations {
-        let bytes: Data
-        do { bytes = try Data(contentsOf: index) }
-        catch CocoaError.fileReadNoSuchFile { bytes = Data() }
-        let committed = bytes.last == 10 ? bytes : bytes[..<(bytes.lastIndex(of: 10).map { $0 + 1 } ?? bytes.startIndex)]
-        return try ArchivedConversations(committed.split(separator: 10).map { line in
-            guard case .object(let row) = try JSONValue.parse(Data(line)) else { throw CocoaError(.fileReadCorruptFile) }
-            return row
-        }, dataRoot: dataRoot)
+        var rows: [[String: JSONValue]] = []
+        try ContactThread.visitBatches(at: index) { batch in
+            let committed = batch.lastIndex(of: ContactThread.transcriptLineFeed) ?? batch.startIndex
+            for line in batch[..<committed].split(separator: ContactThread.transcriptLineFeed) {
+                guard case .object(let row) = try JSONValue.parse(Data(line)) else { throw CocoaError(.fileReadCorruptFile) }
+                rows.append(row)
+            }
+        }
+        return try ArchivedConversations(rows, dataRoot: dataRoot)
     }
 
     static func append(_ row: [String: JSONValue], dataRoot: URL) throws {

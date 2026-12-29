@@ -31,7 +31,7 @@ public extension Color {
         if h.count == 6 { h = "FF" + h }
         var int: UInt64 = 0
         let scanner = Scanner(string: h)
-        guard scanner.scanHexInt64(&int), scanner.isAtEnd else { return nil }
+        guard unsafe scanner.scanHexInt64(&int), scanner.isAtEnd else { return nil }
         let a = Double((int >> 24) & 0xFF) / 255
         let r = Double((int >> 16) & 0xFF) / 255
         let g = Double((int >> 8) & 0xFF) / 255

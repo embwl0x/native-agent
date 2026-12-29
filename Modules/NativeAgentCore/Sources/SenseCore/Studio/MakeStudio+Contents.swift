@@ -84,8 +84,11 @@ extension MakeStudio {
             }
         }
 
-        func written() -> Written {
-            lazy var stamps = document.elements.map { Stamp(id: $0.id, by: $0.string("by"), changedBy: $0.string("changedBy")) }
+        private var stamps: [Stamp] {
+            document.elements.map { Stamp(id: $0.id, by: $0.string("by"), changedBy: $0.string("changedBy")) }
+        }
+
+        mutating func written(by hand: String) throws -> Written {
             switch form {
             case .elements: return Written(text: document.text, stamps: nil)
             case .rows:
@@ -115,7 +118,32 @@ extension MakeStudio {
                     parts.append(part)
                     prior = place
                 }
-                return Written(text: PieceWords(lead: blocks.lead, parts: parts).text, stamps: stamps, keys: parts.map(\.text))
+                let text = PieceWords(lead: blocks.lead, parts: parts).text
+                let parsed = PieceWords(text)
+                var elements: [BoardDocument.Element] = []
+                var offset = parsed.lead.utf8.count, boundary = blocks.lead.utf8.count
+                for (source, part) in zip(document.elements, parts) {
+                    boundary += part.text.utf8.count + part.end.utf8.count
+                    guard offset < boundary else {
+                        throw Refusal(reason: "merged_parts", message: "That edit would absorb another part. Separate the paragraphs or close the code block. Nothing changed.")
+                    }
+                    var first = true
+                    while offset < boundary, parsed.parts.indices.contains(elements.count) {
+                        let next = parsed.parts[elements.count]
+                        var element = next.element
+                        if first {
+                            for key in ["id", "by", "changedBy"] { element.fields[key] = source.fields[key] }
+                        } else {
+                            element.fields["id"] = .string(BoardDocument.mintID())
+                            element.fields["by"] = .string(hand)
+                        }
+                        elements.append(element)
+                        first = false
+                        offset += next.text.utf8.count + next.end.utf8.count
+                    }
+                }
+                document.elements = elements
+                return Written(text: text, stamps: stamps)
             }
         }
     }
@@ -188,6 +216,7 @@ extension MakeStudio {
 
     func keep(_ written: Written, _ stamps: [Stamp], of version: Version, in meta: Meta) throws {
         guard let form = form(meta.ref, version) else { return }
+        if form == .words { return try keep(stamps, of: version, in: meta.ref) }
         let now = Contents.keys(written.text, form: form)
         try keep(now == written.keys ? stamps : Self.following(stamps, was: written.keys, now: now, in: version.n, by: Self.hand(of: version)),
                  of: version, in: meta.ref)

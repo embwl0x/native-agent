@@ -48,7 +48,7 @@ extension NativeCognitionRuntime {
         if let ratio = transition.latencyRatio { metadata["latencyRatio"] = .double(ratio) }
 
         let event = CognitiveEvent(
-            id: "provider-vitals-\(transition.providerId)-\(transition.to.label)-\(String(format: "%.0f", transition.occurredAt.timeIntervalSince1970.rounded(.towardZero) + 0))",
+            id: unsafe "provider-vitals-\(transition.providerId)-\(transition.to.label)-\(String(format: "%.0f", transition.occurredAt.timeIntervalSince1970.rounded(.towardZero) + 0))",
             kind: .providerVitalsShift,
             subject: CognitiveSubjectReference(
                 type: "provider",

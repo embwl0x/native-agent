@@ -74,7 +74,7 @@ public indirect enum FaceAct: Codable, Sendable {
     case reindexSpotlight
     case requestUpdate(UpdateCommand)
     case updateInteraction(operation: UUID, action: UpdateInteraction)
-    case remember(text: String)
+    case remember(text: String, reply: Bool?)
     case commitNote(text: String)
     case writeScratch(session: String?, key: String, value: String)
     case searchMemories(query: String)

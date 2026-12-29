@@ -181,9 +181,17 @@ public final class AppToolExecutor: Sendable {
     private static let sharedDescriptors = appToolSchemas().compactMap { schema in
         buckets[schema.name].map { ToolDescriptor(schema: schema, bucket: $0) }
     }.sorted { $0.name < $1.name }
-    private static let sharedDescriptorsByName = Dictionary(uniqueKeysWithValues: sharedDescriptors.map { ($0.name, $0) })
+    static let sharedDescriptorsByName: [String: ToolDescriptor] = {
+        let native = ToolDispatcher.nativeCanonicalToolNames
+        precondition(Set(sharedDescriptors.map(\.name)).isDisjoint(with: native),
+                     "Contributed tools must not shadow Core tools; declare replacements instead.")
+        precondition(replacements.isSubset(of: native), "Only registered Core tools can be replaced.")
+        let descriptors = sharedDescriptors + replacements.compactMap { ToolDispatcher.nativeToolDescriptors[$0] }
+        return Dictionary(uniqueKeysWithValues: descriptors.map { ($0.name, $0) })
+    }()
 
-    public var replacesCoreTools: Set<String> { Set(Self.notificationToolNames) }
+    private static let replacements = Set(notificationToolNames)
+    public var replacesCoreTools: Set<String> { Self.replacements }
 
     public func execute(tool: String, input: [String: JSONValue], surface: String, turn: Turn,
         execution: AppActionExecution) async throws -> JSONValue {

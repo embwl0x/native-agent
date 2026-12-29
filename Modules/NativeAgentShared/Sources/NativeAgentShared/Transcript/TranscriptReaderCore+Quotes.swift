@@ -64,7 +64,7 @@ extension TranscriptReaderCore {
                 button = quoteButton(text.count)
                 quoteControls[id] = QuoteControl(button: button, source: block.source)
 #if canImport(AppKit)
-                if let top, top.superview === view { view.addSubview(button, positioned: .below, relativeTo: top) }
+                if let top, unsafe top.superview === view { view.addSubview(button, positioned: .below, relativeTo: top) }
                 else { view.addSubview(button) }
 #else
                 view.addSubview(button)

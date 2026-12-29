@@ -4,7 +4,7 @@ import NativeAgentCore
 import NativeAgentShared
 import PersistenceCore
 import SenseCore
-// Blueprint: | `SettledMoment.swift` | `SettledMoment`: one exchange of a conversation once it is over: what reached the agent, what it did, what it said and who it came from (`MomentProvenance`). It is over when its answer is saved, or, with none, when its conversation has opened another after it was taken; an answer given again is the same exchange, a copied opening is none, and each keeps when it opened and when it settled. Its work folds into one line, and seen from another room the whole of it is one line, each made once for the rows it stands for. A moment whose rows and following opening are the ones it was made from (`Basis`) is that moment still |
+// Blueprint: | `SettledMoment.swift` | An ask settles with its saved answer. Only work without a question can settle at the next opening. Replacements share their exchange, copies supply none. Each moment keeps its rows, dates and provenance and folds work into one line |
 
 struct SettledMoment: Sendable {
     static let workKind = "settled_work"
@@ -46,8 +46,8 @@ struct SettledMoment: Sendable {
         }
     }
 
-    static func all(in rows: [HistoryChatMessage], after held: [SettledMoment] = []) throws -> [SettledMoment] {
-        let exchanges = ExchangeRuns(rows), dates = Self.dates(of: rows)
+    static func all(in rows: [HistoryChatMessage], exchanges: ExchangeRuns, after held: [SettledMoment]) throws -> [SettledMoment] {
+        let dates = Self.dates(of: rows)
         var first = [String?](repeating: nil, count: rows.count)
         var indices: [String: [Int]] = [:], following: [String: Int] = [:]
         var nearest: (run: String?, index: Int)?, other: Int?
@@ -74,14 +74,14 @@ struct SettledMoment: Sendable {
             guard all.allSatisfy({ ["user", "assistant", "tool", "runtime"].contains(rows[$0].replayShape.role) }),
                   let start = all.first(where: { rows[$0].replayShape.role == "user" }) ?? all.first else { return nil }
             let next = following[run]
-            if all.allSatisfy({ rows[$0].role == "user" && exchanges.turn(rows[$0]) == nil }) { return nil }
             let basis = Basis(index: start, marks: all.map { rows[$0].mark }, dates: all.map { dates[$0] },
                               next: next.map { rows[$0].mark }, nextDate: next.map { dates[$0] })
             if let same = known[run], same.basis == basis { return same }
             let held = all.drop { $0 < start }
             let answer = try Self.answer(in: held.map { rows[$0] })
             let said = answer.map { held.prefix($0.count) } ?? held.prefix(held.count)
-            guard let over = answer == nil ? next : said.last else { return nil }
+            let boundary = rows[start].replayShape.role == "user" ? nil : next
+            guard let over = answer == nil ? boundary : said.last else { return nil }
             let moment = said.map { rows[$0] }
             var runs: Set<String> = [run]
             for index in all {
@@ -93,8 +93,13 @@ struct SettledMoment: Sendable {
         }
     }
 
+    private static func isAnswer(_ row: HistoryChatMessage) -> Bool {
+        let shape = row.replayShape
+        return shape.role == "assistant" && !shape.isTool && !shape.isInlineCardPlaceholder
+    }
+
     static func answer(in rows: [HistoryChatMessage]) throws -> (count: Int, whole: Bool)? {
-        for index in rows.indices.reversed() where rows[index].replayShape.role == "assistant" && !rows[index].replayShape.isTool {
+        for index in rows.indices.reversed() where isAnswer(rows[index]) {
             guard let shown = try SessionHistoryPromptRenderer.renderable(rows[index]) else { continue }
             return (index + 1, shown.incompleteReplyLabel == nil)
         }
@@ -112,7 +117,14 @@ struct SettledMoment: Sendable {
         let rows: [HistoryChatMessage]
         let exchanges: ExchangeRuns
         let runs: Set<String>
-        let lastCalls: [HistoryChatMessage]
+
+        func addressed(_ address: String?, in session: String) -> Room {
+            guard let address else { return self }
+            func label(_ row: HistoryChatMessage) -> HistoryChatMessage {
+                row.session == session ? row.addressed(address) : row
+            }
+            return Room(rows: rows.map(label), exchanges: exchanges, runs: runs)
+        }
     }
 
     private struct Exchange: Hashable {
@@ -122,42 +134,47 @@ struct SettledMoment: Sendable {
 
     static func room(_ rows: [HistoryChatMessage], settled: Bool = false) throws -> Room {
         let exchanges = ExchangeRuns(rows)
-        var runs: Set<String> = [], groups: [Exchange: [Int]] = [:], asked: Exchange?
+        var runs: Set<String> = [], groups: [Exchange: [Int]] = [:]
         for (index, row) in rows.enumerated() {
             let key = SessionStrand.run(row).map { original in
                 let run = exchanges.of(original, in: row.session)
-                runs.insert(original)
-                runs.insert(run)
                 return Exchange(session: row.session, run: run)
             }
-            if row.replayShape.role == "user" { asked = key }
             if let key { groups[key, default: []].append(index) }
         }
-        var lines: [Int: HistoryChatMessage] = [:], gone: Set<Int> = [], lastCalls: [HistoryChatMessage] = []
+        var lines: [Int: HistoryChatMessage] = [:], gone: Set<Int> = []
         for (key, indices) in groups {
+            if indices.contains(where: { isAnswer(rows[$0]) }) {
+                runs.insert(key.run)
+                for index in indices {
+                    if let original = SessionStrand.run(rows[index]) { runs.insert(original) }
+                }
+            }
             guard indices.contains(where: { rows[$0].replayShape.isInvocation }) else { continue }
             var end = indices.count
             if !settled {
-                guard let answer = try Self.answer(in: indices.map { rows[$0] }), answer.whole else { continue }
-                end = answer.count
+                if let answer = try Self.answer(in: indices.map { rows[$0] }) {
+                    guard answer.whole else { continue }
+                    end = answer.count
+                } else if indices.contains(where: { rows[$0].replayShape.role == "user" }) { continue }
             }
             let calls = indices.prefix(end).filter { rows[$0].replayShape.isInvocation }
             guard let first = calls.first else { continue }
             let work = calls.map { rows[$0] }
-            if key == asked { lastCalls = work }
-            guard let line = try workLine(work, of: key.run) else { continue }
-            lines[first] = line
+            let last = rows[indices[end - 1]]
+            guard let line = try workLine(work, of: key.run, closing: isAnswer(last) ? last : nil) else { continue }
+            lines[first] = rows[first].address.map { line.addressed($0) } ?? line
             gone.formUnion(calls)
         }
         let folded = gone.isEmpty ? rows : rows.indices.compactMap { lines[$0] ?? (gone.contains($0) ? nil : rows[$0]) }
-        return Room(rows: folded, exchanges: exchanges, runs: runs, lastCalls: lastCalls)
+        return Room(rows: folded, exchanges: exchanges, runs: runs)
     }
 
-    private static func workLine(_ calls: [HistoryChatMessage], of run: String) throws -> HistoryChatMessage? {
+    private static func workLine(_ calls: [HistoryChatMessage], of run: String, closing: HistoryChatMessage?) throws -> HistoryChatMessage? {
         guard let first = calls.first else { return nil }
-        return try first.row.settled(as: workKind, from: calls) {
-            let work = try calls.reduce(ChatTranscriptEvidenceRendering.Work()) { try $0 + Self.work($1) }
-            return standing("[Earlier work] " + (work.words ?? "\(calls.count) calls"), as: workKind, of: run, for: first, at: first.timestamp)
+        return try first.row.settled(as: workKind, from: calls + [closing].compactMap { $0 }) {
+            let work = try ChatTranscriptEvidenceRendering.Work(calls.map(Self.work), closing: closing?.content)
+            return standing("[Earlier work] " + (work.settled ?? "Call result unavailable"), as: workKind, of: run, for: first, at: first.timestamp)
         }
     }
 
@@ -165,11 +182,12 @@ struct SettledMoment: Sendable {
         guard let last = rows.last else { return nil }
         return try last.row.settled(as: [Self.momentKind, who, words ? "words" : ""].joined(separator: "\u{1F}"), from: rows) {
             let thought = provenance.askers.allSatisfy { $0 == .itself } && last.session == Attention.stream
-            let work = try rows.filter(\.replayShape.isInvocation).reduce(ChatTranscriptEvidenceRendering.Work()) { try $0 + Self.work($1) }
+            let calls = try rows.filter(\.replayShape.isInvocation).map(Self.work)
+            let work = ChatTranscriptEvidenceRendering.Work(calls, closing: words && answered ? last.content : nil)
             let asked = words ? try spoken("user", names: names, limit: thought ? Self.wokenWords : Self.askedWords) : nil
             let closing = words ? try spoken("assistant", names: names, limit: Self.closingWords) : nil
             guard closing != nil || !work.leftNothing || !thought && (asked != nil || !words) else { return nil }
-            let done = words ? work.words : work.counts
+            let done = words ? work.settled : work.counts
             let parts = [
                 asked.map { (thought ? "it opened with " : "asked ") + "“" + $0 + "”" },
                 closing.map { (answered ? "I said “" : "I had got as far as “") + $0 + "”" },

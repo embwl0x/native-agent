@@ -11,12 +11,11 @@ extension iCloudBridge {
     @objc nonisolated func cloudKitAccountDidChange(_ note: Notification) {
         Task { @MainActor in
             self.setup()
-            self.startForegroundReceiving()
-            await self.catchUpCloudKit()
+            self.startForegroundReceiving(reconnecting: true)
         }
     }
 
-    func readMacPresence() async {
+    private func readMacPresence() async {
         guard pairingStore?.isRepairingConnection != true,
               let secret = pairingStore?.iCloudPairingSecret else { return }
         let generation = setupGeneration
@@ -32,8 +31,6 @@ extension iCloudBridge {
             guard setupGeneration == generation else { return }
             NSLog("[iCloudBridge] Mac presence could not be read: %ld", (error as NSError).code)
         }
-        guard setupGeneration == generation else { return }
-        await readMacPairingKey()
     }
 
     @discardableResult
@@ -56,7 +53,7 @@ extension iCloudBridge {
             pairingReads.publish(ticket) { installed = takeMacPairingKey(published.secret) }
             if installed { recovery.didApplyData?() }
             guard pairingStore.iCloudPairingSecret == published.secret else {
-                let cause = pairingStore.secretStorageError ?? "The Mac pairing key could not be installed on this iPhone."
+                let cause = pairingStore.secretStorageError ?? "The Mac pairing key could not be installed on this \(PhoneDevice.name)."
                 pairingKeyRead = pairingStore.secretStorageError == nil ? .service : .phoneStorage
                 return .failure(SyncError.persistence(cause))
             }
@@ -125,18 +122,18 @@ extension iCloudBridge {
             do { try await transport.subscribeToPairingChanges() }
             catch { NSLog("[iCloudBridge] Pairing subscription failed: %ld", (error as NSError).code) }
         }
-        deviceIncomingSetupTask = Task {
+        deviceIncomingSetupTask = Task { [weak self] in
             defer {
-                if setupGeneration == generation { deviceIncomingSetupTask = nil }
+                if self?.setupGeneration == generation { self?.deviceIncomingSetupTask = nil }
             }
-            await iCloudSyncEngine.shared.enableCloudKitSnapshotCache()
-            guard setupGeneration == generation else { return }
-            await readMacPairingKey()
-            guard setupGeneration == generation else { return }
+            await iCloudSyncEngine.shared.resumeStorage(snapshots: false)
+            guard self?.setupGeneration == generation else { return }
+            await self?.readMacPairingKey()
+            guard self?.setupGeneration == generation else { return }
             transport.observeStatus(
                 key: NAProviderCatalogStatusCodec.statusKey,
                 pairingSecret: { [weak self] in await self?.pairingSecretForPhoneRequests },
-                onApply: { @MainActor [weak self = self] value, writtenAt, originatingPairing, _ in
+                onApply: { @MainActor [weak self] value, writtenAt, originatingPairing, _ in
                     guard self?.setupGeneration == generation else { return false }
                     let applied = await iCloudSyncEngine.shared.applyProviderCatalogStatus(value, originatingPairing: originatingPairing) {
                         self?.setupGeneration == generation
@@ -165,17 +162,10 @@ extension iCloudBridge {
             }
         }
         startForegroundReceiving()
-        Task {
-            guard setupGeneration == generation else { return }
-            await self.catchUpCloudKit()
-        }
     }
 
     @objc private nonisolated func cloudKitAppDidBecomeActive(_ note: Notification) {
-        Task { @MainActor in
-            self.startForegroundReceiving()
-            await self.catchUpCloudKit()
-        }
+        Task { @MainActor in self.startForegroundReceiving() }
     }
 
     @objc private nonisolated func cloudKitAppWillResignActive(_ note: Notification) {
@@ -187,7 +177,19 @@ extension iCloudBridge {
         }
     }
 
+    func sendAccepted() {
+        readAfterSend = true
+        foregroundNap?.cancel()
+    }
+
+    func conversationReadBegan() {
+        readAfterSend = false
+        foregroundNap?.cancel()
+    }
+
     func stopForegroundReceiving() {
+        foregroundNap?.cancel()
+        foregroundNap = nil
         foregroundReceiveTask?.cancel()
         foregroundReceiveTask = nil
         foregroundReceiveID = nil
@@ -195,12 +197,28 @@ extension iCloudBridge {
         foregroundPresenceTask = nil
         foregroundPresenceID = nil
         foregroundCatchUpTask?.cancel()
+        foregroundCatchUpTask = nil
+        foregroundPairing = nil
     }
 
-    func startForegroundReceiving() {
-        guard UIApplication.shared.applicationState == .active || VoiceLine.shared.phase != .closed,
-              deviceTransport != nil else { return }
+    func startForegroundReceiving(reconnecting: Bool = false) {
+        guard deviceTransport != nil else { return }
+        let pairing = pairingStore?.iCloudPairingSecret
+        guard PhoneHand.isInFront else {
+            if pairing != nil { iCloudSyncEngine.shared.cloudKitCatchUpIncomplete = true }
+            if reconnecting {
+                Task {
+                    await registerFailedPush()
+                    await ChatStore.shared.sendWhatWasShared()
+                }
+            }
+            return
+        }
         let generation = setupGeneration
+        if foregroundReceiveTask == nil || foregroundPairing != pairing || reconnecting {
+            if foregroundReceiveTask != nil { sendAccepted() }
+            beginCatchUp(pairing)
+        }
         if foregroundReceiveTask == nil {
             let id = UUID()
             foregroundReceiveID = id
@@ -212,11 +230,10 @@ extension iCloudBridge {
                     }
                 }
                 var failures = 0
-                while !Task.isCancelled, let self, self.setupGeneration == generation,
-                      UIApplication.shared.applicationState == .active || VoiceLine.shared.phase != .closed {
+                while !Task.isCancelled, let self, self.setupGeneration == generation, PhoneHand.isInFront {
                     let accountGeneration = self.accountFailureGeneration
                     let pairing = self.pairingStore?.iCloudPairingSecret
-                    let result = await self.readConversation()
+                    let result = await self.readConversation(toTheEnd: true, fresh: false)
                     guard !Task.isCancelled, self.setupGeneration == generation else { return }
                     guard pairing == self.pairingStore?.iCloudPairingSecret else { continue }
                     self.settle(result, accountGeneration: accountGeneration, source: "foreground")
@@ -224,9 +241,14 @@ extension iCloudBridge {
                     if case .failure(let error, _) = result {
                         failures += 1
                         wait = DeviceSyncError.retryAfter(error) ?? min(6, Self.nearRest * Double(1 << min(failures, 4)))
-                    } else { failures = 0 }
-                    do { try await Task.sleep(for: .seconds(wait)) }
-                    catch { return }
+                    } else {
+                        failures = 0
+                        if case .success = result, self.readAfterSend { continue }
+                    }
+                    let nap = Task { [wait] in try await Task.sleep(for: .seconds(wait)) }
+                    if failures == 0 { self.foregroundNap = nap }
+                    _ = await withTaskCancellationHandler { await nap.result } onCancel: { nap.cancel() }
+                    if self.foregroundReceiveID == id { self.foregroundNap = nil }
                 }
             }
         }
@@ -240,14 +262,20 @@ extension iCloudBridge {
                         self?.foregroundPresenceID = nil
                     }
                 }
-                while !Task.isCancelled, let self, self.setupGeneration == generation,
-                      UIApplication.shared.applicationState == .active || VoiceLine.shared.phase != .closed {
+                var first = true
+                while !Task.isCancelled, let self, self.setupGeneration == generation, PhoneHand.isInFront {
                     async let isMacThere: Void = self.readMacPresence()
                     let asked = await self.sayLooking(generation)
                     await isMacThere
                     guard !Task.isCancelled, self.setupGeneration == generation else { return }
                     PhoneHand.shared.takeLetters()
-                    self.continueForegroundCatchUp()
+                    if !first, self.pairingStore?.iCloudPairingSecret != nil, self.foregroundCatchUpTask == nil, !self.isRefreshing {
+                        await self.readMacPairingKey()
+                        if iCloudSyncEngine.shared.cloudKitCatchUpIncomplete {
+                            _ = await self.drainDeviceTransportResult(.owed)
+                        }
+                    }
+                    first = false
                     do { try await Task.sleep(for: .seconds(max(NAPhoneForegroundPresence.beat, asked ?? 0))) }
                     catch { return }
                 }
@@ -266,28 +294,12 @@ extension iCloudBridge {
         }
     }
 
-    func readConversation(toTheEnd: Bool = false) async -> DeviceSyncDrainResult {
+    func readConversation(toTheEnd: Bool = false, fresh: Bool = true, recovery: DeviceSyncRecovery = .init()) async -> DeviceSyncDrainResult {
         guard pairingStore?.iCloudPairingSecret != nil, pairingStore?.isRepairingConnection != true else { return .skipped(0) }
-        if !toTheEnd, let failure = longReadFailure {
-            longReadFailure = nil
-            return failure
-        }
-        guard longRead != nil || !PhoneHand.shared.isWhole else { return await readZone() }
-        let reading = longRead ?? readBeside()
-        longRead = reading
-        return toTheEnd ? await reading.value : .skipped(0)
-    }
-
-    private func readBeside() -> Task<DeviceSyncDrainResult, Never> {
-        let generation = setupGeneration, accountGeneration = accountFailureGeneration
-        return Task {
-            let result = await BackgroundTime.hold("NativeAgent conversation") { await readZone() }
-            guard generation == setupGeneration else { return .skipped(0) }
-            longRead = nil
-            if case .failure = result { longReadFailure = result } else { longReadFailure = nil }
-            settle(result, accountGeneration: accountGeneration, source: "conversation")
-            return result
-        }
+        do { return .success(try await PhoneHand.shared.read(onePage: !toTheEnd, fresh: fresh, applied: recovery.didApplyData) ? 1 : 0) }
+        catch is CancellationError { return .skipped(0) }
+        catch let error as DeviceSyncError { return .failure(error) }
+        catch { return .failure(.underlying(message: error.localizedDescription)) }
     }
 
     private func settle(_ result: DeviceSyncDrainResult, accountGeneration: UInt64, source: String) {
@@ -298,129 +310,146 @@ extension iCloudBridge {
         }
     }
 
-    private func readZone() async -> DeviceSyncDrainResult {
-        do { return .success(try await PhoneHand.shared.read() ? 1 : 0) }
-        catch is CancellationError { return .skipped(0) }
-        catch let error as DeviceSyncError { return .failure(error) }
-        catch { return .failure(.underlying(message: error.localizedDescription)) }
-    }
-
-    private func continueForegroundCatchUp() {
-        guard iCloudSyncEngine.shared.cloudKitCatchUpIncomplete,
-              !isRefreshing, foregroundCatchUpTask == nil else { return }
-        foregroundCatchUpTask = Task {
-            defer { foregroundCatchUpTask = nil }
-            _ = await drainDeviceTransportResult(onlyIfCatchUpOwed: true)
+    private func beginCatchUp(_ pairing: Data?) {
+        guard let transport = deviceTransport else { return }
+        if foregroundCatchUpTask != nil {
+            guard foregroundPairing != pairing else { return }
+            foregroundCatchUpTask?.cancel()
         }
-    }
-
-    func catchUpCloudKit() async {
-        guard pairingStore?.isRepairingConnection != true, let transport = deviceTransport else { return }
+        foregroundPairing = pairing
         let generation = setupGeneration
-        await deviceIncomingSetupTask?.value
-        guard generation == setupGeneration, !Task.isCancelled else { return }
-        _ = await drainDeviceTransportResult(refreshCachedSnapshots: true)
-        guard generation == setupGeneration, !Task.isCancelled else { return }
-        let registered = await transport.registerPush(DevicePushRegistration.allCases, pairing: pairingStore?.iCloudPairingSecret)
-        guard generation == setupGeneration, !Task.isCancelled else { return }
-        PhoneAlerts.shared.note(registered)
-        await PhoneAlerts.shared.readPermission()
+        foregroundCatchUpTask = Task {
+            defer { if !Task.isCancelled { foregroundCatchUpTask = nil } }
+            _ = await drainDeviceTransportResult(.opening)
+            guard generation == setupGeneration, !Task.isCancelled else { return }
+            let secret = pairingStore?.iCloudPairingSecret
+            foregroundPairing = secret
+            let registered = await transport.registerPush(DevicePushRegistration.allCases, pairing: secret)
+            guard generation == setupGeneration, !Task.isCancelled, pairingStore?.iCloudPairingSecret == secret else { return }
+            PhoneAlerts.shared.note(registered)
+            await PhoneAlerts.shared.readPermission()
+        }
     }
 
     func registerFailedPush() async {
         let failed = PhoneAlerts.shared.failed
-        guard !failed.isEmpty, let transport = deviceTransport else { return }
-        let generation = setupGeneration
-        let registered = await transport.registerPush(failed, pairing: pairingStore?.iCloudPairingSecret)
-        guard generation == setupGeneration else { return }
+        guard foregroundCatchUpTask == nil, !failed.isEmpty, let transport = deviceTransport else { return }
+        let generation = setupGeneration, secret = pairingStore?.iCloudPairingSecret
+        let registered = await transport.registerPush(failed, pairing: secret)
+        guard generation == setupGeneration, pairingStore?.iCloudPairingSecret == secret else { return }
         PhoneAlerts.shared.note(registered)
     }
 
     @discardableResult
-    func drainDeviceTransport(recovery: DeviceSyncRecovery = .init()) async -> Bool {
-        (await drainDeviceTransportResult(recovery: recovery)).dispatchedCount > 0
+    func readReplies(recovery: DeviceSyncRecovery = .init()) async -> DeviceSyncDrainResult {
+        let generation = setupGeneration, pairing = pairingStore?.iCloudPairingSecret
+        let accountGeneration = accountFailureGeneration
+        let read = await readConversation(recovery: recovery)
+        guard generation == setupGeneration, pairing == pairingStore?.iCloudPairingSecret, recovery.isActive else { return .skipped(0) }
+        settle(read, accountGeneration: accountGeneration, source: "replies")
+        PhoneHand.shared.takeLetters()
+        return read
     }
 
-    func refreshFromNow() async {
-        while isRefreshing, !Task.isCancelled {
-            for await isBusy in Observations({ [self] in isRefreshing }) where !isBusy { break }
+    func pagesChanged(_ secret: Data) {
+        guard secret == pairingStore?.iCloudPairingSecret else { return }
+        guard PhoneHand.isInFront else {
+            iCloudSyncEngine.shared.cloudKitCatchUpIncomplete = true
+            return
         }
-        await drainDeviceTransport()
+        pendingPages = secret
+        if !isRefreshing { Task { await drainDeviceTransportResult(.hint) } }
     }
 
-    func drainDeviceTransportResult(
-        refreshCachedSnapshots: Bool = false,
-        onlyIfCatchUpOwed: Bool = false,
-        recovery: DeviceSyncRecovery = .init()
-    ) async -> DeviceSyncDrainResult {
-        guard recovery.isActive, let ck = deviceTransport else { return .skipped(0) }
+    typealias Refresh = (result: DeviceSyncDrainResult, checked: Set<String>)
+    enum RefreshReason: String { case explicit, opening, owed, hint }
+
+    func drainDeviceTransportResult(_ reason: RefreshReason = .explicit, recovery: DeviceSyncRecovery = .init()) async -> Refresh {
+        guard let ck = deviceTransport else { return (.skipped(0), []) }
         let generation = setupGeneration
-        if let setup = deviceIncomingSetupTask { await setup.value }
-        guard generation == setupGeneration, recovery.isActive else { return .skipped(0) }
         let sync = iCloudSyncEngine.shared
-        if onlyIfCatchUpOwed {
-            guard sync.cloudKitCatchUpIncomplete, pairingStore?.isPaired == true,
-                  pairingStore?.isRepairingConnection != true else { return .skipped(0) }
+        if reason == .opening, pairingStore?.isPaired == true { sync.cloudKitCatchUpIncomplete = true }
+        while isRefreshing, reason == .explicit || reason == .opening, generation == setupGeneration, recovery.isActive {
+            for await busy in Observations({ [self] in isRefreshing }) where !busy { break }
         }
-        if refreshCachedSnapshots, pairingStore?.isPaired == true {
-            sync.cloudKitCatchUpIncomplete = true
+        guard !isRefreshing, generation == setupGeneration, recovery.isActive,
+              pairingStore?.isRepairingConnection != true else { return (.skipped(0), []) }
+        if reason == .hint {
+            guard let pendingPages, pendingPages == pairingStore?.iCloudPairingSecret, PhoneHand.isInFront else { return (.skipped(0), []) }
         }
-        if isRefreshing {
-            if !onlyIfCatchUpOwed { isRefreshOwed = true }
-            return .skipped(0)
+        if reason == .owed {
+            guard sync.cloudKitCatchUpIncomplete, pairingStore?.isPaired == true else { return (.skipped(0), []) }
         }
         isRefreshing = true
         defer {
             if generation == setupGeneration {
                 isRefreshing = false
-                if isRefreshOwed {
-                    isRefreshOwed = false
-                    if recovery.isActive {
-                        Task { await self.drainDeviceTransport(recovery: recovery) }
-                    }
-                }
+                if let pendingPages, recovery.isActive { pagesChanged(pendingPages) }
             }
         }
-        return await receiveAndRefresh()
-
-        @MainActor func receiveAndRefresh() async -> DeviceSyncDrainResult {
-            let accountGeneration = accountFailureGeneration
-            var pairingFailure: DeviceSyncError?
+        let accountGeneration = accountFailureGeneration
+        let setup = deviceIncomingSetupTask
+        if reason == .opening, pairingStore?.usesICloudTransport == true {
+            let cached = sync.snapshotDir != nil
+            await sync.resumeStorage()
+            if cached, recovery.isActive { await sync.refreshLightweightSnapshots() }
+            guard generation == setupGeneration, recovery.isActive else { return (.skipped(0), []) }
+            if let group = sync.foregroundSnapshotGroup, group != .core { await sync.refreshSnapshotGroup(group) }
+        } else if reason == .explicit, sync.snapshotDir == nil {
+            await sync.resumeStorage()
+        }
+        await setup?.value
+        guard generation == setupGeneration, recovery.isActive else { return (.skipped(0), []) }
+        if reason == .opening, pairingStore?.usesICloudTransport == true {
+            await ChatStore.shared.sendWhatWasShared()
+        }
+        guard generation == setupGeneration, recovery.isActive else { return (.skipped(0), []) }
+        var pairingFailure: DeviceSyncError?
+        let needsKey = reason == .opening || (reason == .hint && macPairingKey?.isCurrent(pairingStore?.iCloudPairingSecret) != true)
+        if reason == .explicit || (needsKey && setup == nil) {
             if case .failure(let error) = await readMacPairingKey(recovery: recovery) {
                 pairingFailure = .underlying(message: error.localizedDescription)
             }
-            guard generation == setupGeneration, recovery.isActive else { return .skipped(0) }
-            let pairing = pairingStore?.iCloudPairingSecret
-            let read = await readConversation()
-            guard generation == setupGeneration, pairing == pairingStore?.iCloudPairingSecret else { return .skipped(0) }
-            PhoneHand.shared.takeLetters()
-            settle(read, accountGeneration: accountGeneration, source: onlyIfCatchUpOwed ? "presence" : "refresh")
-            if read.dispatchedCount > 0 { recovery.didApplyData?() }
-            guard recovery.isActive else { return read }
-            let pages = await refreshPages(ck, generation: generation, pairing: pairing, accountGeneration: accountGeneration, recovery: recovery,
-                                           source: onlyIfCatchUpOwed ? "presence" : "refresh")
-            let count = read.dispatchedCount + pages.dispatchedCount
-            if let pairingFailure { return .failure(pairingFailure, dispatched: count) }
-            if case .failure(let error, _) = read { return .failure(error, dispatched: count) }
-            if case .failure(let error, _) = pages { return .failure(error, dispatched: count) }
-            return .success(count)
         }
+        guard generation == setupGeneration, recovery.isActive else { return (.skipped(0), []) }
+        let pairing = pairingStore?.iCloudPairingSecret
+        let read: DeviceSyncDrainResult = reason == .explicit ? await readReplies(recovery: recovery) : .success(0)
+        guard generation == setupGeneration, pairing == pairingStore?.iCloudPairingSecret, recovery.isActive else { return (read, []) }
+        if reason == .hint {
+            guard pendingPages == pairing, PhoneHand.isInFront else { return (.skipped(0), []) }
+        }
+        guard macPairingKey?.isCurrent(pairing) == true, pairingStore?.isRepairingConnection != true else {
+            pendingPages = nil
+            if pairingStore?.isPaired == true { sync.cloudKitCatchUpIncomplete = true }
+            if let pairingFailure { return (.failure(pairingFailure, dispatched: read.dispatchedCount), []) }
+            if case .failure = read { return (read, []) }
+            return (.skipped(read.dispatchedCount), [])
+        }
+        let pages = await refreshPages(ck, generation: generation, pairing: pairing, accountGeneration: accountGeneration,
+                                       recovery: recovery, source: reason.rawValue)
+        let count = read.dispatchedCount + pages.result.dispatchedCount
+        if let pairingFailure { return (.failure(pairingFailure, dispatched: count), []) }
+        if case .failure(let error, _) = read { return (.failure(error, dispatched: count), pages.checked) }
+        if case .failure(let error, _) = pages.result { return (.failure(error, dispatched: count), pages.checked) }
+        if case .success = read, case .success = pages.result { return (.success(count), pages.checked) }
+        return (.skipped(count), pages.checked)
     }
 
     private func refreshPages(_ transport: CloudKitDeviceTransport, generation: Int, pairing: Data?, accountGeneration: UInt64,
-                              recovery: DeviceSyncRecovery, source: String) async -> DeviceSyncDrainResult {
-        let pages = await transport.drainStatusResult(recovery: recovery)
-        guard generation == setupGeneration, pairing == pairingStore?.iCloudPairingSecret, recovery.isActive else { return .skipped(0) }
+                              recovery: DeviceSyncRecovery, source: String) async -> Refresh {
+        pendingPages = nil
+        let pages = await transport.drainStatusResult(pairing: pairing, recovery: recovery)
+        guard generation == setupGeneration, pairing == pairingStore?.iCloudPairingSecret, recovery.isActive else { return (.skipped(0), []) }
         guard pairingStore?.isPaired == true else { return pages }
         let sync = iCloudSyncEngine.shared
-        guard case .success = pages else {
+        guard case .success = pages.result else {
             sync.cloudKitCatchUpIncomplete = true
-            if case .failure(let failure, _) = pages { sync.cloudKitCatchUpFailure = failure }
+            if case .failure(let failure, _) = pages.result { sync.cloudKitCatchUpFailure = failure }
             return pages
         }
         guard sync.cloudKitCatchUpIncomplete else { return pages }
         let refreshed = await sync.refreshLightweightSnapshots()
-        guard generation == setupGeneration, pairing == pairingStore?.iCloudPairingSecret, recovery.isActive else { return .skipped(0) }
+        guard generation == setupGeneration, pairing == pairingStore?.iCloudPairingSecret, recovery.isActive else { return (.skipped(0), []) }
         if refreshed, accountGeneration == accountFailureGeneration {
             sync.cloudKitCatchUpIncomplete = false
             sync.cloudKitCatchUpFailure = nil
@@ -440,14 +469,10 @@ extension iCloudBridge {
     func drainIfDeviceSyncPush(_ userInfo: [AnyHashable: Any], recovery: DeviceSyncRecovery = .init()) async -> Bool {
         guard deviceTransport != nil else { return false }
         if CloudKitDeviceTransport.isConversationNotification(userInfo) {
-            let accountGeneration = accountFailureGeneration
-            let read = await readConversation(toTheEnd: true)
-            PhoneHand.shared.takeLetters()
-            settle(read, accountGeneration: accountGeneration, source: "push")
-            return read.dispatchedCount > 0
+            return await readReplies(recovery: recovery).dispatchedCount > 0
         }
         guard CloudKitDeviceTransport.isDeviceSyncNotification(userInfo)
                 || (userInfo["nativeAgentWake"] as? String) == "notification" else { return false }
-        return await drainDeviceTransport(recovery: recovery)
+        return await pollIncomingNow(recovery: recovery)
     }
 }

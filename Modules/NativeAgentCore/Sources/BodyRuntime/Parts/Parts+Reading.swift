@@ -16,9 +16,9 @@ extension Parts {
         try row(named, in: rows(kind: kind))
     }
 
-    func callIdentity(_ named: String) throws -> (id: String, fingerprint: String?)? {
-        let rows = try abilities.partCallRows(named: Self.referenceID(named))
-        guard let row = try row(named, in: rows), let id = Self.string(row, "id") else { return nil }
+    func callIdentity(_ named: String, checkingCatalog: Bool = false) throws -> (id: String, fingerprint: String?)? {
+        let rows = try abilities.partCallRows(named: checkingCatalog ? nil : Self.referenceID(named))
+        guard let row = row(named, in: rows), let id = Self.string(row, "id") else { return nil }
         return (id, Self.string(row, "codeFingerprint"))
     }
 
@@ -68,8 +68,14 @@ extension Parts {
 
     public func read(_ named: String, offset: Int = 0, step: Int? = nil, function: String? = nil, body: String? = nil,
                      reach: Reach = .mind) async throws -> JSONValue {
-        if body != nil && function == nil || function != nil && (offset != 0 || step != nil) {
-            throw PartError.invalid("Use function with optional body, or read by offset or step.")
+        if let body, body != "own" && body != "shipped" {
+            return .object(["status": .string("invalid_args"), "detail": .string("Choose own or shipped for body.")])
+        }
+        if function == nil, let body, body != "own" || Self.referenceID(named).lowercased() == Self.turnID {
+            return .object(["status": .string("invalid_args"), "detail": .string("Name a function to select its body, or omit body for the whole source.")])
+        }
+        if let function, function.trimmedNonEmpty == nil || offset != 0 || step != nil {
+            return .object(["status": .string("invalid_args"), "detail": .string("Use a function name without offset or step.")])
         }
         let selection = try abilities.withCatalog { snapshot
             -> (row: [String: JSONValue], id: String, turn: AbilityStore.TurnProgramSelection?,
@@ -315,8 +321,8 @@ extension Parts {
         return "call \(shown)" + (needs.isEmpty ? "." : ", adding \(needs.joined(separator: ", ")) from this request.")
     }
 
-    public func list(offset: Int = 0, limit: Int? = nil, reach: Reach = .mind) throws -> JSONValue {
-        let (rows, page) = try abilities.listing(offset: offset, limit: reach.rows(limit, usual: 40, most: 40))
+    public func list(offset: Int = 0, limit: Int? = nil, reach: Reach = .mind, versioned: Bool = false) throws -> JSONValue {
+        let (rows, page, version) = try abilities.listing(offset: offset, limit: reach.rows(limit, usual: 40, most: 40), versioned: versioned)
         let start = page.lowerBound
         let room = reach.isCode ? reach.room : 24_000
         var bytes = 0
@@ -346,7 +352,7 @@ extension Parts {
             do { list.notRunForAMonth = try unused(at: Date()) }
             catch { list.notRunForAMonthError = error.localizedDescription }
         }
-        return try list.answer(status: "ok")
+        return try list.answer(status: "ok", version.map { ["version": .string($0)] } ?? [:])
     }
 
     static func stateTotals(_ abilities: [[String: JSONValue]], pending: Int) -> [String: Int] {

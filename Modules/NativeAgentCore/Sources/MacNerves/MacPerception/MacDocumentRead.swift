@@ -317,7 +317,7 @@ public enum MacDocumentRead {
         case .pdf:
             return extractPDF(data)
         case .word:
-            guard let document = try? NSAttributedString(data: data, options: [.documentType: NSAttributedString.DocumentType.officeOpenXML],
+            guard let document = try? unsafe NSAttributedString(data: data, options: [.documentType: NSAttributedString.DocumentType.officeOpenXML],
                                                          documentAttributes: nil) else { return .failure(.unreadableDocument) }
             let words = document.string.replacingOccurrences(of: "\u{FFFC}", with: "")
             guard !words.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return .failure(.noTextInDocument) }

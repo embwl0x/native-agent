@@ -9,6 +9,7 @@ package struct ExchangeLineage: Sendable {
         package let run: String
         package let turn: String
         package let request: String?
+        package let context: String?
         package let confirmed: String?
 
         package init?(_ metadata: [String: JSONValue]) {
@@ -18,6 +19,7 @@ package struct ExchangeLineage: Sendable {
             self.run = run
             self.turn = turn
             request = fields["request"]?.stringValue
+            context = fields["context"]?.stringValue
             confirmed = fields["confirmed"]?.stringValue
         }
     }

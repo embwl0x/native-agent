@@ -85,7 +85,7 @@ struct FaceRowItem: View {
 
     @ViewBuilder private func menu(accessible: Bool) -> some View {
         if let link = act.row.open { Button(act.row.title) { act.open(link) } }
-        ForEach(act.actions) { action in act.button(action) }
+        ForEach(act.actions) { action in act.entry(action) }
         if plan.pending { Button(act.cancellationLabel) { act.cancel() } }
         ForEach(act.row.group.filter { act.session.held(act.childItem($0)) }) { child in
             Button(act.cancellationLabel + " — " + child.title) { act.session.cancel(act.childItem(child)) }

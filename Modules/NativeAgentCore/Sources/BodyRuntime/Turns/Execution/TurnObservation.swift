@@ -9,6 +9,7 @@ import SenseCore
 enum TurnObservation {
     enum Kind {
         case arrival
+        case crossedAnswer
         case cut(arrivalRead: Bool, kept: Int)
         case lengthLimit(chars: Int)
         case draftLimit(bytes: Int)
@@ -27,9 +28,13 @@ enum TurnObservation {
         }
     }
 
+    static let crossedDraft = "Unsent. Give only what’s still needed, reattaching files, or end silently."
+
     static func text(_ kind: Kind) -> String {
         let happened: String
         switch kind {
+        case .crossedAnswer:
+            happened = crossedDraft
         case .arrival:
             happened = "Answer the new messages above together."
         case .cut(let arrivalRead, _):
@@ -232,8 +237,9 @@ enum TurnObservation {
         clipped(names.joined(separator: ", "), limit)
     }
 
-    private static func code(_ kind: Kind) -> String {
+    static func code(_ kind: Kind) -> String {
         switch kind {
+        case .crossedAnswer: "crossed_answer"
         case .arrival, .cut: "turn_arrival"
         case .lengthLimit: "reply_length_limit"
         case .draftLimit: "tool_draft_limit"

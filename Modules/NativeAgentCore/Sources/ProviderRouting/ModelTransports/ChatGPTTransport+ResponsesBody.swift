@@ -33,7 +33,7 @@ extension ChatGPTTransport {
            segments.reassembles(into: system), !segments.stable.isEmpty, !segments.dynamic.isEmpty {
             instructions = segments.dynamic
             if let user = call.currentUserIndex, messages.indices.contains(user), messages[user].role == .user,
-               messages[(user + 1)...].contains(where: { message in
+               call.developerAfterUser || messages[(user + 1)...].contains(where: { message in
                    message.content.contains { if case .toolResult = $0 { return true }; return false }
                }) {
                 input.insert(.system(segments.dynamic), at: user + 1)

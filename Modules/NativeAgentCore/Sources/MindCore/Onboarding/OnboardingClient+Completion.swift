@@ -69,10 +69,9 @@ extension OnboardingClient {
                         personaType: personaType,
                         userName: userName
                     )
-                } catch let e as OnboardingError {
-                    return OnboardingCompleteResult(ok: false, error: "template_error", detail: e.errorDescription ?? "")
                 } catch {
-                    return OnboardingCompleteResult(ok: false, error: "template_error", detail: String(describing: error))
+                    nativeLog("[setup] personality unavailable: %@", NativeAppSecretRedactor.redactText(error.localizedDescription))
+                    return OnboardingCompleteResult(ok: false, error: "template_error", detail: "I couldn’t prepare my personality. Check our names and try again.")
                 }
                 let profilePlan = try Self.makeProfileUpdatePlan(
                     profilePath: profileJSONPath,
@@ -99,7 +98,7 @@ extension OnboardingClient {
                         OnboardingTargetIntent(role: $0.0, content: $0.1, sha256: SHA256Hex.of(Data($0.1.utf8)), baseSHA256: $0.2)
                     }
                 )
-                try Self.writeTransaction(manifest, to: manifestPath, encodingContext: "onboarding transaction")
+                try Self.writeTransaction(manifest, to: manifestPath, encodingContext: "our setup")
             }
             return try await commitPreparedTransaction(
                 manifest,
@@ -133,14 +132,14 @@ extension OnboardingClient {
         do {
             let roles = Self.completionRoles(version: manifest.schemaVersion)
             for role in roles where intents[role] == nil {
-                throw OnboardingError.ioFailure("onboarding transaction missing required target '\(role)'")
+                throw OnboardingError.ioFailure("Part of my saved setup is missing.")
             }
             try await mind.changeSelf(
                 documents: roles.filter { $0 != "profile" }.map { $0.uppercased() }, by: .agent, origin: "genesis", reason: "born"
             ) { document, current in
                 let role = document.lowercased()
                 guard let intent = intents[role] else {
-                    throw OnboardingError.ioFailure("onboarding transaction missing required target '\(role)'")
+                    throw OnboardingError.ioFailure("Part of my saved setup is missing.")
                 }
                 guard let current, current != intent.content, role != "user" || Self.userAuthored(current) else {
                     return intent.content
@@ -154,7 +153,7 @@ extension OnboardingClient {
                 }
             }
             guard let sentinelIntent = intents["sentinel"] else {
-                throw OnboardingError.ioFailure("onboarding transaction missing completion sentinel")
+                throw OnboardingError.ioFailure("I can’t find the last step of my saved setup.")
             }
             try await Birth.record(manifest, dataRoot: dataRoot)
             let sentinelURL = dataRoot.appendingPathComponent(NativeAgentPublicSafety.completionMarkerPath)
@@ -169,7 +168,7 @@ extension OnboardingClient {
             try FileManager.default.removeItem(at: manifestPath)
             try DurableFiles.syncDirectory(manifestPath.deletingLastPathComponent())
         } catch {
-            throw OnboardingError.ioFailure("clear onboarding transaction failed: \(error.localizedDescription)")
+            throw OnboardingError.ioFailure("Setup finished, but I couldn’t clear the unfinished setup record. \(error.localizedDescription)")
         }
         return OnboardingCompleteResult(
             ok: true,
@@ -182,10 +181,10 @@ extension OnboardingClient {
         at path: URL,
         profilePath: URL
     ) throws -> OnboardingTransactionManifest? {
-        guard let manifest = try readTransaction(OnboardingTransactionManifest.self, at: path, label: "onboarding transaction") else { return nil }
+        guard let manifest = try readTransaction(OnboardingTransactionManifest.self, at: path, label: "our saved setup") else { return nil }
         guard completionVersions.contains(manifest.schemaVersion),
               manifest.profilePath == canonicalPath(profilePath) else {
-            throw OnboardingError.ioFailure("onboarding transaction belongs to a different root or schema")
+            throw OnboardingError.ioFailure("This saved setup belongs to a different folder or version of the app.")
         }
         let dataRoot = profilePath.deletingLastPathComponent().deletingLastPathComponent()
         let identities = [nil, PersistenceCore.defaultPersonaRoot(dataRoot: dataRoot)].map {
@@ -194,17 +193,17 @@ extension OnboardingClient {
                 earlierPersonaRoot: $0, profilePath: profilePath)
         }
         guard identities.contains(manifest.identityHash) else {
-            throw OnboardingError.ioFailure("onboarding transaction identity evidence does not match")
+            throw OnboardingError.ioFailure("The names in my saved setup don’t match the ones I started with.")
         }
         let requiredRoles = Set(completionRoles(version: manifest.schemaVersion) + ["sentinel"])
         let roles = manifest.targets.map(\.role)
         guard manifest.targets.count == requiredRoles.count,
               Set(roles) == requiredRoles else {
-            throw OnboardingError.ioFailure("onboarding transaction target set is invalid")
+            throw OnboardingError.ioFailure("My saved setup is incomplete. I left it in place.")
         }
         for target in manifest.targets {
             guard SHA256Hex.of(Data(target.content.utf8)) == target.sha256 else {
-                throw OnboardingError.ioFailure("onboarding transaction hash mismatch for '\(target.role)'")
+                throw OnboardingError.ioFailure("Part of my saved setup has changed. I left it in place.")
             }
         }
         return manifest

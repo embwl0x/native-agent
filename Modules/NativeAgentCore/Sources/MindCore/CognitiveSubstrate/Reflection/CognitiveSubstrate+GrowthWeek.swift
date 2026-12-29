@@ -100,7 +100,7 @@ extension CognitiveSubstrate {
             "clusters": .array(clusters.map(JSONValue.string)),
             "events": .array(events),
             "transitions": .array(transitions.filter { $0.at >= start && $0.at <= end }.map { move in
-                .object([
+                unsafe .object([
                     "source": .string(move.source),
                     "before": .string(String(format: "%.2f", move.before)),
                     "after": .string(String(format: "%.2f", move.afterContribution)),

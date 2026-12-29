@@ -21,6 +21,14 @@ public enum ParallelToolDispatch {
         }
     }
 
+    static func asked(_ input: [String: JSONValue]) -> [String: JSONValue] {
+        var asked = visibleCall(input)
+        if let steps = asked["actions"]?.arrayValue {
+            asked["actions"] = .array(steps.map { step in step.objectValue.map { .object(visibleCall($0)) } ?? step })
+        }
+        return asked
+    }
+
     static func isFind(_ input: [String: JSONValue]) -> Bool {
         input["find"]?.trimmedString != nil && input["__undo_receipt"] == nil && visibleCall(input).count == 1
     }

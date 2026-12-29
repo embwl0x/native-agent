@@ -43,13 +43,20 @@ extension MemoryStore {
         _ query: MemoryV2RecallRequest,
         recordingUsage: Bool = true
     ) async throws -> MemoryV2RecallResponse {
-        try await recall(query, recordingUsage: recordingUsage) { names in
+        let result = try await checkedRecall(query, recordingUsage: recordingUsage) { names in
             MemoryRecallQueryExpansion.rewrite(query.text, names: names)
         }
+        return makeRecallResponse(query, storage: result.storage, page: result.page, metrics: result.metrics, recallStarted: result.started)
     }
 
-    func recall(_ query: MemoryV2RecallRequest, recordingUsage: Bool,
-                expansion: @Sendable (MemoryRecallQueryExpansion.Names) -> String?) async throws -> MemoryV2RecallResponse {
+    func recallPage(_ query: MemoryV2RecallRequest,
+                    expansion: @Sendable (MemoryRecallQueryExpansion.Names) -> String?) async throws -> RecallPage {
+        try await checkedRecall(query, recordingUsage: false, expansion: expansion).page
+    }
+
+    private func checkedRecall(_ query: MemoryV2RecallRequest, recordingUsage: Bool,
+                               expansion: @Sendable (MemoryRecallQueryExpansion.Names) -> String?) async throws
+        -> (page: RecallPage, storage: MemoryStorage, metrics: RecallTimings, started: Double) {
         guard !query.text.isEmpty else { throw MemoryV2Error.invalidQuery }
         let recallStarted = ProcessInfo.processInfo.systemUptime
         let metrics = RecallTimings()
@@ -61,7 +68,7 @@ extension MemoryStore {
         let ranking = try await rankRecallRows(query, storage: storage, vectors: vectors, metrics: metrics)
         let page = try await deliveredRecallPage(query, storage: storage, ranking: ranking, topK: vectors.topK, metrics: metrics,
                                                  recordingUsage: recordingUsage)
-        return makeRecallResponse(query, storage: storage, page: page, metrics: metrics, recallStarted: recallStarted)
+        return (page, storage, metrics, recallStarted)
     }
 
     private final class RecallTimings {
@@ -92,7 +99,7 @@ extension MemoryStore {
         }
         metrics.timings["epoch_ms"] = metrics.milliseconds(since: epochStarted)
         let embeddingStarted = ProcessInfo.processInfo.systemUptime
-        let storeDirectory = await storage.path.deletingLastPathComponent()
+        let storeDirectory = storage.path.deletingLastPathComponent()
         let rewritten = expansion(try MemoryRecallQueryExpansion.names(storeDirectory: storeDirectory))
         guard let embedder else {
             throw MemoryStorageError.searchFailure("No memory search model is attached.",
@@ -170,7 +177,7 @@ extension MemoryStore {
         let trust = MemoryDataProvenance.reading(dataRoot: storage.dataRoot, current.map { $0.record.extras })
         let hits: [MemoryRecallHit] = page.hits.map { sr, passage, closeTo in
             let canonicalText = MemoryTextClip.memoryDisplayText(
-                sr.record.text,
+                sr.record.wording,
                 kind: sr.record.memoryKind
             )
             let names = MemoryPersonNames.read(metadata: sr.record.extras, evidence: sr.record.evidence, text: sr.record.text)
@@ -190,7 +197,8 @@ extension MemoryStore {
                 extras["sense_versions"] = versions
             }
             if let closeTo { extras["close_to"] = .string(closeTo) }
-            if let passage { extras["matched_passage"] = .string(passage) }
+            let excerpt = passage.map { sr.record.wording(of: $0) }
+            if let excerpt { extras["matched_passage"] = .string(excerpt) }
             if content.count < displayText.count {
                 extras["content_truncated"] = .bool(true)
                 extras["full_content_chars"] = .int(Int64(displayText.count))
@@ -208,7 +216,7 @@ extension MemoryStore {
                 sessionId: sr.record.sourceRunId,
                 role: nil,
                 ts: MemoryDataProvenance.firstKnown(sr.record.extras, trust: trust),
-                preview: MemoryTextClip.sentenceClip(passage ?? displayText, cap: memoryRecallPreviewCap),
+                preview: MemoryTextClip.sentenceClip(excerpt ?? displayText, cap: memoryRecallPreviewCap),
                 content: content,
                 source: "swift-native",
                 extras: .object(extras)

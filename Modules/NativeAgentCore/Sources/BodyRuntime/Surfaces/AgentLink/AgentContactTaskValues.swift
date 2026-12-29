@@ -14,6 +14,20 @@ public enum AgentContactTaskState: String, Codable, Sendable {
     public var terminal: Bool { self == .completed || self == .failed || self == .canceled || self == .stopped }
     var a2aState: String { (self == .stopped ? Self.canceled : self).rawValue }
 
+    static func settled(_ response: ChatResponse) -> (Self, String?) {
+        guard let observation = response.terminalState else {
+            let reason = "The turn ended without a terminal execution observation. Read its retained run. Do not repeat the work."
+            return (.failed, [reason, response.statusDetail].compactMap { $0 }.joined(separator: "\n"))
+        }
+        let state: Self = switch observation {
+        case .completed: .completed
+        case .stopped: .canceled
+        case .waiting: .inputRequired
+        case .interrupted, .failed: .failed
+        }
+        return (state, response.statusDetail)
+    }
+
     func stopsAfterRestore(lifeID: String?, currentLife: String, hasReplyRecovery: Bool) -> Bool {
         DataRootLife.life(of: lifeID) != currentLife && (!terminal || hasReplyRecovery)
     }
@@ -87,6 +101,16 @@ public struct AgentContactTask: Codable, Sendable {
         default: return nil
         }
     }
+    var steered: Bool {
+        state == .completed && toolResult?.objectValue?["status"] == .string("steered")
+    }
+    func answeringRead(door: String) -> AgentReplyRead? {
+        guard steered, let fields = toolResult?.objectValue, let request = fields["requestId"]?.stringValue,
+              let context = fields["context"]?.stringValue, BridgeCore.validReplyContext(context), BridgeCore.exactUUID(request) else { return nil }
+        let prefix = AgentBridgePrincipal.genericAgentSessionPrefix(owner: owner)
+        let session = door.hasPrefix("/") && context.hasPrefix(prefix) ? prefix + context : context
+        return AgentReplyRead(door: door, session: session, request: request)
+    }
     var answeredHeldSend: String? {
         state == .completed && canonicalRunID == nil ? replyTo : nil
     }
@@ -117,7 +141,6 @@ struct AgentContactTurn: Sendable {
 }
 enum AgentContactProgress: Sendable {
     case working
-    case text(String)
     case waiting
     case approval(String)
 }
@@ -154,14 +177,12 @@ public struct AgentContactJob: Codable, Sendable, Equatable {
         return names
     }
 
-    static func fileParts(taskID: String, dataRoot: URL, following report: [AgentContactPart]) throws
-        -> (parts: [AgentContactPart], failures: [String]) {
-        let entries = try FileManager.default.contentsOfDirectory(at: folder(taskID: taskID, dataRoot: dataRoot),
+    static func appendFiles(in folder: URL, taskID: String, to parts: inout [AgentContactPart],
+                            budget: inout AgentContactPart.ReplyBudget) throws -> [String] {
+        let entries = try FileManager.default.contentsOfDirectory(at: folder,
             includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey])
             .sorted { $0.lastPathComponent < $1.lastPathComponent }
-        var parts = report
-        var budget = AgentContactPart.ReplyBudget()
-        try budget.measure(report)
+        let attached = parts.count
         var failures: [String] = []
         for entry in entries where !entry.lastPathComponent.hasPrefix(".") {
             do {
@@ -174,15 +195,17 @@ public struct AgentContactJob: Codable, Sendable, Equatable {
                 let mime = UTType(filenameExtension: entry.pathExtension)?.preferredMIMEType ?? "application/octet-stream"
                 let attachment = MultimodalAttachment(type: "file", base64: "", mime: mime, name: entry.lastPathComponent, path: entry.path)
                 let part = try AgentContactPart.output(attachment, taskID: taskID)
-                parts.append(try budget.fitting(part, at: nil))
+                if !parts.prefix(attached).contains(part) { parts.append(try budget.fitting(part, at: nil)) }
             } catch { failures.append(entry.path + ": " + error.localizedDescription) }
         }
-        return (parts, failures)
+        return failures
     }
 }
 
 extension AgentContactTask {
     func replyArtifacts(_ parts: [AgentContactPart]) -> [(id: String, parts: [AgentContactPart])] {
+        guard state.terminal else { return [] }
+        let parts = state == .completed ? parts : parts.filter { if case .file = $0 { true } else { false } }
         guard !parts.isEmpty else { return [] }
         guard job != nil else { return [(id: id + "-reply", parts: parts)] }
         var artifacts: [(id: String, parts: [AgentContactPart])] = []

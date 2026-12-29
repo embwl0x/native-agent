@@ -35,7 +35,7 @@ struct CareNightAnswer: Sendable, Equatable {
     }
 
     func questions(of shown: CognitiveCare, in night: CognitiveCareNight) -> [CognitiveCare.Question] {
-        let named = night.questions[key] ?? []
+        let named = night.shownQuestions[key] ?? []
         if case .folded = act { guard key == care else { return [] } } else { guard named.count == 1 else { return [] } }
         return shown.questions.filter { named.contains($0.id) }
     }
@@ -135,7 +135,7 @@ extension CognitiveSubstrate {
     }
 
     static func considerCareQuestions(_ night: CognitiveCareNight, at now: Date, cares: inout [UUID: CognitiveCare], changed: inout [UUID]) {
-        let shown = Set(night.questions.values.joined())
+        let shown = Set(night.shownQuestions.values.joined())
         for var care in Array(cares.values) where care.questions.contains(where: { shown.contains($0.id) }) {
             care.questions = care.questions.map { question in
                 var question = question

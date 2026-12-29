@@ -6,8 +6,8 @@ import PersistenceCore
 // Blueprint: | `ExperienceStore+Deeds.swift` | What each act that came off says of itself, asked of an index that holds only that, so what the agent has done is known without opening the calls it was done with |
 
 extension ExperienceStore {
-    nonisolated func readDeeds(of turns: [String]?, visit: (String, [String: JSONValue]) -> Void) throws {
-        var sql = "SELECT subject, \(Self.deed) AS payload FROM detail INDEXED BY detail_deed WHERE \(Self.deedStands)"
+    nonisolated func readDeeds(of turns: [String]?, visit: (String, Date, [String: JSONValue]) -> Void) throws {
+        var sql = "SELECT subject, at, \(Self.deed) AS payload FROM detail INDEXED BY detail_deed_at WHERE \(Self.deedStands)"
         var arguments = StatementArguments()
         if let turns {
             guard !turns.isEmpty else { return }
@@ -20,13 +20,16 @@ extension ExperienceStore {
                 while let row = try rows.next() {
                     let payload: String = row["payload"]
                     guard let fields = try JSONValue.parse(Data(payload.utf8)).objectValue else { throw CocoaError(.fileReadCorruptFile) }
-                    visit(row["subject"], fields)
+                    visit(row["subject"], Date(timeIntervalSince1970: row["at"]), fields)
                 }
             }
         } catch CocoaError.fileReadNoSuchFile { return }
     }
 
-    static let deedIndex = "CREATE INDEX IF NOT EXISTS detail_deed ON detail(subject, \(deed)) WHERE \(deedStands);"
+    static let deedIndex = """
+        DROP INDEX IF EXISTS detail_deed;
+        CREATE INDEX IF NOT EXISTS detail_deed_at ON detail(subject, at, \(deed)) WHERE \(deedStands);
+        """
 
     private static let deedStands = """
         source = '\(TurnTracePersistLane.source)' AND kind = 'tool.dispatch' AND CASE WHEN json_valid(row, 5) THEN subject = (row ->> '$.turnId')

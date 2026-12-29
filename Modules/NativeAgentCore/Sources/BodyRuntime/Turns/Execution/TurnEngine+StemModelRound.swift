@@ -8,7 +8,7 @@ import PersistenceCore
 import ProviderRouting
 import Synchronization
 import NativeAgentShared
-// Blueprint: | `TurnEngine+StemModelRound.swift` | Open, stream and settle a model round with one checkpointed correction for an oversized draft |
+// Blueprint: | `TurnEngine+StemModelRound.swift` | Open, stream and settle a model round. Hold routed prose until the round knows what stands. Checkpoint one correction for an oversized draft |
 
 extension TurnEngine {
     static func paragraphJoined(_ base: String, _ next: String) -> String {
@@ -16,20 +16,20 @@ extension TurnEngine {
         return base + "\n\n" + next
     }
 
-    func modelRound(_ stem: TurnStem, _ effect: [String: JSONValue]) async throws {
+    func modelRound(_ stem: TurnStem, purpose: String?) async throws {
         if Task.isCancelled || ChatCancelFlag.isRaised(stem.cancelFlagPath) { throw stem.stopCarryingPartial() }
         if stem.voice.replyTextSettled {
             stem.voice.replyTextSettled = false
             await stem.progress?(.replyTextSettled(false))
         }
-        if effect["purpose"] == .string("tool_round"), try await readArrivals(stem).isEmpty, try await workIsSettled(stem) {
+        if purpose == "tool_round", try await readArrivals(stem).isEmpty, try await workIsSettled(stem) {
             var event: [String: JSONValue] = ["type": .string("model"), "text": .string(""), "calls": .array([])]
             event["reflect"] = await reflectionReading(stem, closing: "")
             try await stem.part.deliver([.object(event)], turn: stem.turn)
             return
         }
         let round = ModelRound(roundBaseVisibleText: stem.voice.visibleText)
-        round.answered = effect["purpose"] == .string("tool_round") && stem.voice.answered
+        round.answered = purpose == "tool_round" && stem.answered
             && !stem.tally.previousRoundFailed
             && stem.turn.execution?.waitingForApproval != true && stem.turn.execution?.waitingInteraction == nil
         round.workBehind = Self.hasWorkBehind(stem)
@@ -41,7 +41,7 @@ extension TurnEngine {
         do {
             let wire = try await prepareRequest(stem, round)
             stem.wire.warm = nil
-            try await streamRound(stem, round, effect, wire: wire)
+            try await streamRound(stem, round, purpose: purpose, wire: wire)
             stem.wire.warm = round.warm
         } catch {
             guard try await roundFailed(stem, round, error) else { return }
@@ -49,7 +49,7 @@ extension TurnEngine {
         try await settleRound(stem, round)
     }
 
-    private func keepPartial(_ stem: TurnStem, _ round: ModelRound) async -> String {
+    private func keepPartial(_ stem: TurnStem, _ round: ModelRound, interrupted: Bool = false) async -> String {
         var kept: String
         if round.arrivalCut {
             let tail = round.visibleTail(stem.toolCallCodec)
@@ -64,12 +64,13 @@ extension TurnEngine {
         if kept.hasPrefix(round.iterEmittedProse) {
             let tail = String(kept.dropFirst(round.iterEmittedProse.count))
             if !tail.isEmpty {
-                await live(stem, tail)
+                if !stem.routed { await live(stem, tail) }
                 round.iterEmittedProse += tail
             }
         }
+        if stem.routed { await live(stem, kept) }
         stem.voice.visibleText = Self.paragraphJoined(round.roundBaseVisibleText, kept)
-        stem.voice.retainProse(kept, commentary: round.arrivalCut)
+        stem.retainProse(kept, commentary: interrupted || round.arrivalCut || round.toolBoundaryReason == .interrupted)
         round.streamedCalls.removeAll(keepingCapacity: true)
         round.pendingProtocolDelta.removeAll(keepingCapacity: true)
         return kept
@@ -104,17 +105,23 @@ extension TurnEngine {
             .with(\.cacheScope, stem.wire.resolvedTurnContext.historyReplaySpec?.strand?.key)
     }
 
-    private func prepareRequest(_ stem: TurnStem, _ round: ModelRound) async throws -> [LLMMessage] {
-        try await momentsSettledMeanwhile(stem)
-        if let looks = stem.looks, let news = try await Self.untilStopped(stem.cancelFlagPath, { await looks.ready() }) {
-            Self.appendStructuredUserNudge(news, to: &stem.wire.conversation)
-        }
+    func broughtToOpening(_ stem: TurnStem) async throws -> String? {
+        var changed: String?
         if let ground = stem.ground {
             stem.ground = nil
-            let brought = try await Self.untilStopped(stem.cancelFlagPath) {
+            changed = try await Self.untilStopped(stem.cancelFlagPath) {
                 await withTaskCancellationHandler { await ground.value } onCancel: { ground.cancel() }
             }
-            if let brought, !stem.turn.untrustedSteering { Self.appendStructuredUserNudge(brought, to: &stem.wire.conversation) }
+        }
+        let news: String? = if let looks = stem.looks { try await Self.untilStopped(stem.cancelFlagPath, { await looks.ready() }) } else { nil }
+        return [stem.wire.restart, news, stem.turn.untrustedSteering ? nil : changed].compactMap { $0 }.joined(separator: "\n\n").trimmedNonEmpty
+    }
+
+    private func prepareRequest(_ stem: TurnStem, _ round: ModelRound) async throws -> [LLMMessage] {
+        try await momentsSettledMeanwhile(stem)
+        if stem.tally.providerCallCount > 0, let looks = stem.looks,
+           let news = try await Self.untilStopped(stem.cancelFlagPath, { await looks.ready() }) {
+            Self.appendStructuredUserNudge(news, to: &stem.wire.conversation)
         }
         if !(try await readArrivals(stem)).isEmpty { round.answered = false; round.workBehind = false }
         stem.wire.conversation = admittingReminders(in: stem.wire.conversation, stem: stem)
@@ -181,12 +188,11 @@ extension TurnEngine {
         return fittedWire
     }
 
-    private func streamRound(_ stem: TurnStem, _ round: ModelRound, _ effect: [String: JSONValue], wire: [LLMMessage]) async throws {
+    private func streamRound(_ stem: TurnStem, _ round: ModelRound, purpose: String?, wire: [LLMMessage]) async throws {
         let providerRoute = stem.wire.ctx.providerId ?? stem.turn.admission?.provider
-        let purpose: String
-        if stem.call.purpose == "other", case .string(let named)? = effect["purpose"] { purpose = named }
-        else { purpose = stem.call.purpose }
+        let purpose = stem.call.purpose == "other" ? purpose ?? "other" : stem.call.purpose
         let events = round.providerEvents
+        let streamProse = !stem.routed
         let captureEvents: @Sendable (SSEEvent) -> Void = { event in
             guard providerRoute == "anthropic_oauth_direct" else { return }
             let data = event.data
@@ -213,7 +219,9 @@ extension TurnEngine {
             } else { AsyncStream<ChatTurnSteering.Offer> { $0.finish() } }
             let admitted = admittingReminders(in: wire, stem: stem, round: round)
             let fitted = stem.toolCallCodec == .textMarkers ? stem.wire.conversation : admitted
+            ResultReading.retainWholeLooks(&stem.tally.dispatches, in: fitted)
             round.readings = ResultReading.offered(stem.tally.dispatches.dropFirst(stem.owed.resultsDelivered), in: fitted)
+            round.sheetsShown = stem.turn.execution?.sheetsShown(in: admitted) ?? []
             round.workShown = stem.turn[AgentScreen.WorkDelivery.self]?.shown(in: admitted, calls: Set(stem.tally.dispatches.compactMap(\.id))) ?? []
             round.arrivalCut = try await ModelRoundKernel.streamRound(llm: stem.llm,
                 messages: admitted, system: stem.wire.wireSystem.prompt,
@@ -233,7 +241,7 @@ extension TurnEngine {
                         let prose = round.tailAtDispatch(stem.toolCallCodec)
                         if !prose.isEmpty {
                             round.iterEmittedProse += prose
-                            await live(stem, prose)
+                            if streamProse { await live(stem, prose) }
                         }
                         round.pendingProtocolDelta.removeAll(keepingCapacity: true)
                     }
@@ -254,7 +262,7 @@ extension TurnEngine {
                     else { stem.voice.visibleText += delta }
                     if !safe.isEmpty {
                         round.iterEmittedProse += safe
-                        await live(stem, safe)
+                        if streamProse { await live(stem, safe) }
                         await moved(stem, nil, words: true, turn: turn)
                     } else if !delta.isEmpty, stem.voice.movementIsDue() {
                         let written = ToolCallParser.callBeingWritten(in: round.pendingProtocolDelta)
@@ -282,9 +290,10 @@ extension TurnEngine {
         var requestCall = Self.roundCall(stem)
         requestCall[ConversationWire.self] = stem.wire.attempts
         let requestTurn = stem.turn
-        requestCall.allowsSilentCompletion = round.allowsSilence(requestCall) || stem.tally.counters.toolRoundCount > 0
+        requestCall.allowsSilentCompletion = round.allowsSilence(requestCall) || stem.tally.hasToolWork
         let seed = try stem.wire.prefixSeed
         requestCall.currentUserIndex = seed.currentUserIndex
+        requestCall.developerAfterUser = seed.delivery == .developerAfterUser
         requestCall.sealedMessageCount = SessionHistoryMessages.sealedCount(seed.context)
         requestCall.systemSegments = stem.wire.wireSystem.segments
         requestCall.withinTurnReuse = true
@@ -309,13 +318,15 @@ extension TurnEngine {
     private func roundFailed(_ stem: TurnStem, _ round: ModelRound, _ error: Error) async throws -> Bool {
         if let failure = error as? ChatTurnSteering.Unconfirmed { throw failure }
         if error is ProviderHold.Moved {
-            _ = await keepPartial(stem, round)
+            _ = await keepPartial(stem, round, interrupted: true)
             await stem.work.checkpoint?.capture(prose: stem.voice.retainedProse,
                 commentaryCharacters: stem.voice.workingCommentaryCharacters, log: stem.part.log, turn: stem.turn)
             throw error
         }
         if Task.isCancelled || ChatCancelFlag.isRaised(stem.cancelFlagPath) || error is CancellationError {
-            if ChatCancelFlag.interruptedForRestart(stem.cancelFlagPath) { _ = await keepPartial(stem, round) }
+            if ChatCancelFlag.interruptedForRestart(stem.cancelFlagPath) {
+                _ = await keepPartial(stem, round, interrupted: true)
+            }
             throw stem.stopCarryingPartial()
         }
         if let draft = error as? ModelRoundKernel.DraftLimit {
@@ -425,64 +436,14 @@ extension TurnEngine {
         if round.toolBoundaryReason == nil, markup == nil, violation == nil, written.isEmpty, round.streamedCalls.isEmpty,
            placeholderOnly || debrisOnly || (rawEmpty && !allowsSilence) {
             saveSuspiciousReply()
-            stem.voice.visibleText = round.roundBaseVisibleText
-            if placeholderOnly || debrisOnly {
-                stem.tally.counters.protocolViolationRoundCount += 1
-                stem.tally.counters.protocolViolationStreak += 1
-                if stem.tally.counters.protocolViolationStreak == 1 {
-                    try await observe(stem, .malformedCall(why: placeholderOnly
-                        ? "the reply wrote a placeholder where its call belongs, so nothing ran"
-                        : "the reply held only tool-call markup with no readable call or words, so nothing ran"), kept: "")
-                } else {
-                    try await providerFailed(stem, ProviderFailure.Diagnostic(cause: .malformedResponse,
-                        detail: "The model wrote malformed text where its answer or call belongs again after a format correction."),
-                        emitted: round.emitted, turn: stem.turn)
-                }
-                return
-            }
-            if stem.tally.counters.toolRoundCount > 0, !stem.voice.answerAsked {
-                stem.voice.awaitAnswer(asked: true)
-                try await observe(stem, .unanswered)
-                return
-            }
-            try await providerFailed(stem, ProviderFailure.Diagnostic(cause: .emptyCompletion,
-                detail: "The provider completed without an answer or a tool call."), emitted: round.emitted, turn: stem.turn)
+            try await correctEmptyReply(stem, round, placeholderOnly: placeholderOnly, debrisOnly: debrisOnly)
             return
         }
         if allowsSilence, round.streamedCalls.isEmpty, !iterProse.contains(where: { !$0.isWhitespace }) {
             try await commitDelivery(stem, round: round)
         }
         if let violation {
-            stem.tally.counters.protocolViolationRoundCount += 1
-            stem.tally.counters.protocolViolationStreak += 1
-            let rejectedBytes = Data(round.iterAccumulated.utf8)
-            var diagnostic: [String: JSONValue] = [
-                "type": .string(violation.traceType),
-                "byteSize": .int(Int64(rejectedBytes.count)),
-                "sha256": .string(SHA256Hex.of(rejectedBytes)),
-            ]
-            do {
-                if let file = try ProviderOutputDiagnostics.writeDiagnostic(round.iterAccumulated, reason: violation.traceType,
-                    dataRoot: remPinsDataRoot, call: stem.call)
-                    .get() {
-                    diagnostic["path"] = .string(file.path)
-                }
-            } catch { diagnostic["file_error"] = .string(error.localizedDescription) }
-            TurnTraceBus.fireFromContext(kind: "tool.protocol_violation", surface: stem.surface, payload: .object(diagnostic), turn: stem.turn)
-            let kept: String, refused = round.toolBoundaryReason == .refusal
-            if violation.isTextOnlyCall {
-                stem.voice.visibleText = round.roundBaseVisibleText
-                kept = ""
-            } else {
-                kept = await keepPartial(stem, round)
-            }
-            if stem.tally.counters.protocolViolationStreak == 1 {
-                try await observe(stem, refused ? .boundary(.refusal) : .malformedCall(why: violation.modelFeedback), kept: kept)
-            } else {
-                try await providerFailed(stem, ProviderFailure.Diagnostic(cause: refused ? .refused : .malformedResponse,
-                    detail: refused ? "The provider's safety layer refused the reply again."
-                        : "The model repeated malformed tool-call text after a format correction."), emitted: round.emitted, turn: stem.turn)
-            }
+            try await correctViolation(violation, stem, round)
             return
         }
         let providerCalls = try markup?.calls ?? stem.toolCallCodec.roundCalls(
@@ -504,12 +465,18 @@ extension TurnEngine {
                 try await observe(stem, .boundary(toolBoundaryReason), kept: kept)
                 return
             }
-            if !round.pendingProtocolDelta.isEmpty {
+            if !stem.routed, !round.pendingProtocolDelta.isEmpty {
                 await live(stem, roundTail)
             }
             stem.wire.keep(prose: iterProse, thoughts: round.spokenThoughts)
-            if !(try await readArrivals(stem)).isEmpty {
-                stem.voice.retainProse(iterProse)
+            let arrivals = try await readArrivals(stem, retaining: iterProse)
+            if arrivals.isEmpty, stem.routed, !roundProse.isEmpty || stem.turn.replyChoices?.selections(for: stem.turn).isEmpty == false,
+               try await crossedReturn(stem, withdrawingTo: round.roundBaseVisibleText) {
+                try await observe(stem, .crossedAnswer)
+                return
+            }
+            if stem.routed { await live(stem, iterProse) }
+            if !arrivals.isEmpty {
                 try await observe(stem, .arrival)
                 return
             }
@@ -519,16 +486,81 @@ extension TurnEngine {
             return
         }
 
+        try await acceptProposals(providerCalls, tail: roundTail, thoughts: markup == nil ? round.spokenThoughts : round.spokenThoughts.opening,
+                                  markerCodec: markerCodec, stem, round)
+    }
+
+    private func correctEmptyReply(_ stem: TurnStem, _ round: ModelRound, placeholderOnly: Bool, debrisOnly: Bool) async throws {
+        stem.voice.visibleText = round.roundBaseVisibleText
+        if placeholderOnly || debrisOnly {
+            stem.tally.counters.protocolViolationRoundCount += 1
+            stem.tally.counters.protocolViolationStreak += 1
+            if stem.tally.counters.protocolViolationStreak == 1 {
+                try await observe(stem, .malformedCall(why: placeholderOnly
+                    ? "the reply wrote a placeholder where its call belongs, so nothing ran"
+                    : "the reply held only tool-call markup with no readable call or words, so nothing ran"), kept: "")
+            } else {
+                try await providerFailed(stem, ProviderFailure.Diagnostic(cause: .malformedResponse,
+                    detail: "The model wrote malformed text where its answer or call belongs again after a format correction."),
+                    emitted: round.emitted, turn: stem.turn)
+            }
+            return
+        }
+        if stem.tally.hasToolWork, !stem.voice.answerAsked {
+            stem.voice.awaitAnswer(asked: true)
+            try await observe(stem, .unanswered)
+            return
+        }
+        try await providerFailed(stem, ProviderFailure.Diagnostic(cause: .emptyCompletion,
+            detail: "The provider completed without an answer or a tool call."), emitted: round.emitted, turn: stem.turn)
+    }
+
+    private func correctViolation(_ violation: ToolCallProtocolViolation, _ stem: TurnStem, _ round: ModelRound) async throws {
+        stem.tally.counters.protocolViolationRoundCount += 1
+        stem.tally.counters.protocolViolationStreak += 1
+        let rejectedBytes = Data(round.iterAccumulated.utf8)
+        var diagnostic: [String: JSONValue] = [
+            "type": .string(violation.traceType),
+            "byteSize": .int(Int64(rejectedBytes.count)),
+            "sha256": .string(SHA256Hex.of(rejectedBytes)),
+        ]
+        do {
+            if let file = try ProviderOutputDiagnostics.writeDiagnostic(round.iterAccumulated, reason: violation.traceType,
+                dataRoot: remPinsDataRoot, call: stem.call)
+                .get() {
+                diagnostic["path"] = .string(file.path)
+            }
+        } catch { diagnostic["file_error"] = .string(error.localizedDescription) }
+        TurnTraceBus.fireFromContext(kind: "tool.protocol_violation", surface: stem.surface, payload: .object(diagnostic), turn: stem.turn)
+        let kept: String, refused = round.toolBoundaryReason == .refusal
+        if violation.isTextOnlyCall {
+            stem.voice.visibleText = round.roundBaseVisibleText
+            kept = ""
+        } else {
+            kept = await keepPartial(stem, round)
+        }
+        if stem.tally.counters.protocolViolationStreak == 1 {
+            try await observe(stem, refused ? .boundary(.refusal) : .malformedCall(why: violation.modelFeedback), kept: kept)
+        } else {
+            try await providerFailed(stem, ProviderFailure.Diagnostic(cause: refused ? .refused : .malformedResponse,
+                detail: refused ? "The provider's safety layer refused the reply again."
+                    : "The model repeated malformed tool-call text after a format correction."), emitted: round.emitted, turn: stem.turn)
+        }
+    }
+
+    private func acceptProposals(_ providerCalls: [ParsedToolCall], tail roundTail: String, thoughts: RoundThoughts,
+                                 markerCodec: TextMarkerCodec?, _ stem: TurnStem, _ round: ModelRound) async throws {
         if !roundTail.isEmpty {
             round.iterEmittedProse += roundTail
-            await live(stem, roundTail)
+            if !stem.routed { await live(stem, roundTail) }
         }
         let emitted = ToolCallParser.stripProtocolDebris(round.iterEmittedProse)
         let said = emitted.split(whereSeparator: \.isWhitespace)
         let speech = !said.isEmpty && said.allSatisfy { $0.hasPrefix("_") }
             || !emitted.contains(where: { $0.isLetter || $0.isNumber }) ? "" : emitted
+        if stem.routed { await live(stem, speech) }
         stem.voice.visibleText = Self.paragraphJoined(round.roundBaseVisibleText, speech)
-        stem.voice.retainProse(speech, commentary: true)
+        stem.retainProse(speech, commentary: true)
         if !speech.isEmpty { await stem.progress?(.proseKept(stem.voice.retainedProse)) }
         if let sessionId = stem.sessionId, ChatTurnSteering.hasPersonWaiting(sessionId) {
             let offers = try await readArrivals(stem, keeping: round.iterEmittedProse)
@@ -539,8 +571,7 @@ extension TurnEngine {
                 return
             }
         }
-        let thoughts = markup == nil ? round.spokenThoughts : round.spokenThoughts.opening
-        stem.tally.round = (providerCalls, stem.toolCallCodec == .textMarkers ? round.iterAccumulated : round.iterEmittedProse, markerCodec,
+        stem.tally.round = (stem.part.log.count, providerCalls, stem.toolCallCodec == .textMarkers ? round.iterAccumulated : round.iterEmittedProse, markerCodec,
                             round.toolBoundaryReason, thoughts)
         let made = providerCalls.map { JSONValue.object(["name": .string($0.name), "input": .object($0.input)]) }
         stem.tally.repeated = made == stem.tally.repeated.calls ? (made, stem.tally.repeated.call, stem.tally.repeated.count + 1) : (made, providerCalls.map { call in

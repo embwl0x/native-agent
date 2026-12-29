@@ -6,10 +6,17 @@ import SenseCore
 // Blueprint: | `HeldSends+Silence.swift` | Offer each unanswered send to the agent once: a recent one by itself, older ones together by contact. |
 
 extension HeldSend {
-    func silenceUnreviewed(at now: Date) -> Bool {
+    static let openMark = "awaited", overdueMark = "unanswered"
+    static let openMarks: Set<String> = [openMark, overdueMark]
+
+    func overdue(at now: Date) -> Bool {
         guard awaited, let sent, sent.byPerson != true else { return false }
-        let age = now.timeIntervalSince(sent.at)
-        return HeldSends.silenceReview.contains(age) || age >= HeldSends.silenceReview.upperBound && offered == nil
+        return now.timeIntervalSince(sent.at) >= HeldSends.silenceReview.lowerBound
+    }
+
+    func silenceUnreviewed(at now: Date) -> Bool {
+        guard overdue(at: now), let sent else { return false }
+        return now.timeIntervalSince(sent.at) < HeldSends.silenceReview.upperBound || offered == nil
     }
 }
 
@@ -169,7 +176,7 @@ extension HeldSends {
         evidence.append("Decide whether to follow up or release: app {action:\"agent.cancel\", args:{agent:\"\(contact)\", exchange:\"\(record.id)\"}}")
         var news = Happening(.returned, subject: "conversation:" + row.id, door: "contact:" + owner,
             words: "No answer from \(sent.name ?? owner) after \(elapsed). Nothing was resent.",
-            once: once, route: scope, shows: evidence.joined(separator: "\n"), cause: record.id)
+            once: once, route: scope, reply: sent.reply, shows: evidence.joined(separator: "\n"), cause: record.id)
         news.ownWork = sent.ownWork
         let latest = read(record.id)
         guard latest.awaited, latest.sent != nil else { return }

@@ -91,7 +91,7 @@ final class MoveIn {
         if opened.path.contains("/AppTranslocation/") {
             var mount = statfs()
             guard unsafe statfs(opened.path, &mount) == 0 else { return nil }
-            let from = unsafe withUnsafeBytes(of: &mount.f_mntfromname) { unsafe String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self) }
+            let from = withUnsafeBytes(of: &mount.f_mntfromname) { unsafe String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self) }
             opened = URL(fileURLWithPath: from, isDirectory: true)
         }
         guard let volume = (try? opened.resourceValues(forKeys: [.volumeURLKey]))?.volume, isOurImage(volume) else { return nil }
@@ -116,7 +116,7 @@ final class MoveIn {
         do {
             try files.copyItem(at: bundle, to: arriving)
             leaveQuarantine(arriving.path)
-            if replacing, files.fileExists(atPath: app.path) { try files.trashItem(at: app, resultingItemURL: nil) }
+            if replacing, files.fileExists(atPath: app.path) { try unsafe files.trashItem(at: app, resultingItemURL: nil) }
             try files.moveItem(at: arriving, to: app)
         } catch {
             try? files.removeItem(at: arriving)

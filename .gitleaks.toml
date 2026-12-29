@@ -13,3 +13,11 @@ paths = [
   # stable; it is not an authentication credential.
   '''Extensions/NativeAgentChrome/manifest\.json$''',
 ]
+
+[[rules]]
+id = "generic-api-key"
+
+    [[rules.allowlists]]
+    description = "A CryptoKit type name after a field called key, not a key."
+    regexTarget = "line"
+    regexes = ['''^\s*let key: P256\.Signing\.PrivateKey$''']

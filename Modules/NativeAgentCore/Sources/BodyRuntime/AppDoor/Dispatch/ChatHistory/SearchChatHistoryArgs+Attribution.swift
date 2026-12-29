@@ -1,4 +1,5 @@
 import Foundation
+import DeskCore
 import NativeAgentCore
 import NativeAgentShared
 import PersistenceCore
@@ -50,7 +51,6 @@ extension SearchChatHistoryArgs {
         enum Author: Sendable, Equatable {
             case one(MessageAttribution.Speaker)
             case contact(String)
-            case contacts([MessageAttribution.Speaker])
         }
 
         let speaker: Author?
@@ -78,7 +78,9 @@ extension SearchChatHistoryArgs {
                 }
                 speaker = switch parts[0].lowercased() {
                 case "peer" where parts.count == 2: .one(.peer(id: parts[1]))
-                case "helper" where parts.count == 2: .one(.helper(id: parts[1]))
+                case "helper", "bot":
+                    if parts.count == 2 { .one(.helper(id: UUID(uuidString: parts[1])?.uuidString ?? parts[1])) }
+                    else { .contact(value) }
                 default: .contact(value)
                 }
             }
@@ -97,16 +99,21 @@ extension SearchChatHistoryArgs {
             (self.speaker, relay, missing, wire) = (speaker, filter.relay, filter.missing, filter.wire)
         }
 
-        func naming(_ contacts: (String) throws -> [AgentPeerContact]) throws -> Self {
+        func naming(_ store: AgentPeerStore) throws -> Self {
             guard case .contact(let name) = speaker else { return self }
-            let known = try contacts(name).map { MessageAttribution.Speaker.peer(id: $0.id) }
-            if !known.isEmpty { return Self(speaker: .contacts(known), of: self) }
+            if let contact = try store.readingContact(name, field: "speaker") {
+                if contact.hasPrefix("bot:") { return Self(speaker: .one(.helper(id: String(contact.dropFirst(4)))), of: self) }
+                return Self(speaker: .one(.peer(id: String(contact.dropFirst(5)))), of: self)
+            }
+            if OwnerAttentionPolicy.canonicalWaitingOn(name, dataRoot: store.dataRoot) == "owner" {
+                return Self(speaker: .one(.owner), of: self)
+            }
             switch name.lowercased() {
             case "user", "owner": return Self(speaker: .one(.owner), of: self)
             case "assistant", "agent", "myself": return Self(speaker: .one(.myself), of: self)
             case "unknown": return Self(speaker: .one(.unknown), of: self)
             default:
-                throw ToolFailureError("No contact is called \(name). Use \(Self.accepted) for speaker. app {page:\"agents\"} lists my contacts.",
+                throw ToolFailureError("Who is \(name)? Give \(Self.accepted).",
                     argumentPath: "speaker", effects: .none)
             }
         }
@@ -116,7 +123,6 @@ extension SearchChatHistoryArgs {
             let isAuthor = switch speaker {
             case nil: true
             case .one(let one): one == recorded.speaker
-            case .contacts(let known): known.contains(recorded.speaker)
             case .contact: false
             }
             return !missing && isAuthor && relay?.matches(recorded.relay) != false

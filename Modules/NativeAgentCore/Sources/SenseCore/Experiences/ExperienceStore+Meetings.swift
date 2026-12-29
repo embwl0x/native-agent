@@ -6,6 +6,8 @@ import PersistenceCore
 // Blueprint: | `ExperienceStore+Meetings.swift` | The asks the agent has met: only what the record does not hold is stored (each ask's vector, what was offered with it); everything else is joined from `heard`, `act` and the later work on a challenged object. The opening and the night read the same work, leaving out automatic acts, settlement and calls steered outside the audience. The same ask again is always met. An ask a memory served keeps its vector current however old it is. Letting a conversation go takes its meetings, and them out of the memories they were served by, and keeps them from being made again |
 
 extension ExperienceStore {
+    package static let joinedMessagePrefix = "joined:"
+
     package struct Asked: Sendable {
         package let heard: String
         package let conversation: String
@@ -106,7 +108,7 @@ extension ExperienceStore {
                 }
                 settled.formUnion(did)
             }
-            beside.near = try near.compactMap { try Self.meeting($0, calls: used[$0] ?? [], in: db) }.sorted { $0.at > $1.at }
+            beside.near = try Self.meetings(near, calls: used, in: db).sorted { $0.at > $1.at }
             return beside
         }
     }
@@ -130,8 +132,7 @@ extension ExperienceStore {
             longer.sort { (work[$0]?.count ?? 0) > (work[$1]?.count ?? 0) }
             let short = reused + single
             let selected = Array(short.prefix(1)) + longer + Array(short.dropFirst())
-            return try selected.prefix(limit).compactMap { try Self.meeting($0, calls: work[$0] ?? [], in: db) }
-                .sorted { $0.at < $1.at }
+            return try Self.meetings(Array(selected.prefix(limit)), calls: work, in: db).sorted { $0.at < $1.at }
         }
     }
 
@@ -144,10 +145,14 @@ extension ExperienceStore {
         }
     }
 
-    private static func meeting(_ id: String, calls: [Meeting.Call], in db: Database) throws -> Meeting? {
-        guard let heard = try foldReadable(db, matching: "experience.id = ?", arguments: [id]).experiences.first,
-              let words = heard.face?.words, let at = NativeTimestampFormat.parseISO8601FractionalFirst(heard.at) else { return nil }
-        return Meeting(id: id, at: at, words: words, calls: calls, ending: heard.outcome?.status)
+    private static func meetings(_ ids: [String], calls: [String: [Meeting.Call]], in db: Database) throws -> [Meeting] {
+        guard !ids.isEmpty else { return [] }
+        var found: [String: Meeting] = [:]
+        _ = try foldReadable(db, matching: "experience.id IN (SELECT value FROM json_each(?))", arguments: [try text(ids)]) { id, heard in
+            guard let words = heard.face?.words, let at = NativeTimestampFormat.parseISO8601FractionalFirst(heard.at) else { return }
+            found[id] = Meeting(id: id, at: at, words: words, calls: calls[id] ?? [], ending: heard.outcome?.status)
+        }
+        return ids.compactMap { found[$0] }
     }
 
     @concurrent package nonisolated func priorResults(in conversation: String, before: Date, excluding: String) async throws -> [Meeting.Prior] {
@@ -269,13 +274,13 @@ extension ExperienceStore {
             try Self.foldReadable(db, matching: """
                 experience.id IN (
                     SELECT e.id FROM experience e LEFT JOIN meeting m ON m.heard = e.id
-                    WHERE e.kind = 'heard' AND (e.at > ? OR e.id IN (SELECT heard FROM served)) AND NOT e.open AND (m.heard IS NULL OR m.vector IS NOT NULL AND m.epoch != ?)
+                    WHERE e.kind = 'heard' AND e.id NOT GLOB ? AND (e.at > ? OR e.id IN (SELECT heard FROM served)) AND NOT e.open AND (m.heard IS NULL OR m.vector IS NOT NULL AND m.epoch != ?)
                       AND json_valid(e.born)
                       AND NOT EXISTS (SELECT 1 FROM meeting gone
                                       WHERE gone.heard = json_extract(e.born, '$.owes.answer.to')
                                         AND gone.at >= e.at)
                     ORDER BY e.at DESC LIMIT ?)
-                """, arguments: [NativeTimestampFormat.fractionalZulu(since), epoch, limit]).experiences
+                """, arguments: [Self.joinedMessagePrefix + "*", NativeTimestampFormat.fractionalZulu(since), epoch, limit]).experiences
         }
     }
 

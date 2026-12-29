@@ -114,8 +114,8 @@ extension NSScreen {
     var displayID: CGDirectDisplayID? { deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID }
 
     var identity: String? {
-        guard let displayID, let named = unsafe CGDisplayCreateUUIDFromDisplayID(displayID) else { return nil }
-        let uuid = unsafe named.takeRetainedValue()
+        guard let displayID, let named = CGDisplayCreateUUIDFromDisplayID(displayID) else { return nil }
+        let uuid = named.takeRetainedValue()
         return CFUUIDCreateString(nil, uuid) as String
     }
 }

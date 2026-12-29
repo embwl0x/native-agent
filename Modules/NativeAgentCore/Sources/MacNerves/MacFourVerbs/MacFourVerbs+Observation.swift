@@ -259,6 +259,7 @@ extension MacFourVerbs {
             let isMismatch = detail["status"] == .string("acted_mismatch")
             let said = isMismatch ? unconfirmed + (Self.string(detail["status_note"]).map { " " + $0 } ?? "")
                 : verified || judged && saw == .changed || saw == .elsewhere ? description : unconfirmed
+            context.actAfter?.lastRender = after.render
             let dragged = Self.dragged(after: after, path: context.pointerPath)
             if let dragged { detail["dragged"] = dragged.detail }
             return MacFourVerbsReply(
@@ -331,6 +332,7 @@ extension MacFourVerbs {
 
     struct Sighting {
         let render: String
+        let windowTextComplete: Bool
         let effectRender: String
         let pointer: MacPointerPosition?
         let place: String
@@ -479,7 +481,8 @@ extension MacFourVerbs {
             ok: false,
             text: """
                 This is my own app. Use app with the input in next_action to \
-                \(executable ? "work in process" : "inspect its available controls; this gesture has no in-process equivalent").
+                \(executable ? "work in process" : "inspect its available controls; this gesture has no in-process equivalent"). \
+                mac.look app:"NativeAgent" shows my windows.
                 """,
             detail: ["status": .string("in_process_route"),
                      "execute_in_process": .bool(executable),

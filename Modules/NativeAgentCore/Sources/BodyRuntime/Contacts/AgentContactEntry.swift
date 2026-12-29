@@ -54,6 +54,7 @@ struct AgentContactEntry: DoorThing {
     let capabilities: [String]?
     let canStartTurn: Bool?
     let supportsNewConversation: Bool?
+    let alsoCalled: [String]?
     var trustEnabled: Bool? = nil
     var atTable: Bool? = nil
     var connectionCount: Int? = nil
@@ -122,6 +123,7 @@ struct AgentContactEntry: DoorThing {
         capabilities = texts("capabilities")
         canStartTurn = yes("can_start_turn")
         supportsNewConversation = yes("supports_new_conversation")
+        alsoCalled = texts("also_called")
         stateFailure = row["state_failure"]
         guard view != .summary else { return }
         trustEnabled = yes("trust_enabled")
@@ -225,6 +227,7 @@ struct AgentConnected: DoorAnswer {
 struct AgentRenamed: DoorAnswer {
     let agent: String
     let name: String
+    let alsoCalled: [String]?
 }
 
 struct AgentDeclined: DoorAnswer {

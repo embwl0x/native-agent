@@ -137,9 +137,7 @@ extension SchedulerJobNormalizer {
                 schedule["day"], schedule["monthday"], schedule["monthDay"],
                 default: 1
             )))
-            let expression = (firstPresent(schedule["expression"], schedule["cron"], .string(""))?.stringValue ?? "")
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            let fields: CronFields = try typ == "cron" ? cronFields(expression) : (
+            let fields: CronFields = try typ == "cron" ? cronFields(schedule) : (
                 minute: [minute], hour: typ == "hourly" ? Set(0...23) : [hour],
                 day: typ == "monthly" ? [monthDay] : Set(1...31), month: Set(1...12),
                 dow: typ == "weekly" ? Set(weekdays.filter { (0...6).contains($0) }.map { ($0 + 1) % 7 }) : Set(0...6)
@@ -284,11 +282,11 @@ extension SchedulerJobNormalizer {
             if let slash = part.firstIndex(of: "/") {
                 let stepText = String(part[part.index(after: slash)...]).trimmingCharacters(in: .whitespaces)
                 part = String(part[..<slash])
-                guard let parsedStep = Int(stepText), stepText.allSatisfy({ $0.isASCII && ($0.isNumber || $0 == "-") }) else {
-                    throw TriggerSchedulerError.schedulerInvalid("cron step '\(stepText)' is not an integer; use */N in schedule.expression, for example */5",
+                guard let parsedStep = Int(stepText), parsedStep > 0, stepText.allSatisfy({ $0.isASCII && $0.isNumber }) else {
+                    throw TriggerSchedulerError.schedulerInvalid("cron step '\(stepText)' must be a positive integer; use */N in schedule.expression, for example */5",
                         code: "schedule_cron_step_invalid", path: "$.schedule.expression")
                 }
-                step = max(1, parsedStep)
+                step = parsedStep
             }
             let start: Int
             let end: Int
@@ -319,7 +317,14 @@ extension SchedulerJobNormalizer {
 
     typealias CronFields = (minute: Set<Int>, hour: Set<Int>, day: Set<Int>, month: Set<Int>, dow: Set<Int>)
 
-    static func cronFields(_ expression: String) throws -> CronFields {
+    static func cronIssue(_ rhythm: JSONValue?) -> (any Error)? {
+        guard let fields = rhythm?.objectValue, scheduleType(fields) == "cron" else { return nil }
+        do { _ = try cronFields(fields); return nil } catch { return error }
+    }
+
+    static func cronFields(_ schedule: [String: JSONValue]) throws -> CronFields {
+        let expression = (firstPresent(schedule["expression"], schedule["cron"], .string(""))?.stringValue ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
         let fields = expression.split(separator: " ", omittingEmptySubsequences: true).map(String.init)
         guard fields.count == 5 else {
             throw TriggerSchedulerError.schedulerInvalid("schedule.expression needs 5 cron fields: minute hour day month weekday; for example 0 9 * * *",
@@ -380,38 +385,13 @@ extension SchedulerJobNormalizer {
     public static let kindAliases: [String: String] = ["interval": "every"]
 
     public static let intentionWhenSchema: JSONValue = {
-        let number: JSONValue = .object(["type": .array([.string("number"), .string("string")])])
-        let text = ToolSchema.strSchema()
-        let kinds = rhythmKinds.union(momentKinds).union(kindAliases.keys).sorted().joined(separator: "|")
-        let kind: JSONValue = .object(["type": .string("string"), "pattern": .string("(?i)^\\s*(" + kinds + ")\\s*$"),
-            "description": .string("Rhythm type: " + rhythmKinds.sorted().joined(separator: "|") + ", or "
-                + momentKinds.sorted().joined(separator: "|") + " for one moment; kind is an alias for type"
-                + kindAliases.keys.sorted().map { "; " + $0 + " means " + (kindAliases[$0] ?? $0) }.joined() + ".")])
-        let weekdays: JSONValue = .object(["oneOf": .array([text, .object(["type": .string("integer")]),
-            .object(["type": .string("array"), "items": number])]),
-            "description": .string("Weekday names (mon…sun, weekdays, weekends) or numbers 1=Monday…7=Sunday; list, comma-separated or space-separated.")])
-        var fields: [String: JSONValue] = ["type": kind, "kind": kind,
-            "at": .object(["type": .array([.string("number"), .string("string")]),
-                "description": .string("H or HH:MM for daily/weekly/monthly; ISO or local date/time for a single moment.")]),
-            "time": number, "run_at": text, "runAt": text,
-            "expression": ToolSchema.strSchema("Five-field cron expression, on the Mac's local clock."), "cron": text,
-            "weekdays": weekdays, "weekday": weekdays]
-        for name in ["seconds", "minutes", "hours", "days", "interval_seconds", "intervalSeconds",
-                     "hour", "minute", "day", "monthday", "monthDay"] { fields[name] = number }
-        return .object(["description": .string("""
-            Omit it and the work goes now. Strings: when_user_messages [door: \(MyQueue.Door.listed)], when_user_here, when_user_away, \
-            on_news <words>, on <signal>, after_card <id>, at \
-            <ISO time>, a local date/time with optional weekday (Sun Nov 1 at 06:00), in N seconds|minutes|hours|days, every <cron>, every N \
-            minutes|hours|days. Objects name a rhythm type/kind, or cron/expression; {at:<ISO/local time>} names one moment, with or without type once or \
-            at; an amount (seconds, minutes, hours, days, intervalSeconds) without a rhythm type is one moment that far from now. Local words use \
-            the system date reader in the Mac's zone; ambiguous readings refuse with their interpretation. Rhythm defaults and cross-field timing are checked \
-            by the clock.
-            """),
-            "oneOf": .array([text, .object(["type": .string("object"), "properties": .object(fields),
-                "additionalProperties": .bool(true)])])])
+        let one = [ToolSchema.strSchema(), ToolSchema.obj([("type", .string("object"))]), ToolSchema.obj([("type", .string("integer"))])]
+        return .object(["doorForm": .string("any"), "anyOf": .array(one + [
+            .object(["type": .string("array"), "minItems": .int(1), "items": .object(["anyOf": .array(one)])])
+        ])])
     }()
 
-    public static func rhythm(_ value: JSONValue, zone: TimeZone = .current) -> JSONValue? {
+    public static func rhythm(_ value: JSONValue, zone: TimeZone = .current) throws -> JSONValue? {
         var fields: [String: JSONValue]
         switch value {
         case .object(let object): fields = object
@@ -434,7 +414,7 @@ extension SchedulerJobNormalizer {
             fields["kind"] = nil
         }
         guard fields["type"] != nil || fields["kind"] != nil, rhythmKinds.contains(scheduleType(fields)) else { return nil }
-        guard (try? nextFromSchedule(fields, afterEpoch: Date().timeIntervalSince1970, now: { Date() }, zone: zone)) != nil else { return nil }
+        _ = try nextFromSchedule(fields, afterEpoch: Date().timeIntervalSince1970, now: { Date() }, zone: zone)
         return .object(fields)
     }
 

@@ -71,8 +71,9 @@ extension ZoneHand {
             let batch = Array(rest.prefix(count))
             try await road.transport.saveZone(batch.map { $0.thing }, removing: leaving.map(ZoneName.page), in: road.zone)
             guard self.road === road else { throw CancellationError() }
-            for page in batch { try road.store.setNote(Self.pageNote + page.id, page.mark) }
-            for id in leaving { try road.store.setNote(Self.pageNote + id, nil) }
+            var notes: [(String, String?)] = batch.map { (Self.pageNote + $0.id, $0.mark) }
+            for id in leaving { notes.append((Self.pageNote + id, nil)) }
+            try road.store.setNotes(notes)
             rest = rest.dropFirst(count)
             leaving = []
         }

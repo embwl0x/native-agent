@@ -8,7 +8,7 @@ import NativeAgentShared
 // Blueprint: | `NativeContextFlowRuntime+QueryEmbedding.swift` | `NativeContextFlowRuntime`: actor-owned joined embeddings and epoch-checked cache |
 
 extension NativeContextFlowRuntime {
-    public func beginQueryEmbedding(_ text: String, incoming: (turn: Turn, ownWords: String?)?) async -> ContextQueryEmbeddingTicket? {
+    public func beginQueryEmbedding(_ text: String, incoming: Turn?) async -> ContextQueryEmbeddingTicket? {
         let epoch = semanticQueryEpoch
         let query = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !query.isEmpty else { return nil }
@@ -60,23 +60,8 @@ extension NativeContextFlowRuntime {
             return ContextQueryEmbeddingTicket(
                 unavailable: "Saved identity is unreadable: \(error.localizedDescription). \(PersonaCompiler.profileRepairInstruction)")
         }
-        func namedReading(_ words: String) -> String? {
-            guard let incoming, let names else { return nil }
-            return MemoryRecallQueryExpansion.rewriteIncoming(words, names: names, turn: incoming.turn)
-        }
-        let own = (incoming?.ownWords).map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.flatMap { $0.isEmpty || $0 == query ? nil : $0 }
-        let named = incoming?.ownWords == nil ? namedReading(query) : nil
-        var asked: [(kind: ContextMemoryRecallScore.Reading, text: String)] = [], unasked = 0
-        let wanted: [(kind: ContextMemoryRecallScore.Reading, words: String?)] = [
-            (.message, query), (.messageNamed, named), (.ownWords, own), (.ownWordsNamed, own.flatMap { namedReading($0) }),
-        ]
-        for (kind, words) in wanted {
-            guard let words else { continue }
-            let passages = await memory.queryPassages(of: words)
-            let spread = Self.spread(passages)
-            unasked += passages.count - spread.count
-            asked += spread.map { (kind: kind, text: $0) }
-        }
+        let whole = await memory.queryPassages(of: query)
+        let asked = Self.spread(whole), unasked = whole.count - asked.count
         guard epoch == semanticQueryEpoch, !Task.isCancelled else {
             return ContextQueryEmbeddingTicket(unavailable: Self.retiredSemanticQueryCause)
         }
@@ -85,11 +70,12 @@ extension NativeContextFlowRuntime {
             return ContextQueryEmbeddingTicket(unavailable: "the memory-search model named no vector space")
         }
         let key = ContextStableID.digest(parts: [
-            "semantic-query-v3",
+            "semantic-query-v4",
             embeddingEpoch,
             normalized,
-        ] + asked.flatMap { [$0.kind.rawValue, $0.text] } + ["participants"] + participants)
-        if let cached = semanticQueryCache[key] {
+        ] + asked + ["participants"] + participants)
+        if var cached = semanticQueryCache[key] {
+            for (passage, vector) in zip(asked, cached.readings.message) { cached.passages[Data(passage.utf8)] = vector }
             touchSemanticQueryCacheKey(key)
             let ticket = ContextQueryEmbeddingTicket()
             ticket.publish(cached)
@@ -104,20 +90,23 @@ extension NativeContextFlowRuntime {
         semanticQueryTickets[key] = ticket
         let modelID = runtime.modelId
         let taskID = UUID()
-        let turn = incoming?.turn, passages = asked, skipped = unasked
+        let turn = incoming, passages = asked, skipped = unasked
         semanticQueryTasks[taskID] = Task(priority: .userInitiated) { [weak self, memory] in
             let result: Result<ContextQueryEmbeddingValue, Error>
             var refused = 0
             do {
-                let read = try await Self.read(passages.map(\.text), of: memory, epoch: embeddingEpoch)
-                func vectors(_ kind: ContextMemoryRecallScore.Reading) -> [[Float]] {
-                    zip(passages, read.vectors).compactMap { $0.kind == kind ? $1 : nil }
-                }
-                refused = read.vectors.count { $0 == nil }
-                let value = ContextQueryEmbeddingValue(
-                    readings: ContextQueryReadings(message: vectors(.message), messageNamed: vectors(.messageNamed),
-                        ownWords: vectors(.ownWords), ownWordsNamed: vectors(.ownWordsNamed)),
+                let keys = passages.map { Data($0.utf8) }
+                var seen = Set<Data>()
+                let unique = keys.indices.filter { seen.insert(keys[$0]).inserted }
+                let read = try await Self.read(unique.map { passages[$0] }, of: memory, epoch: embeddingEpoch)
+                var byText: [Data: [Float]] = [:]
+                for (index, vector) in zip(unique, read.vectors) { byText[keys[index]] = vector }
+                let ordered = keys.map { byText[$0] }
+                refused = ordered.count { $0 == nil }
+                var value = ContextQueryEmbeddingValue(
+                    readings: ContextQueryReadings(message: ordered.compactMap { $0 }),
                     participants: participants, modelFingerprint: embeddingEpoch, modelID: modelID)
+                value.passages = byText
                 guard value.isUsable else {
                     throw NativeSemanticQueryError(detail: read.refusal ?? "The query batch contains malformed readings.")
                 }
@@ -186,7 +175,9 @@ extension NativeContextFlowRuntime {
     }
 
     private func cacheSemanticQuery(_ value: ContextQueryEmbeddingValue, key: String) {
-        semanticQueryCache[key] = value
+        var cached = value
+        cached.passages = [:]
+        semanticQueryCache[key] = cached
         touchSemanticQueryCacheKey(key)
         while semanticQueryCacheOrder.count > 32 {
             let evicted = semanticQueryCacheOrder.removeFirst()
@@ -197,5 +188,12 @@ extension NativeContextFlowRuntime {
     private func touchSemanticQueryCacheKey(_ key: String) {
         semanticQueryCacheOrder.removeAll { $0 == key }
         semanticQueryCacheOrder.append(key)
+    }
+}
+
+extension NativeContextFlowRuntime {
+    public func selected(_ candidates: [ContextAtomDraft], hearing words: String, rarity: [String: Double], reading: ContextQueryEmbeddingValue) async throws -> Set<ContextAtomID> {
+        guard let coordinator else { throw ContextTurnPreparationError.coordinatorNotStarted }
+        return try await coordinator.selected(candidates, hearing: words, rarity: rarity, reading: reading)
     }
 }

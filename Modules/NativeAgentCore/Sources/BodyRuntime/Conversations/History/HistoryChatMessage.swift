@@ -6,6 +6,17 @@ import SenseCore
 
 public struct HistoryChatMessage: Sendable, Codable {
     let row: SavedRow
+    var foldedReply: LaidHistory.Speech.Utterance?
+    private(set) var address: String?
+
+    func addressed(_ label: String) -> Self {
+        var copy = self
+        copy.address = label
+        return copy
+    }
+
+    func sameReading(as other: Self) -> Bool { mark == other.mark && address == other.address }
+
     private enum CodingKeys: String, CodingKey { case role, content, timestamp, extras }
 
     public var role: String { row.line.role }

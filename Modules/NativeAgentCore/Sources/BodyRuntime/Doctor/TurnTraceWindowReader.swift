@@ -27,7 +27,7 @@ struct TurnTraceScanSummary: Sendable {
     var isEmptyFeed: Bool { eventsRead == 0 && unreadableRows == 0 }
 
     var windowCovered: String {
-        "record queried from \(NativeTimestampFormat.plainZulu(from)) through \(NativeTimestampFormat.plainZulu(through))"
+        "record queried from \(NativeTimestampFormat.local(from)) through \(NativeTimestampFormat.local(through))"
             + "; \(eventsRead) event(s) read over \(observedDays) day(s) with matching events"
     }
 

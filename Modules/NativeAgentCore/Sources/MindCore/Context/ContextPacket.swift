@@ -156,6 +156,22 @@ public struct ContextPacket: Codable, Equatable, Sendable {
 
     public var characterCount: Int { budget.usedCharacters }
 
+    static func survivors(_ items: [ContextPacketItem], excluding ids: Set<ContextAtomID>) -> [ContextPacketItem] {
+        var leads: [ContextAtomID: ContextAtomID] = [:]
+        var kept: [ContextPacketItem] = []
+        for var item in items where !ids.contains(item.pointer.atomID) {
+            let group = item.closeTo ?? item.pointer.atomID
+            item.closeTo = leads[group]
+            if item.closeTo == nil { leads[group] = item.pointer.atomID }
+            kept.append(item)
+        }
+        return kept
+    }
+
+    static func associationCost(_ pointer: ContextAtomPointer, first: Bool) -> Int {
+        pointer.lazyLine.count + (first ? "\n\n# Deeper context\n".count : 1)
+    }
+
     public var associationPointers: [ContextAtomPointer] {
         let ids = Set(receipt.memoryRecall.compactMap { $0.associationSeed == nil ? nil : $0.atomID })
         return expandablePointers.filter { ids.contains($0.atomID) }

@@ -9,7 +9,7 @@ import NativeAgentShared
 
 extension SlackSocketModeLoop {
     public func recoverReply(_ response: ChatResponse, originRunId: String,
-                             route: AgentBridgeCompletionRoute? = nil) async throws -> String {
+                             route: AgentBridgeCompletionRoute? = nil, priorVerdict: String? = nil) async throws -> String {
         var indexed = try await deliveryJournal.answerRecord(runId: response.runId, originRunId: originRunId)
         if response.isSilentCompletion {
             if let indexed, let session = response.sessionId {
@@ -20,14 +20,11 @@ extension SlackSocketModeLoop {
             return "completed"
         }
         if indexed == nil, let route, let session = response.sessionId, let channel = route.destinationId, !channel.isEmpty {
-            let inbound = SlackInboundMessage(eventId: "answer:" + response.runId, teamId: config.teamId ?? "",
-                channelId: channel, userId: route.requesterUserId ?? "", eventType: "answer", text: "",
-                ts: "", threadTs: route.threadId, channelType: nil,
-                isDirectMessage: channel.hasPrefix("D"), files: [], opensReplyThread: false)
+            let inbound = SlackInboundMessage.answer(response.runId, team: config.teamId ?? "", channel: channel,
+                user: route.requesterUserId, thread: route.threadId)
             try requireReplyAuthorization(for: inbound)
-            indexed = try await deliveryJournal.reserveReply(inbound,
-                reply: Self.preparedReply(text: Self.replyText(response), attachments: response.attachments ?? []),
-                runId: response.runId, sessionId: session)
+            indexed = try await deliveryJournal.reserveReply(inbound, reply: Self.preparedReply(response),
+                runId: response.runId, sessionId: session, priorVerdict: priorVerdict)
         }
         guard let indexed else {
             throw SlackInboundJournalError.missingClaim(response.runId)
@@ -37,7 +34,7 @@ extension SlackSocketModeLoop {
         let eventId = indexed.inbound.eventId
         guard await deliveryJournal.acquireHandler(eventId: eventId) else { return "owed" }
         do {
-            let verdict = try await recoverClaimedReply(response, eventId: eventId)
+            let verdict = try await recoverClaimedReply(response, eventId: eventId, priorVerdict: priorVerdict)
             await deliveryJournal.releaseHandler(eventId: eventId)
             return verdict
         } catch {
@@ -46,7 +43,7 @@ extension SlackSocketModeLoop {
         }
     }
 
-    private func recoverClaimedReply(_ response: ChatResponse, eventId: String) async throws -> String {
+    private func recoverClaimedReply(_ response: ChatResponse, eventId: String, priorVerdict: String?) async throws -> String {
         guard let record = try await deliveryJournal.record(eventId: eventId),
               let session = response.sessionId, record.assistantSessionId == session else {
             throw SlackInboundJournalError.missingClaim(response.runId)
@@ -70,22 +67,21 @@ extension SlackSocketModeLoop {
         if record.assistantRunId != response.runId {
             guard record.phase.isTerminal else { return "owed" }
             try await deliveryJournal.prepareSuccessor(eventId: record.inbound.eventId,
-                response: Self.preparedReply(text: Self.replyText(response), attachments: response.attachments ?? []),
-                runId: response.runId, sessionId: session)
-        }
-        if record.assistantRunId == response.runId,
-           record.phase == .generating || record.phase == .claimed || record.phase == .interrupted {
-            _ = try await deliveryJournal.prepare(
-                eventId: record.inbound.eventId,
-                reply: Self.preparedReply(text: Self.replyText(response), attachments: response.attachments ?? [])
-            )
+                response: Self.preparedReply(response),
+                runId: response.runId, sessionId: session, priorVerdict: priorVerdict)
+        } else if priorVerdict != nil || [.generating, .claimed, .interrupted].contains(record.phase) {
+            _ = try await deliveryJournal.prepare(eventId: eventId, reply: Self.preparedReply(response), priorVerdict: priorVerdict)
         }
         guard await handleClaimedInbound(inbound) else { return "owed" }
         guard let settled = try await deliveryJournal.record(eventId: record.inbound.eventId),
               settled.assistantRunId == response.runId else {
             throw SlackInboundJournalError.missingClaim(response.runId)
         }
-        return Self.replyVerdict(settled)
+        let verdict = Self.replyVerdict(settled)
+        if priorVerdict != nil {
+            await settleRecordedDelivery(sessionId: session, runId: response.runId, verdict: verdict, inbound: inbound)
+        }
+        return verdict
     }
 
     static func replyVerdict(_ record: SlackInboundDeliveryRecord) -> String {
@@ -97,23 +93,27 @@ extension SlackSocketModeLoop {
         }
     }
 
-    static func preparedReply(text: String, attachments: [MultimodalAttachment]) -> SlackPreparedReply {
+    static func preparedReply(_ response: ChatResponse) -> SlackPreparedReply {
+        let ending: String?
+        switch response.terminalState {
+        case .stopped?: ending = "Stopped."
+        case .failed?: ending = response.statusDetail ?? "Couldn't finish the reply."
+        default: ending = nil
+        }
+        return preparedReply(output: response.output, ending: ending, attachments: response.attachments ?? [])
+    }
+
+    static func preparedReply(output: String, ending: String?, attachments: [MultimodalAttachment],
+                              notice: String? = nil) -> SlackPreparedReply {
+        let failedBeforeAnswer = ending != nil && output.isEmpty
+        let text = (notice.map { $0 + "\n\n" } ?? "") + [output, ending].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: "\n\n")
         let wordless = text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         let uploads = uploadable(attachments).map {
             SlackPreparedUpload(path: $0.path ?? "", name: $0.name ?? URL(fileURLWithPath: $0.path ?? "").lastPathComponent,
                 mime: $0.mime, wordsBefore: wordless ? nil : $0.wordsBefore)
         }
-        return .make(text: wordless && !uploads.isEmpty ? uploads.map(\.name).joined(separator: ", ") : text, uploads: uploads)
-    }
-
-    static func replyText(_ response: ChatResponse) -> String {
-        let ending: String
-        switch response.terminalState {
-        case .stopped?: ending = "Stopped."
-        case .failed?: ending = response.statusDetail ?? "Couldn't finish the reply."
-        default: return response.output
-        }
-        return [response.output, ending].filter { !$0.isEmpty }.joined(separator: "\n\n")
+        return .make(text: wordless && !uploads.isEmpty ? uploads.map(\.name).joined(separator: ", ") : text,
+                     uploads: uploads, failedBeforeAnswer: failedBeforeAnswer)
     }
 
     func settleRecordedDelivery(sessionId: String?, runId: String?, verdict: String, inbound: SlackInboundMessage) async {

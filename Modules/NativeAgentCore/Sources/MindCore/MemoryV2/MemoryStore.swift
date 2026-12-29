@@ -159,8 +159,6 @@ public actor MemoryStore {
         return try await embedOneWithEpoch(text)
     }
 
-    package static let vectorPendingKey = "vector_pending"
-
     func residentEmbeddingEpoch() throws -> MemoryEmbeddingEpoch? {
         guard let managed = embedder as? ManagedEmbeddingProvider else { return try embedder?.embeddingEpoch }
         return try managed.residentEmbeddingEpoch
@@ -222,12 +220,6 @@ public actor MemoryStore {
         } else {
             _ = try await embedder.embed(["warmup"])
         }
-    }
-
-    public func embedForDerivedContext(_ texts: [String]) async throws -> [[Float]] {
-        guard let embedder else { throw MemoryV2Error.storageUnavailable }
-        guard !texts.isEmpty else { return [] }
-        return try await embedder.embed(texts)
     }
 
     public func embedForDerivedContextWithEpoch(_ texts: [String]) async throws -> MemoryEmbeddingBatch {

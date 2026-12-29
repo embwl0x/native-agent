@@ -1,5 +1,6 @@
 import NativeAgentShared
 import SwiftUI
+import UIKit
 // Blueprint: | `ChatNotices.swift` | The chat's notices under its header (sync, chat, spoken reply, and a conversation that could not be read), newest first in the phone's notice lane; the store's shared-item notice said in the user's words when this install has no shared storage, its cause kept for Diagnostics |
 
 struct ChatNotices: View {
@@ -45,6 +46,16 @@ struct ChatNotices: View {
                 onDismiss: { store.dismissErrorBanner() }
             ))
         }
+        if let denied = PhoneRequests.shared.denied {
+            banners.append(AliveNoticeItem(
+                id: "permission", message: "\(denied.rawValue) access is off. You can allow it in \(PhoneDevice.name) Settings.",
+                systemImage: "hand.raised", dismissLabel: "Dismiss permission notice",
+                action: ("Open Settings", {
+                    if let url = URL(string: UIApplication.openSettingsURLString) { UIApplication.shared.open(url) }
+                }),
+                onDismiss: { PhoneRequests.shared.denied = nil }
+            ))
+        }
         if let speechErr = voiceOutput.error {
             banners.append(AliveNoticeItem(
                 id: "speech", message: speechErr, systemImage: "speaker.slash",
@@ -60,7 +71,7 @@ enum ChatNoticeWords {
     static let sharingUnavailable = (try? SharedChatInbox.container()) == nil
     private static let sharedItemWaiting = "Shared item is still waiting: "
     private static let sharingWords = """
-        Items shared from other apps can't reach me in this install of NativeAgent. Diagnostics on this iPhone has the cause.
+        Items shared from other apps can't reach me in this install of NativeAgent. Diagnostics on this \(PhoneDevice.name) has the cause.
         """
 
     static func shown(_ banner: String) -> String {

@@ -2,7 +2,7 @@ import Darwin
 import Foundation
 import SwiftUI
 import NativeAgentShared
-// Blueprint: | `iCloudSyncEngine+Commands.swift` | Signed phone commands for Mac controls, settings and provider selection |
+// Blueprint: | `iCloudSyncEngine+Commands.swift` | Signed phone commands for Desk edits, face outcomes, Inbox decisions, Mac controls, settings and provider selection |
 
 extension iCloudSyncEngine {
     func sendTableEdit(_ edit: TableElementEdit, openingText: String?, observeDispatch: @escaping @MainActor (String?) -> Void) async throws -> String {
@@ -67,7 +67,7 @@ extension iCloudSyncEngine {
         await refreshPages()
         guard pairing == AgentNameCache.fingerprint(pairingStore?.iCloudPairingSecret) else { throw SyncError.notSigned }
         if let read = heldDecision(id: id, approve: approve, shown: shown, pairing: pairing) { return read }
-        throw SyncError.unsupported("Read this page on the phone before acting on its row.")
+        throw SyncError.unsupported("Read this page on the \(PhoneDevice.name) before acting on its row.")
     }
 
     private func heldDecision(id: String, approve: Bool, shown: String?, pairing: String) -> (row: PartFace.Row, submission: FaceActSubmission)? {

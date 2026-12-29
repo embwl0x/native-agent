@@ -178,7 +178,7 @@ public enum ProviderWire {
         return !NetworkAddress.loopback(host.trimmingCharacters(in: CharacterSet(charactersIn: "[]")))
     }
 
-    public static func open(_ session: URLSession, _ request: URLRequest, call: LLMCall, authorize: (@Sendable () throws -> Void)? = nil) async throws
+    public static func open(_ session: URLSession, _ request: URLRequest, call: LLMCall, owner: String?, authorize: (@Sendable () throws -> Void)? = nil) async throws
         -> (ProviderHTTPBytes, URLResponse) {
         try Task.checkCancellation()
         var request = request
@@ -195,7 +195,7 @@ public enum ProviderWire {
         call.lifetime.sending?()
         TurnTraceBus.fireFromContext(kind: "provider.httpRequestStarted", surface: call.surface,
             payload: .object(["request": .string(requestID), "requestBodyBytes": .int(Int64(request.httpBody?.count ?? 0))]), turn: call.turn)
-        call.sentCredential?.sending(request)
+        call.sentCredential?.sending(request, owner: owner)
         LLMCallTraceRecorder.requestRecorded?.withLock { $0.requestID = requestID }
         let response = try await transfer.open(requiresNetworkPath: requiresNetworkPath(request.url))
         call.lifetime.response?(response)

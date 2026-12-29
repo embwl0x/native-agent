@@ -112,14 +112,14 @@ extension NativeCognitionRuntime {
 
     public func subconsciousRuntimeState() async -> NativeSubconsciousRuntimeState {
         let configuration = await substrate.configurationSnapshot()
-        let organism = await organismKernel.snapshot()
+        let organismEnabled = await organismKernel.isEnabled
         return NativeSubconsciousRuntimeState(
             enabled: configuration.enabled,
             capsuleEnabled: configuration.capsuleInjectionEnabled,
             backgroundEnabled: configuration.backgroundMicrocyclesEnabled,
             reflectionEnabled: configuration.reflectiveCallsEnabled,
             reflectionBudget: configuration.dailyReflectionCallBudget,
-            organismEnabled: organism.enabled,
+            organismEnabled: organismEnabled,
             suspended: configuration.enabled ? [] : suspendedActivities(defaults: preferenceDefaults)
         )
     }

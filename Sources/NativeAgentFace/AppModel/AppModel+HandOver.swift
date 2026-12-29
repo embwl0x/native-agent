@@ -14,14 +14,16 @@ extension AppModel {
         let chat = hud.isOn ? hud.takeHandOver(avoiding: handed.subject) : nil
         let session = (hud.isOn ? nil : ShotgunController.shared.comeForward()) ?? activeChatSessionId
         let hand = hands[session], draft = composerDraft(for: session)
-        if let thing = handed.thing {
-            if !draft.hasVisibleText || draft.text == hand.cameWith.asking { hand.cameWith.pictures.forEach { discardAttachment($0, in: session) } }
-            hand.take(thing)
-            hand.cameWith = ([], handed.asking)
-        }
-        for file in handed.files { ChatAttachmentTypeResolver.attachLocalFile(file, to: self, sessionId: session) }
-        hand.cameWith.pictures += handed.pictures.map { ChatAttachmentTypeResolver.attachPicture($0, to: self, sessionId: session) }
-        if let asking = handed.asking { draft.offer(asking) }
+        let replacing = handed.thing != nil && draft.untouchedOffer != nil && !draft.dictating
+        if replacing { draft.untouchedOffer?.pictures.forEach { discardAttachment($0, in: session) } }
+        if let thing = handed.thing { hand.take(thing) }
+        let files = handed.files.map { ChatAttachmentTypeResolver.attachLocalFile($0, to: self, sessionId: session) }
+        let pictures = handed.pictures.map { ChatAttachmentTypeResolver.attachPicture($0, to: self, sessionId: session) }
+        if handed.asking != nil || (handed.thing != nil && !pictures.isEmpty) {
+            draft.offer(handed.asking, pictures: pictures)
+        } else if replacing { draft.offer(nil) }
+        if chat != nil { hud.handedOver = HUDHandOver(session: session, thing: handed.thing, files: files + pictures) }
+        picture.keepWords(in: session)
         return chat
     }
 

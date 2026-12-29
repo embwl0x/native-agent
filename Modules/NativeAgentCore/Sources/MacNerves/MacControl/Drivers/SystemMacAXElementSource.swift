@@ -27,7 +27,7 @@ public final class SystemMacAXElementSource: MacAXElementSource {
                 for reference in state.table.values {
                     let element = reference.element
                     var owner: pid_t = 0
-                    if AXUIElementGetPid(element, &owner) == .success, owner == pid {
+                    if unsafe AXUIElementGetPid(element, &owner) == .success, owner == pid {
                         _ = AXUIElementSetMessagingTimeout(element, seconds)
                     }
                 }
@@ -38,7 +38,7 @@ public final class SystemMacAXElementSource: MacAXElementSource {
         state.withLock { state in
             guard !state.messagingTimeouts.isEmpty else { return }
             var pid: pid_t = 0
-            if AXUIElementGetPid(element, &pid) == .success,
+            if unsafe AXUIElementGetPid(element, &pid) == .success,
                let seconds = state.messagingTimeouts[pid] {
                 _ = AXUIElementSetMessagingTimeout(element, seconds)
             }
@@ -124,8 +124,7 @@ public final class SystemMacAXElementSource: MacAXElementSource {
         }
         let document = MacAXAttributeRead.copyString(rawWindow, kAXDocumentAttribute, context: context)
         guard document == nil || document!.count <= 1024 else { return unsupported("document_identity_over_budget") }
-        let percept = MacPerceptionCompiler.compile(snapshot: snapshot,
-            secretContext: MacScreenViewTextRedaction.nodeSecretContext(snapshot.nodes), app: app,
+        let percept = MacPerceptionCompiler.compile(.init(snapshot), app: app,
             windowTitle: attributes.title, focusPath: path)
         guard let focus = percept.focus else { return unsupported("focused_element_outside_capture") }
         let identity = MacAXWindowIdentity(pid: pid, index: nil, role: attributes.role,
@@ -312,14 +311,9 @@ public final class SystemMacAXElementSource: MacAXElementSource {
     }
     public func windowRoot(pid: Int32, titled title: String, context: MacOperationContext) -> MacAXElementRef? {
         guard !PersonOnlyWindows.isOwnProcess(pid), NSRunningApplication(processIdentifier: pid) != nil else { return nil }
-        let wanted = title.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !wanted.isEmpty else { return nil }
-        let matches = MacAXWindowInventory.read(pid: pid, context: context).map(prepareForRead).filter { window in
-            Self.isWindow(window, context: context)
-                && MacAXAttributeRead.copyString(window, kAXTitleAttribute, context: context)?
-                    .trimmingCharacters(in: .whitespacesAndNewlines).caseInsensitiveCompare(wanted) == .orderedSame
-        }
-        guard matches.count > 1 else { return matches.first.map(mint) }
+        let windows = MacAXWindowInventory.read(pid: pid, context: context).map(prepareForRead).filter { Self.isWindow($0, context: context) }
+        let (matches, exact) = MacControl.windows(windows, titled: title) { MacAXAttributeRead.copyString($0, kAXTitleAttribute, context: context) }
+        guard exact, matches.count > 1 else { return matches.count == 1 ? mint(matches[0]) : nil }
         let shown = matches.filter { MacAXAttributeRead.copyBool($0, kAXMinimizedAttribute, context: context) != true }
         return shown.count == 1 ? mint(shown[0]) : nil
     }
@@ -362,7 +356,7 @@ public final class SystemMacAXElementSource: MacAXElementSource {
         MacAXExecutionLane.sync {
         guard let root = element(rootRef) else { return nil }
         var pid: pid_t = 0
-        guard AXUIElementGetPid(root, &pid) == .success else { return nil }
+        guard unsafe AXUIElementGetPid(root, &pid) == .success else { return nil }
         guard !PersonOnlyWindows.isOwnProcess(pid) else { return nil }
         let appElement = AXUIElementCreateApplication(pid)
         guard let focused = MacAXAttributeRead.copyElement(appElement, kAXFocusedUIElementAttribute, context: context) else { return nil }
@@ -392,7 +386,7 @@ public final class SystemMacAXElementSource: MacAXElementSource {
             if role == "AXColumn", let table = try MacAXAttributeRead.checkedRaw(element, kAXParentAttribute, context: context),
                CFGetTypeID(table) == AXUIElementGetTypeID() {
                 var rows: CFIndex = 0
-                if AXUIElementGetAttributeValueCount(table as! AXUIElement, kAXRowsAttribute as CFString, &rows) == .success, rows > 0 { return true }
+                if unsafe AXUIElementGetAttributeValueCount(table as! AXUIElement, kAXRowsAttribute as CFString, &rows) == .success, rows > 0 { return true }
             }
             guard !role.isEmpty, !Self.containerRoles.contains(role),
                   let frame = try MacAXAttributeRead.checkedFrame(element, context: context), frame.w > 0, frame.h > 0 else { return false }
@@ -459,7 +453,7 @@ public final class SystemMacAXElementSource: MacAXElementSource {
         }
         if typeID == CFNumberGetTypeID() {
             var double = 0.0
-            guard CFNumberGetValue((raw as! CFNumber), .doubleType, &double) else { return nil }
+            guard unsafe CFNumberGetValue((raw as! CFNumber), .doubleType, &double) else { return nil }
             if double == double.rounded(), abs(double) < 1e15 {
                 return String(Int64(double))
             }

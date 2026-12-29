@@ -24,7 +24,8 @@ extension AppActions {
         .fold("agent_message", "agents", subject: ["agent"], argumentNames: ["agent": ["to"]], answer: ["reply"],
               whole: ["reply": ["reply_truncated": .bool(false), "completed": .bool(true)]]),
         .fold("agent_read", "agents", ways: [.init("job", ["job"]), .init("wait", ["await_jobs"]),
-              .init("thread", ["agent"]), .init("send", ["exchange"]), .init("exact", ["conversation_id"])], read: true, brief: "job for work, agent for a thread", answer: ["exchanges"],
+              .init("thread", ["agent"]), .init("send", ["exchange"]), .init("exact", ["conversation_id"]), .init("", ["message_id"]), .init("", ["cursor"]),
+              .init("", ["task_id"]), .init("", ["conversation"])], read: true, argumentNames: ["exchange": ["id"]], brief: "Work or messages by id", answer: ["exchanges"],
               whole: ["exchanges": ["next_cursor": .null, "clipped": .bool(false)]], looked: ["elapsed_seconds"]),
         AppAction("codex.sessions", "agents", "Find local Codex chats: standing, last ask and outcome. One match includes its story",
                   [.optional("agent", .thing(AgentContactEntry.self)), .optional("search"), .optional("archived", .boolean), .optional("limit", .integer), .optional("cursor")], answers: CodexThreads.self,
@@ -37,7 +38,7 @@ extension AppActions {
                   [.required("thread", .thing(CodexThread.self)), .optional("agent", .thing(AgentContactEntry.self)), .optional("client_id"), .optional("archived", .boolean),
                    .optional("limit", .integer), .optional("cursor"), .optional("since")], answers: CodexThread.self, subject: ["thread"],
                   capabilities: [.toolCall, .appDataRead, .processSpawn], warn: """
-                      Thread ID or unique prefix from codex.sessions. Newest first. since: prior through for updates. Page with next_cursor. \
+                      Thread ID or unique prefix from codex.sessions. Newest first. since: a time, or the prior through for updates. Page with next_cursor. \
                       Open one exchange with its cursor and limit 1. client_id checks up to four pages for a queued reply, then next_call continues. \
                       Saved status cannot prove another window has stopped.
                       """, brief: "client_id checks a queued reply", tool: "codex_sessions", read: true, answer: ["exchanges"],
@@ -68,8 +69,8 @@ extension AppActions {
                   [.required("session", .thing(ClaudeSession.self)), .optional("limit", .integer), .optional("cursor"), .optional("after"), .optional("since")], answers: ClaudeSession.self, subject: ["session"],
                   capabilities: [.toolCall, .appDataRead],
                   warn: """
-                      Session ID or unique prefix from claude.sessions. Newest first. since: prior through for updates. Page with next_cursor. \
-                      Open one exchange with its cursor and limit 1. Use read_with from claude.send to check the saved reply.
+                      Session ID or unique prefix from claude.sessions. Newest first. since: a time, or the prior through for updates. Page with next_cursor. \
+                      Open one exchange with its cursor and limit 1; earlier_cursor opens what was said before its lines. Check a send with its job’s agent.read.
                       """, tool: "claude_sessions", read: true, answer: ["exchanges"],
                   whole: ["exchanges": ["status": .string("ok"), "next_cursor": .null, "clipped": .bool(false)]]).holding(.others("agent session")),
         AppAction("claude.send", "agents", "Send one message to a Claude Code session; an exact loaded one",
@@ -88,8 +89,11 @@ extension AppActions {
                       """,
                   brief: "time alone for a whole entry", tool: "claude_worklog", read: true).holding(.others("agent session")),
         .fold("agent_connect", "agents"),
-        AppAction("agent.rename", "agents", "Rename an agent: call it by a new name or nickname when the user asks; its identity and handles stay the same",
-                  [.required("agent", .thing(AgentContactEntry.self)), .required("name")], answers: AgentRenamed.self, subject: ["agent"], tool: "agent_connect", scope: "call it name it nickname rename an agent"),
+        AppAction("agent.rename", "agents", """
+            Rename an agent, or keep what else the user calls it: also_called is every nickname, understood wherever its name is; its identity \
+            and handles stay the same
+            """,
+                  [.required("agent", .thing(AgentContactEntry.self)), .optional("name"), .optional("also_called", .strings)], answers: AgentRenamed.self, subject: ["agent"], tool: "agent_connect", scope: "call it name it nickname rename an agent"),
         AppAction("agent.recipe", "agents", "Read how an agent connects; its host's recipe and the version a write replaced; omit host for all hosts",
                   [.optional("host", .thing(RecipeEntry.self))], answers: RecipeRead.self, subject: ["host"],tool: "agent_contacts", read: true),
         AppAction("agent.recipe_write", "agents", """
@@ -121,8 +125,8 @@ extension AppActions {
                   tool: "agent_job", schema: agentJobSchema),
         AppAction("agent.accept", "agents", "Accept a verified ending from agent.read or a return. Give the observation relied on as basis.",
                   [.required("ending"), .optional("attempt"), .optional("basis")], answers: JobRuling.self, subject: ["ending"], capabilities: [.appDataWrite, .toolCall], tool: "agent_job"),
-        AppAction("agent.release", "agents", "Let an agent's ended work go without accepting it; the exact ending and attempt from agent.read. Stopping never does this.",
-                  [.required("ending"), .required("attempt")], answers: JobRuling.self, subject: ["ending"], capabilities: [.appDataWrite, .toolCall], tool: "agent_job"),
+        AppAction("agent.release", "agents", "Let an agent's ended work go without accepting it; the exact ending and attempt from agent.read. Work I stopped myself is already let go.",
+                  [.required("ending"), .required("attempt"), .optional("basis")], answers: JobRuling.self, subject: ["ending"], capabilities: [.appDataWrite, .toolCall], tool: "agent_job"),
         AppAction("agent.check", "agents", "Run a finished job's own check once more when it was stopped, cut off or could not run; use check_again_with from agent.read. The work is not done again.",
                   [.required("job", .thing(JobEntry.self)), .required("attempt"), .optional("agent", .thing(AgentContactEntry.self))], answers: JobEntry.self, subject: ["job"], capabilities: [.appDataWrite, .processSpawn, .shell, .toolCall], tool: "agent_job"),
         AppAction("agent.apply", "agents", """
@@ -137,7 +141,7 @@ extension AppActions {
                   tool: "agent_job"),
         AppAction("agent.reply", "agents", "Bring in a contact's reply; from its connecting ability, answers as that contact in its conversation; done:false marks progress",
                   [.required("text"), .optional("done", .boolean), .optional("agent", .thing(AgentContactEntry.self)), .optional("exchange")], answers: AgentReplied.self, tool: "agent_message"),
-        .fold("delegation_status", "agents", read: true, brief: "detail now for sessions and jobs"),
+        .fold("delegation_status", "agents", read: true, brief: "detail now for sessions and jobs", looked: ["elapsed_seconds"]),
         ]
     }
 }

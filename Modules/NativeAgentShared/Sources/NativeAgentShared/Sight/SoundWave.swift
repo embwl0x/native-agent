@@ -127,7 +127,7 @@ public struct SoundWave: Sendable {
             let from = bar * heard.count / bars, to = max(from + 1, (bar + 1) * heard.count / bars)
             let peak = CGFloat(heard[from..<min(to, heard.count)].lazy.map(\.peak).max() ?? 0) / loudest
             let tall = max(wide, peak * Self.size.height * 0.84), x = CGFloat(bar) * 6 + 1
-            context.addPath(CGPath(roundedRect: CGRect(x: x, y: (Self.size.height - tall) / 2, width: wide, height: tall), cornerWidth: wide / 2,
+            unsafe context.addPath(CGPath(roundedRect: CGRect(x: x, y: (Self.size.height - tall) / 2, width: wide, height: tall), cornerWidth: wide / 2,
                                    cornerHeight: wide / 2, transform: nil))
         }
         context.fillPath()
@@ -154,9 +154,9 @@ struct Heard: Seeable {
     }
 
     var moments: [Double] { [first] }
-    var extent: String { String(format: "%.2f seconds", wave.seconds) }
+    var extent: String { unsafe String(format: "%.2f seconds", wave.seconds) }
     func holds(_ at: Double) -> Bool { at >= 0 && at <= wave.seconds }
-    func name(_ at: Double) -> String { at == 0 ? "the whole wave" : String(format: "%d:%05.2f", Int(at) / 60, at.truncatingRemainder(dividingBy: 60)) }
+    func name(_ at: Double) -> String { unsafe at == 0 ? "the whole wave" : String(format: "%d:%05.2f", Int(at) / 60, at.truncatingRemainder(dividingBy: 60)) }
 
     @concurrent func pictures(at moments: [Double], area: CGRect, side: Int) async throws -> [CGImage] {
         let picture = try wave.picture(of: area, side: side)

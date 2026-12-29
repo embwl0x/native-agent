@@ -1,7 +1,28 @@
 /* NativeAgent ability
-{"id": "native-mail", "kind": "ability", "version": 1, "face": {"page": "mail"}, "reach": {"capabilities": ["app_write:com.apple.mail", "computer_files"], "readPaths": ["~/Library/Mail"]}, "record": {"description": "Apple Mail through the door: list, search and read mail from Mail's local index and message files, rank senders, triage, mark read, archive, move to Trash, send, reply and save drafts through Mail's own Apple Events.", "actions": []}, "answers": {"mail.recent": {"summary": "Apple Mail inbox, sent or mailbox:\"drafts\" by recipient. Body via scope + message_id + expected_message_id + expected_account_id", "description": "List Apple Mail's inbox, sent or drafts metadata and exact mailbox totals; inbox_unread_by_category counts Primary, Transactions, Updates, Promotions and unclassified across the whole inbox. Primary is not proof of a human sender. Filtered or explicitly sorted lists cover all categories. message_id:<a mail> reads its body and attachments (filename, content_type, size in bytes, 1-based index). Read-only; requires Mail → Read permission.", "class": "read", "irreversible": false, "screen": false, "returns": {"messages": ["mail"], "count": "int", "scope": "str", "detail": "bool", "summary": "str", "has_more?": "bool", "next_offset?": "str", "matching_total?": "int", "mailbox_total?": "int", "sort?": "str", "account_coverage?": "str", "accounts_not_listed?": "any", "note?": "str", "message?": "str", "scope_read_as_account?": "str", "read_ref_note?": "str", "inbox_total?": "int", "inbox_unread?": "int", "inbox_unread_by_category?": "any", "category_note?": "str"}, "args": {"type": "object", "properties": {"limit": {"type": "integer", "description": "Maximum messages to return (1-50, default 10)."}, "scope": {"type": "string", "description": "Mailbox scope: inbox (default), sent or drafts; an account's name lists that account's inbox (with mailbox, that mailbox). Keep the same scope for continuation and message-body reads."}, "mailbox": {"type": "string", "enum": ["inbox", "sent", "drafts"], "description": "Alias for scope; both must agree when supplied together."}, "all_categories": {"type": "boolean", "description": "Inbox lists show Mail's Primary and Transactions categories; true lists Updates and Promotions too."}, "unread": {"type": "boolean", "description": "true selects unread messages, false selects read messages; omit for both."}, "sort": {"type": "string", "enum": ["newest", "oldest"], "description": "Date order; default newest. Keep unchanged for continuation."}, "offset": {"description": "Copy next_offset with the same filters and sort.", "anyOf": [{"type": "string"}, {"type": "integer", "minimum": 0, "maximum": 10000}, {"type": "object", "additionalProperties": {"type": "integer", "minimum": 0, "description": ""}}]}, "body_offset": {"type": "integer", "description": "Exact detail continuation offset from body_end, up to 2000000; omit initially."}, "message_id": {"thing": "mail", "description": "A mail, or its message_id: reads it, up to 16000 characters of body.", "anyOf": [{"type": "integer"}, {"type": "object", "required": ["message_id"], "properties": {"message_id": {}, "expected_message_id": {}, "expected_account": {}, "expected_account_id": {}, "position": {}, "scope": {}}}]}}, "required": [], "additionalProperties": false}}, "mail.search": {"description": "Search Apple Mail headers in inbox, sent or drafts, all categories. Other apps or webmail via mac.apps and mac.look. Filters: query, from, since, unread, category, attachment. Newest first. Returns matching_total, has_more, next_offset and metadata, plus up to five attachment_names per message when filtering attachments. Pass inbox rows to mail.mark_read. Mail Read.", "class": "read", "irreversible": false, "screen": false, "returns": {"messages": ["mail"], "count": "int", "scope": "str", "detail": "bool", "summary": "str", "has_more?": "bool", "next_offset?": "str", "matching_total?": "int", "mailbox_total?": "int", "sort?": "str", "account_coverage?": "str", "accounts_not_listed?": "any", "note?": "str", "message?": "str", "scope_read_as_account?": "str", "read_ref_note?": "str", "inbox_total?": "int", "inbox_unread?": "int", "inbox_unread_by_category?": "any", "category_note?": "str"}, "args": {"type": "object", "properties": {"query": {"anyOf": [{"type": "string"}, {"type": "array", "items": {"type": "string"}}], "description": "One search term or an array of terms matched with OR against mailbox subject and sender metadata. Example: [\"receipt\", \"order confirmation\"]. Keep the same terms for continuation."}, "from": {"type": "string", "description": "Sender name or address fragment, matched case and accents aside; combined with other filters using AND."}, "attachment": {"description": "true selects messages with any attachment; a nonempty string matches an attachment filename fragment, case and accents aside. Combined with other filters using AND.", "anyOf": [{"type": "boolean", "enum": [true]}, {"type": "string", "minLength": 1}]}, "since": {"type": "string", "format": "date-time", "description": "Inclusive received date: today, tomorrow, yesterday, this week or next week in the Mac's time zone, local YYYY-MM-DD, or ISO-8601 with a time zone."}, "category": {"type": "string", "description": "Mail categories: primary, transactions, updates, promotions; comma-separated categories combine. A category is not a guarantee of a human sender."}, "unread": {"type": "boolean", "description": "true selects unread messages, false selects read messages; omit for both."}, "sort": {"type": "string", "enum": ["newest", "oldest"], "description": "Date order; default newest. Keep unchanged for continuation."}, "scope": {"type": "string", "description": "Mailbox scope: inbox (default), sent or drafts; an account's name lists that account's inbox (with mailbox, that mailbox). Keep the same scope for continuation and message-body reads."}, "mailbox": {"type": "string", "enum": ["inbox", "sent", "drafts"], "description": "Alias for scope; both must agree when supplied together."}, "limit": {"type": "integer", "description": "Maximum messages to return (1-50, default 10)."}, "offset": {"description": "Copy next_offset with the same filters and sort.", "anyOf": [{"type": "string"}, {"type": "integer", "minimum": 0, "maximum": 10000}, {"type": "object", "additionalProperties": {"type": "integer", "minimum": 0, "description": ""}}]}}, "required": [], "additionalProperties": false}}, "mail.senders": {"summary": "Read top and most frequent email senders and unread counts to identify unsubscribe candidates", "description": "Rank Apple Mail senders by exact message count in one bounded read-only grouped query, with unread count, newest date, address and display name. Covers inbox by default or all indexed mail; supports date, category and unread filters. Useful for sender frequency and unsubscribe candidates. Requires Mail Read permission and macOS Full Disk Access.", "class": "read", "irreversible": false, "screen": false, "returns": {"senders": [{"address": "str", "display_name": "str", "message_count": "int", "unread_count": "int", "newest_date?": "str"}], "count": "int", "has_more": "bool", "scope": "str", "unread_only": "bool"}, "args": {"type": "object", "properties": {"limit": {"type": "integer", "description": "Maximum senders to return (1-50, default 15)."}, "since": {"type": "string", "format": "date-time", "description": "Inclusive received date: today, tomorrow, yesterday, this week or next week in the Mac's time zone, local YYYY-MM-DD, or ISO-8601 with a time zone."}, "scope": {"type": "string", "enum": ["inbox", "all"], "description": "Mailbox scope; default inbox."}, "category": {"type": "string", "description": "Mail categories: primary, transactions, updates, promotions; comma-separated categories combine."}, "unread_only": {"type": "boolean", "description": "Count and rank only unread messages; default false."}}, "required": [], "additionalProperties": false}}, "mail.read": {"description": "Read bodies for 1–10 selected Apple Mail messages in one bounded call. Each item is a mail from a list, or its message_id or observed workspace name, with body_offset to go on. Returns ordered per-item receipts, up to 4000 body characters each, and body_end for continuation when truncated. No rediscovery or retry; unfinished items are explicit. Requires Mail Read permission.", "class": "read", "irreversible": false, "screen": false, "returns": {"items": ["mail"], "count": "int", "completed_count": "int"}, "args": {"type": "object", "properties": {"items": {"type": "array", "minItems": 1, "maxItems": 10, "items": {"type": "object", "properties": {"name": {"type": "string", "description": "An observed workspace name, such as mail.3."}, "message_id": {"type": "integer", "description": "Or the mail itself, with its own fields."}, "body_offset": {"type": "integer", "description": "Body continuation from this item's body_end, up to 2000000; omit initially."}}, "additionalProperties": true}}}, "required": ["items"], "additionalProperties": false, "examples": [{"items": [{"name": "<observed mail name>"}]}]}}, "mail.triage": {"description": "Triage 1–10 selected inbox messages in one bounded call: mark read, flag/unflag, then archive in the source account. Each item is a mail from a list, or its message_id or observed workspace name, with what to do. Returns ordered per-item and per-action receipts, including partial effects. Cancellation, deadline or uncertain effects stop remaining work; never replay an uncertain item. No deletion: mail.delete retains its move-to-Trash approval gate. Requires Mail Write permission.", "class": "write", "irreversible": false, "screen": false, "returns": {"items": ["any"], "count": "int", "completed_count": "int"}, "args": {"type": "object", "properties": {"items": {"type": "array", "minItems": 1, "maxItems": 10, "items": {"type": "object", "properties": {"name": {"type": "string", "description": "An observed workspace name, such as mail.3."}, "message_id": {"type": "integer", "description": "Or the mail itself, with its own fields."}, "mark_read": {"type": "boolean", "description": "true to mark this message read; omit to leave it unchanged."}, "flagged": {"type": "boolean", "description": "true to flag, false to unflag; omit to leave it unchanged."}, "archive": {"type": "boolean", "description": "true to move this message to its own account's Archive, after other requested actions."}}, "additionalProperties": true}}}, "required": ["items"], "additionalProperties": false, "examples": [{"items": [{"name": "<observed mail name>", "mark_read": true}]}]}}, "mail.mark_read": {"description": "Mark read a selected inbox result set: pass messages from mail.search (1–50) as the only argument. Returns per-message receipts; partial or uncertain work is explicit. If unread search has_more, repeat the same search without offset after marking, since the result set shrinks. Also accepts one mail or every message with a subject. Requires Mail → Write permission.", "class": "write", "irreversible": false, "screen": false, "returns": {"action?": "str", "matched_count?": "int", "subject?": "str", "items?": ["any"], "count?": "int", "completed_count?": "int"}, "args": {"type": "object", "properties": {"messages": {"type": "array", "minItems": 1, "maxItems": 50, "items": {"thing": "mail", "description": "A mail, or its message_id.", "anyOf": [{"type": "integer"}, {"type": "object", "required": ["message_id"], "properties": {"message_id": {}, "expected_message_id": {}, "expected_account": {}, "expected_account_id": {}, "position": {}, "scope": {}}}]}, "description": "Mails, or their message_ids."}, "subject": {"type": "string", "description": "Or every message with this subject."}, "sender": {"type": "string", "description": "With subject: whose."}, "message_id": {"thing": "mail", "description": "A mail, or its message_id.", "anyOf": [{"type": "integer"}, {"type": "object", "required": ["message_id"], "properties": {"message_id": {}, "expected_message_id": {}, "expected_account": {}, "expected_account_id": {}, "position": {}, "scope": {}}}]}}, "required": [], "additionalProperties": false, "anyOf": [{"required": ["subject"]}, {"required": ["message_id"], "examples": [{"message_id": 1}]}, {"required": ["messages"], "examples": [{"messages": [1]}]}]}}, "mail.archive": {"description": "Archive one inbox message or a subject only one message has. Requires Mail → Write permission.", "class": "write", "irreversible": false, "screen": false, "returns": {"action": "str", "matched_count": "int", "subject": "str"}, "args": {"type": "object", "properties": {"subject": {"type": "string", "description": "Or the subject only one message has."}, "sender": {"type": "string", "description": "With subject: whose."}, "message_id": {"thing": "mail", "description": "The mail, or its message_id.", "anyOf": [{"type": "integer"}, {"type": "object", "required": ["message_id"], "properties": {"message_id": {}, "expected_message_id": {}, "expected_account": {}, "expected_account_id": {}, "position": {}, "scope": {}}}]}}, "required": [], "additionalProperties": false, "anyOf": [{"required": ["subject"]}, {"required": ["message_id"], "examples": [{"message_id": 1}]}]}}, "mail.delete": {"description": "Move one inbox message to its account's Trash, or a subject only one inbox message has. Rechecks identity in the inbox before moving it. Never permanently deletes. A message that is not in an inbox, such as archived mail, is refused: archived mail is not reachable yet. Requires Mail → Write permission and the existing approval policy.", "class": "write", "irreversible": true, "screen": false, "returns": {"action": "str", "matched_count": "int", "subject": "str"}, "args": {"type": "object", "properties": {"subject": {"type": "string", "description": "Or the subject only one message has."}, "sender": {"type": "string", "description": "With subject: whose."}, "message_id": {"thing": "mail", "description": "The mail, or its message_id.", "anyOf": [{"type": "integer"}, {"type": "object", "required": ["message_id"], "properties": {"message_id": {}, "expected_message_id": {}, "expected_account": {}, "expected_account_id": {}, "position": {}, "scope": {}}}]}}, "required": [], "additionalProperties": false, "anyOf": [{"required": ["subject"]}, {"required": ["message_id"], "examples": [{"message_id": 1}]}]}}, "mail.send": {"description": "Send now through Apple Mail with Mail Write or Full Mac. An explicit revocation applies. Returns actual recipients and Mail acceptance. Only a matched Sent copy gives expected_message_id. Never resend for a missing id.", "class": "send", "irreversible": true, "screen": false, "returns": {"action": "str", "to?": ["str"], "cc?": ["str"], "bcc_count?": "int", "accepted": "bool", "sent_copy": "str", "subject": "str", "from?": "str", "expected_account?": "str", "expected_account_id?": "str", "expected_message_id?": "str", "id_note?": "str", "files?": ["str"], "files_note?": "str"}, "args": {"type": "object", "properties": {"to": {"anyOf": [{"type": "string"}, {"type": "array", "items": {"type": "string"}}], "description": "Recipient addresses."}, "subject": {"type": "string", "description": "Subject."}, "body": {"type": "string", "description": "Message text."}, "cc": {"anyOf": [{"type": "string"}, {"type": "array", "items": {"type": "string"}}], "description": "Copies."}, "bcc": {"anyOf": [{"type": "string"}, {"type": "array", "items": {"type": "string"}}], "description": "Blind copies."}, "files": {"anyOf": [{"type": "string"}, {"type": "array", "items": {"type": "string"}}], "description": "Attachment paths, checked as for reply.attach."}, "from": {"type": "string", "description": "Mail account address, name or id. Omit for Mail’s choice."}}, "required": ["to", "subject", "body"], "additionalProperties": false}}, "mail.reply": {"description": "Reply in Apple Mail by inbox message or unique subject and optional sender. Mail Write. Returns recipients and acceptance. Only linked Sent gives expected_message_id. Never resend for a missing id.", "class": "send", "irreversible": true, "screen": false, "returns": {"action": "str", "to?": ["str"], "cc?": ["str"], "bcc_count?": "int", "accepted": "bool", "sent_copy": "str", "subject": "str", "from?": "str", "expected_account?": "str", "expected_account_id?": "str", "expected_message_id?": "str", "id_note?": "str", "files?": ["str"], "files_note?": "str"}, "args": {"type": "object", "properties": {"subject": {"type": "string", "description": "Unique inbox subject."}, "message_id": {"thing": "mail", "description": "The mail, or its message_id.", "anyOf": [{"type": "integer"}, {"type": "object", "required": ["message_id"], "properties": {"message_id": {}, "expected_message_id": {}, "expected_account": {}, "expected_account_id": {}, "position": {}, "scope": {}}}]}, "body": {"type": "string", "description": "Message text."}, "sender": {"type": "string", "description": "Narrow a subject match by sender."}, "reply_all": {"type": "boolean", "description": "Use Reply All. Default false."}, "files": {"anyOf": [{"type": "string"}, {"type": "array", "items": {"type": "string"}}], "description": "Attachment paths, checked as for reply.attach."}, "from": {"type": "string", "description": "Mail account address, name or id. Default receiving account."}}, "required": ["body"], "additionalProperties": false, "anyOf": [{"required": ["subject"]}, {"required": ["message_id"], "examples": [{"message_id": 1}]}]}}, "mail.draft": {"summary": "Draft new mail or a reply in Apple Mail without sending", "description": "Save in Apple Mail without sending or opening a window. Give to and subject for new mail, inbox mail or unique subject and optional sender for replies. Mail Write required. Checks subject, To, Cc, Bcc and body. If unconfirmed, check mail.recent with mailbox:\"drafts\" before repeating.", "class": "write", "irreversible": false, "screen": false, "returns": {"action": "str", "to?": ["str"], "cc?": ["str"], "bcc_count?": "int", "verification?": "str", "created?": "bool", "draft_id?": "str", "message_id?": "int", "saved_in": "str", "subject?": "str", "from?": "str", "account?": "str", "expected_account_id?": "str", "files?": ["str"], "files_seen?": "int", "files_note?": "str", "next_call?": "any", "message?": "str"}, "args": {"type": "object", "properties": {"subject": {"type": "string", "description": "Subject for a new draft or unique inbox match."}, "message_id": {"thing": "mail", "description": "The mail to answer, or its message_id; omit for a new one.", "anyOf": [{"type": "integer"}, {"type": "object", "required": ["message_id"], "properties": {"message_id": {}, "expected_message_id": {}, "expected_account": {}, "expected_account_id": {}, "position": {}, "scope": {}}}]}, "body": {"type": "string", "description": "Message text."}, "sender": {"type": "string", "description": "Narrow a subject match by sender."}, "reply_all": {"type": "boolean", "description": "Use Reply All. Default false."}, "to": {"anyOf": [{"type": "string"}, {"type": "array", "items": {"type": "string"}}], "description": "New draft only. Omit to reply."}, "cc": {"anyOf": [{"type": "string"}, {"type": "array", "items": {"type": "string"}}], "description": "Copies. New draft only."}, "bcc": {"anyOf": [{"type": "string"}, {"type": "array", "items": {"type": "string"}}], "description": "Blind copies. New draft only."}, "files": {"anyOf": [{"type": "string"}, {"type": "array", "items": {"type": "string"}}], "description": "Attachment paths, checked as for reply.attach."}, "from": {"type": "string", "description": "Mail account address, name or id. Omit for Mail’s choice."}}, "required": ["body"], "additionalProperties": false, "anyOf": [{"required": ["to", "subject"]}, {"required": ["subject"], "properties": {"to": false}}, {"required": ["message_id"], "examples": [{"message_id": 1}], "properties": {"to": false}}]}}}}
+{
+    "id": "native-mail",
+    "kind": "ability",
+    "version": 1,
+    "face": {"page": "mail"},
+    "reach": {"capabilities": ["app_write:com.apple.mail", "computer_files"], "readPaths": ["~/Library/Mail"]},
+    "record": {"description": "Apple Mail through the door: list, search and read mail from Mail's local index and message files, rank senders, triage, mark read, archive, move to Trash, send, reply and save drafts through Mail's own Apple Events.", "actions": []},
+    "answers": {
+        "mail.recent": {"summary": "Apple Mail inbox, sent or mailbox:\"drafts\" by recipient. Body via scope + message_id + expected_message_id + expected_account_id", "description": "List Apple Mail's inbox, sent or drafts metadata and exact mailbox totals; inbox_unread_by_category counts Primary, Transactions, Updates, Promotions and unclassified across the whole inbox. Primary is not proof of a human sender. Filtered or explicitly sorted lists cover all categories. message_id:<a mail> reads its body and attachments (filename, content_type, size in bytes, 1-based index). Read-only; requires Mail → Read permission.", "class": "read", "irreversible": false, "screen": false, "returns": {"messages": ["mail"], "count": "int", "scope": "str", "detail": "bool", "summary": "str", "has_more?": "bool", "next_offset?": "str", "matching_total?": "int", "mailbox_total?": "int", "sort?": "str", "account_coverage?": "str", "accounts_not_listed?": "any", "note?": "str", "message?": "str", "scope_read_as_account?": "str", "read_ref_note?": "str", "inbox_total?": "int", "inbox_unread?": "int", "inbox_unread_by_category?": "any", "category_note?": "str"}, "args": {"type": "object", "properties": {"limit": {"type": "integer", "description": "Maximum messages to return (1-50, default 10)."}, "scope": {"type": "string", "description": "Mailbox scope: inbox (default), sent or drafts; an account's name lists that account's inbox (with mailbox, that mailbox). Keep the same scope for continuation and message-body reads."}, "mailbox": {"type": "string", "enum": ["inbox", "sent", "drafts"], "description": "Alias for scope; both must agree when supplied together."}, "all_categories": {"type": "boolean", "description": "Inbox lists show Mail's Primary and Transactions categories; true lists Updates and Promotions too."}, "unread": {"type": "boolean", "description": "true selects unread messages, false selects read messages; omit for both."}, "sort": {"type": "string", "enum": ["newest", "oldest"], "description": "Date order; default newest. Keep unchanged for continuation."}, "offset": {"description": "Copy next_offset with the same filters and sort.", "anyOf": [{"type": "string"}, {"type": "integer", "minimum": 0, "maximum": 10000}, {"type": "object", "additionalProperties": {"type": "integer", "minimum": 0, "description": ""}}]}, "body_offset": {"type": "integer", "description": "Exact detail continuation offset from body_end, up to 2000000; omit initially."}, "message_id": {"thing": "mail", "description": "A mail, or its message_id: reads it, up to 16000 characters of body.", "anyOf": [{"type": "integer"}, {"type": "object", "required": ["message_id"], "properties": {"message_id": {}, "expected_message_id": {}, "expected_account": {}, "expected_account_id": {}, "position": {}, "scope": {}}}]}}, "required": [], "additionalProperties": false}},
+        "mail.search": {"description": "Search Apple Mail headers in inbox, sent or drafts, all categories. Other apps or webmail via mac.apps and mac.look. Filters: query, from, since, unread, category, attachment. Newest first. Returns matching_total, has_more, next_offset and metadata, plus up to five attachment_names per message when filtering attachments. Pass inbox rows to mail.mark_read. Mail Read.", "class": "read", "irreversible": false, "screen": false, "returns": {"messages": ["mail"], "count": "int", "scope": "str", "detail": "bool", "summary": "str", "has_more?": "bool", "next_offset?": "str", "matching_total?": "int", "mailbox_total?": "int", "sort?": "str", "account_coverage?": "str", "accounts_not_listed?": "any", "note?": "str", "message?": "str", "scope_read_as_account?": "str", "read_ref_note?": "str", "inbox_total?": "int", "inbox_unread?": "int", "inbox_unread_by_category?": "any", "category_note?": "str"}, "args": {"type": "object", "properties": {"query": {"anyOf": [{"type": "string"}, {"type": "array", "items": {"type": "string"}}], "description": "One search term or an array of terms matched with OR against mailbox subject and sender metadata. Example: [\"receipt\", \"order confirmation\"]. Keep the same terms for continuation."}, "from": {"type": "string", "description": "Sender name or address fragment, matched case and accents aside; combined with other filters using AND."}, "attachment": {"description": "true selects messages with any attachment; a nonempty string matches an attachment filename fragment, case and accents aside. Combined with other filters using AND.", "anyOf": [{"type": "boolean", "enum": [true]}, {"type": "string", "minLength": 1}]}, "since": {"type": "string", "format": "date-time", "description": "Inclusive received date: today, tomorrow, yesterday, this week or next week in the Mac's time zone, local YYYY-MM-DD, or ISO-8601 with a time zone."}, "category": {"type": "string", "description": "Mail categories: primary, transactions, updates, promotions; comma-separated categories combine. A category is not a guarantee of a human sender."}, "unread": {"type": "boolean", "description": "true selects unread messages, false selects read messages; omit for both."}, "sort": {"type": "string", "enum": ["newest", "oldest"], "description": "Date order; default newest. Keep unchanged for continuation."}, "scope": {"type": "string", "description": "Mailbox scope: inbox (default), sent or drafts; an account's name lists that account's inbox (with mailbox, that mailbox). Keep the same scope for continuation and message-body reads."}, "mailbox": {"type": "string", "enum": ["inbox", "sent", "drafts"], "description": "Alias for scope; both must agree when supplied together."}, "limit": {"type": "integer", "description": "Maximum messages to return (1-50, default 10)."}, "offset": {"description": "Copy next_offset with the same filters and sort.", "anyOf": [{"type": "string"}, {"type": "integer", "minimum": 0, "maximum": 10000}, {"type": "object", "additionalProperties": {"type": "integer", "minimum": 0, "description": ""}}]}}, "required": [], "additionalProperties": false}},
+        "mail.senders": {"summary": "Read top and most frequent email senders and unread counts to identify unsubscribe candidates", "description": "Rank Apple Mail senders by exact message count in one bounded read-only grouped query, with unread count, newest date, address and display name. Covers inbox by default or all indexed mail; supports date, category and unread filters. Useful for sender frequency and unsubscribe candidates. Requires Mail Read permission and macOS Full Disk Access.", "class": "read", "irreversible": false, "screen": false, "returns": {"senders": [{"address": "str", "display_name": "str", "message_count": "int", "unread_count": "int", "newest_date?": "str"}], "count": "int", "has_more": "bool", "scope": "str", "unread_only": "bool"}, "args": {"type": "object", "properties": {"limit": {"type": "integer", "description": "Maximum senders to return (1-50, default 15)."}, "since": {"type": "string", "format": "date-time", "description": "Inclusive received date: today, tomorrow, yesterday, this week or next week in the Mac's time zone, local YYYY-MM-DD, or ISO-8601 with a time zone."}, "scope": {"type": "string", "enum": ["inbox", "all"], "description": "Mailbox scope; default inbox."}, "category": {"type": "string", "description": "Mail categories: primary, transactions, updates, promotions; comma-separated categories combine."}, "unread_only": {"type": "boolean", "description": "Count and rank only unread messages; default false."}}, "required": [], "additionalProperties": false}},
+        "mail.read": {"description": "Read bodies for 1–10 selected Apple Mail messages in one bounded call. Each item is a mail from a list, or its message_id or observed workspace name, with body_offset to go on. Returns ordered per-item receipts, up to 4000 body characters each, and body_end for continuation when truncated. No rediscovery or retry; unfinished items are explicit. Requires Mail Read permission.", "class": "read", "irreversible": false, "screen": false, "returns": {"items": ["mail"], "count": "int", "completed_count": "int"}, "args": {"type": "object", "properties": {"items": {"type": "array", "minItems": 1, "maxItems": 10, "items": {"type": "object", "properties": {"name": {"type": "string", "description": "An observed workspace name, such as mail.3."}, "message_id": {"type": "integer", "description": "Or the mail itself, with its own fields."}, "body_offset": {"type": "integer", "description": "Body continuation from this item's body_end, up to 2000000; omit initially."}}, "additionalProperties": true}}}, "required": ["items"], "additionalProperties": false, "examples": [{"items": [{"name": "<observed mail name>"}]}]}},
+        "mail.triage": {"description": "Triage 1–10 selected inbox messages in one bounded call: mark read, flag/unflag, then archive in the source account. Each item is a mail from a list, or its message_id or observed workspace name, with what to do. Returns ordered per-item and per-action receipts, including partial effects. Cancellation, deadline or uncertain effects stop remaining work; never replay an uncertain item. No deletion: mail.delete retains its move-to-Trash approval gate. Requires Mail Write permission.", "class": "write", "irreversible": false, "screen": false, "returns": {"items": ["any"], "count": "int", "completed_count": "int"}, "args": {"type": "object", "properties": {"items": {"type": "array", "minItems": 1, "maxItems": 10, "items": {"type": "object", "properties": {"name": {"type": "string", "description": "An observed workspace name, such as mail.3."}, "message_id": {"type": "integer", "description": "Or the mail itself, with its own fields."}, "mark_read": {"type": "boolean", "description": "true to mark this message read; omit to leave it unchanged."}, "flagged": {"type": "boolean", "description": "true to flag, false to unflag; omit to leave it unchanged."}, "archive": {"type": "boolean", "description": "true to move this message to its own account's Archive, after other requested actions."}}, "additionalProperties": true}}}, "required": ["items"], "additionalProperties": false, "examples": [{"items": [{"name": "<observed mail name>", "mark_read": true}]}]}},
+        "mail.mark_read": {"description": "Mark read a selected inbox result set: pass messages from mail.search (1–50) as the only argument. Returns per-message receipts; partial or uncertain work is explicit. If unread search has_more, repeat the same search without offset after marking, since the result set shrinks. Also accepts one mail or every message with a subject. Requires Mail → Write permission.", "class": "write", "irreversible": false, "screen": false, "returns": {"action?": "str", "matched_count?": "int", "subject?": "str", "items?": ["any"], "count?": "int", "completed_count?": "int"}, "args": {"type": "object", "properties": {"messages": {"type": "array", "minItems": 1, "maxItems": 50, "items": {"thing": "mail", "description": "A mail, or its message_id.", "anyOf": [{"type": "integer"}, {"type": "object", "required": ["message_id"], "properties": {"message_id": {}, "expected_message_id": {}, "expected_account": {}, "expected_account_id": {}, "position": {}, "scope": {}}}]}, "description": "Mails, or their message_ids."}, "subject": {"type": "string", "description": "Or every message with this subject."}, "sender": {"type": "string", "description": "With subject: whose."}, "message_id": {"thing": "mail", "description": "A mail, or its message_id.", "anyOf": [{"type": "integer"}, {"type": "object", "required": ["message_id"], "properties": {"message_id": {}, "expected_message_id": {}, "expected_account": {}, "expected_account_id": {}, "position": {}, "scope": {}}}]}}, "required": [], "additionalProperties": false, "anyOf": [{"required": ["subject"]}, {"required": ["message_id"], "examples": [{"message_id": 1}]}, {"required": ["messages"], "examples": [{"messages": [1]}]}]}},
+        "mail.archive": {"description": "Archive one inbox message or a subject only one message has. Requires Mail → Write permission.", "class": "write", "irreversible": false, "screen": false, "returns": {"action": "str", "matched_count": "int", "subject": "str"}, "args": {"type": "object", "properties": {"subject": {"type": "string", "description": "Or the subject only one message has."}, "sender": {"type": "string", "description": "With subject: whose."}, "message_id": {"thing": "mail", "description": "The mail, or its message_id.", "anyOf": [{"type": "integer"}, {"type": "object", "required": ["message_id"], "properties": {"message_id": {}, "expected_message_id": {}, "expected_account": {}, "expected_account_id": {}, "position": {}, "scope": {}}}]}}, "required": [], "additionalProperties": false, "anyOf": [{"required": ["subject"]}, {"required": ["message_id"], "examples": [{"message_id": 1}]}]}},
+        "mail.delete": {"description": "Move one inbox message to its account's Trash, or a subject only one inbox message has. Rechecks identity in the inbox before moving it. Never permanently deletes. A message that is not in an inbox, such as archived mail, is refused: archived mail is not reachable yet. Requires Mail → Write permission and the existing approval policy.", "class": "write", "irreversible": true, "screen": false, "returns": {"action": "str", "matched_count": "int", "subject": "str"}, "args": {"type": "object", "properties": {"subject": {"type": "string", "description": "Or the subject only one message has."}, "sender": {"type": "string", "description": "With subject: whose."}, "message_id": {"thing": "mail", "description": "The mail, or its message_id.", "anyOf": [{"type": "integer"}, {"type": "object", "required": ["message_id"], "properties": {"message_id": {}, "expected_message_id": {}, "expected_account": {}, "expected_account_id": {}, "position": {}, "scope": {}}}]}}, "required": [], "additionalProperties": false, "anyOf": [{"required": ["subject"]}, {"required": ["message_id"], "examples": [{"message_id": 1}]}]}},
+        "mail.send": {"description": "Send now through Apple Mail with Mail Write or Full Mac. An explicit revocation applies. Returns actual recipients and Mail acceptance. Only a matched Sent copy gives expected_message_id. Never resend for a missing id.", "class": "send", "irreversible": true, "screen": false, "returns": {"action": "str", "to?": ["str"], "cc?": ["str"], "bcc_count?": "int", "accepted": "bool", "sent_copy": "str", "subject": "str", "from?": "str", "expected_account?": "str", "expected_account_id?": "str", "expected_message_id?": "str", "id_note?": "str", "files?": ["str"], "files_note?": "str"}, "args": {"type": "object", "properties": {"to": {"anyOf": [{"type": "string"}, {"type": "array", "items": {"type": "string"}}], "description": "Recipient addresses."}, "subject": {"type": "string", "description": "Subject."}, "body": {"type": "string", "description": "Message text."}, "cc": {"anyOf": [{"type": "string"}, {"type": "array", "items": {"type": "string"}}], "description": "Copies."}, "bcc": {"anyOf": [{"type": "string"}, {"type": "array", "items": {"type": "string"}}], "description": "Blind copies."}, "files": {"anyOf": [{"type": "string"}, {"type": "array", "items": {"type": "string"}}], "description": "Attachment paths, checked as for reply.attach."}, "from": {"type": "string", "description": "Mail account address, name or id. Omit for Mail’s choice."}}, "required": ["to", "subject", "body"], "additionalProperties": false}},
+        "mail.reply": {"description": "Reply in Apple Mail by inbox message or unique subject and optional sender. Mail Write. Returns recipients and acceptance. Only linked Sent gives expected_message_id. Never resend for a missing id.", "class": "send", "irreversible": true, "screen": false, "returns": {"action": "str", "to?": ["str"], "cc?": ["str"], "bcc_count?": "int", "accepted": "bool", "sent_copy": "str", "subject": "str", "from?": "str", "expected_account?": "str", "expected_account_id?": "str", "expected_message_id?": "str", "id_note?": "str", "files?": ["str"], "files_note?": "str"}, "args": {"type": "object", "properties": {"subject": {"type": "string", "description": "Unique inbox subject."}, "message_id": {"thing": "mail", "description": "The mail, or its message_id.", "anyOf": [{"type": "integer"}, {"type": "object", "required": ["message_id"], "properties": {"message_id": {}, "expected_message_id": {}, "expected_account": {}, "expected_account_id": {}, "position": {}, "scope": {}}}]}, "body": {"type": "string", "description": "Message text."}, "sender": {"type": "string", "description": "Narrow a subject match by sender."}, "reply_all": {"type": "boolean", "description": "Use Reply All. Default false."}, "files": {"anyOf": [{"type": "string"}, {"type": "array", "items": {"type": "string"}}], "description": "Attachment paths, checked as for reply.attach."}, "from": {"type": "string", "description": "Mail account address, name or id. Default receiving account."}}, "required": ["body"], "additionalProperties": false, "anyOf": [{"required": ["subject"]}, {"required": ["message_id"], "examples": [{"message_id": 1}]}]}},
+        "mail.draft": {"summary": "Draft new mail or a reply in Apple Mail without sending", "description": "Save in Apple Mail without sending or opening a window. Give to and subject for new mail, inbox mail or unique subject and optional sender for replies. Mail Write required. Checks subject, To, Cc, Bcc and body. If unconfirmed, check mail.recent with mailbox:\"drafts\" before repeating.", "class": "write", "irreversible": false, "screen": false, "returns": {"action": "str", "to?": ["str"], "cc?": ["str"], "bcc_count?": "int", "verification?": "str", "created?": "bool", "draft_id?": "str", "message_id?": "int", "saved_in": "str", "subject?": "str", "from?": "str", "account?": "str", "expected_account_id?": "str", "files?": ["str"], "files_seen?": "int", "files_note?": "str", "next_call?": "any", "message?": "str"}, "args": {"type": "object", "properties": {"subject": {"type": "string", "description": "Subject for a new draft or unique inbox match."}, "message_id": {"thing": "mail", "description": "The mail to answer, or its message_id; omit for a new one.", "anyOf": [{"type": "integer"}, {"type": "object", "required": ["message_id"], "properties": {"message_id": {}, "expected_message_id": {}, "expected_account": {}, "expected_account_id": {}, "position": {}, "scope": {}}}]}, "body": {"type": "string", "description": "Message text."}, "sender": {"type": "string", "description": "Narrow a subject match by sender."}, "reply_all": {"type": "boolean", "description": "Use Reply All. Default false."}, "to": {"anyOf": [{"type": "string"}, {"type": "array", "items": {"type": "string"}}], "description": "New draft only. Omit to reply."}, "cc": {"anyOf": [{"type": "string"}, {"type": "array", "items": {"type": "string"}}], "description": "Copies. New draft only."}, "bcc": {"anyOf": [{"type": "string"}, {"type": "array", "items": {"type": "string"}}], "description": "Blind copies. New draft only."}, "files": {"anyOf": [{"type": "string"}, {"type": "array", "items": {"type": "string"}}], "description": "Attachment paths, checked as for reply.attach."}, "from": {"type": "string", "description": "Mail account address, name or id. Omit for Mail’s choice."}}, "required": ["body"], "additionalProperties": false, "anyOf": [{"required": ["to", "subject"]}, {"required": ["subject"], "properties": {"to": false}}, {"required": ["message_id"], "examples": [{"message_id": 1}], "properties": {"to": false}}]}}
+    }
+}
 */
 const BUNDLE = "com.apple.mail";
+const categoryData = "LEFT JOIN message_global_data g ON g.ROWID = m.global_message_id ";
 const CATEGORIES = ["primary", "transactions", "updates", "promotions"];
 const NOT_CONFIGURED = "__NATIVEAGENT_MAIL_NOT_CONFIGURED__";
 // One row identity travels from a listing into later reads and actions.
@@ -133,13 +154,17 @@ function strings(value) {
 const wholeNumber = text => /^[+-]?\d+$/.test(text) ? Number(text) : NaN;
 
 /// A supplied numeric bound is an integer or refused; the default applies only when omitted.
-function clamped(raw, fallback, min, max) {
-    if (raw === undefined) return Math.max(min, Math.min(max, fallback));
+function integerArgument(raw, fallback) {
+    if (raw === undefined) return fallback;
     const value = typeof raw === "number" ? (Number.isInteger(raw) ? raw : NaN) : typeof raw === "string" ? wholeNumber(raw.trim()) : NaN;
     if (!Number.isSafeInteger(value)) {
         throw new ReadFault(-400, "A supplied numeric limit, offset or duration is not an integer. Correct the argument; defaults apply only when omitted.");
     }
-    return Math.max(min, Math.min(max, value));
+    return value;
+}
+
+function clamped(raw, fallback, min, max) {
+    return Math.max(min, Math.min(max, integerArgument(raw, fallback)));
 }
 
 /// Exact inbox locator for reads; an RFC id is required for mutations.
@@ -374,26 +399,7 @@ function mailHeader(row, id, messageID, scope) {
         sender: senderText(text(row[4]), text(row[5])), date: row[6] === null ? "" : localISO(row[6]), unread: !row[7], scope};
 }
 
-function indexPage(accounts, input, terms, named, cursor) {
-    const scope = readScope(input);
-    if (!scope) return failed("unsupported_mailbox");
-    const limit = clamped(input.limit, 10, 1, 50);
-    if (![undefined, true, false].includes(input.unread) || ![undefined, "oldest", "newest"].includes(input.sort)) return failed("invalid_mail_filter");
-    const oldest = input.sort === "oldest";
-    const offsets = input.offset !== null && typeof input.offset === "object" && !Array.isArray(input.offset) ? input.offset : null;
-    const listOffset = offsets || cursor ? 0 : clamped(input.offset, 0, 0, 10000);
-    if (offsets && !Object.values(offsets).every(value => Number.isSafeInteger(value) && value >= 0)) return failed("invalid_mail_offset");
-    if (!accounts.length) {
-        if (cursor) return changedMailbox();
-        return failed("mailbox_coverage_unavailable",
-            "Apple Mail showed me no mailboxes here. I couldn’t check for messages.");
-    }
-    let index;
-    try { index = store(); } catch (error) { return fileFailure(error); }
-    const inbox = "m.deleted = 0 AND (m.mailbox = ?1 OR m.ROWID IN (SELECT message_id FROM labels WHERE mailbox_id = ?1))";
-    const subject = "LEFT JOIN subjects s ON s.ROWID = m.subject ";
-    const sender = "LEFT JOIN addresses a ON a.ROWID = m.sender ";
-    const categoryData = "LEFT JOIN message_global_data g ON g.ROWID = m.global_message_id ";
+function mailFilters(scope, input, terms) {
     const primaryOnly = scope === "inbox" && terms === null && ["unread", "sort", "from", "since", "category", "attachment"]
         .every(key => input[key] === undefined) && input.all_categories !== true;
     let filter = "1";
@@ -422,6 +428,57 @@ function indexPage(accounts, input, terms, named, cursor) {
         else if (input.attachment !== true) return failed("invalid_mail_attachment");
         filter += " AND EXISTS (SELECT 1 FROM attachments x WHERE x.message = m.ROWID" + nameFilter + ")";
     }
+    return {primaryOnly, filter, bindings, patterns};
+}
+
+function pageHeaders(page, scope, input, index) {
+    const messages = page.map(({row, account}) => {
+        let messageID = text(row[1]);
+        if (messageID.startsWith("<") && messageID.endsWith(">")) messageID = messageID.slice(1, -1);
+        const out = mailHeader(row, row[0], messageID, scope);
+        if (account.name) out.expected_account = account.name;
+        out.expected_account_id = account.id;
+        const category = row[8] === null ? 0 : Number(row[8]);
+        if (category >= 0 && category < CATEGORIES.length) out.category = CATEGORIES[category];
+        return out;
+    });
+    if (input.attachment !== undefined && messages.length) {
+        const ids = messages.map(row => row.message_id);
+        const names = {};
+        try {
+            for (const row of query(index, "SELECT message, name FROM (SELECT message, name, row_number() OVER (PARTITION BY message ORDER BY "
+                + "attachment_id, name) AS position FROM attachments WHERE message IN (" + ids.map((_, n) => "?" + (n + 1)).join(",")
+                + ")) WHERE position <= 5 ORDER BY message, position", ids, 1000)) {
+                (names[row[0]] = names[row[0]] || []).push(text(row[1]));
+            }
+        } catch (error) { return fileFailure(error); }
+        messages.forEach(row => { row.attachment_names = names[row.message_id] || []; });
+    }
+    return messages;
+}
+
+function indexPage(accounts, input, terms, named, cursor) {
+    const scope = readScope(input);
+    if (!scope) return failed("unsupported_mailbox");
+    const limit = clamped(input.limit, 10, 1, 50);
+    if (![undefined, true, false].includes(input.unread) || ![undefined, "oldest", "newest"].includes(input.sort)) return failed("invalid_mail_filter");
+    const oldest = input.sort === "oldest";
+    const offsets = input.offset !== null && typeof input.offset === "object" && !Array.isArray(input.offset) ? input.offset : null;
+    const listOffset = offsets || cursor ? 0 : clamped(input.offset, 0, 0, 10000);
+    if (offsets && !Object.values(offsets).every(value => Number.isSafeInteger(value) && value >= 0)) return failed("invalid_mail_offset");
+    if (!accounts.length) {
+        if (cursor) return changedMailbox();
+        return failed("mailbox_coverage_unavailable",
+            "Apple Mail showed me no mailboxes here. I couldn’t check for messages.");
+    }
+    let index;
+    try { index = store(); } catch (error) { return fileFailure(error); }
+    const inbox = "m.deleted = 0 AND (m.mailbox = ?1 OR m.ROWID IN (SELECT message_id FROM labels WHERE mailbox_id = ?1))";
+    const subject = "LEFT JOIN subjects s ON s.ROWID = m.subject ";
+    const sender = "LEFT JOIN addresses a ON a.ROWID = m.sender ";
+    const selection = mailFilters(scope, input, terms);
+    if (selection.status === "failed") return selection;
+    const {primaryOnly, filter, bindings, patterns} = selection;
     let mailboxes;
     try { mailboxes = indexMailboxes(index, accounts); } catch (error) { return fileFailure(error); }
     const boxes = [], notListed = [];
@@ -500,28 +557,8 @@ function indexPage(accounts, input, terms, named, cursor) {
     }
     candidates.sort((a, b) => compare(a.key, b.key));
     const page = candidates.slice(0, limit);
-    const messages = page.map(({row, account}) => {
-        let messageID = text(row[1]);
-        if (messageID.startsWith("<") && messageID.endsWith(">")) messageID = messageID.slice(1, -1);
-        const out = mailHeader(row, row[0], messageID, scope);
-        if (account.name) out.expected_account = account.name;
-        out.expected_account_id = account.id;
-        const category = row[8] === null ? 0 : Number(row[8]);
-        if (category >= 0 && category < CATEGORIES.length) out.category = CATEGORIES[category];
-        return out;
-    });
-    if (input.attachment !== undefined && messages.length) {
-        const ids = messages.map(row => row.message_id);
-        const names = {};
-        try {
-            for (const row of query(index, "SELECT message, name FROM (SELECT message, name, row_number() OVER (PARTITION BY message ORDER BY "
-                + "attachment_id, name) AS position FROM attachments WHERE message IN (" + ids.map((_, n) => "?" + (n + 1)).join(",")
-                + ")) WHERE position <= 5 ORDER BY message, position", ids, 1000)) {
-                (names[row[0]] = names[row[0]] || []).push(text(row[1]));
-            }
-        } catch (error) { return fileFailure(error); }
-        messages.forEach(row => { row.attachment_names = names[row.message_id] || []; });
-    }
+    const messages = pageHeaders(page, scope, input, index);
+    if (!Array.isArray(messages)) return messages;
     try { if (indexUUID(index.path) !== index.uuid) return changedMailbox(); } catch (error) { return fileFailure(error); }
     const result = {status: !boxes.length ? "failed" : !notListed.length ? "completed" : "partial",
         account_coverage: notListed.length ? "partial" : "complete", count: messages.length, messages, scope, detail: false,
@@ -579,7 +616,9 @@ function workspaceRead(given, terms) {
     }
     try {
         if (input.message_id !== undefined) {
-            const read = fileRead(input, false);
+            const offset = bodyOffset(integerArgument(input.body_offset, 0));
+            if (offset === null) throw new ReadFault(-400, "Give body_offset as an integer from 0 to " + lastBodyOffset + ".");
+            const read = fileRead(input, false, offset);
             return {status: "completed", count: 1, messages: [read], scope, detail: true,
                 summary: read.body ? "1 message with body" : "1 message, no body text"};
         }
@@ -663,7 +702,7 @@ function senders(input) {
         let rows;
         try {
             rows = query(index, "SELECT lower(trim(coalesce(a.address, ''))), a.comment, count(*), sum(m.read = 0), max(m.date_received) "
-                + "FROM messages m LEFT JOIN addresses a ON a.ROWID = m.sender LEFT JOIN message_global_data g ON g.ROWID = m.global_message_id "
+                + "FROM messages m LEFT JOIN addresses a ON a.ROWID = m.sender " + (input.category !== undefined ? categoryData : "")
                 + "WHERE " + filter + " GROUP BY lower(trim(coalesce(a.address, ''))) "
                 + "ORDER BY count(*) DESC, max(m.date_received) DESC, lower(trim(coalesce(a.address, ''))) LIMIT " + (limit + 1), bindings, limit + 1);
         } catch (error) {
@@ -675,11 +714,16 @@ function senders(input) {
     } catch (error) { return faultEnvelope(error); }
 }
 
+const lastBodyOffset = 2000000;
+function bodyOffset(value = 0) {
+    return Number.isInteger(value) && value >= 0 && value <= lastBodyOffset ? value : null;
+}
+
 const graphemes = new Intl.Segmenter(undefined, {granularity: "grapheme"});
 const identity = value => value.replace(/^[\s<>]+|[\s<>]+$/g, "");
 
 /// The index locates the file; the index and the RFC header must both match the paired identity.
-function fileRead(input, batch, readStore = store) {
+function fileRead(input, batch, offset, readStore = store) {
     const exact = locator(input, true);
     if (!exact || exact.accountID === null && input.expected_account_id !== undefined && input.expected_account_id !== null) {
         throw new ReadFault(6, "This is not a mail from mail.recent; list it again and give that row, or its message_id.");
@@ -738,14 +782,14 @@ function fileRead(input, batch, readStore = store) {
         found.expected_account_id = exact.accountID;
         if (exact.position !== null) found.position = exact.position;
         found.verification = "I verified the account. Scope follows the request.";
-        return Object.assign(found, bodyFields(message, input, batch));
+        return Object.assign(found, bodyFields(message, offset, batch));
     }
     if (otherEmail) throw mismatch();
     throw new ReadFault(9, "No local copy of this message is on disk at its indexed mailbox. Download the message in Mail, then refresh its locator "
         + "before reading its body or attachments.");
 }
 
-function bodyFields(message, input, batch) {
+function bodyFields(message, offset, batch) {
     const attachments = message.parts.filter(part => part.filename !== undefined);
     const tagEnd = /(?=[\s/>])(?:[^>"']|"[^"]*"|'[^']*')*>/.source;
     const markup = new RegExp("<(script|style)" + tagEnd + "[\\s\\S]*?</\\1\\s*>|<!--[\\s\\S]*?(?:-->|$)|(<\\/?[a-z][\\w:.-]*)" + tagEnd, "gi");
@@ -764,7 +808,6 @@ function bodyFields(message, input, batch) {
         throw new ReadFault(2, "The saved message could not be parsed: its local copy has incomplete or unsupported MIME content.");
     }
     const body = blocks.join("\n");
-    const offset = clamped(input.body_offset, 0, 0, 2000000);
     const limit = offset + (batch ? 4000 : 16000);
     let start = body.length, stop = body.length, total = 0;
     for (const part of graphemes.segment(body)) {
@@ -775,6 +818,10 @@ function bodyFields(message, input, batch) {
     const fields = {body: body.slice(start, stop), body_offset: offset, body_end: Math.min(total, limit), body_total: total,
         truncated: total > limit, attachments: attachments.map(part => ({filename: part.filename, content_type: part.type,
             size: part.bytes === undefined ? null : part.bytes, index: part.index ?? null}))};
+    if (bodyOffset(fields.body_end) === null) {
+        fields.body_offset_limit = lastBodyOffset;
+        fields.body_remaining = total - fields.body_end;
+    }
     if (message.partial) fields.body_complete = false;
     const tables = htmlTables(htmls);
     if (tables.length) fields.body_tables = tables;
@@ -897,31 +944,69 @@ function mutationResult(raw, action) {
     return {status: "completed", action, matched_count: count, subject: tail === null ? "" : tail};
 }
 
-/// Archive, mark read and delete act on an inbox message and require an unambiguous match to avoid changing another message. The lookup is
-/// bounded before any mutation.
-function manage(input, action, single, body) {
+function inboxSelector(input) {
     const refusal = inboxRefusal(input);
-    if (refusal) return refusal;
+    if (refusal) return {refusal};
     const exact = locator(input, false);
-    if ((input.message_id !== undefined || input.expected_message_id !== undefined) && !exact) return failed("invalid_message_locator");
-    const subject = scalar(input.subject) || "";
-    if (!exact && !subject) return failed("missing_message_selector");
-    const lookup = exact ? exactLookup(exact, "hits") : "set hits to (messages of targetBox whose " + matchWhere(subject, scalar(input.sender)) + ")";
-    const check = exact ? identityCheck(exact, "hits", "-2") : single ? "if n > 1 then return \"-3|\" & (n as text)" : "";
-    const source = `
-try
-    with timeout of 8 seconds
-        ${accountInbox(exact, UNAVAILABLE_ACCOUNT)}
-        ${lookup}
-        set n to count of hits
+    if ((input.message_id !== undefined || input.expected_message_id !== undefined) && !exact) return {refusal: failed("invalid_message_locator")};
+    if (!exact && !scalar(input.subject)) return {refusal: failed("missing_message_selector")};
+    return selector(exact, input);
+}
+
+function selector(exact, single) {
+    const box = accountInbox(exact, single ? UNAVAILABLE_ACCOUNT : 'return "__MESSAGE_CHANGED__"');
+    const lookup = exact ? exactLookup(exact, "hits")
+        : "set hits to (messages of targetBox whose " + matchWhere(scalar(single.subject), scalar(single.sender)) + ")";
+    const check = exact ? identityCheck(exact, "hits", single ? "-2" : "__MESSAGE_CHANGED__") : "";
+    return {box, lookup, check, batch: single === undefined};
+}
+
+function mutationLookup(target, action) {
+    const check = target.check || (action === "marked_read" ? "" : 'if n > 1 then return "-3|" & (n as text)');
+    const match = target.batch ? target.check : `set n to count of hits
         if n is 0 then return "0"
         ${check}
-        set firstSubject to (subject of item 1 of hits) as text
+        set firstSubject to (subject of item 1 of hits) as text`;
+    return `try
+    with timeout of ${target.batch ? 4 : 8} seconds
+        ${target.box}
+        ${target.lookup}
+        ${match}
     end timeout
 on error errText number errNum
     if errNum is -1712 then return "__LOOKUP_TIMED_OUT__"
     error errText number errNum
+end try`;
+}
+
+function checkedWrite(action, value) {
+    const verify = condition => `try
+    if ${condition} then return "__OUTCOME_UNKNOWN__"
+on error
+    return "__OUTCOME_UNKNOWN__"
+end try`;
+    if (action === "mark_read" || action === "flagged") {
+        const field = action === "mark_read" ? "read status" : "flagged status";
+        const flag = action === "mark_read" || value === true ? "true" : "false";
+        return `set ${field} of msg to ${flag}
+${verify("(" + field + " of msg) is not " + flag)}`;
+    }
+    if (action === "archive") return `set archiveBox to missing value
+try
+    set archiveBox to mailbox "Archive" of account of mailbox of msg
 end try
+if archiveBox is missing value then return "__NO_ARCHIVE__"
+move msg to archiveBox
+${verify("(mailbox of msg) is not archiveBox")}`;
+    if (action === "trash") return `move msg to trashBox
+${verify("(mailbox of msg) is not trashBox")}`;
+    throw new Error("Unknown Mail write");
+}
+
+function manage(input, action, body) {
+    const target = inboxSelector(input);
+    if (target.refusal) return target.refusal;
+    const source = `${mutationLookup(target, action)}
 ${body}
 return (n as text) & "|" & firstSubject
 `;
@@ -930,25 +1015,19 @@ return (n as text) & "|" & firstSubject
 
 function markRead(input) {
     if (input.messages !== undefined) return batch(input, true);
-    return manage(input, "marked_read", false, `repeat with msg in hits
-    set read status of msg to true
+    return manage(input, "marked_read", `repeat with msg in hits
+    ${checkedWrite("mark_read")}
 end repeat`);
 }
 
 function archive(input) {
-    return manage(input, "archived", true, `set archiveBox to missing value
-set msg to item 1 of hits
-try
-    set archiveBox to mailbox "Archive" of account of mailbox of msg
-end try
-if archiveBox is missing value then return "__NO_ARCHIVE__"
-move msg to archiveBox`);
+    return manage(input, "archived", `set msg to item 1 of hits
+${checkedWrite("archive")}`);
 }
 
-/// Move to Trash explicitly; delete can be permanent under account settings. Only an inbox message is reached: a message archived or moved
-/// out of the inbox is refused, and nothing moves. Lookup failure stops the mutation.
+// Mail's delete can be permanent under account settings.
 function remove(input) {
-    return manage(input, "deleted", true, `set msg to item 1 of hits
+    return manage(input, "deleted", `set msg to item 1 of hits
 set trashBox to missing value
 try
     with timeout of 6 seconds
@@ -970,7 +1049,7 @@ on error errText number errNum
 end try
 try
     with timeout of 8 seconds
-        move msg to trashBox
+        ${checkedWrite("trash")}
     end timeout
 on error errText number errNum
     if errNum is -1712 then return "__OUTCOME_UNKNOWN__"
@@ -1011,14 +1090,14 @@ function batch(input, effects) {
         for (const name of identityKeys) if (row[name] !== undefined) receipt[name] = row[name];
         receipt.requested = Object.fromEntries(Object.entries(row).filter(([name]) => actionKeys.concat(["body_offset"]).includes(name)));
         const scope = row.scope !== undefined ? row.scope : "inbox";
-        const validOffset = row.body_offset === undefined || (Number.isInteger(row.body_offset) && row.body_offset >= 0 && row.body_offset <= 2000000);
+        const offset = bodyOffset(row.body_offset);
         const validActions = ["mark_read", "archive"].every(name => row[name] === undefined || row[name] === true)
             && [undefined, true, false].includes(row.flagged) && actionKeys.some(name => row[name] !== undefined);
         const named = scalar(row.name);
         const exact = locator(row, !effects);
         if (!Number.isInteger(row.message_id) || row.message_id <= 0 || !(row.name === undefined || (named !== null && named.startsWith("mail.") && named.length <= 32))
             || !exact || exact.account !== (row.expected_account ?? null) || !(scope === "inbox" || (!effects && scope === "sent"))
-            || !validOffset || (effects && !validActions)) {
+            || offset === null || (effects && !validActions)) {
             receipts.push(Object.assign(receipt, {status: "failed", reason: "invalid_mail_batch_item"}));
             return;
         }
@@ -1060,7 +1139,7 @@ function batch(input, effects) {
                 : states.includes("completed") ? "partial" : "failed";
         } else {
             try {
-                Object.assign(receipt, fileRead(row, true, readStore));
+                Object.assign(receipt, fileRead(row, true, offset, readStore));
                 receipt.status = "completed";
             } catch (error) {
                 const envelope = faultEnvelope(error);
@@ -1078,33 +1157,11 @@ function batch(input, effects) {
 }
 
 function batchMutation(exact, action, value) {
-    const flag = value === true ? "true" : "false";
-    const body = action === "mark_read" ? `set read status of msg to true
-if (read status of msg) is not true then return "__OUTCOME_UNKNOWN__"`
-        : action === "flagged" ? `set flagged status of msg to ${flag}
-if (flagged status of msg) is not ${flag} then return "__OUTCOME_UNKNOWN__"`
-        : `set archiveBox to missing value
-try
-    set archiveBox to mailbox "Archive" of account of mailbox of msg
-end try
-if archiveBox is missing value then return "__NO_ARCHIVE__"
-move msg to archiveBox
-if (mailbox of msg) is not archiveBox then return "__OUTCOME_UNKNOWN__"`;
-    const source = `
-try
-    with timeout of 4 seconds
-        ${accountInbox(exact, 'return "__MESSAGE_CHANGED__"')}
-        ${exactLookup(exact, "hits")}
-        ${identityCheck(exact, "hits", "__MESSAGE_CHANGED__")}
-    end timeout
-on error errText number errNum
-    if errNum is -1712 then return "__LOOKUP_TIMED_OUT__"
-    error errText number errNum
-end try
+    const source = `${mutationLookup(selector(exact), action)}
 set msg to item 1 of hits
 try
     with timeout of 4 seconds
-        ${body}
+        ${checkedWrite(action, value)}
     end timeout
 on error
     return "__OUTCOME_UNKNOWN__"
@@ -1394,25 +1451,21 @@ end tell`, false);
 }
 
 function respond(input, send) {
-    const refusal = inboxRefusal(input);
-    if (refusal) return refusal;
-    const exact = locator(input, false);
-    if ((input.message_id !== undefined || input.expected_message_id !== undefined) && !exact) return failed("invalid_message_locator");
-    const subject = scalar(input.subject) || "";
-    if (!exact && !subject) return failed("missing_message_selector");
+    const target = inboxSelector(input);
+    if (target.refusal) return target.refusal;
     const body = scalar(input.body);
     if (!body) return failed("missing_body");
     const all = input.reply_all;
     const replyAll = typeof all === "boolean" ? all : typeof all === "string" ? ["true", "1", "yes"].includes(all.toLowerCase())
         : typeof all === "number" ? all !== 0 : false;
-    return deliver(input, send, `${accountInbox(exact, UNAVAILABLE_ACCOUNT)}
+    return deliver(input, send, `${target.box}
 with timeout of 8 seconds
-    ${exact ? exactLookup(exact, "hits") : "set hits to (messages of targetBox whose " + matchWhere(subject, scalar(input.sender)) + ")"}
+    ${target.lookup}
 end timeout
 if (count of hits) is 0 then return "0"
 if (count of hits) is not 1 then return "-2"
 set originalMsg to first item of hits
-${exact ? identityCheck(exact, "hits", "-2") : ""}
+${target.check}
 set parentID to missing value
 try
     set parentID to message id of originalMsg

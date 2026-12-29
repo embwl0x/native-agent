@@ -381,7 +381,7 @@ public struct TurnTraceEvent: Sendable, Equatable {
         return String(decoding: s.utf8[..<marker.lowerBound], as: UTF8.self).count == maxPayloadStringChars
     }
 
-    private static func boundEnvelopeString(_ value: String) -> String {
+    static func boundEnvelopeString(_ value: String) -> String {
         let byteCount = value.utf8.count
         if byteCount <= maxEnvelopeFieldUTF8Bytes,
            2 + maxEscapedBytesPerUTF8Byte * byteCount <= maxEnvelopeFieldJSONBytes
@@ -410,13 +410,18 @@ public struct TurnTraceEvent: Sendable, Equatable {
         return "…[+\(source.count) bytes]"
     }
 
-    init?(persistedJSONRow value: JSONValue, physicalByteCount: Int, at ts: Date) {
+    static func identity(_ value: JSONValue) -> (turn: String, kind: String)? {
         guard case .object(let obj) = value,
               case .string(let recordedTurnId)? = obj["turnId"],
               case .string(let kind)? = obj["kind"],
               case .string? = obj["ts"]
         else { return nil }
         let turnId = kind == SessionIdentityTrace.kind && recordedTurnId == "unbound" ? "unknown" : recordedTurnId
+        return (turnId, kind)
+    }
+
+    init?(persistedJSONRow value: JSONValue, physicalByteCount: Int, at ts: Date) {
+        guard let (turnId, kind) = Self.identity(value), case .object(let obj) = value else { return nil }
         let sessionId = obj["sessionId"]?.stringValue
         let surface = obj["surface"]?.stringValue
         let destinationId = obj["destinationId"]?.stringValue

@@ -28,46 +28,42 @@ calls compare within their purpose (`samePurpose`). `firstDifference` names `too
 when those changed. A turn resumed after an earlier model round still compares within the
 turn. Without both receipts there is no difference to report.
 
-On a route whose cache reuses only an earlier request's whole input
-(`ChatGPTTransport.cachesOnlyWholeEarlierInputs`: the ChatGPT sign-in route),
-fresh context ends the opening instructions, after the stable system text
-(inner stream, private working memory, then the rest), and the current user
-words go out exactly as history replays them on the next turn:
+ChatGPT sign-in reuses only an earlier request's whole input
+(`ChatGPTTransport.cachesOnlyWholeEarlierInputs`). In a replayable chat, fresh
+context ends the opening instructions (inner stream, private working memory,
+then the rest). The current user words go out exactly as history replays them:
 `Renderable.replayedUserText` renders both, from the same row and the same
-`userText`, and a user message that follows a held user message joins its
-text as replay joins it. Standing helpers render their own current row the
-same way. Tool rounds extend the opening input. The next turn's input begins
+`userText`, and adjacent user messages in one room join as they do in replay.
+Standing helpers render their own current row the same way. Tool rounds extend the opening input. The next turn's input begins
 with this turn's first input, except where it changes and the cache misses once:
 after a history cut; on a turn with an image; when a [draft revision](MEMORY_SYSTEM_MAP.md#the-users-eye)
 settles and only its attribution remains above the edited text; when a sent document [settles](#the-exchange-and-its-time);
-where consecutive user rows join
-into one replayed message; after fitting replaces an earlier tool result with a
+where consecutive user rows in one room join; after fitting replaces an earlier tool result with a
 pointer; when an authored `model.call` note on the opening effect, or an arrival
 admitted before the first call, enters the first input; and when a renamed
 contact or a changed time zone re-renders a row saved without its
 `replay` stamp and label. Prefix telemetry and the context snapshot record
-the opening delivery, even in a shortened snapshot, as
-`volatileDelivery: instructionsTail` (`userLeadingBlock` elsewhere); the
-Context receipt then counts the stable text as system and persona and the
-rest of the instructions as fed this turn, once. On text-marker routes the same rendered
-catalog supplies the stable tool descriptions, the live appendix and both byte counts.
+the opening delivery as `volatileDelivery`, even in a shortened snapshot.
+The Context receipt counts the stable text as system and persona and the
+live text as fed once. On text-marker routes the same rendered catalog supplies
+the stable tool descriptions, live appendix and both byte counts.
 
-On that route a request that carries tools is cached as tools, then input,
-then instructions, so instructions behind a grown input are never read from
-the cache. `ChatGPTTransport` therefore sends the stable
-system text as the first input item in the `developer` role. The opening
-request carries only the live tail as `instructions`. Once a tool result
-follows the identified current user message, the adapter places the same
-live tail in a second `developer` item immediately after that user message.
-Only a fixed direction to follow the developer messages remains in
-`instructions`. The first continuation pays for the tail again. Later
-continuations can reuse it with the earlier input. This item exists only
-on the wire and never enters replay. A request without tools keeps the
-supplied system text in `instructions`.
+With tools this route caches tools, then input, then instructions. A growing input
+loses the instructions. `ChatGPTTransport` sends stable text as the first
+`developer` item. Normally the live tail opens in `instructions` (`instructionsTail`,
+`userLeadingBlock` on other routes). After the first tool result it follows the
+current user as a second `developer` item, paid again once. Only a fixed direction
+to follow the developer messages remains in `instructions`.
+
+A hidden work wake without a replay row uses that second item from the opening
+(`developerAfterUser`). Before fitting, the opening checks the run, path and
+revision against the locked read. A current row, replacement or missing proof
+keeps ordinary placement. Refitting carries the choice. Neither developer item
+enters replay. Without tools the supplied system text stays in `instructions`.
 
 Without tools the route still never reads `instructions` behind a changed
-input, and reads input only up to where an earlier request ended. An
-after-turn memory judgment whose rules are at least 8,192 UTF-8 bytes
+input, and reads input only up to where an earlier request ended. A first
+after-turn memory judgment with at least 8,192 UTF-8 bytes of rules
 (`MindMemoryJudgment.judgedText`) therefore sends its rules as the first
 input item in the `developer` role, followed by a fixed line. The
 [exchange rules](COGNITION_WIRING.md#shared-after-turn-interpretation) for judging shown cares
@@ -83,16 +79,16 @@ set of standing memories keeps its place even after another set was used. A save
 single fingerprint counts as one earlier opening. A failed opening leaves the head
 unconfirmed and the judgment still receives the evidence. Cache reads measure actual
 reuse. A partial read cannot prove full coverage, and a missing or zero read cannot
-make an earlier input new again. Shorter rules, such as those of a settlement, a care
-wake or promise capture, go straight to judgment without a separate warm-up request.
+make an earlier input new again. Shorter rules and [corrections](COGNITION_WIRING.md#shared-after-turn-interpretation)
+go straight to judgment without a separate warm-up request.
 
 On Responses routes (the request carries `instructions`), the `llm.call`
 receipt's `component.stablePrefixSHA256` hashes the authored stable segment
 and `component.responsesInstructionsSHA256`, present on those routes only,
 hashes the transmitted instructions, including the short direction on
-tool continuations. Anthropic's marked system blocks and Chat Completions'
+tool continuations and hidden work openings. Anthropic's marked system blocks and Chat Completions'
 first system message keep their own
-wire hashes, which `PromptPrefixHealthCheck` reads.
+wire hashes.
 `SentTurnContext` records the route (`model` and `provider`)
 and the exact model-facing `userText` in the user row's `metadata.sentTurnContext`,
 with `replay`: the time stamp and origin label the row was first sent with.
@@ -178,23 +174,22 @@ when readable. A row renders its time stamp and origin label once, in the
 Mac's present time zone and with present contact names, and `SentTurnContext`
 keeps them, so its replay stays the same when the zone or a name changes. A row
 saved without them renders them from the present zone and names.
-Consecutive rows with the same role form one text block.
+Only consecutive rows of one room and role join. A change of room between like
+roles puts a conversation boundary in the opposite role, even before the current
+message and between rounds. The boundary never counts as a model answer.
 `ConversationPrefixSeeding` gives providers this sequence; provider cache
 reuse depends on the provider and the resulting request: Anthropic's
 previous-history cache point sits on the last sealed exchange before the
 current user message (`SessionHistoryMessages.sealedCount`: a last held
 assistant message stays open when the turn has no user row of its own to
-follow it, since the turn's rows will join it), and the ChatGPT sign-in route's input is kept a
-whole-input continuation of the turn before.
+follow it, since the turn's rows will join it), and ChatGPT sign-in keeps replayable
+openings as whole-input continuations of the turn before.
 
-For two successive hidden openings (including Desk rounds), the live input and
-the tool trail leave with the turn. The final assistant message grows as the
-saved rows join it. `prompt_prefix_health` checks for `transcript.skippedHiddenSave`
-on both turns and a wire `firstDifference` at just that last history message.
-The opening sizes in messages, earlier digests, history window, model, tools and
-stable instructions must agree. In that case the doctor compares reuse with
-the previous opening's cache read, excluding the work cached later in the turn.
-Zero reads and changes earlier in the prefix still face the ordinary checks.
+`prompt_prefix_health` holds every conversation, the agent's own work included, to one
+law: what was already sent is read back, not paid again. A call that follows another on
+the same model while the provider still keeps it, and reads under half of what both
+sent, paid the rest again. The check adds those tokens up, says where the requests
+parted (`firstDifference`) and names the conversations that cost the most.
 
 ## A conversation stands
 
@@ -202,9 +197,9 @@ A conversation the agent is in stays standing in its mind. A turn brings it up
 to now and never builds it again. There is one operation, and reading a
 conversation for the first time is that operation with everything new.
 
-The file is the memory. `StandingTranscript` is one conversation's saved rows at one
-revision of its file, and what it holds of a row is a `SavedRow`: its words, who said
-them and when, the facts readers choose rows by, and where the row stands in the file
+`ContactThread` reads transcripts and the archive list in 1 MiB batches, carrying a split
+line forward. `StandingTranscript` holds one revision. Each `SavedRow` has the words, who
+said them and when, the facts readers choose rows by, and its place in the file
 with a fingerprint of the bytes it was found in.
 The rest of the row, its tool results, sent context and evidence, is most of the file
 and is read from that place when someone opens the row. Beside the rows stand the
@@ -266,9 +261,9 @@ What names a saved row is one question (`ContactThread.identity(in:)`: its `id`,
 (`SavedRow.isMessage`). A row without `content` has no words, which is not the same as
 empty words (`SavedRow.hasWords`).
 
-An opened row is in memory once, for every conversation and every reader
-(`DecodedRows`), and the rows unused longest leave first. A reader that walks a
-whole conversation reads each row past and keeps none (`HistoryChatMessage.passing()`).
+Focused reads share opened rows in `DecodedRows` until eviction or the saved row leaves.
+Pages reuse messages by row mark, refresh cards and keep at most a page of fresh messages.
+Pages and whole reads reopen missing rows through `HistoryChatMessage.passing()` without caching JSON.
 The file stays open for as long as its rows are held (`TranscriptFile`), once however
 many readings hold them, so a row found before the file was replaced is read from the bytes it was
 found in. When something other than the app wrote over a row in place, opening it fails and says so,
@@ -279,8 +274,8 @@ When the whole conversation stands, its end is not kept beside it.
 
 `LaidHistory` is the rows a turn replays, in their order, with what follows from
 them and nothing else: each row's rendering and width, where whole exchanges
-begin, which question each answer belongs to and, for earlier leads, the words only
-this history shows and, for a message shown as it was saved, the hash of its saved line. The next turn's rows are laid on
+begin, which question each answer belongs to and [speech](SUBCONSCIOUS.md#what-reaches-the-model)
+at the user’s doors. The next turn's rows are laid on
 the ones that stood before; from the first row that differs, they are laid anew.
 A renamed contact lays them all anew.
 
@@ -294,7 +289,7 @@ stands, so a withdrawn row is gone on the next turn.
 (`history.rowsStanding`), across the conversation and every other one it
 read. All a turn keeps of a member that gave it nothing is these numbers. A row opened
 again from the file counts as read. Rows are laid for a turn, not for whoever only shows them: a turn that makes a
-conversation stand lays each new row as it is decoded and takes the hash of its line then, and one that finds it
+conversation stand lays each new row as it is decoded, and one that finds it
 standing for a page or a contact lays its rows all at once from the file (`StandingTranscript.lay`). A row sent
 by a contact is opened once more, when the contacts' names are known. A reader is told what its own read cost:
 one that finds the conversation standing brought nothing. Saving a message, taking in a queued one and finding a
@@ -304,9 +299,9 @@ One reading runs at a time and whoever needs it waits for it (`Standing`). A wai
 that is stopped leaves at once and the reading goes on for the others. When it fails,
 everyone who waited is told, and the next to ask tries again.
 
-The bounds are what things take in memory: 128 MB for standing transcripts, 32 MB for
-opened rows, 32 MB for laid histories and 32 MB for the ends of conversations not standing whole, the least
-recently used leaving first. What is laid on a row later is weighed when it is kept, and
+`StandingTranscripts` budgets 128 MiB for standing transcripts and 32 MiB for partial ends.
+`DecodedRows` has 4 MiB and `LaidHistory` 32 MiB. Each evicts the least
+recently used first. What is laid on a row later is weighed when it is kept, and
 each open file has a weight of its own. One over the bound serves
 those who waited for it and is not kept. Clearing, archiving or closing a
 conversation lets go of all of it in one call (`StandingTranscripts.letGo`). When the Mac
@@ -345,11 +340,10 @@ At opening, one grouping by conversation and exchange gives the room its folded 
 the original and question run IDs and the calls through the last question's whole answer.
 A last question without a run carries no calls.
 
-**When a run is over.** Its answer is saved, or, with none, a user opening for a
-different exchange follows its last included row. A user message alone without a
-recorded reader stays open even when a different exchange follows. An opening without a
-run can mark that boundary. A run still working is in no other room's list. The rows after
-its last words (a card, a late receipt) are not part of the moment.
+**When a run is over.** A question stays open until its answer is saved, even when
+another user message follows. Only work without a question can settle at the next
+opening. A running exchange stays out of other rooms’ lists. Cards and receipts
+after its last words stay outside the moment.
 
 **The exchange behind a piece of work.** The work conversation keeps the source conversation,
 exchange and opening message in its session row. A turn allowed to recall other conversations
@@ -374,24 +368,31 @@ no speech, exchange boundary, search hit or activity count of their own.
   separates steps never started from unknown outcomes and carries the pointer
   that opens the record. `ChatTranscriptEvidenceRendering.Work` reads
   [the same numbered receipts](ONE_DOOR.md#numbered-steps) as the transcript
-  and the window. A turn that stopped or failed has no closing words. Its receipts stay.
+  and the window. An asked turn that stopped or failed has no closing words. Its receipts stay.
+  Work without a question folds at the next opening, whether it ended in words or in silence.
+- Words with the user stand whole wherever the agent is itself. Each whole row from
+  elsewhere names its audience and room. The user's chats carry the same short
+  address even at home, from the first send, so changing chats preserves the prefix.
+  Grouping always uses the full session ID. Addresses stay out of saved speech.
+- `[Earlier work]` opens the [numbered receipts](ONE_DOOR.md#numbered-steps).
+  `ChatTranscriptEvidenceRendering.Work` names changes or gives a subject and
+  finding in 96 characters, preferring receipt words echoed in the answer, latest
+  on ties. Empty, missing and preview results differ. Failures keep their step
+  and reason, apart from unstarted and unknown work. Stopped or failed turns
+  keep their receipts.
 - A moment from a room that is not the user's own words with the agent is one line
   (`[Elsewhere]`): when, with whom, what was asked, the closing words, what changed and
   the pointer. A thought that ended without words and left nothing gives no line.
 - `context.expand history:<session>/moment:<run>` opens a moment whole, every saved row
   in order, a page at a time.
-- The calls of the turn just before this one come whole in the volatile tail
-  (`SessionReplaySpec.told`), up to 20,000 characters, the newest kept and the rest named
-  by its pointer, so "go on" still has them in front of it. They are marked as records of
-  then, not the state of things now. They stand in the tail and not in the history
-  because a row, once in the history, is never rewritten.
+- The calls of the turn just before this one stand in the history as their settled line, like every earlier turn's.
+  `context.expand` opens them.
 
 **Who it came from.** One reading of the saved rows says it (`MomentProvenance`): who
 spoke, the steering stamped on each row and the origin it was sent with. Everyone but the
 user is named, and someone nobody recorded counts as unrecorded. The line in another room
 and the pointer that opens the moment use the same reading, so a moment whose words and
-title are withheld opens marked with who it came from and still without its title, and an
-earlier lead never looks a title up for it.
+title are withheld opens marked with who it came from and still without its title.
 
 **Who may see it.** `TurnEngine.elsewhereAudience` is the one place that decides whether
 a room is the agent's own on this turn, and it is asked again between rounds. A room an
@@ -416,9 +417,10 @@ user speaks. At a cut, the oldest go first.
 
 **What is news.** An opening keeps which settled moments each conversation held when it was
 read, shown or not, and how far the file of one it did not read reached
-(`SessionStrand.Seen`). What settles elsewhere while the agent works is a moment that was
-not among them, whatever time it carries, and it is appended after the round, once
-(`TurnEngine.momentsSettledMeanwhile`).
+(`SessionStrand.Seen`). New moments elsewhere and answers added here reach the next
+round once (`TurnEngine.momentsSettledMeanwhile`). Posts and returns share that reading.
+They wait for a live answer unless it depends on them. A question met before its answer
+leaves the answer new.
 
 **How far it reaches.** At the user's doors, conversations are read newest first until
 what was read after a conversation's last message reaches `SessionStrand.reach`
@@ -435,21 +437,19 @@ is then not a line further down. Causes together keep within the same 30,000 cha
 the newest first. A cause whose conversation is archived or gone is left out, and one
 steered by someone not trusted stays a line without words.
 
-A thought's opening is the agent's own, never the user's: the recall query and
-the search of the earlier conversation read, beside a message, the user's last exchange
-(`usersLastExchange`: the user's last words, then the latest words of the agent's the
-user could see after them in the user's own conversation), so no row of the mind stream
-takes the user's place. A dream is made only of exchanges no one untrusted steered
-(`ConversationHistory.unsteered`). A row that mirrors an answer produced in another
-conversation (`answerFor`) carries its deliverer's stamp, and a scheduled `say` is posted
+A thought's opening is the agent's own, never the user's: no row of the mind stream
+takes the user's place. Dream rows carry their room and audience through reflection.
+Only exchanges no one untrusted steered enter (`ConversationHistory.unsteered`).
+A judgment without a saved speaker uses the recorded origin and leaves unknowns unknown.
+A row that mirrors an answer produced in another conversation (`answerFor`) carries its deliverer's stamp, and a scheduled `say` is posted
 under the steering of the step that set it.
 
 **What cannot be read is said.** On a turn at the user's door, another of the user's
 own conversations that cannot be read, or one the conversation list says has messages whose
 transcript is missing, fails the turn as the conversation's own unreadable transcript does
 (`transcript_unavailable`, naming that transcript). Any other room that cannot be read is left out, the turn is told
-which one is missing from its life. Between rounds
-nothing is failed: what could not be read then is met at the next opening.
+which one is missing from its life. Between rounds and before a return, trace a
+failed read and continue. If damage prevents confirming delivery, the saved answer stays owed.
 
 Answering an old question again cuts the history where that question stood: the
 conversation's own rows before it, and from elsewhere what had settled by then. What lies
@@ -458,11 +458,10 @@ own `id` and `sessionId`. `history.strandConversations` in `context.history.summ
 `context.history.fit` counts the user's conversations that gave at least one moment.
 
 What reached the model is held at the route's boundary as it is assembled. The request
-finds the saved whole-turn boundary on the original rows before joining messages and
-keeps those rows available for earlier leads. Only a request that needs a further cut
+finds the saved whole-turn boundary on the original rows before joining messages. Only a request that needs a further cut
 measures each row for the half-budget checkpoints, still from the beginning of the list.
 Each later fit that moves the boundary carries that forward. An exchange the fit released
-is found by a lead, by search or in its own conversation.
+comes back through recall, by search or in its own conversation.
 
 For a turn at the user's door the held boundary reads the usage receipt of the
 turn's conversation and of every contributing conversation and keeps the one
@@ -560,33 +559,22 @@ also says whether the route already held a place and what filled the request (hi
 work, pictures). `context.history.fit` names the
 conversation the place and the density came from.
 
-[Turn resilience](TURN_RESILIENCE.md#8-conversation-tail-and-result-pointers) owns the physical limit and what gives way
-to it, [canonical data paths](canonical_data_paths.md#conversation-transcripts) the files.
+[Turn resilience](TURN_RESILIENCE.md#8-conversation-tail-and-result-pointers) owns refusal and what gives way
+at the physical limit, [canonical data paths](canonical_data_paths.md#conversation-transcripts) the files.
 
-## Older words are reached: leads
+## Older words are reached
 
-`SessionHistoryPromptRenderer` offers up to four earlier leads, excluding
-replayed rows, chosen again for each measured suffix. A row is searched in passages of up to
-400 characters (`HistoryPassages`), a document's sent text included, and leads with the passage that
-matched best. A lead shows when it was said, who spoke, the title of the chat it is
-from when that is another chat, the passage, and a `context.expand` pointer to
-its session and row (`history:<session>/<id>`). The selected passages keep their row identities so
-a [felt reminder](SUBCONSCIOUS.md#what-reaches-the-model) skips those exchanges. If a later history
-cut brings up the same row as a reminder the turn already holds, the passage stays out.
+What stands outside the replay is reached by `chat.search`, and by recall when a memory or a lived moment fits the
+message; each brings a `context.expand` pointer to its session and row (`history:<session>/<id>`). No earlier message is
+quoted at the opening on its own.
 
 What was said is counted once for the whole life. Every saved message is cut into passages
 and filed under its words in `chat/index/history.sqlite` as `ChatHistoryIndex` absorbs it, in the
-commit that saves its line. Memory holds only who said each message, when, and how long its
-passages are (`SaidLines`); a question brings the words it asks for. It reads one moment of all of
-it (`HistoryPicture`), outside the lock that absorbs new messages, and stops when the turn does.
-What a room shows and no saved message says, a settled line of work, a moment from
-elsewhere, a sent document's text, is counted with the laid history. A message shown as it was
-saved is found in the index by the hash of its line; when the index does not hold that very
-line yet, or cannot be opened, the message is counted for that selection. Each selection applies
-the current exclusions, asks all of them together, and ranks with BM25 only the passages that hold
-a word of the question. No word is left out for being common: rarity is measured over the passages that may answer, so
-what stands everywhere says little in any language. The last exchange's words ask beside the message's and
-together weigh no more than a short message. The passage that won is the one quoted.
+commit that saves its line. Searches read one snapshot outside the absorption lock and stop with
+the turn. Ranking adds who spoke, when and how long the passages are (`SaidLines`) to that
+snapshot (`HistoryPicture`). Palette, archive and message lookups read the snapshot directly.
+Rarity is measured over the passages that may answer, so what stands everywhere says little in any language, and no word
+is left out for being common. The ranking is BM25 over the passages that hold a word of the question.
 
 `chat.search` asks the same index with the same measure. Scope, author, speaker, relay, role
 and dates choose the messages first; the ranking sees only those. With a date bound, a message
@@ -609,21 +597,11 @@ and date, then opens and counts only those, for that one search. `work.context` 
 rule, words that carry at least half of what the topic says close together (`WorkContextQuery`, each word by how rarely it was ever said); what a match's turn did is
 read from the transcripts being searched, by conversation and run.
 
-Recall is asked with what the user wrote, or said when the message is a voice note, by itself and with the
-last exchange beside it; a document's text is never part of the question. A message longer
+Recall is asked with what the user wrote, or said when the message is a voice note, never with the exchange before it; a document's text is never part of the question. A message longer
 than the memory-search model reads is asked in the passages that model's own tokenizer
 cuts (`EmbeddingProvider.passages`, with room left for the query instruction), at most 24
 spread evenly and always with the first and the last. The passages are equal and the best
 match counts for every reader. A passage the model refuses drops only itself and is said.
-
-`SessionReplaySpec.EarlierLeads` keeps one selection for the checked rows,
-query, history limit and budget captured together. Reading what the request
-carries, preparing it and sizing it share it only while the exact set of replayed
-identities matches the last selection. A changed set replaces it, even
-when the row count is unchanged. A new replay starts empty. Each
-`context.history.fit` reports cumulative `history.leadRenders`,
-`history.leadReuses` and render time in microseconds (`history.leadRenderUs`)
-when the replay selects leads. These totals include empty results.
 
 ## What the turn has read is held
 

@@ -192,6 +192,10 @@ private extension ResidentWorkContext {
         for item in orderedItems.prefix(Self.maximumItems) {
             let address = Self.address(item.handle)
             guard sourceIDs?.contains(address.id) != false else { continue }
+            if let step = item.step {
+                if step.causalWait?.trigger.rows.contains(where: { $0.hearsWords || $0.userWords != nil }) == true { continue }
+                guard step.trusted(in: dataRoot) else { continue }
+            }
             do {
                 if let source = try Self.prepare(item: item, in: state, films: films, address: address) {
                     sources.append(source)
@@ -258,4 +262,41 @@ private extension ResidentWorkContext {
         return cleaned.isEmpty ? nil : cleaned
     }
 
+}
+
+extension ResidentWorkContext {
+    static func chosen(_ entries: [MyQueue.Entry], hearing words: String, by flow: (any ContextTurnPreparing)?, dataRoot: URL) async throws -> [String: Bool] {
+        guard !entries.isEmpty else { return [:] }
+        guard let flow, let ticket = await flow.beginQueryEmbedding(words, incoming: nil) else {
+            throw PersistenceCoreError.ioFailure("Message selection is unavailable.")
+        }
+        let query = try await ticket.checkedValue()
+        var atoms: [ContextAtomDraft] = [], weighed: [String] = []
+        for entry in entries {
+            let topics = entry.step.causalWait?.trigger.rows.compactMap(\.subject) ?? []
+            let body = NativeContextProjectionText.clean(([entry.step.words.trimmedNonEmpty ?? entry.item.plainTitle] + topics).joined(separator: "\n"))
+            guard let date = DeskClock.parseISO(entry.item.updatedAt), !body.isEmpty,
+                  let ticket = await flow.beginQueryEmbedding(body, incoming: nil) else { continue }
+            let vector: ContextQueryEmbeddingValue
+            do { vector = try await ticket.checkedValue() }
+            catch is CancellationError { throw CancellationError() }
+            catch {
+                nativeLog("Could not read the promise for %@: %@", entry.name, error.localizedDescription)
+                continue
+            }
+            guard vector.modelFingerprint == query.modelFingerprint, let values = vector.ask else { continue }
+            let source = address(entry.item.handle)
+            let atom = ContextAtomDraft(id: atomID(source.id), sourceID: source.id, kind: .memory,
+                headingPath: [], sourceRange: .init(utf8Start: 0, utf8End: body.utf8.count),
+                sourceHash: ContextStableID.digest(parts: [body]), body: body, authority: .canonical,
+                confidence: 1, freshness: .init(updatedAt: date), privacy: .localPrivate, permittedSurfaces: surfaces,
+                injectionPolicy: .adaptive, contentRole: .fact, embedding: .init(modelFingerprint: vector.modelFingerprint, values: values))
+            atoms.append(atom)
+            weighed.append(entry.item.handle)
+        }
+        guard !atoms.isEmpty else { return [:] }
+        let rarity = await ChatHistoryIndex.telling(words, dataRoot: dataRoot).rarity
+        let chosen = try await flow.selected(atoms, hearing: words, rarity: rarity, reading: query)
+        return Dictionary(uniqueKeysWithValues: weighed.map { ($0, chosen.contains(atomID(handle: $0))) })
+    }
 }

@@ -12,9 +12,10 @@ import PersistenceCore
 
 extension AgentContactRoutes {
     func peerReplyReceipt(requestID: String, sessionID: String, offset: Int = 0, maxChars: Int = 8000,
-                                  waitSeconds: Int = 0, principal: AgentBridgePrincipal, tasks: AgentContactTasks) async -> (receipt: [String: Any],
-                                      task: AgentContactTask?) {
-        let taskID = Self.taskID(requestID: requestID, sessionID: sessionID, principal: principal)
+                          waitSeconds: Int = 0, door: String = "/agent/reply", held: AgentContactHeldResponse,
+                          principal: AgentBridgePrincipal, tasks: AgentContactTasks) async
+        -> (receipt: [String: Any], task: AgentContactTask?) {
+        let taskID = Self.taskID(requestID: requestID, sessionID: sessionID, principal: principal, rawContext: door == "agent_reply")
         if waitSeconds > 0 {
             do {
                 let events = try await tasks.subscribe(taskID, owner: principal.id)
@@ -30,23 +31,22 @@ extension AgentContactRoutes {
             }
         }
         return await Self.retainedReply(requestID: requestID, sessionID: sessionID,
-            taskID: taskID, offset: offset, maxChars: maxChars,
+            taskID: taskID, offset: offset, maxChars: maxChars, door: door, held: held,
             principal: principal, tasks: tasks)
     }
 
-    static func taskID(requestID: String, sessionID: String, principal: AgentBridgePrincipal) -> String {
-        let protocolSession = NativeAgentMCPWire.validSession(sessionID) || NativeAgentA2AWire.validContext(sessionID)
+    static func taskID(requestID: String, sessionID: String, principal: AgentBridgePrincipal, rawContext: Bool = false) -> String {
         let prefix = AgentBridgePrincipal.genericAgentSessionPrefix(owner: principal.id)
-        let context = !protocolSession && sessionID.hasPrefix(prefix) ? String(sessionID.dropFirst(prefix.count)) : sessionID
+        let context = !rawContext && sessionID.hasPrefix(prefix) ? String(sessionID.dropFirst(prefix.count)) : sessionID
         return "na3.\(context).\(requestID)"
     }
 
     static func retainedReply(requestID: String, sessionID: String, taskID: String,
-                              offset: Int, maxChars: Int, principal: AgentBridgePrincipal,
-                                      tasks: AgentContactTasks) async -> (receipt: [String: Any], task: AgentContactTask?) {
+                              offset: Int, maxChars: Int, door: String, held: AgentContactHeldResponse, principal: AgentBridgePrincipal,
+                              tasks: AgentContactTasks) async -> (receipt: [String: Any], task: AgentContactTask?) {
         do {
             let task = try await tasks.get(taskID, owner: principal.id)
-            return (contactReply(task, requestID: requestID, sessionID: sessionID, offset: offset, maxChars: maxChars), task)
+            return (contactReply(task, requestID: requestID, sessionID: sessionID, offset: offset, maxChars: maxChars, door: door, held: held), task)
         } catch let failure as AgentContactFailure where failure.isMissing {
             return (["request_id": requestID, "session_id": sessionID, "status": "not_found", "original_outcome": "unknown",
                 "evidence": "no_retained_receipt", "retrieval_result_class": "failed",
@@ -61,37 +61,48 @@ extension AgentContactRoutes {
 
     struct ReplyTransmission: Sendable {
         let prose: String?
-        let offset: Int
         let files: Bool
+        let artifact: ContactReplyReads.Artifact?
 
         init?(_ receipt: [String: Any]) {
             prose = receipt["reply"] as? String
-            offset = receipt["offset"] as? Int ?? 0
             files = (receipt["attachments"] as? [[String: Any]])?.isEmpty == false
                 || (receipt["delegated_completions"] as? [[String: Any]])?.isEmpty == false
-                || (receipt["artifact_id"] != nil && receipt["has_more"] as? Bool == false
-                    && (receipt["base64"] as? String)?.isEmpty == false)
-            guard prose?.isEmpty == false || files else { return nil }
+            if let digest = receipt["artifact_id"] as? String, BridgeCore.validMCPArtifact(digest),
+               let size = receipt["byte_size"] as? Int, let start = receipt["offset"] as? Int, let end = receipt["next_offset"] as? Int,
+               start >= 0, start < end, end <= size, (receipt["base64"] as? String)?.isEmpty == false,
+               let fields = receipt["contains"] as? [String] {
+                artifact = .init(digest: digest, size: size, bytes: start..<end, prose: fields.contains("reply"))
+            } else { artifact = nil }
+            guard prose?.isEmpty == false || files || artifact != nil else { return nil }
         }
 
-        func record(_ task: AgentContactTask, tasks: AgentContactTasks, wasTerminal: Bool = true) async {
-            await tasks.recordReplyFetch(task, prose: prose, offset: offset, files: wasTerminal && files)
+        func record(_ task: AgentContactTask, tasks: AgentContactTasks, wasTerminal: Bool = true) {
+            tasks.recordReplyFetch(task, prose: prose, files: wasTerminal && files, artifact: wasTerminal ? artifact : nil)
         }
     }
 
     static func fetched(_ receipt: [String: Any], task: AgentContactTask?,
                                 tasks: AgentContactTasks) -> (@Sendable () -> Void)? {
-        guard let task, let transmission = ReplyTransmission(receipt) else { return nil }
-        return { Task { await transmission.record(task, tasks: tasks) } }
+        guard let task else { return nil }
+        if let transmission = ReplyTransmission(receipt) { return { transmission.record(task, tasks: tasks) } }
+        if receipt["reply_artifact"] != nil || receipt["status"] as? String == "steered" {
+            return { AgentContactHeldResponse.received(task, dataRoot: tasks.dataRoot) }
+        }
+        return nil
     }
 
-    static func writeWaitedReply(conn: NWConnection, ack: [String: String], taskID: String, requestID: String,
+    static func writeWaitedReply(conn: NWConnection, ack: [String: String], held: AgentContactHeldResponse?, taskID: String, requestID: String,
                                          sessionID: String, owner: String, tasks: AgentContactTasks,
                                          wait: (seconds: Int, progressToken: NativeAgentMCPWire.ID?),
-                                         project: @escaping @Sendable (Int, [String: Any]) -> [String: Any],
-                                         settle: (@Sendable (Bool) -> Void)?) async {
+                                         project: NativeAgentMCPWire.MessageProjection) async {
+        let read = AgentReplyRead(door: "agent_reply", session: sessionID, request: requestID)
         var carriedHeld = false
-        defer { conn.cancel(); settle?(carriedHeld) }
+        defer {
+            if !carriedHeld { read.left(taskID, held: held) }
+            conn.cancel()
+            held?.settle(carriedHeld)
+        }
         @Sendable func send(_ data: Data) async -> Bool {
             do { try await AgentContactSSE.send(data, on: conn); return true }
             catch { return false }
@@ -109,21 +120,21 @@ extension AgentContactRoutes {
         var retrievalFailure: String?
         do {
             let events = try await tasks.subscribe(taskID, owner: owner)
-            let agent = PeerFacingIdentity.agentName
             await untilSettled(seconds: wait.seconds) {
-                var step = 0, last = Date.distantPast
+                var step = 0
                 for await event in events {
                     let task: AgentContactTask
                     switch event {
                     case .status(let current, let final):
                         if final { return }
                         task = current
-                    case .snapshot(let current), .artifact(let current, _, _, _, _): task = current
+                    case .snapshot(let current): task = current
+                    case .artifact: continue
                     }
-                    guard let token, Date().timeIntervalSince(last) >= 0.5 else { continue }
-                    let message = task.state == .inputRequired ? (task.detail ?? "Waiting for the user")
-                        : task.text.isEmpty ? "\(agent) is working" : String(task.text.suffix(2000))
-                    last = Date(); step += 1
+                    guard let token else { continue }
+                    guard !task.state.terminal else { return }
+                    let message = read.pending(held: false, detail: task.detail)
+                    step += 1
                     let progress: Data
                     do { progress = try frame(NativeAgentMCPWire.progress(token, step: step, message: message)) }
                     catch { nativeLog("Contact progress could not be encoded: %@", error.localizedDescription); conn.cancel(); return }
@@ -136,7 +147,8 @@ extension AgentContactRoutes {
         if retrievalFailure == nil {
             do {
                 let task = try await tasks.get(taskID, owner: owner)
-                receipt.merge(contactReply(task, requestID: requestID, sessionID: sessionID, offset: 0, maxChars: 8000)) { ack, _ in ack }
+                receipt.merge(contactReply(task, requestID: requestID, sessionID: sessionID, offset: 0, maxChars: 8000,
+                    door: "agent_reply", held: held)) { _, result in result }
                 fetchedTask = task
             } catch { retrievalFailure = "The retained task could not be read: " + error.localizedDescription }
         }
@@ -145,7 +157,7 @@ extension AgentContactRoutes {
             receipt["retrieval_result_class"] = "failed"
             receipt["detail"] = retrievalFailure + ". The message remains accepted; repair task observation and do not resend it."
         }
-        let response = project(200, receipt)
+        let response = project(200, receipt, held?.mcp ?? ([], 0))
         let data: Data
         do {
             if token != nil {
@@ -174,14 +186,12 @@ extension AgentContactRoutes {
         }
     }
 
-    public static func contactReply(_ task: AgentContactTask, requestID: String, sessionID: String,
-                             offset: Int, maxChars: Int) -> [String: Any] {
+    static func contactReply(_ task: AgentContactTask, requestID: String, sessionID: String,
+                             offset: Int, maxChars: Int, door: String, held: AgentContactHeldResponse? = nil) -> [String: Any] {
         let expired = task.hasExpiredReplyPayload
-        let reply = expired ? "" : task.state == .failed && task.toolExecutionResultClass == nil
-            ? [task.text, task.detail ?? "The reply could not be completed. Work: outcome unknown."].filter { !$0.isEmpty }.joined(separator: "\n\n")
-            : task.text
-        guard offset >= 0, (expired || offset <= reply.count), (1...16000).contains(maxChars) else { return ["status": "invalid_request",
-            "retrieval_result_class": "failed"] }
+        guard (0...1_048_576).contains(offset), (1...16000).contains(maxChars) else {
+            return ["status": "invalid_request", "retrieval_result_class": "failed"]
+        }
         var receipt: [String: Any] = ["status": expired ? "expired" : task.state.terminal ? "ok" : "pending",
             "retrieval_result_class": expired || task.replyRecovery != nil ? "failed" : task.state.terminal ? "succeeded" : "unknown",
             "execution_result_class": task.executionResultClass.rawValue,
@@ -189,15 +199,21 @@ extension AgentContactRoutes {
             "original_status": task.state.rawValue, "request_id": requestID, "session_id": sessionID,
             "run_id": task.canonicalRunID ?? ""]
         if let detail = task.detail { receipt["detail"] = detail }
+        if !task.state.terminal {
+            return AgentReplyRead(door: door, session: sessionID, request: requestID).waiting(receipt, taskID: task.id, held: held)
+        }
+        if task.steered {
+            receipt["status"] = "steered"
+            receipt["read_with"] = task.answeringRead(door: door)?.call
+        }
         if expired {
             receipt["reply_payload_expired"] = true
             if task.delegatedCompletions?.isEmpty != false { return receipt }
-        } else {
-            let slice = String(reply.dropFirst(offset).prefix(maxChars))
-            receipt["reply"] = slice
-            receipt["offset"] = offset
-            receipt["next_offset"] = offset + slice.count
-            receipt["has_more"] = offset + slice.count < reply.count
+        } else if !task.steered && (task.state == .completed || task.toolExecutionResultClass != nil) {
+            receipt["reply"] = task.text
+            receipt["offset"] = 0
+            receipt["next_offset"] = task.text.count
+            receipt["has_more"] = false
         }
         if let recovery = task.replyRecovery {
             receipt["reply_recovery"] = ["source": recovery.source, "detail": recovery.detail]

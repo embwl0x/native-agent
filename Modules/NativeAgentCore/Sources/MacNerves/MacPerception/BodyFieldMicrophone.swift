@@ -113,7 +113,7 @@ package final class BodyFieldMicrophone: @unchecked Sendable {
         }
     }
 
-    private final class Listener {
+    @safe private final class Listener {
         let object: AudioObjectID
         private var address: AudioObjectPropertyAddress
         private let queue: DispatchQueue
@@ -125,8 +125,8 @@ package final class BodyFieldMicrophone: @unchecked Sendable {
             self.queue = queue
             address = AudioObjectPropertyAddress(mSelector: selector, mScope: kAudioObjectPropertyScopeGlobal,
                                                  mElement: kAudioObjectPropertyElementMain)
-            block = { _, _ in changed() }
-            let status = AudioObjectAddPropertyListenerBlock(object, &address, queue, block)
+            unsafe block = { _, _ in changed() }
+            let status = unsafe AudioObjectAddPropertyListenerBlock(object, &address, queue, block)
             guard status == noErr else {
                 NSLog("Microphone observation unavailable for object %u property %u: %d", object, selector, status)
                 return nil
@@ -136,7 +136,7 @@ package final class BodyFieldMicrophone: @unchecked Sendable {
         func read() -> UInt32? {
             var value: UInt32 = 0
             var size = UInt32(MemoryLayout.size(ofValue: value))
-            let status = AudioObjectGetPropertyData(object, &address, 0, nil, &size, &value)
+            let status = unsafe AudioObjectGetPropertyData(object, &address, 0, nil, &size, &value)
             guard status == noErr, size == MemoryLayout<UInt32>.size else {
                 NSLog("Microphone read unavailable for object %u property %u: %d (%u bytes)", object, address.mSelector, status, size)
                 return nil
@@ -146,7 +146,7 @@ package final class BodyFieldMicrophone: @unchecked Sendable {
 
         func objects() -> [AudioObjectID]? {
             var size: UInt32 = 0
-            guard AudioObjectGetPropertyDataSize(object, &address, 0, nil, &size) == noErr else { return nil }
+            guard unsafe AudioObjectGetPropertyDataSize(object, &address, 0, nil, &size) == noErr else { return nil }
             let stride = MemoryLayout<AudioObjectID>.stride
             guard size > 0 else { return [] }
             guard Int(size).isMultiple(of: stride) else { return nil }
@@ -162,13 +162,13 @@ package final class BodyFieldMicrophone: @unchecked Sendable {
             var property = address
             property.mSelector = kAudioProcessPropertyBundleID
             var value: Unmanaged<CFString>?
-            var size = UInt32(MemoryLayout.size(ofValue: value))
-            guard AudioObjectGetPropertyData(object, &property, 0, nil, &size, &value) == noErr else { return nil }
+            var size = unsafe UInt32(MemoryLayout.size(ofValue: value))
+            guard unsafe AudioObjectGetPropertyData(object, &property, 0, nil, &size, &value) == noErr else { return nil }
             return unsafe value?.takeRetainedValue() as String?
         }
 
         func remove() {
-            let status = AudioObjectRemovePropertyListenerBlock(object, &address, queue, block)
+            let status = unsafe AudioObjectRemovePropertyListenerBlock(object, &address, queue, block)
             if status != noErr {
                 NSLog("Microphone listener removal for object %u property %u: %d", object, address.mSelector, status)
             }

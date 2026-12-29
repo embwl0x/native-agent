@@ -47,6 +47,10 @@ extension AppToolExecutor {
 
     func pressChrome(_ pressing: ChromePressing, run: ChromeRun) async throws -> (result: JSONValue, went: Bool) {
         let response = try await attemptChromePress(pressing, run: run)
+        if response.went, let page = pressing.page, let result = response.result.objectValue,
+           result["consequence"] == .string("navigation_started") || result["documentId"]?.nonemptyString.map({ $0 != page.document }) == true {
+            ChromePageMirror.forget(tab: page.tab, snapshotID: page.snapshotID)
+        }
         guard response.went, case .object(let result) = response.result, result["outcome"] == .string("refused"),
               Self.chromePresses.contains(pressing.tool) || result["dispatched"] == .bool(false),
               result["dispatched"] != .bool(true), let code = result["error"]?.objectValue?["code"]?.stringValue,
@@ -83,7 +87,7 @@ extension AppToolExecutor {
         var ready = pressing
         var onto: ChromePageMirror.Row?
         if tool == "browser.chrome_drag" {
-            guard let target = pressing.onto, let place = Self.onlyRow(target, from: page, in: scene) else {
+            guard let target = pressing.onto, let place = Self.onlyRow(target, from: page, in: scene), place.acts.contains("drop") else {
                 return (changedChromeScene(pressing, scene: scene, read: read), false)
             }
             onto = place
@@ -101,7 +105,7 @@ extension AppToolExecutor {
         }
         let terms = PagePress(does: does, origin: Self.chromeOrigin(scene.url) ?? scene.url, page: Self.pressedPage(scene.url), control: now.label,
             role: now.role, row: now.number, identity: now.identity, onto: onto?.label, ontoIdentity: onto?.identity, ontoRole: onto?.role,
-            total: total, holds: Self.pressHolds(scene, now, total: total), tab: scene.tab,
+            total: total, holds: Self.pressHolds(scene, now, onto: onto, total: total), tab: scene.tab,
             read: pressing.read ?? page.snapshotID, why: why)
         return (.object([PagePress.asks: terms.fields]), false)
     }
@@ -178,7 +182,7 @@ extension AppToolExecutor {
         }
         let scene = ChromePageMirror.Page(tab: tab, title: ChromePageText.safe(page["title"]?.scalarText ?? ""),
             url: ChromePageText.safe(page["url"]?.scalarText ?? ""), snapshotID: id, text: read.text, rows: projection.rows,
-            scope: "page", sequence: page["userSequence"]?.strictInt64)
+            scope: "page", document: page["documentId"]?.nonemptyString, sequence: page["userSequence"]?.strictInt64)
         return (scene, .null, read)
     }
 
@@ -193,7 +197,8 @@ extension AppToolExecutor {
     private static func onlyRow(_ row: ChromePageMirror.Row, from page: ChromePageMirror.Page, in scene: ChromePageMirror.Page) -> ChromePageMirror.Row? {
         guard page.url == scene.url, row.place != nil, let identity = row.identity else { return nil }
         let rows = ChromePageMirror.again(row, from: page, in: scene)
-        return rows.count == 1 && rows[0].identity == identity ? rows[0] : nil
+        guard rows.count == 1, rows[0].identity == identity, rows[0].accountContext == row.accountContext else { return nil }
+        return rows[0]
     }
 
     private func judgePress(_ pressing: ChromePressing, row: ChromePageMirror.Row, onto: ChromePageMirror.Row?,
@@ -231,24 +236,27 @@ extension AppToolExecutor {
               !pressing.held || pressing.row?.identity == row.identity else {
             return (changedChromeScene(pressing, scene: scene, read: read, code: "terms_changed"), false)
         }
+        var onto: ChromePageMirror.Row?
+        if pressing.tool == "browser.chrome_drag" {
+            guard let label = terms.onto, let role = terms.ontoRole,
+                  let target = find(terms.ontoIdentity, label: label, role: role), target.acts.contains("drop") else {
+                return (changedChromeScene(pressing, scene: scene, read: read, code: "terms_changed"), false)
+            }
+            onto = target
+        }
         if let total = terms.total, !Self.flat(scene.text).contains(total) { return changed("the page no longer shows \(total)") }
-        guard Self.pressHolds(scene, row, total: terms.total) == terms.holds else {
+        guard Self.pressHolds(scene, row, onto: onto, total: terms.total) == terms.holds else {
             return changed(terms.total.map { "what the page says about \($0), or the form, reads differently now" } ?? "the form reads differently now")
         }
         var ready = ChromePressing(tool: pressing.tool, call: pressing.call, asked: pressing.asked, page: scene, row: row, held: pressing.held,
                                    read: pressing.read, surface: pressing.surface, turn: pressing.turn)
         if !pressing.held {
+            ready.call["__chrome_exact"] = .bool(true)
             ready.call["tab_id"] = .int(scene.tab)
             ready.call["expected_user_sequence"] = scene.sequence.map(JSONValue.int)
             ready.call["snapshot_id"] = .string(scene.snapshotID)
             ready.call["node_id"] = .string(row.node)
-            if pressing.tool == "browser.chrome_drag" {
-                guard let onto = terms.onto, let role = terms.ontoRole,
-                      let target = find(terms.ontoIdentity, label: onto, role: role), target.acts.contains("drop") else {
-                    return (changedChromeScene(pressing, scene: scene, read: read, code: "terms_changed"), false)
-                }
-                ready.call["target_node_id"] = .string(target.node)
-            }
+            if let onto { ready.call["target_node_id"] = .string(onto.node) }
         }
         return try await sendPress(ready, does: terms.does, run: run)
     }
@@ -259,25 +267,40 @@ extension AppToolExecutor {
         String((MacInjectionArgRedaction.sha256(url) ?? url).prefix(12))
     }
 
-    private static func pressHolds(_ page: ChromePageMirror.Page, _ row: ChromePageMirror.Row, total: String?) -> String {
+    private static func pressHolds(_ page: ChromePageMirror.Page, _ row: ChromePageMirror.Row, onto: ChromePageMirror.Row?, total: String?) -> String {
+        let lines = page.text.components(separatedBy: "\n")
+        let ranges = ChromePageText.rowRanges(lines)
+        func evidence(_ target: ChromePageMirror.Row) -> String {
+            let words = endpointEvidence(page, target, total: total, lines: lines, ranges: ranges)
+            guard onto != nil, let path = target.place?.path else { return words }
+            return path + "\n" + words
+        }
+        let source = evidence(row)
+        let whole = onto.map { "\(source.utf8.count):" + source + evidence($0) } ?? source
+        return String((MacInjectionArgRedaction.sha256(whole) ?? whole).prefix(12))
+    }
+
+    private static func endpointEvidence(_ page: ChromePageMirror.Page, _ row: ChromePageMirror.Row, total: String?,
+                                         lines: [String], ranges: [Range<Int>]) -> String {
         let form = row.place?.path == nil ? nil : row.place?.form
         let fields = Set(page.rows.filter { form != nil && $0.place?.form == form && !$0.acts.isDisjoint(with: ["fill", "clear", "select", "set_checked"]) }
-            .compactMap(\.number))
-        let lines = page.text.components(separatedBy: "\n")
-        let kept = ChromePageText.rowRanges(lines).compactMap { range -> String? in
+            .compactMap(\.renderedNumber))
+        let kept = ranges.compactMap { range -> String? in
             let said = flat(lines[range].joined(separator: "\n"))
             guard let cut = said.firstIndex(of: " ") else { return nil }
             let words = String(said[said.index(after: cut)...])
             return fields.contains(String(said[..<cut])) || total.map { words.contains($0) } == true ? words : nil
         }
-        let whole = ([row.place?.origin, row.place?.key, row.place?.section].map { $0 ?? "" } + kept + pressNeighbors(page, row, lines)).joined(separator: "\n")
-        return String((MacInjectionArgRedaction.sha256(whole) ?? whole).prefix(12))
+        var place = [row.place?.origin, row.place?.key, row.place?.section].map { $0 ?? "" }
+        if let account = row.accountContext { place.append(account) }
+        if let nearby = row.nearby { place.append(nearby) }
+        let alike = page.rows.count { $0.role == row.role && ChromePageMirror.norm($0.label) == ChromePageMirror.norm(row.label) }
+        let neighbors = alike > 1 ? pressNeighbors(row, lines, ranges) : []
+        return (place + kept + neighbors).joined(separator: "\n")
     }
 
-    private static func pressNeighbors(_ page: ChromePageMirror.Page, _ row: ChromePageMirror.Row, _ lines: [String]) -> [String] {
-        let alike = page.rows.count { $0.role == row.role && ChromePageMirror.norm($0.label) == ChromePageMirror.norm(row.label) }
-        let ranges = ChromePageText.rowRanges(lines)
-        guard alike > 1, let own = row.number.flatMap({ number in ranges.first { flat(lines[$0.lowerBound]).hasPrefix(number + " ") } }) else { return [] }
+    private static func pressNeighbors(_ row: ChromePageMirror.Row, _ lines: [String], _ ranges: [Range<Int>]) -> [String] {
+        guard let own = row.renderedNumber.flatMap({ number in ranges.first { flat(lines[$0.lowerBound]).hasPrefix(number + " ") } }) else { return [] }
         let starts = Set(ranges.map(\.lowerBound))
         return lines.indices[max(0, own.lowerBound - 3)..<min(lines.count, own.upperBound + 2)].map { index in
             let said = flat(lines[index])

@@ -22,22 +22,13 @@ public protocol SettingsHost: AnyObject {
     func phoneSetting(id: String) async throws -> QuietSetting?
 
     func saveChatBrainDefaultsFailure() async -> String?
-    func saveMacControlPolicy(
-        _ policy: MacControlPolicyWireSnapshot,
-        comparedTo baseline: MacControlPolicyWireSnapshot,
-        guardedByLockedPolicy: (@Sendable ([String: JSONValue]) throws -> Void)?
-    ) async throws -> TrustPolicy
     func applySavedTrustPolicy(_ policy: TrustPolicy, status: String)
     func saveProviderGroupSelection(
         group: ProviderSurfaceGroup, providerID: String?, model: String?,
         reasoningEffort: String?, serviceTier: String?, clearOverride: Bool
     ) async throws -> ProviderGroupWriteResult
     func listQuietProviderAccounts() async throws -> [QuietProviderAccount]
-    func agentAccessMode(from policy: TrustPolicy) -> String
-    func applyTrustPreset(
-        _ preset: MobileTrustAction.Preset,
-        guardedByLockedPolicy: (@Sendable ([String: JSONValue]) throws -> Void)?
-    ) async -> QuietTrustPresetOutcome
+    func refreshAfterTrustChange() async
     func saveMultimodalPolicy(
         field: String, enabled: Bool,
         guardedByLockedPolicy: @escaping @Sendable ([String: JSONValue]) throws -> Void
@@ -56,4 +47,5 @@ public protocol SettingsHost: AnyObject {
     func saveSearchServiceURL(_ url: String) async throws
     func findSearchService(context: QuietSettingWrite) async throws -> String
     func lowerOnlyRows(forPage page: String?) throws -> [QuietSetting]
+    func lowerOnlyRows(forPage page: String?, connectedPeers: [AgentPeerContact]) -> [QuietSetting]
 }

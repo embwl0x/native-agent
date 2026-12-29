@@ -7,13 +7,12 @@ import UIKit
 struct AliveStatusDot: View {
     enum State { case here, working, waiting, away }
     let state: State
-    @AppStorage(HazeColor.key) private var colorRaw = HazeColor.defaultValue.rawValue
     @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
         let color: Color = state == .away
             ? AlivePalette.tertiary
-            : HazeColor(stored: colorRaw).control(dark: colorScheme == .dark, labelled: false)
+            : HazeColor(stored: PhoneLook.shared.haze).control(dark: colorScheme == .dark, labelled: false)
         Circle()
             .fill(color)
             .frame(width: AliveMetrics.dot, height: AliveMetrics.dot)
@@ -131,17 +130,17 @@ private struct AliveGlass<S: Shape>: ViewModifier {
 
 extension HazeColor {
     @MainActor static var settingControl: PhoneLocalSetting {
-        PhoneLocalSetting(id: "phone.haze_color", label: "iPhone haze", type: "choice",
+        PhoneLocalSetting(id: "phone.haze_color", label: "\(PhoneDevice.name) haze", type: "choice",
             choices: HazeColor.allCases.map(\.rawValue), read: {
-                guard let saved = UserDefaults.standard.object(forKey: HazeColor.key) else { return HazeColor.defaultValue.rawValue }
-                guard let raw = saved as? String, HazeColor(stored: raw) != .unavailable else {
-                    throw PhoneLocalSetting.failure("The saved iPhone haze is invalid. Choose a haze in iPhone NativeAgent Settings.")
+                let raw = PhoneLook.shared.haze
+                guard HazeColor(stored: raw) != .unavailable else {
+                    throw PhoneLocalSetting.failure("The saved \(PhoneDevice.name) haze is invalid. Choose a haze in \(PhoneDevice.name) NativeAgent Settings.")
                 }
                 return raw
             }, write: { raw, authority in
                 guard HazeColor.allCases.contains(where: { $0.rawValue == raw }) else { throw PhoneLocalSetting.failure("Choose a listed haze.") }
                 try authority.checkMutation(Self.settingControl.read())
-                UserDefaults.standard.set(raw, forKey: HazeColor.key)
+                PhoneLook.shared.save(haze: raw)
             })
     }
 }

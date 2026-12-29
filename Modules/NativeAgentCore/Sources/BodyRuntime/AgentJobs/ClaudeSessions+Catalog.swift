@@ -22,8 +22,10 @@ extension ClaudeSessions {
 
         var ids: Set<String> { Set(live.keys).union(catalog.sessions.keys) }
 
+        var complete: Bool { unreadRecords == 0 && catalog.unavailable == 0 && catalog.skipped.isEmpty }
+
         func resolve(_ prefix: String) throws -> String {
-            guard unreadRecords == 0, catalog.unavailable == 0, catalog.skipped.isEmpty else {
+            guard complete else {
                 throw JobRefusal("I couldn't check every Claude Code session. Use the full ID from claude.sessions.")
             }
             let matches = ids.filter { $0.hasPrefix(prefix) }
@@ -83,7 +85,7 @@ extension ClaudeSessions.Sources {
                 self = .desktop(try row.decode(String.self, forKey: .sessionId))
                 return
             }
-            guard let id = CodexSessions.identifier(.string(cli)) else { throw JobDoorFailure("Invalid Claude Code session ID.") }
+            guard let id = SessionStory.identifier(.string(cli)) else { throw JobDoorFailure("Invalid Claude Code session ID.") }
             func value(_ key: Key) throws -> JSONValue? { try row.decodeIfPresent(JSONValue.self, forKey: key) }
             let summary = try? row.nestedContainer(keyedBy: Key.self, forKey: .postTurnSummary)
             let summarizes = (try? summary?.decode(JSONValue.self, forKey: .summarizes))?.nonblankString
@@ -137,8 +139,8 @@ extension ClaudeSessions.Sources {
         let start: Int
         if let cursor = input["cursor"] {
             let id: String?
-            if let prefix = CodexSessions.shortID(cursor) { id = try local.resolve(prefix) }
-            else { id = CodexSessions.identifier(cursor) }
+            if let prefix = SessionStory.shortID(cursor) { id = try local.resolve(prefix) }
+            else { id = SessionStory.identifier(cursor) }
             guard let id, let index = rows.firstIndex(where: { $0.id == id }) else {
                 throw JobRefusal("That cursor is no longer in this Claude session list. Read the first page with the same filters.")
             }
@@ -178,7 +180,7 @@ extension ClaudeSessions.Sources {
             unavailableIndexFolders: saved.unavailable == 0 ? nil : saved.unavailable, jobsUnavailable: jobs == nil ? true : nil)
         if let search, start == 0, let pick = SessionStory.pick(search, titles: rows.map { $0.title }) {
             let picked = rows[pick.index].id
-            result.picked = .init(session: picked, why: pick.why)
+            result.picked = .init(session: picked, why: local.complete ? pick.why : pick.why + " among readable sessions")
             do {
                 result.story = try await read(picked, input: [:], local: local, jobs: jobs, beside: SessionStory.size(result)).session
             } catch is CancellationError {
@@ -194,7 +196,7 @@ extension ClaudeSessions.Sources {
         entry.needsAction = saved?.needsAction.map { SessionStory.clip(Told($0), 480).text }
         entry.waitingFor = live?.waitingFor.map { SessionStory.clip(Told($0), 480).text }
         entry.question = presence?.question
-        entry.since = presence?.since.map { NativeTimestampFormat.plainZulu($0) }
+        entry.standingSince = presence?.since.map { NativeTimestampFormat.plainZulu($0) }
     }
 
     func head(saved: Saved?, tail: Tail, name: String?, cwd: String?, startedAt: Int64?,
@@ -255,7 +257,7 @@ extension ClaudeSessions.Sources {
     }
 
     private func live(_ file: URL) throws -> ClaudeSessions.Live {
-        guard let row = try JSONValue.parse(bytes(open(file), limit: 128 * 1024)).objectValue, let id = CodexSessions.identifier(row["sessionId"]),
+        guard let row = try JSONValue.parse(bytes(open(file), limit: 128 * 1024)).objectValue, let id = SessionStory.identifier(row["sessionId"]),
               let pid = row["pid"]?.exactIntegerValue, pid > 0, let cwd = row["cwd"]?.stringValue, cwd.hasPrefix("/") else {
             throw JobDoorFailure("A running-session record does not name its session.")
         }
@@ -305,7 +307,7 @@ extension ClaudeSessions.Sources {
                     case nil: catalog.skipped.append(file.lastPathComponent)
                     case .desktop(let id)?:
                         if let id, id != file.deletingPathExtension().lastPathComponent
-                            || CodexSessions.identifier(.string(String(id.dropFirst("local_".count)))) == nil {
+                            || SessionStory.identifier(.string(String(id.dropFirst("local_".count)))) == nil {
                             catalog.skipped.append(file.lastPathComponent)
                         }
                     case .session(let row)?:

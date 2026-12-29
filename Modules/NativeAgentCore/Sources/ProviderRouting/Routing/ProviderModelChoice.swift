@@ -1,19 +1,10 @@
 import Foundation
-import NativeAgentCore
 import NativeAgentShared
-import PersistenceCore
 // Blueprint: | `ProviderModelChoice.swift` | Model and effort checks. Tiers use `ProviderRouter.requireAdmittedRoute` |
 
-public enum ProviderModelChoice {
-    public static func rejection(
-        provider: String?,
-        model: String?,
-        reasoningEffort: String?,
-        accountModels: [CodexAccountModelCatalog.Model]? = nil,
-        moonshotModels: [ProviderModelInfo]? = nil,
-        dataRoot: URL = PersistenceCore.defaultDataRoot()
-    ) -> String? {
-        let route = provider?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+enum ProviderModelChoice {
+    static func rejection(catalog: ProviderRouter.Catalog, model: String?, reasoningEffort: String?) -> String? {
+        let route = catalog.route
         let id = model?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let effort = reasoningEffort?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
         guard !route.isEmpty else { return "Choose the account this runs on." }
@@ -22,15 +13,11 @@ public enum ProviderModelChoice {
         guard REASONING_EFFORT_OPTIONS.contains(effort) else {
             return "\(effort) is not a Think level."
         }
-        let moonshot = ProviderFamilyIdentity.normalize(route) == "moonshot" ? moonshotModels : nil
-        guard moonshot.map({ $0.contains { $0.id.lowercased() == id.lowercased() } })
-            ?? accountModels.map({ $0.contains { $0.id.lowercased() == id.lowercased() } })
-            ?? FirstPartyModelCatalog.routeCarries(id, providerID: route, dataRoot: dataRoot) else {
+        let row = catalog.row(id)
+        if row == nil, catalog.canRetirePick {
             return "\(route) does not serve \(id). Pick a model that account offers."
         }
-        guard let supported = moonshot.flatMap({ _ in MoonshotModelCatalog.supportedReasoningEfforts(for: id) })
-            ?? accountModels?.first(where: { $0.id.lowercased() == id.lowercased() })?.supportedReasoningEfforts
-            ?? FirstPartyModelCatalog.routeSupportedEfforts(id, providerID: route, dataRoot: dataRoot), !supported.isEmpty else {
+        guard let supported = row?.supported_reasoning_efforts, !supported.isEmpty else {
             return "Think controls for \(id) on \(route) are unknown. Refresh its model catalog in Providers."
         }
         if !supported.contains(effort) {

@@ -10,11 +10,14 @@ import DeskCore
 public struct MemoryManagerExistingMemory: Sendable, Equatable {
     public let id: String
     public let content: String
+    let limit: JSONValue?
+    package var wording: String { MemoryLimit.wording(content, limit: limit) }
     public let correctionSubject: String?
     public let kind: String?
-    public init(id: String, content: String, correctionSubject: String? = nil, kind: String? = nil) {
+    public init(id: String, content: String, correctionSubject: String? = nil, kind: String? = nil, metadata: JSONValue? = nil) {
         self.id = id
         self.content = content
+        self.limit = metadata?.objectValue?[MemoryLimit.key]
         self.correctionSubject = correctionSubject
         self.kind = kind
     }
@@ -63,13 +66,10 @@ public struct MemoryManagerRequest: Sendable, Equatable {
     package let blockedJudgments: [AfterTurnPart: String]
     package let recalled: AskedRecall?
 
-    private var parts: Set<AfterTurnPart> {
-        if settlesOnly { return [.settled] }
-        return careWake ? [.cares, .affect, .settled] : Set(AfterTurnPart.judged)
-    }
-
     package func judges(_ part: AfterTurnPart) -> Bool {
-        parts.contains(part) && blockedJudgments[part] == nil && (judgmentRejections.isEmpty || judgmentRejections[part] != nil)
+        guard blockedJudgments[part] == nil, judgmentRejections.isEmpty || judgmentRejections[part] != nil else { return false }
+        if settlesOnly { return part == .settled }
+        return careWake ? part == .cares || part == .affect || part == .settled : part != .leaned
     }
 
     public init(

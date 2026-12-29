@@ -2,12 +2,11 @@ import Foundation
 import GRDB
 import NativeAgentCore
 import NativeAgentShared
-// Blueprint: | `SaidLines.swift` | `SaidLines`: every saved message as a search asks for it: who said it, when and in which run, and how long its passages are. It holds no words: those stay filed in the history index, and a question brings only the ones it asks for (`HistoryPicture`). A line is found by its number or its hash, and let go when no transcript holds it any more |
+// Blueprint: | `SaidLines.swift` | `SaidLines`: every saved message as a search asks for it: who said it, when and in which run, and how long its passages are. It holds no words: those stay filed in the history index, and a question brings only the ones it asks for (`HistoryPicture`). A line is found by its number, and let go when no transcript holds it any more |
 
 struct SaidLines: Sendable {
     struct Line: Sendable {
         let number: Int
-        let hash: Data
         let isMessage: Bool
         let isBlank: Bool
         let hasWords: Bool
@@ -25,7 +24,6 @@ struct SaidLines: Sendable {
 
         fileprivate init(_ row: Row, decoder: JSONDecoder) throws {
             number = row["number"]
-            hash = row["hash"]
             let valid: Bool = row["valid"], shape: Int = row["shape"], messageId: String? = row["message_id"]
             isMessage = valid && shape == 2
             identity = row["identity"] ?? messageId ?? ""
@@ -47,37 +45,41 @@ struct SaidLines: Sendable {
     private(set) var lines: [Line] = []
     private(set) var passages = 0
     private var places: [Int: Int] = [:]
-    private var hashes: [Data: Int] = [:]
 
     var isWorn: Bool { lines.count > 2 * places.count }
 
     var heldBytes: Int { lines.count * (MemoryLayout<Line>.stride + 256) }
 
-    init(_ lines: [Line] = []) { admit(lines) }
+    init() {}
+
+    init(in db: Database) throws {
+        lines = try Self.lines(in: db)
+        for (index, line) in lines.enumerated() { indexLine(line, at: index) }
+    }
 
     func place(of number: Int) -> Int? { places[number] }
 
-    func place(of hash: Data) -> Int? { hashes[hash] }
-
     mutating func admit(_ fresh: [Line]) {
         for line in fresh where places[line.number] == nil {
-            places[line.number] = lines.count
-            hashes[line.hash] = lines.count
+            indexLine(line, at: lines.count)
             lines.append(line)
-            passages += line.lengths.count { $0 > 0 }
         }
+    }
+
+    private mutating func indexLine(_ line: Line, at index: Int) {
+        places[line.number] = index
+        passages += line.lengths.count { $0 > 0 }
     }
 
     mutating func letGo(_ numbers: [Int]) {
         for number in numbers {
             guard let place = places.removeValue(forKey: number) else { continue }
-            hashes[lines[place].hash] = nil
             passages -= lines[place].lengths.count { $0 > 0 }
         }
     }
 
     private static let columns = """
-        l.number, l.hash, l.valid, l.shape, l.has_words, l.identity, l.message_id, l.role, l.run_id, l.timestamp, l.author, l.attribution,
+        l.number, l.valid, l.shape, l.has_words, l.identity, l.message_id, l.role, l.run_id, l.timestamp, l.author, l.attribution,
         l.lengths, l.cut
         """
 

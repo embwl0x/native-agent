@@ -60,14 +60,14 @@ final class PDFPictures {
             var name: UnsafePointer<CChar>?
             var stream: CGPDFStreamRef?
             let parent = unsafe CGPDFScannerGetContentStream(scanner)
-            guard unsafe CGPDFScannerPopName(scanner, &name), let name,
+            guard unsafe CGPDFScannerPopName(scanner, &name), let name = unsafe name,
                   let object = unsafe CGPDFContentStreamGetResource(parent, "XObject", name),
                   unsafe CGPDFObjectGetValue(object, .stream, &stream), let stream,
-                  let dict = unsafe CGPDFStreamGetDictionary(stream) else { owner.incomplete = true; return }
+                  let dict = CGPDFStreamGetDictionary(stream) else { owner.incomplete = true; return }
             var subtype: UnsafePointer<CChar>?
-            guard unsafe CGPDFDictionaryGetName(dict, "Subtype", &subtype), let subtype else { owner.incomplete = true; return }
+            guard unsafe CGPDFDictionaryGetName(dict, "Subtype", &subtype), let subtype = unsafe subtype else { owner.incomplete = true; return }
             switch unsafe String(cString: subtype) {
-            case "Image": unsafe owner.image(dict)
+            case "Image": owner.image(dict)
             case "Form": unsafe owner.form(stream, dict, parent)
             default: owner.incomplete = true
             }
@@ -77,8 +77,8 @@ final class PDFPictures {
             guard unsafe owner.proceed(scanner) else { return }
             var stream: CGPDFStreamRef?
             guard unsafe CGPDFScannerPopStream(scanner, &stream), let stream,
-                  let dict = unsafe CGPDFStreamGetDictionary(stream) else { owner.incomplete = true; return }
-            unsafe owner.image(dict)
+                  let dict = CGPDFStreamGetDictionary(stream) else { owner.incomplete = true; return }
+            owner.image(dict)
         }
         let scanner = unsafe CGPDFScannerCreate(content, table, Unmanaged.passUnretained(self).toOpaque())
         defer { unsafe CGPDFScannerRelease(scanner) }

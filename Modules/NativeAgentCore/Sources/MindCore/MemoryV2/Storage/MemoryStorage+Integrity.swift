@@ -95,14 +95,13 @@ extension MemoryStorage {
                 let id: String = try row.decode(forColumn: "id")
                 let validFrom: String? = try row.decode(forColumn: "valid_from")
                 let validTo: String? = try row.decode(forColumn: "valid_to")
-                try Self.validateTemporalEvidence(id: id, validFrom: validFrom, validTo: validTo, observedAt: nil)
-                guard MemoryRecallScoring.hasStarted(validFrom: validFrom, at: now),
-                      MemoryRecordDisclosurePolicy.isTemporallyEligible(validTo: validTo, at: now) else { continue }
+                let bounds = try Self.validateTemporalEvidence(id: id, validFrom: validFrom, validTo: validTo, observedAt: nil)
+                guard bounds.contains(now) else { continue }
                 let item = MemoryIndexer.makeItem(
                     id: id,
                     text: try row.decode(forColumn: "content"),
                     kind: try row.decode(forColumn: "kind"),
-                    expirationDate: validTo.flatMap(MemoryRecallScoring.parseTimestamp))
+                    expirationDate: bounds.end)
                 hasher.update(data: try encoder.encode(item))
                 items.append(item)
             }

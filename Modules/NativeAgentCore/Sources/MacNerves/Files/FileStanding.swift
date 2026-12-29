@@ -27,13 +27,13 @@ package struct FileStanding: Sendable {
         case folder(String)
     }
 
-    private struct FileID: Hashable, Sendable {
+    struct FileID: Hashable, Sendable {
         let device: dev_t
         let node: ino_t
 
         init?(_ path: String) {
             var info = stat()
-            guard stat(path, &info) == 0 else { return nil }
+            guard unsafe stat(path, &info) == 0 else { return nil }
             device = info.st_dev
             node = info.st_ino
         }

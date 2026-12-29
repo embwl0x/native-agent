@@ -24,7 +24,9 @@ extension AgentConversationExchange {
         phase = Self.state(row.phase)
         if let conversation = row.readInput?["conversation_id"]?.nonblankString { protocolConversationID = conversation }
         if let task = row.readInput?["task_id"]?.nonblankString { taskID = task }
-        if let reached = value["recipient_evidence"] { recipientEvidence = reached }
+        if let reached = value["recipient_evidence"], !reachedRecipient || Self.reachedRecipient(reached.objectValue) {
+            recipientEvidence = reached
+        }
         resultID = value["entry_id"]?.nonblankString.flatMap(UUID.init(uuidString:))
         status = Self.state(row.sendStatus)
         if let card = value["approvalId"]?.nonblankString { approvalId = card }
@@ -64,7 +66,7 @@ extension AgentConversationExchange {
         return ("", true)
     }
 
-    private static func repliedAt(_ receipt: JSONValue?, after sent: Date, key: String) -> Date? {
+    static func repliedAt(_ receipt: JSONValue?, after sent: Date, key: String) -> Date? {
         guard case .object(let fields)? = receipt, let text = fields[key]?.nonblankString else { return nil }
         let at = key == "ended_at" ? NativeTimestampFormat.parseISO8601(text) : NativeTimestampFormat.parseISO8601FractionalFirst(text)
         guard let at, at >= sent, at <= Date() else { return nil }

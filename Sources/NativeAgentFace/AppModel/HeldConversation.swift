@@ -54,6 +54,7 @@ final class HeldConversation {
     @ObservationIgnored private var need = Need()
     @ObservationIgnored private var asked: Need?
     @ObservationIgnored private var askedAt: ConversationRevision?
+    @ObservationIgnored private(set) var reading: Task<Void, Never>?
     @ObservationIgnored private var kept: Kept?
     @ObservationIgnored private var takes = 0
     @ObservationIgnored private var used: [String: Int] = [:]
@@ -65,23 +66,46 @@ final class HeldConversation {
         self.session = session
         indexed = TranscriptAttachmentData(sessionID: session)
         self.picture = picture
-        guard let kept else { return }
+        if let kept, kept.conversation == session { restore(kept) }
+    }
+
+    func read(from files: HeldFiles) {
+        reading = Task { [weak self, session] in
+            let file = await files.reading(Kept.self, at: files.paths.conversation(session))
+            guard let self else { return }
+            reading = nil
+            guard let file, file.conversation == session, let picture, picture.conversations[session] === self,
+                  picture.hasPicture(session), !isHeld, notice?.writing == nil, rowsStamp == 0, place == nil else { return }
+            restore(file)
+            rowsStamp += 1
+            stamp += 1
+        }
+    }
+
+    private func restore(_ kept: Kept) {
         self.kept = kept
         stretches = (kept.away ?? []) + [HeldStretch(apart: kept.older, rows: kept.rows)]
         rows = stretches.flatMap(\.rows)
         indexed.add(rows)
-        (above, contactName) = (kept.above, kept.contactName)
+        above = kept.above
+        if contactName == nil { contactName = kept.contactName }
         (place, ahead, ended) = (kept.place, kept.place, kept.unfinished ?? [])
     }
 
-    func readingPlace(in model: AppModel) -> ReplyReading.Place? {
+    private func replyReading(in model: AppModel) -> ReplyReading? {
         _ = rowsStamp
-        guard let reading = model.face.slot(.sessionNavigation).select("reading." + session, as: SessionNavigationFace.self,
-            { [session] in $0?.readings?[session] }), let tail = stretches.last else { return nil }
+        return model.face.slot(.sessionNavigation).select("reading." + session, as: SessionNavigationFace.self,
+            { [session] in $0?.readings?[session] })
+    }
+
+    func waitingReply(in model: AppModel) -> HeldRow? {
+        replyReading(in: model)?.waiting(in: rows, live: live?.id)
+    }
+
+    func readingPlace(in model: AppModel) -> ReplyReading.Place? {
+        guard let reading = replyReading(in: model), let tail = stretches.last else { return nil }
         let gap = tail.rows.first { $0.record.face?.under?.contains { $0.id == TranscriptBlockID.gap } == true }
-        var place = reading.place(in: tail.rows, live: live?.id, gapAfter: gap?.id)
-        place.waiting = stretches.lazy.compactMap { reading.place(in: $0.rows, live: self.live?.id).waiting }.first
-        return place
+        return reading.place(in: tail.rows, live: live?.id, gapAfter: gap?.id)
     }
 
     static func readingsKnown(in model: AppModel) -> Bool {
@@ -295,7 +319,7 @@ final class HeldConversation {
         switch try await client.act(.readConversation(question)) {
         case .conversation(let answer): return answer
         case .failed(let failure), .refused(let failure): throw failure
-        default: throw TranscriptFaceReply.unexpected
+        default: throw FaceActReply.unexpectedTranscript
         }
     }
 
@@ -319,7 +343,7 @@ final class HeldConversation {
     }
 
     private func take(_ answer: ConversationAnswer, for wanted: Need) throws {
-        guard answer.session == session else { throw TranscriptFaceReply.unexpected }
+        guard answer.session == session else { throw FaceActReply.unexpectedTranscript }
         let settled = !ended.isEmpty && notice.map { Self.covers(answer.revision, $0.revision) } == true
         let changed: Bool
         if let edits = answer.changes {
@@ -349,7 +373,7 @@ final class HeldConversation {
         takes += 1
         let next = try answer.stretches.map { stretch in
             let rows = try stretch.order.map { id in
-                guard let row = known[id] else { throw TranscriptFaceReply.unexpected }
+                guard let row = known[id] else { throw FaceActReply.unexpectedTranscript }
                 return row
             }
             if let first = rows.first?.id {
@@ -396,9 +420,9 @@ final class HeldConversation {
     }
 
     private func replace(_ indices: [Int], with added: ArraySlice<HeldRow>, in rows: inout [HeldRow]) throws -> [HeldRow] {
-        guard added.count == indices.count else { throw TranscriptFaceReply.unexpected }
+        guard added.count == indices.count else { throw FaceActReply.unexpectedTranscript }
         for (index, row) in zip(indices, added) {
-            guard rows.indices.contains(index), rows[index].id == row.id else { throw TranscriptFaceReply.unexpected }
+            guard rows.indices.contains(index), rows[index].id == row.id else { throw FaceActReply.unexpectedTranscript }
         }
         let removed = indices.map { rows[$0] }
         for (index, row) in zip(indices, added) { rows[index] = row }
@@ -408,12 +432,12 @@ final class HeldConversation {
     private func splice(_ edits: ConversationAnswer.Changes, _ changed: [HeldRow]) throws -> [HeldRow] {
         var next = rows, removed: [HeldRow] = [], added = changed[...]
         for range in edits.removed.reversed() {
-            guard range.lowerBound >= 0, range.upperBound <= next.count else { throw TranscriptFaceReply.unexpected }
+            guard range.lowerBound >= 0, range.upperBound <= next.count else { throw FaceActReply.unexpectedTranscript }
             removed += next[range]
             next.removeSubrange(range)
         }
         for range in edits.inserted {
-            guard range.lowerBound >= 0, range.lowerBound <= next.count, range.count <= added.count else { throw TranscriptFaceReply.unexpected }
+            guard range.lowerBound >= 0, range.lowerBound <= next.count, range.count <= added.count else { throw FaceActReply.unexpectedTranscript }
             next.insert(contentsOf: added.prefix(range.count), at: range.lowerBound)
             added = added.dropFirst(range.count)
         }
@@ -421,7 +445,7 @@ final class HeldConversation {
         let layout = edits.spans?.map { ($0.apart, $0.count) } ?? stretches.map { ($0.apart, $0.rows.count) }
         var rest = next[...], recent: [String: Int] = [:]
         let parts = try layout.map { apart, count in
-            guard count >= 0, count <= rest.count else { throw TranscriptFaceReply.unexpected }
+            guard count >= 0, count <= rest.count else { throw FaceActReply.unexpectedTranscript }
             let part = rest.prefix(count)
             if let first = part.first {
                 recent[first.id] = used[first.id] ?? part.lazy.compactMap { self.used[$0.id] }.max() ?? takes
@@ -429,7 +453,7 @@ final class HeldConversation {
             rest = rest.dropFirst(count)
             return HeldStretch(apart: apart, rows: Array(part))
         }
-        guard rest.isEmpty else { throw TranscriptFaceReply.unexpected }
+        guard rest.isEmpty else { throw FaceActReply.unexpectedTranscript }
         (used, stretches, rows) = (recent, parts, next)
         return removed
     }

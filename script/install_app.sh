@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# Blueprint: | `script/install_app.sh` | Build, verify and install the Mac app and check replacement launch |
 # Swift-native NativeAgent.app installer.
 #
 # NativeAgent.app owns its Swift runtime and uses SMAppService for login startup.
@@ -91,7 +92,6 @@ FORCE_CHECKOUT_SWITCH="${FORCE_CHECKOUT_SWITCH:-0}"
 nativeagent_require_installed_checkout "$APP_DEST" "$ROOT" "$FORCE_CHECKOUT_SWITCH" \
   "[install_app.sh]" "Reinstalling would repoint the live app's data root and bounce it."
 
-# 0. Initialize persona/ and data/ for first-time cloners.
 "$ROOT/script/init_persona.sh"
 
 # 1. Build without stopping or launching the app; keep it running until the replacement is signed and verified.
@@ -113,7 +113,7 @@ TEMP_BUNDLE="$(dirname "$APP_DEST")/.NativeAgent.app.tmp.$$"
 APP_OLD="${APP_DEST}.old.$$"
 trap 'exit 1' INT TERM HUP
 rm -rf "$TEMP_BUNDLE"
-cp -R "$DIST_BUNDLE" "$TEMP_BUNDLE"
+cp -cR "$DIST_BUNDLE" "$TEMP_BUNDLE"
 xattr -dr com.apple.quarantine "$TEMP_BUNDLE" 2>/dev/null || true
 
 # Preserve the builder's version and provenance, including its internal-build

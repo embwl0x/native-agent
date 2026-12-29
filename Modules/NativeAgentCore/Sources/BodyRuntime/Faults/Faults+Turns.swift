@@ -36,7 +36,7 @@ extension Faults {
         for entry in state.items.lazy.compactMap(MyQueue.entry) {
             guard case .afterCard(let card)? = MyQueue.when(entry), let record = unknown[card] else { continue }
             faults.append(Fault(id: "queue.card:" + entry.item.handle, title: entry.name,
-                words: "It waited on “\(record.title)”. The turn that took it up after the answer did not finish, so whether it was done is unknown.",
+                words: "It waited on “\(record.title)”. I couldn’t confirm whether the turn that took the answer did this step.",
                 since: record.resolvedAt.flatMap(NativeTimestampFormat.parseISO8601),
                 remedy: Repair.remedy(owner: entry.name, nextCall: call(["page": .string("desk")]), tap: nil, instruction: """
                     Read what that turn did in the conversation the card came from, then use desk.close if the step was done, or queue.update to give \

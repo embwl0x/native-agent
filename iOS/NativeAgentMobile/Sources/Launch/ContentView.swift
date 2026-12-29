@@ -10,7 +10,6 @@ struct ContentView: View {
     @Environment(PairingStore.self) private var pairingStore
     @Environment(PairedMacClient.self) private var bridgeClient
     @Environment(VoiceOutputController.self) private var voiceOutput
-    @AppStorage(NativeAgentAppearance.storageKey) private var appearance = NativeAgentAppearance.system.rawValue
     @State private var hasOpenedInitialScreen = false
     private let room = PhoneRoom.shared
     private let voiceLine = VoiceLine.shared
@@ -102,9 +101,9 @@ struct ContentView: View {
     }
 
     private var dress: (AnyView) -> AnyView {
-        { [appearance = $appearance, pairingStore = self.pairingStore, bridgeClient = self.bridgeClient, chatStore = self.chatStore,
+        { [pairingStore = self.pairingStore, bridgeClient = self.bridgeClient, chatStore = self.chatStore,
            voiceOutput = self.voiceOutput] view in
-            AnyView(PhoneDressed(appearance: appearance, content: view)
+            AnyView(view
                 .environment(pairingStore)
                 .environment(bridgeClient)
                 .environment(chatStore)
@@ -117,10 +116,10 @@ struct ContentView: View {
     private func openSharedChatIfNeeded() {
         Task {
             do {
-                if try await Task.detached(priority: .utility) { try !SharedChatInbox.pendingFiles().isEmpty }.value { room.converse() }
+                if try await Task.detached(priority: .utility, operation: { try !SharedChatInbox.pendingFiles().isEmpty }).value { room.converse() }
             } catch {
                 chatStore.errorBanner = PhoneNoticeCauses.shared.noted(
-                    "I couldn't check for items shared to me from other apps. Diagnostics on this iPhone has the cause.",
+                    "I couldn't check for items shared to me from other apps. Diagnostics on this \(PhoneDevice.name) has the cause.",
                     cause: "Sharing is unavailable: \(error.localizedDescription)")
             }
         }
@@ -140,14 +139,5 @@ struct ContentView: View {
         if !idsToRemove.isEmpty {
             center.removeDeliveredNotifications(withIdentifiers: idsToRemove)
         }
-    }
-}
-
-private struct PhoneDressed: View {
-    @Binding var appearance: String
-    let content: AnyView
-
-    var body: some View {
-        content.preferredColorScheme(NativeAgentAppearance.resolved(appearance).colorScheme)
     }
 }

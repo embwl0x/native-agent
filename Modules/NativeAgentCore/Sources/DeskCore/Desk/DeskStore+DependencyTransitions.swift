@@ -4,7 +4,7 @@ import Foundation
 import PersistenceCore
 import NativeAgentCore
 import Synchronization
-// Blueprint: | `DeskStore+DependencyTransitions.swift` | Dependencies, hierarchy settlement and locked revalidation |
+// Blueprint: | `DeskStore+DependencyTransitions.swift` | Effective dependencies, hand-back and locked item or subtree closure |
 extension DeskStore {
     package func takeBack(_ seen: DeskItem, directed: Date?, note: String?, peers: [String], fileAccess: ICloudChatFileAccessPolicy.Ceiling)
         async throws -> (move: DeskNextMove, ops: [DeskOp]) {
@@ -24,11 +24,12 @@ extension DeskStore {
                 throw ToolFailureError("This changed while it was being handed back, so it was left as it is now. Read it again first.",
                                        effects: .none, code: "work_changed", status: .refused)
             }
-            if let conflict = try await runHold(handle) { throw conflict }
+            try checkHoldsUnlocked([item], in: state)
             var bodies = item.rests ? [item.handBack] : []
-            if var step = item.step, step.action == nil, step.say == nil, step.rhythm == nil {
-                step.causalWait = nil
-                if MyQueue.When(step.when, card: step.card)?.card == nil {
+            if var step = item.step {
+                let planned = step.action != nil || step.say != nil || step.rhythm != nil
+                if planned { step.declaredWait = nil } else { step.causalWait = nil }
+                if !planned, MyQueue.When(step.when, card: step.card)?.card == nil {
                     step.when = MyQueue.When.ownTurn.stored
                     step.sourceTime = nil
                     step.clockStart = nil
@@ -48,10 +49,9 @@ extension DeskStore {
                 try Self.validateHierarchyTransition(op, in: state)
                 try Self.validatePursuitInvariants(op, in: state, viaGenericPath: false)
             }
-            let committed = try await commitUnlocked(ops, feed: feed, atomicBatch: ops.count > 1)
+            let committed = try await commitUnlocked(ops, feed: feed)
             guard let saved = committed.state.items.first(where: { $0.handle == handle }) else { throw DeskError.unknownHandle(handle) }
-            let plan = DeskSequencing.compute(committed.state).byHandle[handle]
-            return (DeskNextMove(saved, in: committed.state, plan: plan, dataRoot: dataRoot), committed.ops)
+            return (committed.state.move(for: saved, dataRoot: dataRoot), committed.ops)
         }
     }
 
@@ -62,13 +62,14 @@ extension DeskStore {
     }
 
     @discardableResult
-    public func setBlockedOn(_ handle: String, blockers: [String], waiting: Bool = false, note: String? = nil) async throws -> [DeskOp] {
+    public func setBlockedOn(_ handle: String, blockers: [String], waiting: Bool = false, note: String? = nil) async throws -> (item: DeskItem, ops: [DeskOp], blockers: [String]) {
         try await DurableFiles.withFileLock(opsPath) {
             let feed = try await readFeedUnlocked()
             let state = feed.state
             guard let item = state.items.first(where: { $0.handle == handle }) else {
                 throw DeskError.unknownHandle(handle)
             }
+            try checkHoldsUnlocked([item], in: state)
             let proposed = Self.normalizeBlockers(blockers)
             try Self.validateBlockedOn(handle: handle, proposed: proposed, in: state)
             var bodies: [DeskOpBody] = [.setBlockedOn(handles: proposed)]
@@ -78,19 +79,18 @@ extension DeskStore {
             }
             if let note { bodies.append(.appendNote(text: note, author: "agent")) }
             let ops = bodies.map { DeskOp(handle: handle, body: $0) }
-            return try await commitUnlocked(ops, feed: feed).ops
+            let saved = try await commitUnlocked(ops, feed: feed)
+            guard let current = saved.state.items.first(where: { $0.handle == handle }) else { throw DeskError.unknownHandle(handle) }
+            let active = DeskSequencing.directBlockers(of: current, lookup: { id in saved.state.items.first { $0.handle == id } })
+            return (current, saved.ops, active)
         }
     }
     @discardableResult
-    public func setDeferUntil(_ handle: String, until: String?) async throws -> DeskOp {
+    public func setDeferUntil(_ handle: String, until: String?) async throws -> Edit {
         try await DurableFiles.withFileLock(opsPath) {
             let feed = try await readFeedUnlocked()
-            let state = feed.state
-            guard state.items.contains(where: { $0.handle == handle }) else {
-                throw DeskError.unknownHandle(handle)
-            }
             let op = try Self.deferOp(handle, until: until)
-            return try await commitUnlocked([op], feed: feed).ops[0]
+            return try await commitEdit([op], feed: feed)
         }
     }
     static func normalizeBlockers(_ raw: [String]) -> [String] {
@@ -129,32 +129,9 @@ extension DeskStore {
                 throw DeskError.blockedOnUnknown(handle: handle, blocker: blocker)
             }
         }
-        var edges: [String: [String]] = [:]
-        for item in state.items { edges[item.handle] = item.blockedOn.filter { !$0.hasPrefix("exp:") } }
-        edges[handle] = proposed.filter { !$0.hasPrefix("exp:") }
-        for item in state.items where !item.status.isTerminal {
-            if let parent = item.parent { edges[parent, default: []].append(item.handle) }
-        }
-        for start in proposed where !start.hasPrefix("exp:") {
-            var seen: Set<String> = []
-            var path: [String] = []
-            func reachesTarget(_ node: String, depth: Int) -> Bool {
-                guard depth <= deskMaxGraphDepth else { return false }
-                if node == handle {
-                    path.append(node)
-                    return true
-                }
-                guard seen.insert(node).inserted else { return false }
-                path.append(node)
-                for next in edges[node] ?? [] where reachesTarget(next, depth: depth + 1) {
-                    return true
-                }
-                path.removeLast()
-                return false
-            }
-            if reachesTarget(start, depth: 0) {
-                throw DeskError.blockedOnCycle(handle: handle, handles: [handle] + path)
-            }
+        if var item = state.items.first(where: { $0.handle == handle }) {
+            item.blockedOn = proposed
+            try DeskSequencing.validateDependencies(of: item, in: state)
         }
     }
     @discardableResult
@@ -184,13 +161,7 @@ extension DeskStore {
                 throw DeskError.terminalStatusRefusedNonTerminalChild(handle: handle, childHandle: child.handle)
             }
             let closing = children + [root]
-            let conflict = try editHoldsUnlocked(in: state) { holds -> DeskHoldConflict? in
-                for item in closing {
-                    if let hold = holds[item.handle] { return DeskHoldConflict(holder: hold, subject: "desk." + item.alias) }
-                }
-                return nil
-            }
-            if let conflict { throw conflict }
+            try checkHoldsUnlocked(closing, in: state)
             var ops: [DeskOp] = []
             for item in closing {
                 let summary = [item.handle == handle ? outcome : item.summary?.trimmedNonEmpty ?? "closed with " + root.alias, telling[item.handle]?.words]
@@ -206,7 +177,7 @@ extension DeskStore {
             }
             let committed: [DeskOp]
             do {
-                let result = try await MyQueue.finish(ops, items: closing, feed: feed, store: self, atomicBatch: true)
+                let result = try await MyQueue.finish(ops, items: closing, feed: feed, store: self)
                 try result.settlement.get()
                 committed = result.ops
             }
@@ -229,7 +200,7 @@ extension DeskStore {
         return result.op
     }
 
-    func finishItem(_ handle: String, expectedUpdatedAt: String?, outcomeSummary: String, canceled: Bool, chosenRead: DeskThing? = nil, sources: [String])
+    func finishItem(_ handle: String, expectedUpdatedAt: String?, outcomeSummary: String, canceled: Bool, chosenRead: DeskThing? = nil, sources: [String], settling: Bool = false)
         async throws -> (op: DeskOp, finishedHabit: Bool, settlement: Result<Void, any Error>)? {
         try await DurableFiles.withFileLock(opsPath) {
             let feed = try await readFeedUnlocked()
@@ -238,6 +209,7 @@ extension DeskStore {
                 throw DeskError.unknownHandle(handle)
             }
             if let expectedUpdatedAt, item.status.isTerminal || !Self.sameInstant(item.updatedAt, expectedUpdatedAt) { return nil }
+            if !settling { try checkHoldsUnlocked([item], in: state) }
             let status: DeskStatus = canceled ? .canceled : .done
             var op = DeskOp(handle: handle, body: .closeItem(outcomeSummary: outcomeSummary, status: status))
             op.chosenRead = chosenRead
@@ -289,7 +261,7 @@ extension DeskStore {
     }
     @discardableResult
     public func markNotified(_ handle: String, at: String = DeskClock.nowISO()) async throws -> DeskOp {
-        try await appendValidated(DeskOp(handle: handle, body: .markNotified(at: at)))
+        try await appendValidated(DeskOp(handle: handle, body: .markNotified(at: at))).op
     }
     @discardableResult
     public func markNotifiedIfUnchanged(_ handle: String, expectedUpdatedAt: String) async throws -> Bool {

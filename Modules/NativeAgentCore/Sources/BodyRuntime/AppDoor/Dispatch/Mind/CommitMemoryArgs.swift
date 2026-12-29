@@ -35,8 +35,9 @@ struct CommitMemoryArgs: DoorArgs {
         supplied kinds are refused.
         """)
     static let personField = DoorFieldDescriptor.strings("person", """
-        With verified, list one person's names, logins, handles, emails or numbers exactly as in text. Say what links them in text.
-        """, minItems: 2, maxItemLength: 80)
+        Only with verified, to link one person's several names, logins, handles, emails or numbers: list each exactly as in text and \
+        say there what links them. One name needs no link; leave this out.
+        """, maxItemLength: 80)
     static let tagsField = DoorFieldDescriptor.strings("tags", "Optional free-form tags.")
     static let confidenceField = DoorFieldDescriptor.number("confidence", "How confident this fact is true, 0..1. Default 0.8.")
     static let importanceField = DoorFieldDescriptor.number("importance", "How important this fact is to retain, 0..1. Default 0.5.")

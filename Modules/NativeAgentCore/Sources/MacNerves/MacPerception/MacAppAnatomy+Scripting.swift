@@ -32,7 +32,7 @@ extension MacAppAnatomy {
         guard data.count <= Self.fileLimit else { return unavailable("sdef_exceeds_limit") }
         let reader = ScriptingSummary(anatomy: self)
         let parser = XMLParser(data: data)
-        parser.delegate = reader
+        unsafe parser.delegate = reader
         parser.shouldProcessNamespaces = true
         parser.shouldResolveExternalEntities = false
         parser.externalEntityResolvingPolicy = .never

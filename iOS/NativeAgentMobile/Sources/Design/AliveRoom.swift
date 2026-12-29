@@ -7,7 +7,6 @@ import NativeAgentShared
 
 struct AliveRoom: View {
     var mood: HazeMood = .idle
-    @AppStorage(HazeColor.key) private var colorRaw = HazeColor.defaultValue.rawValue
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
@@ -16,7 +15,7 @@ struct AliveRoom: View {
         ZStack {
             AlivePalette.room
             if !reduceTransparency {
-                HazeBackdrop(color: HazeColor(stored: colorRaw), mood: mood,
+                HazeBackdrop(color: HazeColor(stored: PhoneLook.shared.haze), mood: mood,
                              dark: colorScheme == .dark, still: reduceMotion)
             }
         }

@@ -32,7 +32,7 @@ extension ArtifactContext {
                 let value = record.value
                 guard let path = value.recordedLocator, path.hasPrefix("/") else { continue }
                 let message = value.sourceMessage
-                let author = message?.author == ToolDispatcher.ownerAuthor ? "user" : message?.author
+                let author = message?.author == ChatHistorySearchRow.ownerAuthor ? "user" : message?.author
                 let by = message?.agent ?? message?.agentID ?? author ?? message?.role
                 var file = File(path: path, source: value.source, by: by, at: value.recordedAt)
                 file.agentID = message?.agentID

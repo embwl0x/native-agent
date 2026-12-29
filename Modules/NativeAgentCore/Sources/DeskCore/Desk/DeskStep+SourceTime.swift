@@ -113,10 +113,14 @@ extension DeskStep {
 
     package var following: SourceTime? { causalWait == nil ? sourceTime : causalWait?.sourceTime }
 
+    package var pendingSources: [Int: SourceTime] {
+        let sources = causalWait?.sources ?? (sourceTime.map { [0: $0] } ?? [:])
+        return sources.filter { !$0.value.released && $0.value.lost == nil }
+    }
+
     package var followedTime: Date? {
         if let wait = causalWait {
-            guard case .at(let date) = wait.trigger else { return nil }
-            return date
+            return wait.trigger.time
         }
         if case .at(let date)? = MyQueue.When(when) { return date }
         return nil
@@ -127,10 +131,12 @@ extension DeskStep {
         return date.formatted(date: .abbreviated, time: .shortened) + " · " + source.reason(named: true)
     }
 
-    package mutating func resolve(_ source: SourceTime, at date: Date) {
+    package mutating func resolve(_ source: SourceTime, at date: Date, index: Int) {
         if var wait = causalWait {
-            wait.sourceTime = source
-            wait.trigger = .at(date)
+            wait.sources[index] = source
+            var choices = wait.trigger.choices
+            choices[index] = .at(date)
+            wait.trigger = choices.count == 1 ? choices[0] : .first(choices)
             causalWait = wait
         } else {
             sourceTime = source
@@ -147,14 +153,15 @@ extension DeskStep {
 }
 
 extension MyQueue {
-    package static func reviseTimes(_ changes: [(DeskItem, DeskStep)], store: DeskStore) async throws {
+    package static func reviseTimes(_ changes: [(DeskItem, DeskStep)], store: DeskStore, revision: UInt64? = nil) async throws {
         guard !changes.isEmpty else { return }
         try await DurableFiles.withFileLock(store.opsPath) {
             let held = try await store.readHeldUnlocked()
+            if let revision, DeskStore.currentRevision != revision { throw Superseded() }
             var ops: [DeskOp] = []
             for (seen, var step) in changes {
                 guard let item = held.now.items.first(where: { $0.handle == seen.handle }), item == seen, carries(item) else { continue }
-                if step.causalWait?.trigger != item.step?.causalWait?.trigger {
+                if case .at? = step.causalWait?.trigger, step.causalWait?.trigger != item.step?.causalWait?.trigger {
                     step.causalWait?.since = DeskClock.commitStamp(notBefore: held.feed.maxCommittedTs)
                 }
                 let op = DeskOp(handle: item.handle, body: .addRef(ref: DeskRef(kind: .step(step))))

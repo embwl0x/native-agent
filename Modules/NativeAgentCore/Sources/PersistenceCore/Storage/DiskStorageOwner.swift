@@ -82,7 +82,7 @@ public struct DiskStorageOwner: Sendable {
             guard current.candidate == expected else {
                 return Outcome(relativePath: path, skippedReason: "changed since the plan; kept")
             }
-            try FileManager.default.trashItem(at: current.url, resultingItemURL: nil)
+            try unsafe FileManager.default.trashItem(at: current.url, resultingItemURL: nil)
             return Outcome(relativePath: path, sizeBytes: current.candidate.sizeBytes, skippedReason: nil)
         } catch {
             return Outcome(relativePath: path, skippedReason: "kept: \(error.localizedDescription)")

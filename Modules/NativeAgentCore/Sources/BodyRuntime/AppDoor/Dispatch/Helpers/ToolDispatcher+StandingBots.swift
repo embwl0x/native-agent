@@ -88,7 +88,7 @@ extension ToolDispatcher {
                 }
                 progress.writeStarted = true
                 let receipt = try standingBotRunEnqueue(bot.id, question, turn, invocation.botAncestry)
-                return try BotRun(run: receipt.runID, bot: bot.id).answer(status: receipt.accepted ? "queued" : "joined")
+                return try BotRunConversation.queued(receipt, bot: bot.id)
             case .shelfEntry(let args):
                 return try await standingBotShelfEntry(turn: turn, invocation: invocation, args: args, definitions: definitions, shelf: shelf,
                     surface: surface, progress: progress)

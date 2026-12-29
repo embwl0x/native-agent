@@ -77,9 +77,10 @@ public actor OrganismKernel {
         }
     }
 
-    public func ingest(_ signal: SomaticSignal, movesFeelings: Bool = true, parent: Turn? = nil) async throws {
-        guard configuration.enabled else { return }
-        if signal.kind == .dreamCompleted, body.dreamCompletions?.contains(signal.id) == true { return }
+    @discardableResult
+    public func ingest(_ signal: SomaticSignal, movesFeelings: Bool = true, parent: Turn? = nil) async throws -> Bool {
+        guard configuration.enabled else { return false }
+        if signal.kind == .dreamCompleted, body.dreamCompletions?.contains(signal.id) == true { return false }
         let ingestedAt = dependencies.now()
         let bounded = SomaticSignal(
             id: signal.id,
@@ -93,16 +94,17 @@ public actor OrganismKernel {
             bounds: configuration.metadataBounds
         )
         if bounded.kind == .horizonRefresh {
-            guard bounded.metadata[OrganismHorizonRegister.epochKey] == .string(String(body.epoch)) else { return }
+            guard bounded.metadata[OrganismHorizonRegister.epochKey] == .string(String(body.epoch)) else { return false }
             let refreshed = OrganismPredictiveBody.applyingHorizonRefresh(
                 signal: bounded,
                 to: body.predictionLedger,
                 chemicalState: body.chemicalState,
                 at: ingestedAt
             )
+            guard refreshed.changed || refreshed.chemicalState != body.chemicalState else { return false }
             body.predictionLedger = refreshed.ledger
             body.chemicalState = refreshed.chemicalState
-            return
+            return true
         }
         settleElapsedTime(at: ingestedAt, deferringPredictionExpiry:
             OrganismPredictiveBody.resolvingPredictionIDs(signal: bounded, in: body.predictionLedger))
@@ -133,11 +135,11 @@ public actor OrganismKernel {
                 let receiptID = body.dreamRepairState.lastReceipt?.id
                 let plan = try await dependencies.repair(.init(field: field), parent)
                 try Task.checkCancellation()
-                guard configuration.enabled else { return }
+                guard configuration.enabled else { return false }
                 guard body.epoch == epoch else {
                     throw PartCallError(code: "field_changed", message: "The body epoch changed during field repair.")
                 }
-                if signal.kind == .dreamCompleted, body.dreamCompletions?.contains(signal.id) == true { return }
+                if signal.kind == .dreamCompleted, body.dreamCompletions?.contains(signal.id) == true { return false }
                 commitAt = max(ingestedAt, dependencies.now())
                 settleElapsedTime(at: commitAt, deferringPredictionExpiry:
                     OrganismPredictiveBody.resolvingPredictionIDs(signal: bounded, in: body.predictionLedger))
@@ -163,6 +165,7 @@ public actor OrganismKernel {
         }
         body.signalCount = min(body.signalCount, Int.max - 1) + 1
         body.lastSignalAt = max(body.lastSignalAt ?? .distantPast, ingestedAt)
+        return true
     }
 
     package struct BodySample: Sendable {
@@ -253,15 +256,12 @@ public actor OrganismKernel {
     }
 
     public func projection() async -> OrganismReadout {
-        guard configuration.enabled else {
-            return OrganismReadout(generatedAt: dependencies.now())
-        }
-        let now = dependencies.now()
-        settleElapsedTime(at: now)
+        let now = settleForRead()
         return projection(from: body, at: now)
     }
 
     private func projection(from state: OrganismPersistentState, at now: Date) -> OrganismReadout {
+        guard configuration.enabled else { return OrganismReadout(generatedAt: now) }
         var bodySchema = state.bodySchema
         bodySchema.notificationPathHealthy = bodySchema.notificationDeliveryBelief?.pathHealthy(at: now)
         let anticipated = OrganismProspectiveAffect.modulate(
@@ -323,16 +323,24 @@ public actor OrganismKernel {
         return currentResidualRepairOpportunity(at: now)
     }
 
+    public enum ResidualRepair: Sendable {
+        case notDue, unapplied, applied(OrganismDreamRepairReceipt)
+    }
+
     @discardableResult
     public func runResidualRepairIfDue(satisfyWait: Bool = false, parent: Turn? = nil,
-        isAdmitted: @Sendable () async -> Bool) async throws -> OrganismDreamRepairReceipt? {
-        guard configuration.enabled else { return nil }
+        isAdmitted: @Sendable () async -> Bool) async throws -> ResidualRepair {
+        guard configuration.enabled else { return .notDue }
+        var deferred: ResidualRepair = .notDue
         let epoch = body.epoch
         while true {
+            guard await isAdmitted(), configuration.enabled, body.epoch == epoch else { return deferred }
+            try Task.checkCancellation()
             let now = dependencies.now()
             settleElapsedTime(at: now)
             let opportunity = currentResidualRepairOpportunity(at: now, satisfyWait: satisfyWait)
-            guard opportunity.ready else { return nil }
+            guard opportunity.ready else { return deferred }
+            deferred = .unapplied
             let generation = body.field.mutationGeneration
             let lastReceiptID = body.dreamRepairState.lastReceipt?.id
             let plan = try await dependencies.repair(.init(field: body.field, opportunity: opportunity), parent)
@@ -342,34 +350,53 @@ public actor OrganismKernel {
             guard admitted else {
                 throw PartCallError(code: "field_changed", message: "Residual repair's admission changed while its part was deciding.")
             }
-            guard configuration.enabled, body.epoch == epoch else { return nil }
+            guard configuration.enabled, body.epoch == epoch else { return .unapplied }
             guard body.field.mutationGeneration == generation,
                   body.dreamRepairState.lastReceipt?.id == lastReceiptID else { continue }
             let commitAt = max(now, dependencies.now())
             settleElapsedTime(at: commitAt)
             let current = currentResidualRepairOpportunity(at: commitAt, satisfyWait: satisfyWait)
-            guard current.ready else { return nil }
+            guard current.ready else { return .unapplied }
             var field = body.field
             let applied = plan.apply(to: &field, within: current)
-            guard !applied.operations.isEmpty else { return nil }
+            guard !applied.operations.isEmpty else { return .unapplied }
             body.field = field
-            return OrganismDreamRepair.record(applied, into: &body, at: commitAt,
-                residualEvidenceCount: current.evidenceCount, makeUUID: dependencies.makeUUID)
+            return .applied(OrganismDreamRepair.record(applied, into: &body, at: commitAt,
+                residualEvidenceCount: current.evidenceCount, makeUUID: dependencies.makeUUID))
         }
     }
 
     public func drainResolutionFelt() -> [OrganismResolutionFeltEvent] {
+        guard !pendingResolutionFelt.isEmpty else { return [] }
         let drained = pendingResolutionFelt
         pendingResolutionFelt.removeAll()
         return drained
     }
 
-    public func snapshot() async -> OrganismSnapshot {
+    @discardableResult
+    private func settleForRead() -> Date {
         let now = dependencies.now()
-        if configuration.enabled {
-            settleElapsedTime(at: now)
-        }
-        return renderRead(from: body, at: now).snapshot
+        if configuration.enabled { settleElapsedTime(at: now) }
+        return now
+    }
+
+    package var isEnabled: Bool {
+        settleForRead()
+        return configuration.enabled
+    }
+
+    package var tenderness: Double {
+        isEnabled ? body.chemicalState.tenderness : ChemicalState.neutral.tenderness
+    }
+
+    package var repairReceiptCount: Int {
+        guard isEnabled, body.dreamRepairState.lastReceipt != nil else { return 0 }
+        return max(0, body.dreamRepairState.receiptCount)
+    }
+
+    public func snapshot() async -> OrganismSnapshot {
+        let now = settleForRead()
+        return snapshot(from: body, at: now, projection: projection(from: body, at: now))
     }
 
     public func frozenRead(at fixedAt: Date) -> OrganismFrozenRead {
@@ -381,11 +408,20 @@ public actor OrganismKernel {
     }
 
     private func renderRead(from state: OrganismPersistentState, at fixedAt: Date) -> OrganismFrozenRead {
+        let projection = self.projection(from: state, at: fixedAt)
+        let snapshot = self.snapshot(from: state, at: fixedAt, projection: projection)
+        return OrganismFrozenRead(
+            fixedAt: fixedAt,
+            snapshot: snapshot,
+            projection: projection,
+            posture: OrganismBehaviorPosture.from(snapshot: snapshot),
+            toward: configuration.enabled ? OrganismHorizonRegister.toward(in: state.predictionLedger, at: fixedAt) : nil
+        )
+    }
+
+    private func snapshot(from state: OrganismPersistentState, at fixedAt: Date, projection: OrganismReadout) -> OrganismSnapshot {
         let enabled = configuration.enabled
-        let projection = enabled
-            ? self.projection(from: state, at: fixedAt)
-            : OrganismReadout(generatedAt: fixedAt)
-        let snapshot = OrganismSnapshot(
+        return OrganismSnapshot(
             generatedAt: fixedAt,
             enabled: enabled,
             chemicalState: enabled ? state.chemicalState : .neutral,
@@ -405,13 +441,11 @@ public actor OrganismKernel {
             signalCount: enabled ? state.signalCount : 0,
             lastSignalAt: enabled ? state.lastSignalAt : nil
         )
-        return OrganismFrozenRead(
-            fixedAt: fixedAt,
-            snapshot: snapshot,
-            projection: projection,
-            posture: OrganismBehaviorPosture.from(snapshot: snapshot),
-            toward: enabled ? OrganismHorizonRegister.toward(in: state.predictionLedger, at: fixedAt) : nil
-        )
+    }
+
+    package func horizonReading() -> (epoch: UInt64, predictionLedger: OrganismPredictionLedger, pending: Bool)? {
+        guard let state = exportPersistentState() else { return nil }
+        return (state.epoch, state.predictionLedger, !pendingResolutionFelt.isEmpty)
     }
 
     public func exportPersistentState() -> OrganismPersistentState? {

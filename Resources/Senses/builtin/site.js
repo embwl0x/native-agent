@@ -1,3 +1,4 @@
+// Blueprint: | `site.js` | Site example for captured pages and live documents |
 var SiteKit = (() => {
     const {maximumItems, maximumTextBytes, fail, utf8Length, prefix} = NativeKit;
     function siteThing(name, kind, address, text = "", verbs = []) {

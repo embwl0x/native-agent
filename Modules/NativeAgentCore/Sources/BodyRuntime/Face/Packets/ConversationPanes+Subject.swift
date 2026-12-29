@@ -110,14 +110,15 @@ extension ConversationPanes {
         guard let drawn = pane.results[Subject.name]?.drawn, drawn.decides, !FaceFence.keepsMain(page: drawn.page, item: nil, approvals: false),
               !owned.allRows.contains(where: { $0.id == tap.row && FaceFence.keepsMain($0) }) else { return nil }
         return PartFaces.Tap(page: drawn.page, row: tap.row, action: tap.action, door: tap.door, device: tap.device, chat: tap.chat,
-                             decided: tap.action != PartFace.Ask.action, renderer: tap.renderer, inHand: tap.inHand, shown: tap.shown)
+                             decided: tap.action != PartFace.Ask.action, renderer: tap.renderer, inHand: tap.inHand, shown: tap.shown,
+                             formRevision: tap.formRevision)
     }
 
     private static func offers(_ call: PartFace.Call, _ tap: PartFaces.Tap, in face: PartFace) -> Bool {
         if tap.action == PartFace.Ask.action { return face.ask(at: tap.row, calling: call) != nil }
         let rows = face.allRows.filter { $0.id == tap.row }
-        if tap.action == "set", rows.compactMap({ $0.control?.call }).contains(where: { $0.setting(call.args["value"] ?? .null) == call }) { return true }
-        if rows.flatMap({ $0.actions ?? [] }).contains(where: { $0.id == tap.action && $0.unavailable == nil && $0.call == call }) { return true }
+        if tap.action == "set", rows.compactMap({ $0.control?.call }).contains(where: { call.matches($0.setting(call.args["value"] ?? .null)) }) { return true }
+        if rows.flatMap({ $0.actions ?? [] }).contains(where: { $0.id == tap.action && $0.unavailable == nil && call.matches($0.call) }) { return true }
         return face.sections.compactMap(\.block).filter { $0.kind == "form" && $0.key == tap.row }.flatMap { $0.submit ?? [] }.contains { submit in
             guard submit.id == tap.action, submit.unavailable == nil, let made = submit.call else { return false }
             return made.action == call.action && made.args.allSatisfy { call.args[$0.key] == $0.value }

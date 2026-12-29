@@ -102,6 +102,7 @@ struct PIMEvent: DoorThing {
     let calendarID: String
     let recurring: Bool
     let availability: String
+    var room: String?
     let eventStatus: String
     let location: String?
     let notes: String?
@@ -234,6 +235,7 @@ struct CalendarsAnswer: DoorAnswer {
 }
 
 struct FreeBusyAnswer: DoorAnswer {
+    var room: String?
     struct Interval: DoorAnswer {
         let startAt: String?
         let endAt: String?

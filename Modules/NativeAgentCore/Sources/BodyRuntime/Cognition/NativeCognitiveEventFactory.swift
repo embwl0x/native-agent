@@ -268,6 +268,6 @@ enum NativeCognitiveEventFactory {
     }
 
     private static func timestampID(_ date: Date) -> String {
-        String(format: "%.0f", (date.timeIntervalSince1970 * 1000).rounded(.towardZero) + 0)
+        unsafe String(format: "%.0f", (date.timeIntervalSince1970 * 1000).rounded(.towardZero) + 0)
     }
 }

@@ -1,0 +1,15 @@
+[
+  "src/page-agent+fields.js",
+  "src/page-agent+survey.js",
+  "src/page-agent+order.js",
+  "src/page-agent+form.js",
+  "src/page-agent+access.js",
+  "src/page-agent+text.js",
+  "src/page-agent+targets.js",
+  "src/page-agent+input.js",
+  "src/page-agent+waits.js",
+  "src/page-agent+scroll.js",
+  "src/page-agent+media.js",
+  "src/page-agent+snapshot.js",
+  "src/page-agent.js"
+]

@@ -1,9 +1,20 @@
 import Foundation
+import DeskCore
 import NativeAgentCore
 import NativeAgentShared
 import PersistenceCore
 import SenseCore
 // Blueprint: | `UndoState.swift` | Live owner checks shared by a change's line, its press and a named undo through the door |
+
+extension UndoStep {
+    func settingEvidence() throws -> (value: JSONValue, policy: [String: JSONValue]?) {
+        let original = try JSONValue.parse(Data(before.utf8))
+        if let fields = original.objectValue, let value = fields["setting_value"], fields["saved_before"] != nil {
+            return (value, fields)
+        }
+        return (original, nil)
+    }
+}
 
 enum UndoState: Sendable {
     case ready([String: JSONValue])
@@ -19,11 +30,23 @@ enum UndoState: Sendable {
                 return .unavailable("I can't check that setting here.")
             }
             let value = try await setting.read(host)
-            let old = try JSONValue.parse(Data(step.before.utf8))
-            if value == old { return .back(nil) }
+            let (old, policy) = try step.settingEvidence()
+            if let fields = policy {
+                guard let before = fields["saved_before"]?.objectValue, let after = fields["saved_after"]?.objectValue else {
+                    return .unavailable("I can't verify that Trust change.")
+                }
+                let current = try await policyFields(after, root: root)
+                let access: JSONValue? = step.subject == "trust.preset" ? .string(host.chatFileAccess) : nil
+                if current == before, access == fields["chat_access_before"] { return .back(nil) }
+                guard current == after, access == fields["chat_access_after"] else { return .unavailable("Trust changed again.") }
+            } else if value == old { return .back(nil) }
             guard try value == JSONValue.parse(Data(step.after.utf8)) else { return .unavailable("The setting changed again.") }
             return .ready(["setting": .string(step.subject), "value": old])
         } catch { return .unavailable("I can't read that setting.") }
+    }
+
+    @concurrent private static func policyFields(_ keys: [String: JSONValue], root: URL) async throws -> [String: JSONValue] {
+        try TrustCenter.fields(keys, in: TrustCenter(dataRoot: root).loadSavedPolicyChecked())
     }
 
     @concurrent private static func local(_ step: UndoStep, root: URL) async -> Self {

@@ -182,6 +182,7 @@ struct AbilityChange: DoorAnswer {
     let superseded: JSONValue?
     let accountingError: String?
     let rehearsal: Rehearsal?
+    let comparison: JSONValue?
     let disabledBy: String?
     let nextWakes: JSONValue?
     let nextWakesError: String?

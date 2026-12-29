@@ -12,6 +12,13 @@ public enum FaceLink: Equatable, Sendable {
     case letter(URL)
     case internetAccounts
 
+    var session: String? {
+        switch self {
+        case .chat(let session), .message(_, let session): session
+        default: nil
+        }
+    }
+
     public static let internetAccountsPane = "x-apple.systempreferences:com.apple.Internet-Accounts-Settings.extension"
 
     public init?(_ link: String) {

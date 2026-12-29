@@ -15,7 +15,7 @@ struct ArtifactFindArgs: DoorArgs {
     static let kindField = DoorFieldDescriptor.choice("kind", types.keys.sorted(), "File kind.")
     static let byField = DoorFieldDescriptor.string("by", "Recorded source name, user, assistant or agent ID.")
     static let projectField = DoorFieldDescriptor.string("project", "Project name or absolute root.")
-    static let sinceField = DoorFieldDescriptor.string("since", "From local day or ISO time.")
+    static let sinceField = DoorFieldDescriptor.string("since", "From a local day, a length like 3h or an ISO time.")
     static let untilField = DoorFieldDescriptor.string("until", "Through local day or ISO time.")
     static let threadField = DoorFieldDescriptor.string("thread", "Only this Codex thread's changes. ID or latest.")
     static let sessionField = DoorFieldDescriptor.string("session", "Only this Claude Code session's changes. ID or latest.")

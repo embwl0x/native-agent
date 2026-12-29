@@ -63,7 +63,7 @@ struct DeskFaceNoteSheet: View {
                 return .interrupted(WireFailure(code: "desk_note_unconfirmed",
                     message: "Read this Desk item to check whether the note was added before submitting again.", cause: nil, effects: .unknown))
             }
-            guard submission.action == "add", submission.expectedCall == call,
+            guard submission.action == "add", submission.expectedCall.matches(call),
                   let values = submission.values, case .string(let submitted)? = values["text"] else {
                 return .interrupted(WireFailure(code: "desk_note_form_invalid",
                     message: "Open the note form again; its text is missing.", cause: nil, effects: .none))
@@ -74,7 +74,7 @@ struct DeskFaceNoteSheet: View {
                                                 fields: ["text": "Enter a note."]))
             }
             do {
-                let result = try FaceWindowReply.committed(await appModel.client.act(.addDeskNote(handle: handle, text: text)))
+                let result = try await appModel.client.act(.addDeskNote(handle: handle, text: text)).checkedCommit()
                 var words = "Note added."
                 if case .object(let fields) = result.value, case .object(let proof)? = fields["world_evidence"],
                    case .string(let reason)? = proof["reason"] { words += " " + reason }

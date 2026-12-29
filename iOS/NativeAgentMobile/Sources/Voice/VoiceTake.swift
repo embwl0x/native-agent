@@ -1,22 +1,24 @@
 import Foundation
 import NativeAgentShared
-// Blueprint: | `VoiceTake.swift` | One opening of the microphone: the conversation and pairing it was pressed in, its sound, the recognition it alone prepares and feeds, what was heard and how it ended |
+// Blueprint: | `VoiceTake.swift` | One opening of the microphone: its conversation and pairing, sound and recognition, what was on screen as each utterance began, what was heard and how it ended |
 
 @MainActor
 final class VoiceTake {
     enum Ending: Equatable { case sent, kept(String), discarded }
+    struct Onset { let viewpoint: MessageViewpoint? }
 
     let first = UUID()
     var hasSpoken = false
+    var closingID: UUID?
     let pairing: String
     let sound = VoiceSound()
     let began = ContinuousClock.now
     let prepared = AsyncStream.makeStream(of: Void.self)
     var session: String?
     var passage = SpeechPassage()
+    var onset: Onset?
     var endpoint = 0.0
     var isHearing = false
-    var asksPermission = false
     var wasHeld = false
     var hasFailed = false
     var requiredActivity: VoiceActivity?

@@ -87,6 +87,8 @@ extension NativeCognitionRuntime {
             let send = happening.once.hasPrefix("reply:") ? happening.cause.map(HeldSends(dataRoot: dataRoot).read) : nil
             if let contact = send?.sent?.contact { sources.insert(contact) }
             if let name = send?.sent?.name { senders = [name] }
+            let called = AgentPeerStore(dataRoot: dataRoot).names(of: Array(sources))
+            senders += called.filter { !senders.contains($0) }
             if let said = send?.answered?.text ?? happening.shows { content += "\n" + said }
         }
         return Brought(experience: experience, happening: happening, at: at, content: content, passages: passages, senders: senders, sources: sources)
@@ -96,10 +98,14 @@ extension NativeCognitionRuntime {
         let plans = try await MemoryStore.resolvedStorage(dataRoot: dataRoot).standingPlans(at: now)
             .filter { $0.speaker == CognitiveCare.ownerKey }.map { Counted($0) }
         let desk = try await DeskStore(dataRoot: dataRoot).liveState()
-        let steps = MyQueue.entries(desk).compactMap { entry -> Counted? in
-            guard case .news(let topic)? = entry.item.nextMove.when, entry.step.canRun, !MyQueue.isOver(entry, at: now),
-                  let since = MyQueue.listeningSince(entry) else { return nil }
-            return Counted(entry, topic: topic, since: since)
+        let steps = desk.items.flatMap { item -> [Counted] in
+            guard let entry = MyQueue.entry(item) ?? MyQueue.causalEntry(item) else { return [] }
+            guard entry.step.canRun, !MyQueue.isOver(entry, at: now) else { return [] }
+            if let wait = entry.step.causalWait, !entry.item.waitsOnParty, let since = DeskClock.parseISO(wait.since) {
+                return wait.trigger.topics.map { Counted(entry, topic: $0, since: since) }
+            }
+            guard case .news(let topic)? = entry.item.nextMove.when, let since = MyQueue.listeningSince(entry) else { return [] }
+            return [Counted(entry, topic: topic, since: since)]
         }
         return plans + steps
     }
@@ -176,7 +182,7 @@ extension NativeCognitionRuntime {
             let letter = match.source.flatMap { news.happening.letters?[$0] }
             switch near.counted.owner {
             case .plan(let plan): try await follow(plan, match: match, letter: letter, news: news)
-            case .step(let entry, _): released = try await release(entry, words: near.passage, letter: letter, news: news) || released
+            case .step(let entry, let topic): released = try await release(entry, topic: topic, words: near.passage, letter: letter, news: news) || released
             case .question, .stance: continue
             }
         }
@@ -240,17 +246,17 @@ extension NativeCognitionRuntime {
             peers: news.sources.subtracting(elevated).sorted(), elevated: elevated, shows: """
                 What the user said: \(plan.statement)
                 What would have ended it: \(plan.ends)
-                What came in\(who.map { " from " + $0 } ?? ""), at \(MindMemoryJudgment.localTime(news.at)):
+                What came in\(who.map { " from " + $0 } ?? ""), at \(NativeTimestampFormat.local(news.at)):
                 \(EvidenceFrame.quoted(TurnSecretRedactor.redactText(passage)))
                 Their words: "\(words)".\(original)
                 I tell the user once. Their plan stays open until they or something else ends it.
                 """, cause: news.experience.id, taskAccess: happening.taskAccess), dataRoot: dataRoot)
     }
 
-    private func release(_ entry: MyQueue.Entry, words: String, letter: Happening.Letter?, news: Brought) async throws -> Bool {
+    private func release(_ entry: MyQueue.Entry, topic: String, words: String, letter: Happening.Letter?, news: Brought) async throws -> Bool {
         let root = dataRoot, happening = news.happening, elevated = happening.elevated ?? []
         let quote = try words + Self.readOriginal(letter)
-        return try await MyQueue.releaseNews(entry, quote: quote, door: happening.door, record: news.experience.id,
+        return try await MyQueue.releaseNews(entry, topic: topic, quote: quote, door: happening.door, record: news.experience.id,
             peers: news.sources.subtracting(elevated).sorted(), elevated: elevated, access: happening.taskAccess,
             canReleaseTainted: { $0.say == nil && ($0.action == nil || PartWakeCoordinator.habitReadsOnly($0, dataRoot: root)) },
             store: DeskStore(dataRoot: root), at: now())

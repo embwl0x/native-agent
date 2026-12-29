@@ -5,7 +5,9 @@ import SwiftUI
 struct HUDWatchLines: View {
     private static let most = 3
     @Environment(AppModel.self) private var appModel
+    @Environment(\.faceDrawing) private var drawing
     @Environment(\.hudFeel) private var feel
+    private var pointed: Bool { drawing.shown && feel?.owns == true }
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var whole = false
     @State private var issues: [String: String] = [:]
@@ -44,11 +46,12 @@ struct HUDWatchLines: View {
             report(drawn.lines)
         }
         .onChange(of: drawn, initial: true) { _, now in stand(now) }
-        .onChange(of: feel?.owns) { _, owns in
-            guard owns != true else { return }
+        .onChange(of: pointed) { _, owns in
+            guard !owns else { return }
             asked = false
             stand(drawn)
         }
+        .onDisappear { HUDController.shared.replyShown = nil }
         .onChange(of: pages) { _, now in issues = issues.filter { now.contains($0.key) } }
     }
 
@@ -56,10 +59,13 @@ struct HUDWatchLines: View {
         let hud = HUDController.shared
         return VStack(alignment: .leading, spacing: 0) {
             if let reply = rows.reply {
-                HUDLineRow(title: hud.title(of: .chat), words: "A new answer", tone: .live, hint: "Goes to the answer") {
+                let current = hud.replyWaiting == reply
+                HUDLineRow(title: hud.title(of: .chat), words: current ? "A new answer" : "No longer waiting",
+                           tone: current ? .live : .quiet, hint: current ? "Goes to the answer" : "") {
                     asked = true
                     hud.showAnswer(reply)
                 }
+                .disabled(!current)
             }
             ForEach(rows.pages, id: \.self) { page in
                 if let line = stood.lines[page] {
@@ -86,13 +92,14 @@ struct HUDWatchLines: View {
     }
 
     private func stand(_ now: Drawn) {
-        if stood.rows == now.rows || asked || feel?.owns != true {
+        if stood.rows == now.rows || asked || !pointed {
             if stood.rows != now.rows { asked = false }
             stood = now
         } else {
             stood.lines.merge(now.lines) { _, new in new }
             for page in stood.rows.pages where now.lines[page] == nil { stood.lines[page]?.readable = false }
         }
+        if HUDController.shared.replyShown != stood.rows.reply { HUDController.shared.replyShown = stood.rows.reply }
         clipped = clipped.filter { now.lines[$0.key] == $0.value }
         report(now.lines)
     }

@@ -62,6 +62,8 @@ extension TurnEngine {
         }
         prepared.afterTurnOrigin = origin
         let turn = prepared
+        let hearing = turn[HeardPromises.self]
+        hearing?.judging()
         return await TurnTraceContext.$bus.withValue(pending.bus) {
             await TurnTraceContext.$turnId.withValue(turn.id) {
                 let moment = await memoryPromoter?.recordOwedTurn(
@@ -70,7 +72,14 @@ extension TurnEngine {
                     sessionId: pending.sessionId ?? "swift-turn-engine",
                     surface: pending.surface,
                     standingAgentName: turn.standingBot?.name,
-                    repliedAt: pending.repliedAt, recalled: pending.recalled, turn: turn)
+                    repliedAt: pending.repliedAt, recalled: pending.recalled, heardWaits: hearing?.handles, turn: turn)
+                if let hearing {
+                    if let moment, let memoryPromoter {
+                        await memoryPromoter.whenJudged(moment) { await hearing.finish(judgment: true) }
+                    } else {
+                        await settle { await hearing.finish(judgment: true) }
+                    }
+                }
                 let previous = deferredMemoryPromotion
                 let id = UUID()
                 deferredMemoryPromotionID = id
@@ -82,14 +91,14 @@ extension TurnEngine {
                         }
                     }
                     await previous?.value
-                    await observeMemoryPromotion(pending, turn: turn)
+                    await observeMemoryPromotion(pending, moment: moment, turn: turn)
                 }
                 return moment
             }
         }
     }
 
-    private func observeMemoryPromotion(_ pending: PendingMemoryPromotion, turn: Turn) async {
+    private func observeMemoryPromotion(_ pending: PendingMemoryPromotion, moment: String?, turn: Turn) async {
         let userMessage = pending.userMessage, assistantMessage = pending.assistantMessage, surface = pending.surface
         let startNs = DispatchTime.now().uptimeNanoseconds
         guard let memoryPromoter else {
@@ -114,7 +123,7 @@ extension TurnEngine {
             userMessage: userMessage,
             assistantMessage: assistantMessage,
             sessionId: pending.sessionId ?? "swift-turn-engine",
-            surface: surface,
+            surface: surface, moment: moment,
             turn: turn, senseReads: pending.senseReads)
         ContextStageTrace.emitStage(
             name: .memoryPromotion,

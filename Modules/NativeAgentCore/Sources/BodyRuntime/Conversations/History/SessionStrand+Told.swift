@@ -108,21 +108,31 @@ extension SessionStrand {
             let words = others.isSubset(of: trusted), askers = moment.provenance.askers, persons = moment.provenance.persons
             let withUser = member.usersDoor ? !askers.contains(.agent) : !persons.isEmpty && persons.count == askers.count
             if words, withUser || whole {
-                return Unit(conversation: member.id, index: moment.index, rows: try SettledMoment.room(moment.rows, settled: whole).rows, runs: moment.runs, at: moment.at,
-                            opened: member.usersDoor ? moment.opened : nil, settled: moment.at, calls: moment.answered ? moment.rows.filter(\.replayShape.isInvocation) : [])
+                let address = askers.contains(.agent) ? "[" + who(moment, in: member, title: title, names: names) + "] " + member.address : member.address
+                let rows = try SettledMoment.room(moment.rows, settled: whole).rows.map { $0.addressed(address) }
+                return Unit(conversation: member.id, index: moment.index, rows: rows, runs: moment.runs, at: moment.at,
+                            opened: member.usersDoor ? moment.opened : nil, settled: moment.at)
             }
-            return try moment.line(who: who(moment, in: member, title: words ? title : nil, names: names), words: words, names: names)
-                .map { Unit(conversation: member.id, index: moment.index, rows: [$0], runs: moment.runs, at: moment.at, settled: moment.at) }
+            let audience = who(moment, in: member, title: words ? title : nil, names: names)
+            guard var line = try moment.line(who: audience, words: words, names: names)?.addressed("[" + audience + "] ") else { return nil }
+            if words, member.usersDoor, moment.answered, let last = moment.rows.last, last.role == "assistant",
+               let shown = try SessionHistoryPromptRenderer.renderable(last, names: names) {
+                line.foldedReply = LaidHistory.Speech.Utterance(last, shown: shown)
+            }
+            return Unit(conversation: member.id, index: moment.index, rows: [line], runs: moment.runs, at: moment.at, settled: moment.at)
         }
     }
 
     private func who(_ moment: SettledMoment, in member: Member, title: String?, names: [String: String]) -> String {
         if member.id == Attention.stream, moment.provenance.askers.allSatisfy({ $0 == .itself }) { return "A thought of mine" }
-        if member.kind.isOwnWork { return "My own work" + (title.map { " “" + $0 + "”" } ?? "") }
-        if moment.provenance.askers.contains(.agent) {
+        if moment.provenance.askers.contains(.agent) || member.kind.isPeerConversation {
             let source = moment.rows.lazy.compactMap { $0.row.line.source }.first
-            return "With " + (source.flatMap { names[$0] } ?? title ?? "another agent")
+            let name = source.flatMap { names[$0] }.map { SessionHistoryPromptRenderer.cap(SessionHistoryPromptRenderer.normalize($0), 60) }
+            if let name { return "With agent “" + name + "”" }
+            return "With another agent" + (title.map { " in “" + $0 + "”" } ?? "")
         }
+        if member.kind.isOwnWork { return "My own work" + (title.map { " “" + $0 + "”" } ?? "") }
+        if member.usersDoor { return "With the user" + (title.map { " in “" + $0 + "”" } ?? "") }
         return "In " + (title.map { "“" + $0 + "”" } ?? "another conversation")
     }
 }

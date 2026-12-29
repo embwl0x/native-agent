@@ -1,6 +1,6 @@
 import CoreGraphics
 import SwiftUI
-// Blueprint: | `FaceRowView+Actions.swift` | A `FaceRowView`'s actions: the strip (`FaceRowStrip`: every action in main's order and emphasis on a wrapping line for a row held in place, the answers and More for a whole row, else as many answers as fit and the rest in More, the lead in the door's answer ink only where it answers what the row asks), the More menu (`FaceRowMore`), the slot in the status (`FaceRowSlot`: the strip and, while an act waits, the wait beside it) and the wait with its Cancel, whose place the check takes when the act is done (`FaceRowPending`) |
+// Blueprint: | `FaceRowView+Actions.swift` | A `FaceRowView`'s actions: the strip (`FaceRowStrip`: every action in main's order and emphasis on a wrapping line for a row held in place, the answers and More for a whole row, else as many answers as fit and the rest in More, the lead in the door's answer ink only where it answers what the row asks and can be pressed here, an unavailable one with its reason beside or beneath it), the More menu (`FaceRowMore`), the slot in the status (`FaceRowSlot`: the strip and, while an act waits, the wait beside it) and the wait with its Cancel, whose place the check takes when the act is done (`FaceRowPending`) |
 
 struct FaceRowStrip: View {
     let plan: FaceRowPlan
@@ -39,9 +39,18 @@ struct FaceRowStrip: View {
         .lineLimit(1)
     }
 
-    private func button(_ action: PartFace.Action) -> some View {
+    @ViewBuilder private func button(_ action: PartFace.Action) -> some View {
+        if let reason = action.unavailable {
+            FaceBesideOrBeneath(spacing: NativeAgentSpacing.sm, lineSpacing: NativeAgentSpacing.xs) {
+                lever(action)
+                Text(reason).font(style.detail).foregroundStyle(.secondary)
+            }
+        } else { lever(action) }
+    }
+
+    private func lever(_ action: PartFace.Action) -> some View {
         let leads = action.id == act.primary?.id && action.aside != true && !(plan.moves && action.role == .destructive)
-        let answers = leads && plan.row.tone == .attention && (!asksMarkWaiting || action.id == PartFace.Ask.action)
+        let answers = leads && action.unavailable == nil && plan.row.tone == .attention && (!asksMarkWaiting || action.id == PartFace.Ask.action)
         return act.button(action).buttonStyle(FaceActionButtonStyle(fill: answers ? style.answer ?? .accentColor : nil, quiet: plan.moves && !leads))
             .ownControl(OwnControlName.lever(action.id))
             .focused(act.focus, equals: .action(act.item, action.id))
@@ -54,7 +63,7 @@ struct FaceRowMore: View {
     let quiet: Bool
 
     var body: some View {
-        Menu { ForEach(rest) { action in act.button(action) } } label: { Text(Image(systemName: "ellipsis")) }
+        Menu { ForEach(rest) { action in act.entry(action) } } label: { Text(Image(systemName: "ellipsis")) }
             .menuStyle(.button).buttonStyle(FaceActionButtonStyle(fill: nil, quiet: quiet)).menuIndicator(.hidden).fixedSize()
             .accessibilityLabel(Text("More actions"))
             .focused(act.focus, equals: .actionMenu(act.item))

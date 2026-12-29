@@ -14,9 +14,11 @@ struct TodaySource: Sendable, Equatable {
     var lever: PartFace.Section?
     var owed = false
     var unavailable: [String] = []
+    var remedies: [String] = []
     var readingSources: [String: [String]] = [:]
     var deadline: Date?
-    var matters: [String: [String]] = [:]
+    var endingNotes: [String: Matter] = [:]
+    var matters: [String: String] = [:]
     var pieces: [Piece] = []
     var ended: [String: Ended] = [:]
 
@@ -35,6 +37,7 @@ struct TodaySource: Sendable, Equatable {
             "reminders": .array(day.reminders?.rows ?? []),
             "overdue": .int(Int64(day.reminders?.overdue ?? 0)), "readable": .bool(day.events != nil || day.reminders != nil)])
         source.unavailable = day.gaps
+        source.remedies = day.remedies
         return source
     }
 
@@ -44,11 +47,13 @@ struct TodaySource: Sendable, Equatable {
         do {
             source.input["plans"] = .array(try await engine.memory.todayPlans(now, calendar: calendar).map { plan in
                 let key = "plan:" + plan.id, came = plan.ended ?? plan.broke
+                let event = plan.due == nil ? plan.statement : plan.words
+                let time = plan.ended?.at ?? plan.due.flatMap { $0.allDay ? nil : $0.at }
                 if let open = [came?.open, plan.said].compactMap(\.self).first(where: PartFace.isLink) { source.keys[key] = .object(["open": .string(open)]) }
                 let waits = plan.move.flatMap { $0.lowercased() == "user" ? nil : "Waiting on " + TodayWords.line($0, limit: 60) }
-                return .object(["key": .string(key), "title": .string(TodayWords.line(plan.ended == nil ? plan.words : plan.ends, limit: 120)),
-                    "at": plan.due.map { due -> JSONValue in due.allDay ? .null : .double(due.at.timeIntervalSince1970) } ?? .null, "allDay": .bool(plan.due?.allDay == true),
-                    "dated": .bool(plan.due.map { calendar.isDate($0.at, inSameDayAs: now) } == true),
+                return .object(["key": .string(key), "title": .string(TodayWords.line(WorkOverviewRead.safe(event), limit: 200)),
+                    "at": time.map { .double($0.timeIntervalSince1970) } ?? .null, "allDay": .bool(plan.ended == nil && plan.due?.allDay == true),
+                    "dated": .bool(plan.ended != nil || plan.due.map { calendar.isDate($0.at, inSameDayAs: now) } == true),
                     "state": .string(plan.ended != nil ? "ended" : plan.broke != nil ? "broken" : "open"),
                     "said": .string(came.map { Self.came($0, breaks: plan.ended == nil, now: now, calendar: calendar) }
                         ?? [plan.due == nil ? waits : nil, said(plan.saidAt, now: now, calendar: calendar)].compactMap(\.self).joined(separator: " · "))])
@@ -72,18 +77,21 @@ struct TodaySource: Sendable, Equatable {
         return "\(told) · \(who)\u{201C}\(quote)\u{201D}"
     }
 
-    private static func said(_ at: Date?, now: Date, calendar: Calendar) -> String {
-        guard let at else { return "You told me" }
-        if calendar.isDate(at, inSameDayAs: now) { return "You told me today" }
-        if calendar.isDateInYesterday(at) { return "You told me yesterday" }
+    private static func said(_ at: Date?, now: Date, calendar: Calendar) -> String? {
+        guard let at else { return nil }
+        if calendar.isDate(at, inSameDayAs: now) { return "Added today" }
+        if calendar.isDateInYesterday(at) { return "Added yesterday" }
         let style = Date.FormatStyle(calendar: calendar, timeZone: calendar.timeZone)
         let near = now.timeIntervalSince(at) < 6 * 86_400
-        return "You told me on " + at.formatted(near ? style.weekday(.wide) : style.day().month(.wide))
+        return "Added on " + at.formatted(near ? style.weekday(.wide) : style.day().month(.wide))
     }
 
     static func waiting(_ engine: NativeAgentEngine) async -> Self {
-        let list = await engine.waiting.current().face
+        var list = await engine.waiting.current().face
         var source = Self()
+        source.unavailable = list.unavailable
+        list.isRead = list.isWhole
+        list.unavailable.removeAll()
         source.input["waiting"] = list.facts
         source.readingSources = list.readingSources
         source.lever = list.section(id: "waiting-for-you", title: "Waiting for you")
@@ -109,10 +117,12 @@ struct TodaySource: Sendable, Equatable {
                 .object(["key": .string("moment:" + record.id), "at": .double(record.at),
                          "quote": .string(TodayWords.bounded(record.text, limit: 200))])
             }
+            if kept.unreadable { source.unavailable.append("Some saved moments could not be read.") }
             source.input["moments"] = .object(["state": .string(kept.unreadable ? "partial" : "available"), "rows": .array(moments),
                 "total": .int(Int64(kept.total)), "firstAt": kept.firstAt.map(JSONValue.double) ?? .null])
         } catch {
-            source.input["moments"] = .object(["state": .string("unavailable"), "reason": .string(error.localizedDescription)])
+            source.unavailable.append(error.localizedDescription)
+            source.input["moments"] = .object(["state": .string("unavailable"), "reason": .string("I couldn't read my saved moments.")])
         }
         return source
     }
@@ -136,26 +146,34 @@ struct TodaySource: Sendable, Equatable {
                     } else {
                         unavailable = true
                         source.unavailable.append("Dream title unavailable.")
-                        source.input["dream"] = .object(["state": .string("unavailable"), "reason": .string("Dream title unavailable.")])
+                        source.input["dream"] = .object(["state": .string("unavailable"), "reason": .string("I couldn't read my dream.")])
                     }
                 } else if NativeTimestampFormat.parseTrimmedISO8601FractionalFirst(entry.modifiedAt) == nil {
                     unavailable = true
-                    source.input["dream"] = .object(["state":.string("unavailable"),"reason":.string("Dream time unavailable.")])
+                    source.unavailable.append("Dream time unavailable.")
+                    source.input["dream"] = .object(["state": .string("unavailable"), "reason": .string("I couldn't read my dream.")])
                 } else { source.input["dream"] = .object(["state": .string("empty")]) }
             } else { source.input["dream"] = .object(["state": .string("empty")]) }
         } catch {
-            source.input["dream"] = .object(["state": .string("unavailable"), "reason": .string(error.localizedDescription)])
+            source.unavailable.append(error.localizedDescription)
+            source.input["dream"] = .object(["state": .string("unavailable"), "reason": .string("I couldn't read my dream.")])
         }
         return source
     }
 
     static func schedule(_ engine: NativeAgentEngine) async -> Self {
         var source = Self()
-        let reading = await engine.nextNightReading()
-        source.input["nextDream"] = .object(reading)
-        if reading["state"] == .string("unavailable"), let reason = reading["reason"]?.stringValue {
-            source.unavailable.append(reason)
+        var reading = await engine.nextNightReading()
+        if reading["state"] == .string("unavailable") {
+            source.unavailable.append(reading["reason"]?.stringValue ?? "Night schedule unavailable.")
+            reading["reason"] = .string("I couldn't check my next night reading.")
         }
+        if var dream = reading["dream"]?.objectValue, dream["state"] == .string("unavailable") {
+            source.unavailable.append(dream["reason"]?.stringValue ?? "Dream setting unavailable.")
+            dream["reason"] = .string("I couldn't check whether dreams are on.")
+            reading["dream"] = .object(dream)
+        }
+        source.input["nextDream"] = .object(reading)
         return source
     }
 
@@ -177,7 +195,10 @@ struct TodaySource: Sendable, Equatable {
                 "past": .bool(dueAt <= now), "hour": .int(Int64(calendar.component(.hour, from: dueAt))),
                 "today": .bool(calendar.isDate(dueAt, inSameDayAs: now)), "tomorrow": .bool(calendar.isDateInTomorrow(dueAt)),
                 "weekday": .string(weekday), "at": .double(dueAt.timeIntervalSince1970)])
-        } else { source.input["toward"] = .object(["state":.string(engine.cognition == nil ? "unavailable" : "empty")]) }
+        } else if engine.cognition == nil {
+            source.unavailable.append("Direction unavailable while cognition is offline.")
+            source.input["toward"] = .object(["state": .string("unavailable")])
+        } else { source.input["toward"] = .object(["state": .string("empty")]) }
         return source
     }
 
@@ -238,7 +259,7 @@ struct TodaySource: Sendable, Equatable {
             source.input["own"] = .array(own)
         } catch {
             source.unavailable.append("I can't read my intentions right now: " + error.localizedDescription)
-            source.input["intentions"] = .object(["state": .string("unavailable"), "reason": .string(error.localizedDescription)])
+            source.input["intentions"] = .object(["state": .string("unavailable"), "reason": .string("I couldn't read my intentions.")])
             source.input["own"] = .array([])
         }
         return source

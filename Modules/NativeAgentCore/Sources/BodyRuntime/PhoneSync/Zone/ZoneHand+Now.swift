@@ -46,7 +46,11 @@ extension ZoneHand {
             ?? news.first(where: { Self.results.contains($0.face?.from ?? "") }) else { return nil }
         let kind: ZoneNow.Waits.Kind = newest.face?.from == "intention" ? .promise : .result
         let since = NativeTimestampFormat.parseISO8601FractionalFirst(newest.at)
-        if let conversation = ForPerson.conversation(newest) { return ZoneNow.Waits(kind, at: "chat", conversation, since: since) }
+        if let conversation = ForPerson.conversation(newest) {
+            var waits = ZoneNow.Waits(kind, at: "chat", conversation, since: since)
+            waits.message = AttentionRouter.answerID(newest, in: conversation)
+            return waits
+        }
         return ZoneNow.Waits(kind, at: "item", newest.id, since: since)
     }
 
@@ -56,7 +60,7 @@ extension ZoneHand {
         case .approval: ZoneNow.Waits(.question, at: "request", matter.ref, since: since)
         case .inbox: ZoneNow.Waits(.question, at: "item", matter.ref, since: since)
         case .desk: ZoneNow.Waits(.question, at: "desk", matter.ref, since: since)
-        case .execution, .agent: ZoneNow.Waits(.question, at: "page", "activity", since: since)
+        case .execution, .agent: ZoneNow.Waits(.question, at: "item", matter.rowID, since: since)
         case .phone: nil
         }
     }

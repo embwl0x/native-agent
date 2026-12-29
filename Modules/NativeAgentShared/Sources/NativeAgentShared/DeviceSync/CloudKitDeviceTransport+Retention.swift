@@ -57,6 +57,10 @@ extension CloudKitDeviceTransport {
         return deleted
     }
 
+    public var retentionDue: Bool {
+        state.withLock { Self.shouldSweepRetention(role: role, lastSweepAt: $0.lastRetentionSweepAt, backlog: $0.retentionBacklog, now: Date()) }
+    }
+
     private func claimRetentionSweep(now: Date) -> Bool {
         return state.withLock { state in
             guard Self.shouldSweepRetention(

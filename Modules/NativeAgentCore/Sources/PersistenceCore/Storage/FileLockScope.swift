@@ -51,25 +51,15 @@ enum FileLockScope {
 
     static func withAcquiredLock<T>(_ turn: consuming FileQueue.Turn, sidecar: consuming OwnedFD?, at key: FileQueue.Key,
                                     _ body: () throws -> T) rethrows -> T {
-        try withLease(Hold(consume turn, sidecar: consume sidecar), at: key, body)
+        let hold = Hold(consume turn, sidecar: consume sidecar)
+        defer { withExtendedLifetime(hold) {} }
+        return try $leases.withValue(leases.merging([key: Lease(hold)]) { $1 }, operation: body)
     }
 
     static func withAcquiredLock<T>(_ turn: consuming FileQueue.Turn, sidecar: consuming OwnedFD?, at key: FileQueue.Key,
                                     _ body: () async throws -> T) async rethrows -> T {
-        try await withLease(Hold(consume turn, sidecar: consume sidecar), at: key, body)
-    }
-
-    private static func withLease<T>(_ hold: Hold, at key: FileQueue.Key, _ body: () throws -> T) rethrows -> T {
-        var scoped = leases
-        scoped[key] = Lease(hold)
+        let hold = Hold(consume turn, sidecar: consume sidecar)
         defer { withExtendedLifetime(hold) {} }
-        return try $leases.withValue(scoped, operation: body)
-    }
-
-    private static func withLease<T>(_ hold: Hold, at key: FileQueue.Key, _ body: () async throws -> T) async rethrows -> T {
-        var scoped = leases
-        scoped[key] = Lease(hold)
-        defer { withExtendedLifetime(hold) {} }
-        return try await $leases.withValue(scoped, operation: body)
+        return try await $leases.withValue(leases.merging([key: Lease(hold)]) { $1 }, operation: body)
     }
 }

@@ -16,9 +16,14 @@ final class HUDController {
     var chat = HUDChat.away { didSet { if chat != .away { chatDrawn = chat } } }
     private(set) var chatDrawn = HUDChat.small
     var chatTyping = false
-    @ObservationIgnored var handedOver = false
+    @ObservationIgnored var handedOver: HUDHandOver?
     var morningOffered = false
-    var replyWaiting: HUDReply?
+    var heard: HUDHeard?
+    var replyWaiting: HUDReply? {
+        guard isOn, let heard, heard.session == appModel?.activeChatSessionId else { return nil }
+        return heard.waiting
+    }
+    var replyShown: HUDReply?
     var watches: [HUDWatch] = []
     var visit: HUDVisit?
     var palette: CommandPaletteModel?
@@ -57,16 +62,16 @@ final class HUDController {
     @ObservationIgnored var placesHolds: [UUID: CGFloat] = [:]
     @ObservationIgnored var peekActed = false
     @ObservationIgnored private(set) var chatTranscript = TranscriptDocumentHandle()
-    @ObservationIgnored var chatTop = HUDChatTop(size: .small, y: 0) { didSet { if chatTop != oldValue { hugChatSoon() } } }
     @ObservationIgnored var chatComposer: CGFloat = 100 { didSet { if chatComposer != oldValue { hugChatSoon() } } }
     @ObservationIgnored var chatHugs = false
     @ObservationIgnored var chatPutAway = false
     @ObservationIgnored var smallPath: (frame: NSRect, up: Bool)?
     @ObservationIgnored var smallRight: Bool?
     @ObservationIgnored var smallSize: NSSize?
-    @ObservationIgnored var asleep = false
+    @ObservationIgnored var asleep = false {
+        didSet { for panel in panels.values { panel.showGlass() } }
+    }
     @ObservationIgnored var chatCovered = false
-    @ObservationIgnored var heard: HUDHeard?
     @ObservationIgnored var sights: [HUDReadable: HUDSight] = [:]
     @ObservationIgnored var frontApp: NSRunningApplication?
     @ObservationIgnored var keyed: [HUDPanel] = []
@@ -129,8 +134,9 @@ final class HUDController {
                 guard let window = notice.object as? NSWindow else { return }
                 MainActor.assumeIsolated {
                     let hud = HUDController.shared
-                    guard let panel = window as? HUDPanel, panel.pane == .chat || panel.pane == .presence || hud.visits(panel.pane) else { return }
-                    hud.judgeSeen()
+                    guard let panel = window as? HUDPanel else { return }
+                    panel.showGlass()
+                    if panel.pane == .chat || panel.pane == .presence || hud.visits(panel.pane) { hud.judgeSeen() }
                 }
             },
             center.addObserver(forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main) { _ in
@@ -177,6 +183,7 @@ final class HUDController {
         HUDMotion.onLanding = { HUDController.shared.landed($0) }
         if let main = ShotgunController.shared.yieldHiddenMain() ?? ShotgunController.mainWindow() { mainWindowArrived(main) }
         ApplicationLifetime.shared.activateMainWindow()
+        HUDScrollerWatch.shared.start()
         stand(.presence)
         stand(.chat)
         RendererProtection.shared.publish()
@@ -192,6 +199,7 @@ final class HUDController {
         RowCarry.cancel()
         isOn = false
         HUDTouch.shared.close()
+        HUDScrollerWatch.shared.stop()
         for panel in Array(panels.values) { panel.dropHand() }
         if let session = appModel?.activeChatSessionId, WorkPaneState.shared.panes[session]?.contains(where: { pane in
             visiblePanels.contains { $0.pane == .own(PageFaceKey.pane(session, pane)) }
@@ -221,12 +229,12 @@ final class HUDController {
         watches = []
         (lines, linesDrawn, calmRead) = ([:], [:], [])
         morningOffered = false
-        replyWaiting = nil
+        heard = nil
         smallPath = nil
         smallSize = nil
         keyed = []
         chatTyping = false
-        handedOver = false
+        handedOver = nil
         chatTranscript = TranscriptDocumentHandle()
         let main = hiddenMain ?? ShotgunController.mainWindow()
         hiddenMain = nil
@@ -256,10 +264,10 @@ final class HUDController {
         if pane == .page, let chat = panels[.chat], chat.isVisible, !HUDMotion.leaving(chat), glass(chat).intersects(glass(panel)) { restChat() }
     }
 
-    func stand(_ pane: HUDPane) {
+    func stand(_ pane: HUDPane, at frame: NSRect? = nil) {
         guard let appModel else { return }
         let panel = panels[pane] ?? make(pane, appModel: appModel)
-        place(panel)
+        place(panel, at: frame)
         if pane == .chat {
             panel.lift.anchor = folded(panel) ? nil : cardward(panel.paneFrame)
             if chat == .away, chatRest == nil { return panel.settleLayout() }
@@ -324,6 +332,7 @@ final class HUDController {
             done?()
             RendererProtection.shared.publish()
         }
+        if isOn, panel.lift.away { settleOrbs() }
         HUDTouch.shared.follow()
         regrow()
     }

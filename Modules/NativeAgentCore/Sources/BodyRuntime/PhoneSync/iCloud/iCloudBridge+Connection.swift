@@ -35,7 +35,7 @@ extension iCloudBridge {
         let generation = setupGeneration
         setupTask = Task {
             let root = sync.dataRoot
-            await phoneContactRead.read({
+            _ = await phoneContactRead.read({
                 await sync.storage.perform { Result<Date?, Error> { try SignedPeerEvidenceStore.load(dataRoot: root)?.contactAt } }
             }, publish: { result in
                 guard generation == setupGeneration, isSetUp else { return }
@@ -80,7 +80,6 @@ extension iCloudBridge {
         }
         transportRefusal = nil
         deviceTransport = transport
-        startDeviceReceiveBeat()
         OrganPulse.recordStarting("presence_beat", cadence: NAMacPresence.beat)
         transport.observeAccountFailures { [weak self] failure in
             await self?.recordAccountFailure(failure)
@@ -89,16 +88,6 @@ extension iCloudBridge {
         syncStatus = "CloudKit connecting…"
         nativeLog("[iCloudBridge] device transport: CloudKit ACTIVE (role=mac)")
         let generation = setupGeneration
-        let previous = transportSetupTask
-        previous?.cancel()
-        let taskID = UUID()
-        transportSetupTaskID = taskID
-        transportSetupTask = Task {
-            defer { if transportSetupTaskID == taskID { transportSetupTask = nil } }
-            await previous?.value
-            guard !Task.isCancelled, isSetUp, generation == setupGeneration else { return }
-            await claimPhonePairing()
-        }
         NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(deviceDidWake),
             name: NSWorkspace.didWakeNotification, object: nil)
         for name in [NSApplication.didBecomeActiveNotification, NSApplication.didResignActiveNotification] {
@@ -148,7 +137,7 @@ extension iCloudBridge {
             let root = sync.dataRoot
             contact = try await sync.storage.perform {
                 let presence = try NAPhoneForegroundPresence.read(value: value, writtenAt: writtenAt, secret: secret)
-                do { try PhoneSenseHistory.confirmSetup(presence.facts, dataRoot: root) }
+                do { try PhoneSenseHistory.confirmSetup(presence.facts, device: device, dataRoot: root) }
                 catch { nativeLog("[iCloudBridge] phone sense setup check was not kept: %@", error.localizedDescription) }
                 return (presence.at, presence.facts[KnownWord.conversationKey], presence.facts[NAPhoneForegroundPresence.sessionKey])
             }

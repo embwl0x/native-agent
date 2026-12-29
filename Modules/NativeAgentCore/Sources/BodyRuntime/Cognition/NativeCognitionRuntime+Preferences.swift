@@ -23,7 +23,7 @@ extension NativeCognitionRuntime {
 
     public func refreshConfiguration() async {
         sourceWakes.canonDirty = true
-        sourceWakes.horizonDirty = true
+        sourceWakes.horizon.dirty = HorizonSource.all
         if NativeAgentPublicSafety.hasCompletedOnboarding(dataRoot: dataRoot),
            preferenceDefaults.object(forKey: Self.enabledKey) == nil {
             let routing = ProviderRouter(dataRoot: dataRoot)
@@ -68,7 +68,7 @@ extension NativeCognitionRuntime {
                 session: session,
                 turn: turn,
                 why: why,
-                tendernessAfter: await self.organismKernel.snapshot().chemicalState.tenderness
+                tendernessAfter: await self.organismKernel.tenderness
             )
         }
         let organismConfiguration = Self.organismConfigurationForLaunch(
@@ -154,8 +154,7 @@ extension NativeCognitionRuntime {
     public func refreshAfterOnboardingTransition() async -> NativeSubconsciousRuntimeState {
         await bootstrap()
         await refreshConfiguration()
-        let organism = await organismKernel.snapshot()
-        if organism.enabled {
+        if await organismKernel.isEnabled {
             await refreshOrganismBodySchema()
             await persistOrganismContinuity(reason: "onboarding transition")
         } else {

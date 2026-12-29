@@ -10,11 +10,11 @@ extension FileSystemActions {
     private static let gitStatusArgs = ["-c", "color.status=false", "status", "--short", "--branch", "--untracked-files=normal"]
 
     package static func gitStatus(
-        _ input: [String: JSONValue], _ ctx: ConnectorActionContext, timeout: TimeInterval = 15, captureByteLimit: Int? = nil) -> JSONValue {
+        _ input: [String: JSONValue], _ ctx: ConnectorActionContext, timeout: TimeInterval = 15, captureByteLimit: Int? = nil) async -> JSONValue {
         guard let cwd = gitResolveCwd(input, ctx) else {
             return gitCwdBlocked(input, ctx, tool: "git_status")
         }
-        let run = runGit(gitStatusArgs, cwd: cwd, timeout: timeout, label: "git status", context: ctx, captureByteLimit: captureByteLimit)
+        let run = await runGit(gitStatusArgs, cwd: cwd, timeout: timeout, label: "git status", context: ctx, captureByteLimit: captureByteLimit)
         if case .failure(let f) = run { return f }
         guard case .success(let result) = run else { return errResult("git status failed", code: "git_unavailable") }
 
@@ -57,7 +57,7 @@ extension FileSystemActions {
     }
 
 
-    static func gitDiff(_ input: [String: JSONValue], _ ctx: ConnectorActionContext) -> JSONValue {
+    static func gitDiff(_ input: [String: JSONValue], _ ctx: ConnectorActionContext) async -> JSONValue {
         guard let cwd = gitResolveCwd(input, ctx) else {
             return gitCwdBlocked(input, ctx, tool: "git_diff")
         }
@@ -73,14 +73,14 @@ extension FileSystemActions {
         if staged { args.append("--staged") }
         if !pathFilter.isEmpty { args.append(contentsOf: ["--", pathFilter]) }
 
-        let run = runGit(args, cwd: cwd, timeout: 30, label: "git diff", context: ctx, okStatuses: [0, 1],
+        let run = await runGit(args, cwd: cwd, timeout: 30, label: "git diff", context: ctx,
             captureByteLimit: 16 * 1024 * 1024)
         if case .failure(let f) = run { return f }
         guard case .success(let result) = run else { return errResult("git diff failed", code: "git_unavailable") }
         return told(GitDiff(diff: result.stdout, cwd: cwd.path, bytes: result.stdout.utf8.count, staged: staged, since: since.isEmpty ? nil : since))
     }
 
-    static func gitLog(_ input: [String: JSONValue], _ ctx: ConnectorActionContext) -> JSONValue {
+    static func gitLog(_ input: [String: JSONValue], _ ctx: ConnectorActionContext) async -> JSONValue {
         guard let cwd = gitResolveCwd(input, ctx) else {
             return gitCwdBlocked(input, ctx, tool: "git_log")
         }
@@ -93,7 +93,7 @@ extension FileSystemActions {
         let pathFilter = input["path"]?.stringValue ?? ""
         if !pathFilter.isEmpty { args += ["--", pathFilter] }
 
-        let run = runGit(args, cwd: cwd, timeout: 15, label: "git log", context: ctx,
+        let run = await runGit(args, cwd: cwd, timeout: 15, label: "git log", context: ctx,
             captureByteLimit: min(16 * 1024 * 1024, reach.room / 2))
         if case .failure(let f) = run { return f }
         guard case .success(let result) = run else { return errResult("git log failed", code: "git_unavailable") }
@@ -127,20 +127,20 @@ extension FileSystemActions {
     }
 
 
-    static func repoDirtySummary(_ input: [String: JSONValue], _ ctx: ConnectorActionContext) -> JSONValue {
+    static func repoDirtySummary(_ input: [String: JSONValue], _ ctx: ConnectorActionContext) async -> JSONValue {
         guard let cwd = gitResolveCwd(input, ctx) else {
             return gitCwdBlocked(input, ctx, tool: "repo_dirty_summary")
         }
         let parsed = safeInt(input["log_limit"], default: 5)
         let logLimit = min((parsed == nil || parsed == 0) ? 5 : parsed!, 20)
 
-        let statusRun = runGit(gitStatusArgs, cwd: cwd, timeout: 15,
+        let statusRun = await runGit(gitStatusArgs, cwd: cwd, timeout: 15,
                                label: "git status", context: ctx)
         switch statusRun {
         case .failure(let f): return f
         case .success(let status):
             guard var summary = readStatus(status, cwd: cwd) else { return gitStatusUnreadable }
-            let logRun = runGit(["log", "-n\(logLimit + 1)", "--format=%h|%s"], cwd: cwd, timeout: 15,
+            let logRun = await runGit(["log", "-n\(logLimit + 1)", "--format=%h|%s"], cwd: cwd, timeout: 15,
                                 label: "git log", context: ctx)
             if case .failure(let lf) = logRun { return lf }
 
@@ -207,6 +207,7 @@ extension FileSystemActions {
             func unavailable(_ message: String) -> Result<String, ToolFailureError> {
                 .failure(ToolFailureError(message, effects: .none, code: "git_unavailable", status: .refused))
             }
+            guard !Task.isCancelled else { return unavailable("Git lookup cancelled.") }
             let selected = runProcess("/usr/bin/xcode-select", ["--print-path"], timeout: 3, captureByteLimit: 4096)
             if selected.timedOut { return unavailable("The Apple developer directory lookup timed out.") }
             guard selected.launched else { return unavailable("xcode-select could not run. \(selected.stderr)") }
@@ -304,9 +305,9 @@ extension FileSystemActions {
         timeout: TimeInterval,
         label: String,
         context: ConnectorActionContext,
-        okStatuses: [Int32] = [0],
         captureByteLimit: Int? = nil
-    ) -> GitRun {
+    ) async -> GitRun {
+        guard !Task.isCancelled else { return .failure(errResult("Git read cancelled.", code: "cancelled")) }
         let git: String
         switch gitExecutablePath() {
         case .success(let path): git = path
@@ -322,30 +323,38 @@ extension FileSystemActions {
         guard FileManager.default.isExecutableFile(atPath: sandbox) else {
             return .failure(errResult("Git read-only protection is unavailable.", code: "git_unavailable"))
         }
-        func execute(_ arguments: [String], label: String, accepted: [Int32]) -> GitRun {
-            let run = runProcess(sandbox, ["-p", gitReadOnlySandboxProfile(context), git] + gitReadOnlyConfigOverrideArgs + arguments,
-                                 cwdDescriptor: directoryFD, timeout: timeout,
+        func execute(_ arguments: [String], label: String) async -> GitRun {
+            guard !Task.isCancelled else { return .failure(errResult("Git read cancelled.", code: "cancelled")) }
+            let run = await runProcess(sandbox, ["-p", gitReadOnlySandboxProfile(context), git] + gitReadOnlyConfigOverrideArgs + arguments,
+                                 cwdDescriptor: directoryFD, deadline: ProcessInfo.processInfo.systemUptime + timeout,
                                  environment: gitReadOnlyEnvironment, captureByteLimit: captureByteLimit)
+            guard !Task.isCancelled else { return .failure(errResult("Git read cancelled.", code: "cancelled")) }
             if run.timedOut { return .failure(errResult("\(label) timed out", code: "git_unavailable")) }
             if !run.launched {
                 return .failure(errResult("Git could not be started with read-only access: \(run.stderr)", code: "git_unavailable"))
             }
+            guard case .exited(let status)? = run.termination else {
+                let reason: String
+                if case .signaled(let signal)? = run.termination { reason = "\(label) stopped on signal \(signal)." }
+                else { reason = "\(label)'s exit could not be verified." }
+                return .failure(errResult(reason, code: "git_unavailable"))
+            }
             if run.stdoutTruncated || run.stderrTruncated || run.captureReadFailed {
                 return .failure(errResult("\(label) output is incomplete: \(run.stderr)", code: "git_unavailable"))
             }
-            if !accepted.contains(run.status) {
+            if status != 0 && !(arguments.first == "diff" && status == 1) {
                 let err = (run.stderr.isEmpty ? run.stdout : run.stderr).trimmingCharacters(in: .whitespacesAndNewlines)
                 if err.localizedCaseInsensitiveContains("not a git repository") {
                     return .failure(errResult("This folder is not in a Git repository, so there is no branch, change or commit to read.",
                         code: "not_a_repository"))
                 }
-                return .failure(errResult(err.isEmpty ? "\(label) exited \(run.status)" : err, code: "git_unavailable"))
+                return .failure(errResult(err.isEmpty ? "\(label) exited \(status)" : err, code: "git_unavailable"))
             }
-            return .success(GitResult(stdout: run.stdout, stderr: run.stderr, status: run.status))
+            return .success(GitResult(stdout: run.stdout, stderr: run.stderr, status: status))
         }
         if args.first == "log" {
-            let head = execute(["status", "--porcelain=v2", "--branch", "--untracked-files=no"],
-                label: "git history state", accepted: [0])
+            let head = await execute(["status", "--porcelain=v2", "--branch", "--untracked-files=no"],
+                label: "git history state")
             switch head {
             case .failure(let failure): return .failure(failure)
             case .success(let result):
@@ -359,7 +368,7 @@ extension FileSystemActions {
                 }
             }
         }
-        return execute(args, label: label, accepted: okStatuses)
+        return await execute(args, label: label)
     }
 
 }

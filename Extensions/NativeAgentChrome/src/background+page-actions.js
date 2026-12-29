@@ -1,13 +1,30 @@
-import { pageActionResult, normalizedPageError } from "./page-evidence.js";
+import { MAX_SNAPSHOT_RESULT_BYTES, pageActionResult, normalizedPageError } from "./page-evidence.js";
 import { ProtocolError } from "./protocol-error.js";
 import { trustedKeyEvents, typesText } from "./trusted-key-events.js";
-import { activePageActions, activeRequestWaits, snapshotRoutes, workspace, requireActiveRequest } from "./background.js";
+import { activePageActions, registerWait, snapshotRoutes, workspace, requireActiveRequest } from "./background.js";
+import { sendPageMessage } from "./background+page-reader.js";
 import { requireSnapshotRoute } from "./background+snapshots.js";
 import { withDebuggerSession } from "./background+debugger.js";
 import { watchAct, whatFollowed, documentReplaced } from "./background+act-watch.js";
 // Blueprint: | `background+page-actions.js` | Routed page actions, trusted input and settlement |
 
 const trustedInputs = new Map();
+
+function aim({ byName, near, exact }) {
+  return { byName, near, exact };
+}
+
+async function requireEmbedding(payload, route, actionId) {
+  const snapshot = snapshotRoutes.get(payload.snapshotId);
+  if (snapshot?.holdsForm) return;
+  const chain = snapshot?.embeddingChains.get(route.frameId);
+  if (!chain?.has(0)) throw new ProtocolError("snapshot_stale", "The embedding documents are no longer held.");
+  const message = { type: "nativeagent.page.embedding.check", actionId, captureId: snapshot.captureId };
+  await Promise.all([...chain].filter(([frame]) => frame !== route.frameId).map(async ([, { documentId }]) => {
+    const result = await sendPageMessage(payload.tabId, message, { documentId });
+    if (!result?.current) throw new ProtocolError("snapshot_stale", "The page containing this control changed.");
+  }));
+}
 
 export async function holdForm(payload, actionId) {
   const ownedTab = await workspace.requireForPageAction(payload);
@@ -16,22 +33,30 @@ export async function holdForm(payload, actionId) {
   if (await documentReplaced(ownedTab.tabId, route)) {
     throw new ProtocolError("page_changed", "The page that was read has been replaced; nothing was sent.");
   }
-  let response;
+  requireActiveRequest(actionId);
+  let committed = false;
   try {
-    response = await chrome.tabs.sendMessage(ownedTab.tabId, { type: "nativeagent.page.form.hold", tabId: ownedTab.tabId, actionId,
-      userSequence: ownedTab.userSequence, holdId: payload.holdId, fields: payload.fields, submit: payload.submit }, { documentId: route.documentId });
-  } catch { throw new ProtocolError("page_agent_unavailable", "The page reader that showed these fields is gone; nothing was sent."); }
-  if (!response?.ok) {
-    const error = normalizedPageError(response);
-    throw new ProtocolError(error.code, error.message);
+    let response;
+    try {
+      response = await chrome.tabs.sendMessage(ownedTab.tabId, { type: "nativeagent.page.form.hold", tabId: ownedTab.tabId, actionId,
+        userSequence: ownedTab.userSequence, replyBytes: MAX_SNAPSHOT_RESULT_BYTES, holdId: payload.holdId, fields: payload.fields, submit: payload.submit }, { documentId: route.documentId });
+    } catch { throw new ProtocolError("page_agent_unavailable", "The page reader that showed these fields is gone; nothing was sent."); }
+    if (!response?.ok) {
+      const error = normalizedPageError(response);
+      throw new ProtocolError(error.code, error.message);
+    }
+    await workspace.requireForPageAction(payload);
+    const { result } = response;
+    requireActiveRequest(actionId);
+    if (result.held) {
+      snapshotRoutes.set(payload.holdId, { tabId: ownedTab.tabId, userSequence: ownedTab.userSequence, passive: false, holdsForm: true,
+        routes: new Map(result.controls.map(({ id }) => [id, { ...route, localSnapshotId: payload.holdId, localNodeId: id }])) });
+      committed = true;
+    }
+    return { ...result, tabId: ownedTab.tabId, userSequence: ownedTab.userSequence };
+  } finally {
+    if (!committed) await releaseForm(payload);
   }
-  await workspace.requireForPageAction(payload);
-  const { result } = response;
-  if (result.held) {
-    snapshotRoutes.set(payload.holdId, { tabId: ownedTab.tabId, userSequence: ownedTab.userSequence, passive: false, holdsForm: true,
-      routes: new Map(result.controls.map(({ id }) => [id, { ...route, localSnapshotId: payload.holdId, localNodeId: id }])) });
-  }
-  return { ...result, tabId: ownedTab.tabId, userSequence: ownedTab.userSequence };
 }
 
 export async function releaseForm({ tabId, holdId }) {
@@ -78,12 +103,13 @@ async function trustedInput(payload, actionId, action) {
   const requested = action === "fill" ? payload.value : action === "type" ? payload.text : "";
   let dispatchedText = "", acknowledgedText = "", inputMode = "chrome_trusted", effectDispatched = false, prepared = false, arrived = false, acknowledged = false, detail = {}, failure, cleanupError, keyReleaseError;
   const pressed = new Set();
-  const act = action === "keypress" ? watchAct(ownedTab.tabId, route, actionId) : null;
+  const act = action === "keypress" ? watchAct(ownedTab, route, actionId) : null;
   const page = async (operation, extra = {}) => {
+    if (route.frameId && action !== "type" && ["prepare", "check"].includes(operation)) await requireEmbedding(payload, route, actionId);
     const response = await chrome.tabs.sendMessage(ownedTab.tabId, {
       type: "nativeagent.page.input." + operation, actionId, action,
       tabId: ownedTab.tabId, userSequence: ownedTab.userSequence,
-      snapshotId: route.localSnapshotId, nodeId: route.localNodeId, ...extra,
+      snapshotId: route.localSnapshotId, nodeId: route.localNodeId, ...aim(payload), ...extra,
     }, { documentId: route.documentId });
     if (!response?.ok) throw new ProtocolError(response?.error?.code ?? "input_reply_lost",
       response?.error?.message ?? "The exact input document did not acknowledge the operation.");
@@ -109,6 +135,7 @@ async function trustedInput(payload, actionId, action) {
     prepared = true;
     detail = await page("prepare", { value: payload.value, key: payload.key, onlyInside: payload.onlyInside });
     if (detail.mode === "atomic") {
+      if (route.frameId) await requireEmbedding(payload, route, actionId);
       inputMode = "native_value";
       detail = await admit(false, () => {
         effectDispatched = true;
@@ -188,7 +215,7 @@ async function trustedInput(payload, actionId, action) {
         readbackError: { code: error.code ?? "input_readback_unavailable", message: String(error.message ?? error) } }; }
     }
     if (act && (left || detail.outcome === "succeeded")) {
-      detail = { ...detail, ...await whatFollowed(act, { consequence: "none_seen", verification: detail.verification }) };
+      detail = { ...detail, ...await whatFollowed(act, detail) };
     }
     if (prepared && !left) {
       try { await page("release"); }
@@ -218,12 +245,11 @@ function waitInputDelay(milliseconds, actionId) {
   return new Promise((resolve, reject) => {
     const finish = error => {
       clearTimeout(timer);
-      activeRequestWaits.delete(actionId);
+      release();
       if (error) reject(error); else resolve();
     };
+    const release = registerWait(actionId, finish);
     const timer = setTimeout(() => finish(), milliseconds);
-    activeRequestWaits.set(actionId, finish);
-    try { requireActiveRequest(actionId); } catch (error) { finish(error); }
   });
 }
 
@@ -238,13 +264,14 @@ export async function doubleClickSnapshotNode(payload, actionId) {
 async function mutateRoutedNode(payload, actionId, action, type, extra) {
   const ownedTab = await workspace.requireForPageAction(payload);
   const route = requireSnapshotRoute(ownedTab, payload);
+  if (route.frameId && ["click", "select"].includes(action)) await requireEmbedding(payload, route, actionId);
   return performSnapshotMutation({
     ownedTab, route, payload, actionId, action,
     pageMessage: {
       type,
       snapshotId: route.localSnapshotId,
       nodeId: route.localNodeId,
-      ...extra,
+      ...aim(payload), ...extra,
     },
   });
 }
@@ -269,7 +296,7 @@ export async function performSnapshotMutation({ ownedTab, route, payload, action
   await workspace.requireForPageAction(payload);
   requireActiveRequest(actionId);
   const click = action === "click" || action === "double_click";
-  const act = click ? watchAct(ownedTab.tabId, route, actionId) : null;
+  const act = click ? watchAct(ownedTab, route, actionId) : null;
   try {
     response = await chrome.tabs.sendMessage(ownedTab.tabId, { ...pageMessage, tabId: ownedTab.tabId, userSequence: ownedTab.userSequence, actionId },
       route.documentId ? { documentId: route.documentId } : { frameId: route.frameId });
@@ -301,7 +328,7 @@ export async function performSnapshotMutation({ ownedTab, route, payload, action
       actionId, action, ownedTab, payload, startedAt,
       outcome: ambiguous ? "outcome_unknown" : "refused",
       verification: ambiguous ? "outcome_unknown" : "not_verified",
-      detail: { error },
+      detail: { error, ...(action === "select" && !ambiguous ? { dispatched: false } : {}) },
     });
   }
   const { result } = response;
@@ -310,7 +337,7 @@ export async function performSnapshotMutation({ ownedTab, route, payload, action
   if (result.openIn && judged.consequence === "none_seen") judged.consequence = "opens_another_tab";
   return pageActionResult({
     actionId, action, ownedTab, payload, startedAt,
-    outcome: result.outcome,
+    outcome: judged.outcome ?? result.outcome,
     verification: judged.verification,
     detail: {
       ...result, ...judged,

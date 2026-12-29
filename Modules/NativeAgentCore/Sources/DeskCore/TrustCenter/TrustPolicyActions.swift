@@ -2,7 +2,7 @@ import Foundation
 import NativeAgentShared
 import NativeAgentCore
 import PersistenceCore
-// Blueprint: | `TrustPolicyActions.swift` | `TrustPolicyActions`, `saveMacIntegrationPreset`, `saveMacControlPolicy` |
+// Blueprint: | `TrustPolicyActions.swift` | `TrustPolicyActions`, `macIntegrationPatch` |
 
 
 public struct TrustPolicyActions: Sendable {
@@ -26,33 +26,6 @@ public struct TrustPolicyActions: Sendable {
         try await postTrustWrite(body: [
             "securityPolicy": ["killSwitchEnabled": enabled]
         ])
-    }
-
-    public func saveMacControlPolicy(
-        _ policy: MacControlPolicyWireSnapshot,
-        comparedTo baseline: MacControlPolicyWireSnapshot,
-        guardedByLockedPolicy: (@Sendable ([String: JSONValue]) throws -> Void)? = nil
-    ) async throws -> TrustPolicy {
-        let baselineValues = baseline.wireValue.mapValues { JSONValue(fromFoundation: $0) }
-        let changes = policy.wireValue.filter { baselineValues[$0.key] != JSONValue(fromFoundation: $0.value) }
-        let changedKeys = Array(changes.keys)
-        return try await TrustPolicyToolWriter.applyTrustPolicyPatch(
-            body: ["macControlPolicy": changes],
-            dataRoot: dataRoot,
-            guardedByLockedPolicy: { locked in
-                try guardedByLockedPolicy?(locked)
-                let current = try TrustPolicy(policyObject: TrustCenter.normalizeTrustPolicy(locked))
-                    .macControlPolicy ?? MacControlPolicyWireSnapshot()
-                let currentValues = current.wireValue.mapValues { JSONValue(fromFoundation: $0) }
-                guard changedKeys.allSatisfy({ currentValues[$0] == baselineValues[$0] }) else {
-                    throw TrustCenterError.policyConflict
-                }
-            }
-        )
-    }
-
-    public func saveMacIntegrationPreset(_ preset: String) async throws -> TrustPolicy {
-        try await postTrustWrite(body: Self.macIntegrationPatch(preset))
     }
 
     package static func macIntegrationPatch(_ preset: String) -> [String: Any] {

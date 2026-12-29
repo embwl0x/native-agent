@@ -15,7 +15,7 @@ public enum DurableFiles {
     }
 
     static func opened(_ path: URL) throws -> (file: FileHandle, info: stat) {
-        let fd = open(path.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        let fd = unsafe open(path.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
         guard fd >= 0 else {
             let code = errno
             if code == ENOENT { throw CocoaError(.fileReadNoSuchFile, userInfo: [NSFilePathErrorKey: path.path]) }
@@ -68,7 +68,7 @@ public enum DurableFiles {
     }
 
     private static func isPrivateQuarantine(_ path: URL, matching data: Data) -> Bool {
-        let fd = open(path.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
+        let fd = unsafe open(path.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
         guard fd >= 0 else { return false }
         defer { _ = close(fd) }
         var info = stat()
@@ -116,12 +116,12 @@ public enum DurableFiles {
         let original = original ?? path
         let directory = original.deletingLastPathComponent()
         let staging = directory.appendingPathComponent(".\(UUID().uuidString.lowercased()).damaged")
-        defer { _ = unlink(staging.path) }
+        defer { _ = unsafe unlink(staging.path) }
         try atomicWrite(bytes, to: staging, fullFlush: true, cloningExisting: false)
         var timestamp = Int64(Date().timeIntervalSince1970)
         while true {
             let archive = directory.appendingPathComponent("\(original.lastPathComponent).damaged-\(timestamp)")
-            if renamex_np(staging.path, archive.path, UInt32(RENAME_EXCL)) == 0 {
+            if unsafe renamex_np(staging.path, archive.path, UInt32(RENAME_EXCL)) == 0 {
                 try syncDirectory(directory)
                 return archive
             }
@@ -165,12 +165,12 @@ public enum DurableFiles {
             )
         }
         let directory = path.deletingLastPathComponent()
-        let parentFD = durable ? open(directory.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC) : AT_FDCWD
+        let parentFD = unsafe durable ? open(directory.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC) : AT_FDCWD
         if durable && parentFD < 0 {
             throw PersistenceCoreError.ioFailure("Cannot open append directory at \(directory.path): \(unsafe String(cString: strerror(errno)))")
         }
         defer { if durable { _ = close(parentFD) } }
-        let fd = openat(parentFD, durable ? path.lastPathComponent : path.path, O_RDWR | O_CREAT | O_APPEND | O_CLOEXEC, 0o600)
+        let fd = unsafe openat(parentFD, durable ? path.lastPathComponent : path.path, O_RDWR | O_CREAT | O_APPEND | O_CLOEXEC, 0o600)
         guard fd >= 0 else {
             throw PersistenceCoreError.ioFailure("open(append) failed: \(unsafe String(cString: strerror(errno)))")
         }
@@ -199,7 +199,7 @@ public enum DurableFiles {
             if lastByte != 10 { payload = Data([10]) + data }
         }
         try unsafe payload.withUnsafeBytes { raw in
-            guard var ptr = unsafe raw.baseAddress else { return }
+            guard var ptr = raw.baseAddress else { return }
             var remaining = raw.count
             while remaining > 0 {
                 let n = unsafe write(fd, ptr, remaining)
@@ -280,7 +280,7 @@ public enum DurableFiles {
     }
 
     public static func syncDirectory(_ dir: URL) throws {
-        let directoryFD = open(dir.path, O_RDONLY)
+        let directoryFD = unsafe open(dir.path, O_RDONLY)
         if directoryFD < 0 {
             throw PersistenceCoreError.ioFailure(
                 "open(parent directory) failed: \(unsafe String(cString: strerror(errno)))"

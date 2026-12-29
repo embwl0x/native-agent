@@ -17,6 +17,7 @@ struct TranscriptStretch {
 
     func knows(_ id: String) -> Bool { positions[id] != nil }
     func position(of id: String) -> Int? { positions[id] }
+    var messageIDs: Set<String> { Set(messages.keys) }
     func positions(ofMessage id: String) -> [Int] { messages[id] ?? [] }
 
     func segment(of position: Int) -> Range<Int> {

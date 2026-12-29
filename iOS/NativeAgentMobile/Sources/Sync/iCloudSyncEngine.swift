@@ -46,6 +46,7 @@ final class iCloudSyncEngine {
     }
 
     func invalidateSnapshots(pairing secret: Data?) {
+        guard pairingStore?.repairPaused != true else { return }
         let fingerprint = AgentNameCache.fingerprint(secret)
         guard snapshotPairing != fingerprint else { return }
         if let snapshotPairing {
@@ -195,6 +196,7 @@ final class iCloudSyncEngine {
 
 
     var snapshotDir: URL?
+    @ObservationIgnored var mailboxOpening: Task<Void, any Error>?
     var responsesDir: URL?
     var transactionDir: URL?
     var refreshInFlight = false
@@ -228,6 +230,8 @@ final class iCloudSyncEngine {
         }
     }
 
+    @ObservationIgnored var uncertainStops: [String: Date] = [:]
+    @ObservationIgnored var checkingStops = false
     var sendingTransactions: Set<String> = []
 
     init(personality: PersonalityProfile? = nil) { self.personality = personality }

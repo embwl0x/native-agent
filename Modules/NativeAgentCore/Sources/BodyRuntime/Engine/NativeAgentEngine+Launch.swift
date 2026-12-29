@@ -79,9 +79,9 @@ extension NativeAgentEngine {
 
     public static func prepareProcessFileLimit() {
         var files = rlimit()
-        if getrlimit(RLIMIT_NOFILE, &files) == 0, files.rlim_cur < 10_240 {
+        if unsafe getrlimit(RLIMIT_NOFILE, &files) == 0, files.rlim_cur < 10_240 {
             files.rlim_cur = min(files.rlim_max, 10_240)
-            _ = setrlimit(RLIMIT_NOFILE, &files)
+            _ = unsafe setrlimit(RLIMIT_NOFILE, &files)
         }
     }
 
@@ -176,8 +176,11 @@ extension NativeAgentEngine {
             }
             group.addTask(priority: .userInitiated) {
                 let build = NativeAgentBuildIdentity.current
-                do { try build.writeLaunchStamp(root: dataRoot) }
-                catch { ModuleLog.app("[launch] Could not record app start time: %@", error.localizedDescription) }
+                do {
+                    if let prior = try build.writeLaunchStamp(root: dataRoot), prior != build.version {
+                        tellVersion(build, dataRoot: dataRoot)
+                    }
+                } catch { ModuleLog.app("[launch] Could not record app start time: %@", error.localizedDescription) }
                 do { try await AppRelaunch.advanceReceiptAtLaunch(dataRoot: dataRoot, build: build) }
                 catch { ModuleLog.app("[launch] Could not advance the launch receipt: %@", error.localizedDescription) }
                 do {
@@ -274,6 +277,7 @@ extension NativeAgentEngine {
         retainLaunchWork { await NativeAgentEngine.live.connectors.observe() }
         retainLaunchWork { await GrantedSenses.shared.observe(dataRoot: dataRoot) }
         retainLaunchWork { await DiskRoom.shared.observe(dataRoot: dataRoot) }
+        retainLaunchWork { await OffDiskBackupRunner.atLaunch(dataRoot) }
         retainLaunchWork {
             await NativeAgentEngine.live.chrome.observeBrowserLaunches()
             guard !Task.isCancelled else { return }
@@ -290,7 +294,7 @@ extension NativeAgentEngine {
             }
         }
         retainLaunchWork { await tellNamesGone(dataRoot: dataRoot) }
-        retainLaunchWork { await NativeAgentEngine.live.agents.tasks.redeliverOwedCallbacks() }
+        retainLaunchWork { await NativeAgentEngine.live.agents.tasks.recoverContactTasks() }
         retainLaunchWork {
             let jobs = engine.agentJobs
             await BodyCommands.shared.resume(jobs.dataRoot)
@@ -334,13 +338,14 @@ extension NativeAgentEngine {
             do {
                 let records = try await ApprovalExecution.resolvedApprovalsForReconciliation(dataRoot: dataRoot)
                 guard !Task.isCancelled else { return }
-                let executions = try await approvals.reconcileUnappliedApprovalExecutions(dataRoot: dataRoot, records: records)
+                let recovery = try await approvals.reconcileUnappliedApprovalExecutions(dataRoot: dataRoot, records: records)
                 guard !Task.isCancelled else { return }
-                OrganPulse.record("launch.approval_executions", found: executions, note: "\(executions) re-run")
+                let outcome: OrganPulse.Outcome = recovery.ended > 0 ? .worked : recovery.open > 0 ? .held : .nothing
+                OrganPulse.record("launch.approval_executions", outcome, note: recovery.summary, yield: recovery.ended)
             } catch is CancellationError {
                 return
             } catch {
-                OrganPulse.record("launch.approval_executions", .failed, note: "Saved decisions were not carried out: " + error.localizedDescription)
+                OrganPulse.record("launch.approval_executions", .failed, note: "Approval recovery: " + error.localizedDescription)
             }
             await retainLaunchWork {
                 await MemoryApprovalTransactions.stageKindBackfillIfNeeded(dataRoot: dataRoot,

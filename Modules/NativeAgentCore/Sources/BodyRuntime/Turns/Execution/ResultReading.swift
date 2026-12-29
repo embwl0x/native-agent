@@ -34,6 +34,20 @@ struct ResultReading: Sendable {
         return found.reversed()
     }
 
+    static func retainWholeLooks(_ records: inout [ToolDispatchRecord], in messages: [LLMMessage]) {
+        guard records.contains(where: { $0.wholeLook != nil }) else { return }
+        var shown = [String: String]()
+        for message in messages where message.role == .user {
+            for case .toolResult(let id, let content, false) in message.content { shown[id] = content }
+        }
+        for index in records.indices {
+            guard let text = records[index].wholeLook else { continue }
+            let held = records[index].id.flatMap { shown[$0] }
+            records[index].lookHeld = held?.utf8.elementsEqual(text.utf8) == true
+            if !records[index].lookHeld { records[index].wholeLook = nil }
+        }
+    }
+
     static func pointerOnly(_ text: String) -> Bool {
         guard text.contains("bounded_tool_result"), let fields = (try? JSONValue.parse(Data(text.utf8)))?.objectValue,
               fields["provider_projection"] == .string("bounded_tool_result") else { return false }
@@ -154,7 +168,7 @@ private extension ResultReading.Field {
             case .owner, .person: break
             default: return []
             }
-        } else if row["author"] != .string(ToolDispatcher.ownerAuthor) { return [] }
+        } else if row["author"] != .string(ChatHistorySearchRow.ownerAuthor) { return [] }
         return words("text", "preview", "excerpt")
     }
 

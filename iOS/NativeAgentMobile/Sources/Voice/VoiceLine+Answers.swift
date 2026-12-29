@@ -10,6 +10,7 @@ extension VoiceLine {
         var reader: String
         var after: SpokenPosition?
         let aloud: Bool
+        var pause: TalkPlayback.Pause?
         var sounded = false
         var progress = Progress.saving
 
@@ -30,7 +31,7 @@ extension VoiceLine {
                 case .stopped: "I stopped before finishing."
                 case .changed: "My answer changed. It’s in Chat."
                 case .unmatched: "I couldn’t tell where the new answer starts."
-                case .unreadable: "I couldn’t read the answer on this iPhone."
+                case .unreadable: "I couldn’t read the answer on this \(PhoneDevice.name)."
                 case .unsent: Question.unsent
                 }
             }
@@ -44,16 +45,18 @@ extension VoiceLine {
         }
     }
 
-    func stopAnswer(for run: String? = nil, cutIn: Bool = false) {
+    func stopAnswer(for run: String? = nil) {
         if let run, run != question?.reader && run != question?.id { return }
-        clearAnswer(cutIn: cutIn)
+        clearAnswer()
         settleAnswers()
     }
 
-    func clearAnswer(cutIn: Bool = false) {
+    @discardableResult
+    func clearAnswer(cutIn: Bool = false) -> TalkPlayback.Pause? {
         speaker.dismiss()
-        playback.end(cutIn: cutIn)
+        let pause = playback.end(cutIn: cutIn)
         question = nil
+        return pause
     }
 
     func receive(in session: String, live: ConversationRoom, spoken: ConversationRoom?, previous: ConversationRoom) {
@@ -67,6 +70,7 @@ extension VoiceLine {
         if let joined {
             guard !joined.isEmpty, joined != current.id, let after = original?.joinedAfter, after.count >= 0,
                   changedReader || current.reader == joined && current.after == after else { return finishAnswer(.unmatched) }
+            current.pause = nil
             current.reader = joined
             current.after = after
         }
@@ -98,6 +102,10 @@ extension VoiceLine {
             guard answer.completionState == "completed" else {
                 return finishAnswer(answer.completionState == "failed" ? .failed : .stopped)
             }
+            if let pause = current.pause, let source = live.answer(to: pause.cut.answer) ?? spoken?.answer(to: pause.cut.answer),
+               !source.isWhole || source.completionState != "completed" || !pause.matches(source.text) {
+                current.pause = nil
+            }
             return read(answer, for: current)
         }
         if spoken?.readError != nil { return finishAnswer(.unreadable) }
@@ -118,12 +126,23 @@ extension VoiceLine {
             return
         }
         TalkTimings.shared.reply(current.id, text: message.text, after: current.after)
+        var returning: TalkPlayback.Pause?
         if !message.isStreaming {
+            if message.isWhole, let choice = message.readOn, choice.question == current.id, current.reader == current.id,
+               choice.matches(message.text), let pause = current.pause, pause.cut.answer == choice.answer {
+                returning = pause
+            } else if message.readOn != nil {
+                notice = Notice(words: "I couldn’t match where I stopped reading.")
+            }
+            question?.pause = nil
             speaker.dismiss()
             question?.progress = .final
         }
+        let prior = current.after == nil ? nil : ChatStore.shared.readingMarks.first {
+            $0.place == current.place && $0.cut.answer == current.reader
+        }?.position
         guard playback.receive(run: current.reader, text: message.text, kept: message.kept, finished: !message.isStreaming,
-                               after: current.after, whole: message.isWhole) else {
+                               after: current.after, whole: message.isWhole, prior: prior, returning: returning) else {
             return finishAnswer(current.after != nil && !current.sounded ? .unmatched : .changed)
         }
         settleAnswers()
@@ -131,6 +150,7 @@ extension VoiceLine {
 
     func finishAnswer(_ outcome: Question.Outcome) {
         guard question != nil else { return }
+        question?.pause = nil
         question?.progress = .ended(outcome, pending: phase == .open && ready)
         speaker.dismiss()
         if playback.isGrowing || !playback.isIdle {
@@ -144,6 +164,10 @@ extension VoiceLine {
     }
 
     func settleAnswers() {
+        if phase == .closed {
+            if finishing.isEmpty, carried == 0 { releaseBackground() }
+            return
+        }
         guard playback.isIdle else { return }
         if let question {
             switch question.progress {
@@ -153,7 +177,7 @@ extension VoiceLine {
             default: if question.aloud && speaksAnswers && !backgroundIsSpent && !standing.needsUser { return }
             }
         }
-        guard phase == .answering, take == nil, finishing.isEmpty, carried == 0 else { return }
+        guard phase == .answering, !holdingAnswer, finishing.isEmpty, carried == 0 else { return }
         closeLine()
     }
 }

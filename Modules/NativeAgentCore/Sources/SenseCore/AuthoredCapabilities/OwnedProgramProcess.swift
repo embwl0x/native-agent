@@ -136,7 +136,7 @@ final class OwnedProgramProcess: @unchecked Sendable {
         guard !writerClosed else { return }
         while writeOffset < writeBuffer.count {
             let count = unsafe writeBuffer.withUnsafeBytes { bytes -> Int in
-                guard let base = unsafe bytes.baseAddress else { errno = EINVAL; return -1 }
+                guard let base = bytes.baseAddress else { errno = EINVAL; return -1 }
                 return unsafe Darwin.write(input.fileHandleForWriting.fileDescriptor,
                     base.advanced(by: writeOffset), bytes.count - writeOffset)
             }

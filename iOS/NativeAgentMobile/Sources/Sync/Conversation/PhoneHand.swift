@@ -1,6 +1,8 @@
 import Foundation
 import NativeAgentShared
 import Observation
+import UIKit
+import Synchronization
 // Blueprint: | `PhoneHand.swift` | The phone's hand on the conversation's zone: the store it holds for its pairing, one read at a time after its place, the Mac's letters handed over in turn, the agent's pages that came, what stands now, whose newer pages are fetched while the app is in front, and whether the zone is there at all; when it is not, the Mac's key is read again, since the key names the zone |
 
 @MainActor
@@ -24,14 +26,16 @@ final class PhoneHand {
     private(set) var now: ZoneNow?
     private(set) var wholeReads = 0
     @ObservationIgnored private var place: Data?
-    @ObservationIgnored private var reading: (id: UUID, task: Task<Bool, any Error>)?
-    @ObservationIgnored private var isAskedAgain = false
+    @ObservationIgnored private var opening: (secret: Data?, task: Task<Void, Never>)?
+    @ObservationIgnored private var reading: Read?
     @ObservationIgnored private var newsTaken = 0
-    @ObservationIgnored private var watched: String?
+    @ObservationIgnored private var wakes: [UUID: @Sendable () -> Void] = [:]
     @ObservationIgnored private var letters: Task<Void, Never>?
     @ObservationIgnored private var owesLetters = false
     @ObservationIgnored var showing: Task<Void, any Error>?
     @ObservationIgnored var hasShownLooking = false
+    @ObservationIgnored var shownChat: String?
+    @ObservationIgnored var tellingVisibility = false
     @ObservationIgnored var pagesAsked: (at: Date, device: String, providers: Bool)?
 
     var macName: String? {
@@ -40,49 +44,56 @@ final class PhoneHand {
     }
 
     func open(for secret: Data?) {
-        guard hold?.secret != secret else { return }
+        if let opening {
+            guard opening.secret != secret else { return }
+            opening.task.cancel()
+        } else if hold?.secret == secret, secret != nil { return }
         reading?.task.cancel()
         letters?.cancel()
         reading = nil
+        wakes.removeAll()
         letters = nil
         hold = nil
         now = nil
         hasShownLooking = false
+        shownChat = nil
         pagesAsked = nil
         place = nil
         visits.write { standing = .unknown }
         writes.write { cloudFull = false }
-        watched = nil
-        defer {
-            ConversationShelf.shared.hold(hold)
-            let sync = iCloudSyncEngine.shared
-            sync.faces.open(hold, keptIn: sync.cloudKitSnapshotCacheDirectory(pairing: secret).appendingPathComponent("faces.json"))
-        }
-        guard let secret, secret.count == 32 else { return }
-        let zone = ZoneName.zone(pairing: secret)
-        do {
-            let store = try ConversationHold.store(zone)
-            if try store.note("since") == nil { try store.setNote("since", String(Date().timeIntervalSince1970)) }
-            place = try store.place
-            let held = Hold(secret: secret, zone: zone, store: store)
-            hold = held
-            takeStoredContact(held)
-            now = try Self.now(held)
-            Task.detached(priority: .utility) {
-                try? ConversationHold.forget(allBut: zone)
-                ConversationFiles.forget(allBut: zone)
+        ConversationShelf.shared.hold(nil)
+        let sync = iCloudSyncEngine.shared
+        let faces = sync.cloudKitSnapshotCacheDirectory(pairing: secret).appendingPathComponent("faces.json")
+        sync.faces.open(nil, keptIn: faces)
+        let task = Task {
+            defer { if !Task.isCancelled { opening = nil } }
+            do {
+                guard let saved = try await ConversationDatabase.shared.open(secret, selected: ChatStore.shared.selectedSessionID,
+                        count: ConversationShelf.page, application: .shared),
+                      !Task.isCancelled, sync.pairingStore?.iCloudPairingSecret == secret else { return }
+                hold = saved.hold
+                place = saved.place
+                ConversationShelf.shared.hold(saved)
+                sync.faces.open(saved.hold, keptIn: faces)
+                takeStoredContact(saved.hold)
+                now = saved.now
+            } catch is CancellationError {
+            } catch {
+                NSLog("[PhoneHand] the conversation on this phone could not be opened: %@", error.localizedDescription)
             }
-        } catch {
-            NSLog("[PhoneHand] the conversation on this phone could not be opened: %@", error.localizedDescription)
         }
+        opening = (secret, task)
     }
 
-    func road() throws -> (Hold, CloudKitDeviceTransport) {
+    func road() async throws -> (Hold, CloudKitDeviceTransport) {
         let pairing = iCloudBridge.shared.pairingStore
         guard pairing?.isRepairingConnection != true else { throw SyncError.busy("Connection repair is in progress.") }
         guard let secret = pairing?.iCloudPairingSecret else { throw BridgeError.missingPairingSecret }
         open(for: secret)
-        guard let hold else { throw SyncError.persistence("This iPhone couldn't open the conversation it holds.") }
+        await opening?.task.value
+        try Task.checkCancellation()
+        guard secret == pairing?.iCloudPairingSecret, pairing?.isRepairingConnection != true else { throw CancellationError() }
+        guard let hold, hold.secret == secret else { throw SyncError.persistence("This \(PhoneDevice.name) couldn't open the conversation it holds.") }
         guard let transport = iCloudBridge.shared.deviceTransport else { throw BridgeError.containerUnavailable }
         return (hold, transport)
     }
@@ -91,55 +102,131 @@ final class PhoneHand {
 
     var isWhole: Bool { (try? hold?.store.isWhole) == true }
 
-    @discardableResult
-    func read() async throws -> Bool {
-        if let reading {
-            isAskedAgain = true
-            return try await reading.task.value
+    private final class Read: Sendable {
+        let task: Task<Bool, any Error>
+        private let consumers = Mutex(1)
+
+        init(_ task: Task<Bool, any Error>) { self.task = task }
+
+        func join() -> Bool {
+            consumers.withLock { count in
+                guard count > 0 else { return false }
+                count += 1
+                return true
+            }
         }
-        let id = UUID()
-        let task = Task {
-            defer { if reading?.id == id { reading = nil } }
-            return try await readThrough()
+
+        func leave() {
+            if consumers.withLock({ $0 -= 1; return $0 == 0 }) { task.cancel() }
         }
-        reading = (id, task)
-        return try await task.value
     }
 
-    private func readThrough() async throws -> Bool {
+    @discardableResult
+    func read(onePage: Bool = false, fresh: Bool = true, applied: (@Sendable () -> Void)? = nil) async throws -> Bool {
+        let earlier = fresh ? reading : nil
+        let (held, transport) = try await road()
+        let wake = applied.map { _ in UUID() }
+        if let wake { wakes[wake] = applied }
+        defer { if let wake { wakes[wake] = nil } }
         let before = newsTaken
-        repeat {
-            isAskedAgain = false
-            let (held, transport) = try road(), began = Date()
-            let visit = visits.begin()
-            defer { visits.retire(visit) }
-            takeWhatTheExtensionRead(held)
-            do {
-                try await ConversationHold.read(held.zone, into: held.store, through: transport) { [weak self] in await self?.take($0, held) }
-            } catch ZoneFailure.missing {
-                visits.publish(visit) { stand(.missing) }
-                throw ZoneFailure.missing
-            }
+        var first = true
+        while true {
+            try Task.checkCancellation()
             guard isCurrent(held) else { throw CancellationError() }
-            visits.publish(visit) { stand(.here) }
-            watch(held, transport)
-            if try held.store.isWhole {
-                wholeReads += 1
-                await PhonePlaces.shared.settle(held, readFrom: began)
+            let page: Read
+            if let reading, reading.join() { page = reading }
+            else {
+                page = Read(Task { [first] in
+                    defer { if !Task.isCancelled { reading = nil } }
+                    return try await readPage(held, transport, newest: first)
+                })
+                reading = page
             }
-        } while isAskedAgain
-        return newsTaken != before
+            let more = try await withTaskCancellationHandler {
+                try await page.task.value
+            } onCancel: { page.leave() }
+            try Task.checkCancellation()
+            guard isCurrent(held) else { throw CancellationError() }
+            if page !== earlier && (onePage || !more) { return newsTaken != before }
+            first = onePage
+        }
+    }
+
+    private func readPage(_ held: Hold, _ transport: CloudKitDeviceTransport, newest: Bool) async throws -> Bool {
+        try Task.checkCancellation()
+        iCloudBridge.shared.conversationReadBegan()
+        let began = Date(), before = newsTaken
+        let visit = visits.begin()
+        defer { visits.retire(visit) }
+        takeWhatTheExtensionRead(held)
+        let more: Bool
+        do {
+            more = try await Self.fetch(held, transport, newest: newest) { [weak self] in self?.take($0, held) }
+        } catch ZoneFailure.missing {
+            visits.publish(visit) { stand(.missing) }
+            throw ZoneFailure.missing
+        }
+        guard isCurrent(held) else { throw CancellationError() }
+        try Task.checkCancellation()
+        visits.publish(visit) { stand(.here) }
+        if !more {
+            wholeReads += 1
+            if (before != newsTaken || !newest), ChatStore.shared.outgoing.contains(where: { $0.reached == .marked }) {
+                ChatStore.shared.settleOutgoing()
+            }
+            await PhonePlaces.shared.settle(held, readFrom: began)
+        }
+        return more
+    }
+
+    @concurrent
+    private static func fetch(_ held: Hold, _ transport: CloudKitDeviceTransport, newest: Bool,
+                              take: @MainActor @Sendable (ConversationHold.News) -> Void) async throws -> Bool {
+        let store = held.store, zone = held.zone
+        try Task.checkCancellation()
+        let whole = try store.isWhole, start = try store.place
+        if !whole, newest || start == nil { try await readNewest(held, transport, from: start, take: take) }
+        try Task.checkCancellation()
+        let page: ZoneRead
+        do { page = try await transport.readZone(zone, after: start) }
+        catch ZoneFailure.placeExpired {
+            try Task.checkCancellation()
+            guard let start else { throw ZoneFailure.placeExpired }
+            try store.forgetPlace(start)
+            return true
+        }
+        try Task.checkCancellation()
+        if newest, whole, page.more { try await readNewest(held, transport, from: start, take: take) }
+        try Task.checkCancellation()
+        guard try store.keep(page.light, from: start) else { return true }
+        await take(.init(page, from: start, isAnew: start == nil || !whole && !page.more))
+        return page.more
+    }
+
+    private nonisolated static func readNewest(_ held: Hold, _ transport: CloudKitDeviceTransport, from place: Data?,
+                                              take: @MainActor @Sendable (ConversationHold.News) -> Void) async throws {
+        let store = held.store, zone = held.zone
+        var read = try await ConversationHold.newestRows(zone, through: transport, seals: ConversationHold.newestSeals(store))
+        try Task.checkCancellation()
+        read.deleted = try read.deleted.filter { try store.thing($0) != nil }
+        guard !read.changed.isEmpty || !read.deleted.isEmpty, try store.keep(read.light, from: place) else { return }
+        await take(.init(read, from: place))
     }
 
     private func takeWhatTheExtensionRead(_ held: Hold) {
         guard let now = try? held.store.place, now != place else { return }
         place = now
         takeStoredContact(held)
-        newsTaken += 1
+        noteChange()
         ConversationShelf.shared.changedEverywhere()
         iCloudSyncEngine.shared.faces.take()
         takeNow(held)
         takeLetters()
+    }
+
+    private func noteChange() {
+        newsTaken += 1
+        for applied in wakes.values { applied() }
     }
 
     private func takeStoredContact(_ held: Hold) {
@@ -152,7 +239,7 @@ final class PhoneHand {
         }
     }
 
-    private static func now(_ held: Hold) throws -> ZoneNow? {
+    nonisolated static func now(_ held: Hold) throws -> ZoneNow? {
         guard let thing = try held.store.thing(ZoneName.now), thing.pen == .agent, thing.isSealed(with: held.secret) else { return nil }
         return try thing.read(ZoneNow.self)
     }
@@ -165,7 +252,7 @@ final class PhoneHand {
         let hasNewPages = next?.pages != now?.pages
         now = next
         if let ask = pagesAsked, let answered = next?.answered[ask.device], answered >= ask.at { pagesAsked = nil }
-        if hasNewPages, Self.isInFront { Task { await iCloudBridge.shared.drainDeviceTransport() } }
+        if hasNewPages { iCloudBridge.shared.pagesChanged(held.secret) }
     }
 
     private func take(_ news: ConversationHold.News, _ held: Hold) {
@@ -190,7 +277,7 @@ final class PhoneHand {
             ConversationShelf.shared.take(news)
             if !news.pages.isEmpty { iCloudSyncEngine.shared.faces.take(news.pages) }
         }
-        if !news.isEmpty { newsTaken += 1 }
+        if !news.isEmpty { noteChange() }
         if news.hasNow || news.isAnew || readElsewhere { takeNow(held) }
         if news.hasLetters || readElsewhere { takeLetters() }
     }
@@ -219,6 +306,9 @@ final class PhoneHand {
             ChatStore.shared.outgoingCauseEnded(.conversation)
         }
         guard changed else { return }
+        if next == .here, PhoneAlerts.shared.failed.contains(.messages) {
+            Task { await iCloudBridge.shared.registerFailedPush() }
+        }
         if next == .missing {
             Task { await PhonePlaces.shared.lettersAreGone() }
             Task { await iCloudBridge.shared.readMacPairingKey() }
@@ -226,16 +316,7 @@ final class PhoneHand {
         ChatStore.shared.scheduleQueuedSendDrain()
     }
 
-    private func watch(_ held: Hold, _ transport: CloudKitDeviceTransport) {
-        guard watched != held.zone else { return }
-        watched = held.zone
-        Task {
-            let registered = await transport.registerPush([.messages], pairing: held.secret)
-            guard isCurrent(held) else { return }
-            PhoneAlerts.shared.note(registered)
-            if registered[.messages]?.failure != nil { watched = nil }
-        }
-    }
+    func finishLetters() async { await letters?.value }
 
     func takeLetters() {
         owesLetters = true

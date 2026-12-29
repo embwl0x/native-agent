@@ -125,7 +125,7 @@ public struct TelegramSessionStore: Sendable {
                     entry["updatedAt"] = .string(NativeTimestampFormat.fractionalZulu(Date()))
                     return (sessionId, resolution)
                 }
-                try await ensureSessionRow(id: resolved.id, destination: destination, title: Self.sessionTitle(destination))
+                try await ensureSessionRow(id: resolved.id, destination: destination)
                 if try ConversationAnchor.checkedCurrent(dataRoot: dataRoot) == nil {
                     try await publishAnchor(sessionId: resolved.id, destination: destination, activityAt: activityAt)
                 }
@@ -134,7 +134,7 @@ public struct TelegramSessionStore: Sendable {
             }
         }
         if let mapped = try await mappedSessionId(chatKey: chatKey), !mapped.isEmpty {
-            try await ensureSessionRow(id: mapped, destination: destination, title: Self.sessionTitle(destination))
+            try await ensureSessionRow(id: mapped, destination: destination)
             try await publishAnchor(sessionId: mapped, destination: destination, activityAt: activityAt)
             emitIdentityTrace(sessionId: mapped, destination: destination, resolvedBy: .mapped)
             return mapped
@@ -153,7 +153,7 @@ public struct TelegramSessionStore: Sendable {
         }
         let resolved = outcome.id
         let adopted = outcome.adopted
-        try await ensureSessionRow(id: resolved, destination: destination, title: Self.sessionTitle(destination))
+        try await ensureSessionRow(id: resolved, destination: destination)
         try await publishAnchor(sessionId: resolved, destination: destination, activityAt: activityAt)
         emitIdentityTrace(
             sessionId: resolved,
@@ -167,7 +167,7 @@ public struct TelegramSessionStore: Sendable {
         _ = try isOwnerDestination(destination)
         let activityAt = Date()
         let sessionId = UUID().uuidString
-        try await ensureSessionRow(id: sessionId, destination: destination, title: Self.sessionTitle(destination)) {
+        try await ensureSessionRow(id: sessionId, destination: destination) {
             try await patchChatMap(chatKey: Self.chatKey(destination)) { entry in
                 if entry["createdAt"] == nil { entry["createdAt"] = .string(NativeTimestampFormat.fractionalZulu(Date())) }
                 entry["activeSessionId"] = .string(sessionId)
@@ -230,7 +230,7 @@ public struct TelegramSessionStore: Sendable {
 
     private func status(destination: TelegramDestination, sessionId: String) async throws -> TelegramSessionStatus {
         let persona = PersonaSelection.active
-        let messages = try await StandingTranscripts.saved(at: messagesPath(sessionId: sessionId)).rows
+        let messages = try await StandingTranscripts.saved(at: DataRootPaths.liveTranscript(sessionId, in: dataRoot)).rows
         return TelegramSessionStatus(
             chatId: destination.chatId,
             sessionId: sessionId,
@@ -260,10 +260,7 @@ public struct TelegramSessionStore: Sendable {
             .filter { isResumableSession($0, destination: destination, ownerAccess: ownerAccess, ownerDestination: ownerDestination) }
             .compactMap(Self.recentSession(from:))
             .filter { !$0.id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
-            .sorted { lhs, rhs in
-                (lhs.updatedAt ?? "") > (rhs.updatedAt ?? "")
-            }
-        return Array(sessions.prefix(cappedLimit))
+        return Array(ChatSession.recentFirst(sessions, by: \.updatedAt).prefix(cappedLimit))
     }
 
     public func bindSession(
@@ -403,11 +400,12 @@ public struct TelegramSessionStore: Sendable {
     }
 
     private func ensureSessionRow(
-        id: String, destination: TelegramDestination, title: String,
+        id: String, destination: TelegramDestination,
         commitBinding: @Sendable () async throws -> Void = {}
     ) async throws {
         try await ChatSessionIndexFile.ensureSession(
-            id: id, title: title, source: "telegram", sourceKey: Self.sourceKey(destination),
+            id: id, title: Self.sessionTitle(chat: String(destination.chatId), topic: destination.threadId.map { String($0) }),
+            source: "telegram", sourceKey: Self.sourceKey(destination),
             kind: destination.chatId > 0 && destination.threadId == nil ? .direct : .channel,
             dataRoot: dataRoot, commitBinding: commitBinding
         )
@@ -446,13 +444,6 @@ public struct TelegramSessionStore: Sendable {
         DataRootPaths.chatSessionIndex(in: dataRoot)
     }
 
-    private func messagesPath(sessionId: String) -> URL {
-        dataRoot
-            .appendingPathComponent("chat", isDirectory: true)
-            .appendingPathComponent("messages", isDirectory: true)
-            .appendingPathComponent("\(sessionId).jsonl")
-    }
-
     private static func chatKey(_ destination: TelegramDestination) -> String {
         guard let threadId = destination.threadId else { return String(destination.chatId) }
         return "\(destination.chatId):\(threadId)"
@@ -469,11 +460,14 @@ public struct TelegramSessionStore: Sendable {
         return "telegram:\(destination.chatId):\(threadId)"
     }
 
-    private static func sessionTitle(_ destination: TelegramDestination) -> String {
-        guard let threadId = destination.threadId else {
-            return "Telegram \(destination.chatId)"
-        }
-        return "Telegram \(destination.chatId) topic \(threadId)"
+    private static func sessionTitle(chat: String, topic: String?) -> String {
+        "Telegram " + chat + (topic.map { " topic " + $0 } ?? "")
+    }
+
+    static func isGeneratedTitle(_ title: String, sourceKey: String?) -> Bool {
+        let key = (sourceKey ?? "").split(separator: ":")
+        guard key.first == "telegram", key.count == 2 || key.count == 3 else { return false }
+        return title == sessionTitle(chat: String(key[1]), topic: key.count == 3 ? String(key[2]) : nil)
     }
 
     private static func recentSession(from obj: [String: JSONValue]) -> TelegramRecentSession? {

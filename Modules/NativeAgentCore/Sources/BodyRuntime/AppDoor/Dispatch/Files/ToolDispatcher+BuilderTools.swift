@@ -65,7 +65,7 @@ extension ToolDispatcher {
     ) -> (path: String, rejection: String?, detail: String?) {
         let resolved = builderLaunchDirectory(raw).path
         var isDir: ObjCBool = false
-        guard resolved.hasPrefix("/"), FileManager.default.fileExists(atPath: resolved, isDirectory: &isDir),
+        guard resolved.hasPrefix("/"), unsafe FileManager.default.fileExists(atPath: resolved, isDirectory: &isDir),
               isDir.boolValue else {
             return (resolved, "working_directory_invalid", "cwd must resolve to an existing directory.")
         }
@@ -131,6 +131,8 @@ extension ToolDispatcher {
             ),
         ])
     }
+    static let unavailableDeveloperDirectory = "/.nativeagent-no-developer-tools"
+
     static func builderEnvironmentSuppressingDeveloperToolsPrompt(
         environment: [String: String],
         selectedDeveloperDirectory: String?
@@ -146,7 +148,7 @@ extension ToolDispatcher {
             return (environment, false)
         }
         var guarded = environment
-        guarded["DEVELOPER_DIR"] = "/.nativeagent-no-developer-tools"
+        guarded["DEVELOPER_DIR"] = unavailableDeveloperDirectory
         return (guarded, true)
     }
     static func builderSelectedDeveloperDirectory(
@@ -210,7 +212,7 @@ extension ToolDispatcher {
                 if !workspaceDefault, let source = builderSourceRepoRoot(dataRoot: dataRoot) {
                     let sourceCandidate = source.appendingPathComponent(cwd).standardizedFileURL
                     var isDirectory: ObjCBool = false
-                    if FileManager.default.fileExists(
+                    if unsafe FileManager.default.fileExists(
                         atPath: sourceCandidate.path,
                         isDirectory: &isDirectory
                     ), isDirectory.boolValue {

@@ -4,7 +4,7 @@ import Foundation
 #if os(iOS)
 import UIKit
 #endif
-// Blueprint: | `FaceRowView+Act.swift` | `FaceRowAct`: what a `FaceRowView`'s parts do, read live when they do it: open the row's link (the row noted in the session as the one touched, so a refusal is said on it), do the row's one deed (`deed`: open, else unfold, else its lead action where `FaceFence.follows` it, so a press on a row never writes, sends, decides or removes), press a pill's own button, perform an action (a destructive one, one that carries its own question, or a control whose call asks to confirm, only through the user's confirmation), set and step a control, drag a slider live, submit, cancel and copy the row's words; record its trailing control's measured width in the page's drawing; and the action and Cancel buttons its parts draw |
+// Blueprint: | `FaceRowView+Act.swift` | `FaceRowAct`: what a `FaceRowView`'s parts do, read live when they do it: open the row's link (the row noted in the session as the one touched, so a refusal is said on it), do the row's one deed (`deed`: open, else unfold, else its lead action where `FaceFence.follows` it, so a press on a row never writes, sends, decides or removes), press a pill's own button, perform an action (a destructive one, one that carries its own question, or a control whose call asks to confirm, only through the user's confirmation), set and step a control, drag a slider live, submit, cancel and copy the row's words; record its trailing control's measured width in the page's drawing; and the action and Cancel buttons its parts draw, a menu's entry with the reason it is unavailable under its name |
 
 @MainActor struct FaceRowAct {
     let row: PartFace.Row
@@ -17,7 +17,7 @@ import UIKit
     let primary: PartFace.Action?
     let source: UUID
     let text: String
-    let pieceExposure: (@MainActor @Sendable (PartFace.Row, Bool) -> Void)?
+    let pieceExposure: FaceAction<(PartFace.Row, Bool)>?
     #if os(macOS)
     let confirmations: FaceConfirmations
 
@@ -51,7 +51,7 @@ import UIKit
 
     func open(_ link: String) {
         session.touch(item)
-        if row.id.hasPrefix(KnownWord.piecePrefix) { pieceExposure?(row, true) }
+        if row.id.hasPrefix(KnownWord.piecePrefix) { pieceExposure?((row, true)) }
         door.open(link)
     }
 
@@ -72,7 +72,7 @@ import UIKit
 
     func perform(_ action: PartFace.Action) {
         guard !held, action.unavailable == nil else { return }
-        if action.role == .destructive || action.confirm != nil {
+        if action.needsConfirmation {
             pendingConfirmation = .init(source: .row(source),
                 title: action.confirm ?? (action.label == row.title ? row.title : action.label + " — " + row.title),
                 label: action.label, role: action.role == .destructive ? .destructive : nil) { run(action) }
@@ -84,8 +84,17 @@ import UIKit
         else { submit(action.id, nil, action.call) }
     }
 
+    func staleDraft(_ item: FaceItemID, _ control: PartFace.Control?) -> Bool {
+        guard let origin = session.drafts.origin(session.draftKey(item)) else { return false }
+        return origin.showing != control?.call?.paneShowing
+    }
+
     func set(_ value: String, _ control: PartFace.Control) {
         guard !held else { return }
+        if control.text != nil, staleDraft(item, control) {
+            session.editRow(item.stateKey).refusal = .init(code: "stale_row", message: "This pane was shown again. Discard the old edit before setting it.", cause: nil, effects: .none)
+            return
+        }
         if value == control.saved, session.given(item, on: control)?.state == .refused { return session.putBack(item) }
         let call = control.settingCall(value)
         if let question = control.question(value) {
@@ -114,7 +123,7 @@ import UIKit
         if pendingConfirmation?.source == source { pendingConfirmation = nil }
     }
 
-    func submit(_ action: String, _ value: String?, _ call: PartFace.Call?) {
+    private func submit(_ action: String, _ value: String?, _ call: PartFace.Call?) {
         session.submit(item, row: row.id, action: action, value: value, call: call, door: door)
     }
 
@@ -127,8 +136,15 @@ import UIKit
     }
 
     func button(_ action: PartFace.Action) -> some View {
-        Button(action.label + (action.unavailable.map { " (unavailable: " + $0 + ")" } ?? "")) { perform(action) }
-            .disabled(held || action.unavailable != nil)
+        Button(action.label) { perform(action) }.disabled(held || action.unavailable != nil)
+    }
+
+    func entry(_ action: PartFace.Action) -> some View {
+        Button { perform(action) } label: {
+            Text(action.label)
+            if let reason = action.unavailable { Text(reason) }
+        }
+        .disabled(held || action.unavailable != nil)
     }
 
     func cancelButton(cancelling: Bool) -> some View {

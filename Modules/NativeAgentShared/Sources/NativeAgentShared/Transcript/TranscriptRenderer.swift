@@ -53,7 +53,7 @@ public struct TranscriptLook {
         static func name(_ paragraph: NSMutableAttributedString) {
             let whole = NSRange(location: 0, length: paragraph.length)
             for key in inked {
-                paragraph.enumerateAttribute(key.drawn, in: whole) { value, range, _ in
+                unsafe paragraph.enumerateAttribute(key.drawn, in: whole) { value, range, _ in
                     guard let role = value as? NSColor, role.type == .catalog else { return }
                     paragraph.removeAttribute(key.drawn, range: range)
                     paragraph.addAttribute(key.named, value: role.colorNameComponent, range: range)
@@ -64,7 +64,7 @@ public struct TranscriptLook {
         static func ink(_ paragraph: NSMutableAttributedString) {
             let whole = NSRange(location: 0, length: paragraph.length)
             for key in inked {
-                paragraph.enumerateAttribute(key.named, in: whole) { value, range, _ in
+                unsafe paragraph.enumerateAttribute(key.named, in: whole) { value, range, _ in
                     guard let role = value as? String else { return }
                     let ink: NSColor = switch role {
                     case NSColor.secondaryLabelColor.colorNameComponent: secondary
@@ -465,7 +465,7 @@ public struct TranscriptOwnLink: Sendable {
     let scheme: String
 
     public func url(_ id: String) -> String {
-        scheme + ":///" + id.utf8.map { String(format: "%%%02X", $0) }.joined()
+        scheme + ":///" + id.utf8.map { unsafe String(format: "%%%02X", $0) }.joined()
     }
 
     public func id(_ link: Any) -> String? {

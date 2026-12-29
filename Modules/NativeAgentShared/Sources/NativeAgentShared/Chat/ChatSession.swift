@@ -1,8 +1,10 @@
+import Foundation
 // Blueprint: | `ChatSession.swift` | Saved chat session identity and thread metadata |
 
 public struct ChatSession: Identifiable, Codable, Hashable, Sendable {
     public var id: String
     public var title: String
+    public var titleFollows: Bool?
     public var displayTitle: String
     public var source: String?
     public var sourceKey: String?
@@ -76,10 +78,21 @@ public struct ChatSession: Identifiable, Codable, Hashable, Sendable {
         self.transcriptGeneration = transcriptGeneration
     }
 
+    private enum CodingKeys: String, CodingKey {
+        case id, title, displayTitle, source, sourceKey, createdAt, updatedAt, archived, messageCount
+        case firstMessageAt, lastMessageAt, lastMessagePreview, summary, parentSessionId, rootSessionId
+        case forkedAtMessageId, projectSpaceId, worktreePath, providerId, modelId, transcriptGeneration
+        case threadKind, helperID, isWorkingConversation, workOpening
+    }
+
+    private enum IndexKey: String, CodingKey { case titleFollows }
+    public static let titleFollowsKey = IndexKey.titleFollows.rawValue
+
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         id = try c.decode(String.self, forKey: .id)
         title = try c.decode(String.self, forKey: .title)
+        titleFollows = try decoder.container(keyedBy: IndexKey.self).decodeIfPresent(Bool.self, forKey: .titleFollows)
         displayTitle = try c.decodeIfPresent(String.self, forKey: .displayTitle) ?? title
         source = try c.decodeIfPresent(String.self, forKey: .source)
         sourceKey = try c.decodeIfPresent(String.self, forKey: .sourceKey)
@@ -107,5 +120,23 @@ public struct ChatSession: Identifiable, Codable, Hashable, Sendable {
 }
 
 public extension ChatSession {
+    static func recentFirst<Row>(_ rows: [Row], by stamp: (Row) -> String?, ties: (Row, Row) -> Bool = { _, _ in false }) -> [Row] {
+        let dated = rows.map { (row: $0, at: NativeTimestampFormat.parseTrimmedISO8601FractionalFirst(stamp($0))) }
+        return dated.sorted { lhs, rhs in
+            if lhs.at == rhs.at { return ties(lhs.row, rhs.row) }
+            guard let left = lhs.at else { return false }
+            guard let right = rhs.at else { return true }
+            return left > right
+        }.map(\.row)
+    }
+
     static let placeholderTitle = "New Chat"
+}
+
+public extension Array where Element == ChatSession {
+    func recentFirst(preferLastMessage: Bool = false, ties: (ChatSession, ChatSession) -> Bool = { _, _ in false }) -> Self {
+        ChatSession.recentFirst(self, by: {
+            (preferLastMessage ? $0.lastMessageAt : nil) ?? $0.updatedAt ?? $0.createdAt
+        }, ties: ties)
+    }
 }

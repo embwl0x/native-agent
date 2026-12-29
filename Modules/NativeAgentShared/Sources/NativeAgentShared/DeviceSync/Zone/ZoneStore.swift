@@ -5,9 +5,25 @@ public final class ZoneStore: Sendable {
     let database: ZoneDatabase
     public let url: URL
 
-    public init(_ url: URL) throws {
+    public func connection() throws -> ZoneStore { try ZoneStore(prepared: self) }
+
+    private init(prepared store: ZoneStore) throws {
+        url = store.url
+        database = try ZoneDatabase(url, prepared: true, protectWrite: store.database.protectWrite)
+    }
+
+    #if os(iOS)
+    public init(borrowing url: URL) throws {
         self.url = url
-        database = try ZoneDatabase(url)
+        database = try ZoneDatabase(url, prepared: true, borrowing: true)
+    }
+
+    public func close() { database.close() }
+    #endif
+
+    public init(_ url: URL, protectWrite: (@Sendable () throws -> @Sendable () -> Void)? = nil) throws {
+        self.url = url
+        database = try ZoneDatabase(url, protectWrite: protectWrite)
         try database.write { run in
             _ = try run("""
                 CREATE TABLE IF NOT EXISTS thing(name TEXT PRIMARY KEY, kind TEXT NOT NULL, pen TEXT NOT NULL, session TEXT,
@@ -77,9 +93,15 @@ public final class ZoneStore: Sendable {
     }
 
     public func setNote(_ key: String, _ value: String?) throws {
+        try setNotes(CollectionOfOne((key, value)))
+    }
+
+    public func setNotes(_ notes: some Sequence<(String, String?)>) throws {
         try database.write { run in
-            if let value { _ = try run("INSERT OR REPLACE INTO fact(key, value) VALUES(?, ?)", [.text("note." + key), .text(value)]) }
-            else { _ = try run("DELETE FROM fact WHERE key = ?", [.text("note." + key)]) }
+            for (key, value) in notes {
+                if let value { _ = try run("INSERT OR REPLACE INTO fact(key, value) VALUES(?, ?)", [.text("note." + key), .text(value)]) }
+                else { _ = try run("DELETE FROM fact WHERE key = ?", [.text("note." + key)]) }
+            }
         }
     }
 
@@ -93,13 +115,22 @@ public final class ZoneStore: Sendable {
         }
     }
 
-    public func forgetPlace() throws {
-        try database.write { run in _ = try run("DELETE FROM fact WHERE key IN ('place', 'whole')", []) }
+    public func forgetPlace(_ expired: Data) throws {
+        try database.write { run in
+            guard try run("SELECT value FROM fact WHERE key = 'place'", []).first?.first?.data == expired else { return }
+            _ = try run("DELETE FROM fact WHERE key IN ('place', 'whole')", [])
+        }
     }
 
     @discardableResult
     public func keep(_ page: ZoneRead, from start: Data?) throws -> Bool {
-        try database.write { run in
+        if let start, page.place == start, !page.more, page.changed.isEmpty, page.deleted.isEmpty,
+           try !database.read("""
+               SELECT 1 FROM fact WHERE key = 'place' AND value = ?
+               AND EXISTS (SELECT 1 FROM fact WHERE key = 'whole' AND value = 1)
+               AND NOT EXISTS (SELECT 1 FROM fact WHERE key = 'sweeps' AND value = 1)
+               """, [.data(start)]).isEmpty { return true }
+        return try database.write { run in
             let held = try run("SELECT value FROM fact WHERE key = 'place'", []).first?.first?.data
             guard held == start else { return false }
             var laying = try run("SELECT value FROM fact WHERE key = 'laying'", []).first?.first?.int ?? 0
@@ -140,8 +171,8 @@ public final class ZoneStore: Sendable {
                             _ run: (String, [ZoneDatabase.Value]) throws -> [[ZoneDatabase.Value]]) throws {
         var ordinal: Double?
         if thing.kind == .message {
-            guard let message = try? thing.read(ZoneMessage.self) else { return }
-            ordinal = message.ordinal
+            guard let order = try? thing.read(ZoneMessage.Ordering.self) else { return }
+            ordinal = order.ordinal
         }
         _ = try run("""
             INSERT INTO thing(name, kind, pen, session, body, at, seal, system, saved, ordinal, laying, digest)
@@ -166,6 +197,12 @@ public final class ZoneStore: Sendable {
         return thing
     }
 
+    static let displayColumns = "name, kind, pen, session, body, at, seal, NULL, NULL, digest"
+
+    public func displayThing(_ name: String) throws -> ZoneThing? {
+        try database.read("SELECT \(Self.displayColumns) FROM thing WHERE name = ?", [.text(name)]).first.flatMap(Self.thing)
+    }
+
     public func thing(_ name: String) throws -> ZoneThing? {
         try database.read("SELECT \(Self.columns) FROM thing WHERE name = ?", [.text(name)]).first.flatMap(Self.thing)
     }
@@ -184,9 +221,15 @@ public final class ZoneStore: Sendable {
         return nil
     }
 
-    public func things(_ kind: ZoneThing.Kind, pen: ZoneThing.Pen? = nil) throws -> [ZoneThing] {
-        try database.read("SELECT \(Self.columns) FROM thing WHERE kind = ?" + (pen == nil ? "" : " AND pen = ?") + " ORDER BY at",
+    public func things(_ kind: ZoneThing.Kind, pen: ZoneThing.Pen? = nil, forDisplay: Bool = false) throws -> [ZoneThing] {
+        try database.read("SELECT \(forDisplay ? Self.displayColumns : Self.columns) FROM thing WHERE kind = ?" + (pen == nil ? "" : " AND pen = ?") + " ORDER BY at",
                           [.text(kind.rawValue)] + (pen.map { [.text($0.rawValue)] } ?? [])).compactMap(Self.thing)
+    }
+
+    public func deviceNames() throws -> Set<String> {
+        let rows = try database.read("SELECT name FROM thing WHERE kind = ? AND pen IN (?, ?)",
+                                     [.text(ZoneThing.Kind.device.rawValue), .text(ZoneThing.Pen.user.rawValue), .text(ZoneThing.Pen.agent.rawValue)])
+        return Set(rows.compactMap { $0[0].text })
     }
 
     public func letters(pen: ZoneThing.Pen) throws -> [ZoneThing] {
@@ -214,17 +257,75 @@ public final class ZoneStore: Sendable {
         }
     }
 
-    public func messages(in session: String, before ordinal: Double? = nil, last count: Int) throws -> [ZoneThing] {
-        try database.read("""
-            SELECT \(Self.columns) FROM thing WHERE kind = ? AND session = ? AND ordinal < ? ORDER BY ordinal DESC LIMIT ?
-            """, [.text(ZoneThing.Kind.message.rawValue), .text(session), .real(ordinal ?? .greatestFiniteMagnitude),
-                  .int(Int64(count))]).compactMap(Self.thing).reversed()
+    public struct MessageStamp: Sendable, Equatable {
+        let name: String
+        let session: String?
+        let seal: String
+        let at: Date
+        let pen: ZoneThing.Pen
+
+        public init(_ thing: ZoneThing) {
+            name = thing.name
+            session = thing.session
+            seal = thing.seal
+            at = thing.at
+            pen = thing.pen
+        }
     }
 
-    public func messages(in session: String, from ordinal: Double, first count: Int = .max) throws -> [ZoneThing] {
-        try database.read("""
-            SELECT \(Self.columns) FROM thing WHERE kind = ? AND session = ? AND ordinal >= ? ORDER BY ordinal LIMIT ?
-            """, [.text(ZoneThing.Kind.message.rawValue), .text(session), .real(ordinal), .int(Int64(count))]).compactMap(Self.thing)
+    public typealias MessageRow = (name: String, changed: ZoneThing?)
+
+    public func messages(in session: String, at ordinal: Double = .greatestFiniteMagnitude, before: Bool = true,
+                         count: Int, known: [MessageStamp]) throws -> [MessageRow] {
+        let order = before ? "DESC" : "ASC"
+        let stamps = known.filter { $0.session == session }
+        let slots = Array(repeating: "(?,?,?,?)", count: stamps.count).joined(separator: ",")
+        let hit = stamps.isEmpty ? "0" : "(name, seal, at, pen) IN (VALUES \(slots))"
+        var values: [ZoneDatabase.Value] = [.text(ZoneThing.Kind.message.rawValue), .text(session), .real(ordinal),
+                                            .int(Int64(count + 1)), .int(Int64(count))]
+        for stamp in stamps {
+            values += [.text(stamp.name), .text(stamp.seal), .real(stamp.at.timeIntervalSince1970), .text(stamp.pen.rawValue)]
+        }
+        let rows = try database.read("""
+            WITH page AS (
+                SELECT rowid AS id, row_number() OVER (ORDER BY ordinal \(order), rowid \(order)) AS n
+                FROM thing WHERE kind = ? AND session = ? AND ordinal \(before ? "<" : ">=") ?
+                ORDER BY ordinal \(order), rowid \(order) LIMIT ?
+            )
+            SELECT name, kind, pen, session, CASE WHEN n > ? OR \(hit) THEN NULL ELSE body END,
+                   at, seal, NULL, NULL, digest
+            FROM page CROSS JOIN thing WHERE thing.rowid = page.id ORDER BY n
+            """, values)
+        var messages = try rows.map { row -> MessageRow in
+            guard let name = row[0].text else { throw CocoaError(.fileReadCorruptFile) }
+            if row[4] == .null { return (name, nil) }
+            guard let thing = Self.thing(row) else { throw CocoaError(.fileReadCorruptFile) }
+            return (name, thing)
+        }
+        if before { messages.reverse() }
+        return messages
+    }
+
+    public func firstMessage<Value>(in session: String, from start: Double, before end: Double, newestFirst: Bool,
+                                    pageSize: Int, matching match: (ZoneThing) throws -> Value?) throws -> Value? {
+        let order = newestFirst ? "DESC" : "ASC"
+        let past = newestFirst ? "<" : ">"
+        var place = newestFirst ? end : start
+        var name = ""
+        while true {
+            try Task.checkCancellation()
+            let rows = try database.read("""
+                SELECT \(Self.displayColumns), ordinal FROM thing WHERE kind = ? AND session = ? AND pen = ?
+                AND ordinal >= ? AND ordinal < ? AND (ordinal, name) \(past) (?, ?)
+                ORDER BY ordinal \(order), name \(order) LIMIT ?
+                """, [.text(ZoneThing.Kind.message.rawValue), .text(session), .text(ZoneThing.Pen.agent.rawValue),
+                      .real(start), .real(end), .real(place), .text(name), .int(Int64(pageSize))])
+            for row in rows {
+                if let thing = Self.thing(row), let value = try match(thing) { return value }
+            }
+            guard rows.count == pageSize, let last = rows.last, let ordinal = last.last?.real, let key = last.first?.text else { return nil }
+            (place, name) = (ordinal, key)
+        }
     }
 
     public func ordinal(of name: String, in session: String) throws -> Double? {
@@ -234,7 +335,7 @@ public final class ZoneStore: Sendable {
 
     public func pressed(last count: Int) throws -> [ZoneThing] {
         try database.read("""
-            SELECT \(Self.columns) FROM thing WHERE kind = ? AND body LIKE '%"pressed":%' ORDER BY at DESC LIMIT ?
+            SELECT \(Self.displayColumns) FROM thing WHERE kind = ? AND body LIKE '%"pressed":%' ORDER BY at DESC LIMIT ?
             """, [.text(ZoneThing.Kind.message.rawValue), .int(Int64(count))]).compactMap(Self.thing)
     }
 

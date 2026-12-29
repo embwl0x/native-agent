@@ -4,6 +4,7 @@ import NativeAgentShared
 import SwiftUI
 
 struct HUDPresencePane: View {
+    @Environment(\.faceDrawing) private var drawing
     @State private var card: CGFloat = 0
     @AccessibilityFocusState private var opener: Bool
     @FacePreference(SimpleViewMode.key) private var view = SimpleViewMode.hud
@@ -30,12 +31,16 @@ struct HUDPresencePane: View {
             .contentShape(Rectangle())
             .hudGrip()
             .modifier(HUDPaneActs(pane: .presence))
-            .onGeometryChange(for: CGFloat.self, of: { $0.size.height }) { card = $0; hud.placesCard = $0 }
+            .onGeometryChange(for: CGFloat?.self, of: { [drawing = drawing.shown] in drawing ? $0.size.height : nil }) {
+                if let height = $0 { card = height; hud.placesCard = height }
+            }
             if shown, !up { dropdown(up: false) }
         }
         .frame(width: SimpleSidebar.width)
         .modifier(HUDUnfolding(shown: shown, up: up, card: card))
-        .onGeometryChange(for: CGRect.self, of: { $0.frame(in: .named(HUDGlass.space)) }) { hud.placesFrame = $0 }
+        .onGeometryChange(for: CGRect?.self, of: { [drawing = drawing.shown] in drawing ? $0.frame(in: .named(HUDGlass.space)) : nil }) {
+            if let frame = $0 { hud.placesFrame = frame }
+        }
         .frame(height: hud.placesHeld, alignment: up ? .bottom : .top)
         .onChange(of: hud.placesKept) { was, now in if was, !now, !hud.paletteOpen { opener = true } }
         .environment(\.layoutProfile, SimpleViewMode.simple)
@@ -128,6 +133,7 @@ private struct HUDPlacesFade: ViewModifier {
 struct HUDPlacesFold<Content: View>: View {
     let open: Bool
     let content: Content
+    @Environment(\.faceDrawing) private var drawing
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var key = UUID()
     @State private var wanted = false
@@ -144,7 +150,7 @@ struct HUDPlacesFold<Content: View>: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            if mounted {
+            if mounted, drawing.shown {
                 content
                     .fixedSize(horizontal: false, vertical: true)
                     .onGeometryChange(for: CGFloat.self, of: { $0.size.height }) { now in
@@ -157,6 +163,14 @@ struct HUDPlacesFold<Content: View>: View {
                     .opacity(seen)
                     .allowsHitTesting(open)
                     .accessibilityHidden(!open)
+            } else if mounted {
+                Color.clear.frame(height: height)
+            }
+        }
+        .onChange(of: drawing.shown) { _, now in
+            if !now, let goal {
+                motion?.cancel()
+                settle(goal)
             }
         }
         .onChange(of: open, initial: true) { _, now in
@@ -181,6 +195,7 @@ struct HUDPlacesFold<Content: View>: View {
         motion?.cancel()
         motion = nil
         let hud = HUDController.shared
+        guard drawing.shown else { return settle(goal) }
         guard !reduceMotion, let presence = hud.panels[.presence], presence.isVisible else { return fade(to: goal) }
         hud.holdPlaces(key, growing: max(goal.height - height, 0))
         let from = (height: height, seen: seen)
@@ -240,14 +255,16 @@ private struct HUDUnfold: InsettableShape {
 
 struct HUDChatPane: View {
     static let grip: CGFloat = 20
+    static let spacer = NativeAgentSpacing.md
     @Environment(AppModel.self) private var appModel
-    @State private var near = false
+    @Environment(\.hudFeel) private var feel
 
     var body: some View {
         let hud = HUDController.shared
         let session = appModel.activeChatSessionId
         let shown = hud.chat != .away
         let full = hud.chatDrawn == .full
+        let near = shown && !full && feel?.owns == true
         VStack(spacing: 0) {
             if full {
                 HUDChatBar(sessionId: session)
@@ -289,8 +306,6 @@ struct HUDChatPane: View {
                     .accessibilityHidden(true)
             }
         }
-        .onHover { near = $0 }
-        .onChange(of: shown) { _, now in if !now { near = false } }
         .accessibilityElement(children: .contain)
         .stagesSheets(hud.sheets(.chat))
         .faceStage(\.chatStage, shown: shown, folded: !shown)
@@ -309,8 +324,7 @@ private struct HUDReplies: ViewModifier {
 
     func body(content: Content) -> some View {
         let session = appModel.activeChatSessionId
-        let held = appModel.picture.conversation(session)
-        let waiting = held.readingPlace(in: appModel)?.waiting.flatMap { id in held.rows.first { $0.id == id } }
+        let waiting = appModel.picture.conversations[session]?.waitingReply(in: appModel)
         let heard = HUDHeard(session: session, waiting: waiting.map(HUDReply.init))
         content
             .modifier(FaceObservation(demand: appModel.conversationDemand(session)))
@@ -336,12 +350,12 @@ private struct HUDChatBar: View {
                     .allowsHitTesting(approval == nil)
                     .disabled(approval != nil)
                     .accessibilityHidden(approval != nil)
-                HStack(spacing: NativeAgentShellLayout.plateGap) {
-                    TurnStepLine(sessionId: sessionId, line: approval ?? "", animates: approval != nil)
+                if let approval {
+                    HStack(spacing: NativeAgentShellLayout.plateGap) {
+                        TurnStepLine(sessionId: sessionId, line: approval, animates: true)
+                    }
+                    .transition(.opacity)
                 }
-                .opacity(approval == nil ? 0 : 1)
-                .allowsHitTesting(approval != nil)
-                .accessibilityHidden(approval == nil)
             }
             .animation(NativeAgentMotion.crossfade, value: approval == nil)
             HUDBarControls {
@@ -485,7 +499,7 @@ struct HUDOwnPane: View {
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .padding(.horizontal, HUDPaneBar.inset)
                         .padding(.bottom, NativeAgentSpacing.sm)
-                        .background { ConversationPaneView.probe(watch.showing, watch: watch) { caption = $0 } }
+                        .background { ConversationPaneView.Probe(revision: watch.showing, watch: watch) { caption = $0 } }
                     if scrolls {
                         ScrollView { result }.frame(height: room)
                     } else {
@@ -496,7 +510,7 @@ struct HUDOwnPane: View {
             }
             .fixedSize(horizontal: false, vertical: true)
             .background {
-                if measured { ConversationPaneView.probe(snapshot?.version, watch: scrolls ? nil : watch) { head = $0 } }
+                if measured { ConversationPaneView.Probe(revision: snapshot?.version, watch: scrolls ? nil : watch) { head = $0 } }
             }
             Group {
                 if let kept {

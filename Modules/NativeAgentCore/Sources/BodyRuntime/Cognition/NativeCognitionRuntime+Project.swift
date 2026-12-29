@@ -23,12 +23,12 @@ extension NativeCognitionRuntime {
               step.peers.isEmpty, step.elevated.isEmpty, !item.cares.isEmpty,
               let at = item.closedAt.flatMap(DeskClock.parseISO) else { return }
         let store = ExperienceStore.at(dataRoot)
-        let stream = TurnRunner.transcriptRef(Attention.stream, "").source
+        let stream = DataRootPaths.transcriptSource(Attention.stream)
         guard let thought = try await store.experience(began), thought.attribution?.speaker == .myself,
               let first = thought.evidence.first(where: { $0.source == stream }),
               let end = try await store.experience(turn), end.attribution?.speaker == .myself,
               let reply = end.owes["answer"], reply.phase == .accepted,
-              let row = reply.evidence, row.source == TurnRunner.transcriptRef(session, "").source else { return }
+              let row = reply.evidence, row.source == DataRootPaths.transcriptSource(session) else { return }
         let opening = Attention.stream + "/" + first.id, answer = session + "/" + row.id
         var sources: Set<String> = [opening, answer]
         if session == Attention.stream, !item.endedInOwnRound {

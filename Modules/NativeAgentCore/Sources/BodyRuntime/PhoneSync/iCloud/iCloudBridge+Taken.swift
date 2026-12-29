@@ -9,6 +9,8 @@ struct TakenPhoneMessage: Codable, Sendable {
     var message: BridgeMessage
     var name: String?
     var isOurs = true
+    var pickup: String?
+    var device: String?
 }
 
 extension iCloudBridge {
@@ -21,7 +23,7 @@ extension iCloudBridge {
         return [all.appendingPathComponent(BridgeMessage.pairingFingerprint(secret) ?? "", isDirectory: true), all]
     }
 
-    private nonisolated static func takenFile(_ id: String) -> String { MacSyncSnapshotIntegrity.digest(Data(id.utf8)) + ".json" }
+    private nonisolated static func takenFile(_ id: String) -> String { SHA256Hex.of(utf8: id) + ".json" }
 
     nonisolated static func takenMessages(under secret: Data, dataRoot: URL) throws -> [TakenPhoneMessage] {
         var held: [String: TakenPhoneMessage] = [:]
@@ -37,7 +39,7 @@ extension iCloudBridge {
                 } catch { nativeLog("[iCloudBridge] a taken phone message could not be read: %@", error.localizedDescription) }
             }
         }
-        return held.values.sorted { $0.message.timestamp < $1.message.timestamp }
+        return Array(held.values)
     }
 
     nonisolated static func keepTaken(_ taken: TakenPhoneMessage, under secret: Data, dataRoot: URL) throws {
@@ -59,47 +61,21 @@ extension iCloudBridge {
 
     func isAnswering(_ session: String) -> Bool { takenInFlight.values.contains(session) }
 
-    func answerWhatIsHeld() async {
-        let root = sync.dataRoot
-        do {
-            let secret = try await currentPairing()
-            for taken in try await sync.storage.perform({ try Self.takenMessages(under: secret, dataRoot: root) }) where taken.isOurs {
-                answer(taken, under: secret)
-            }
-        } catch { syncStatus = "The iPhone's messages held on this Mac could not be read: \(error.localizedDescription)" }
-    }
-
-    func answer(_ taken: TakenPhoneMessage, under secret: Data) {
-        let message = taken.message, line = message.sessionID ?? message.id
-        guard takenInFlight[message.id] == nil else { return }
-        guard isSetUp else {
-            phoneArrivals.leave(message.id, in: line)
-            return
-        }
-        takenInFlight[message.id] = line
-        let ordered = !UserMessageIntentSignals.isControlHandoff(message.text)
-        if ordered { phoneArrivals.join(message.id, in: line) }
-        Task {
-            defer { takenInFlight[message.id] = nil }
-            if ordered { await phoneArrivals.reach(message.id, in: line) }
-            guard (try? await currentPairing()) == secret else {
-                phoneArrivals.leave(message.id, in: line)
-                return
-            }
-            let delivery = await deliverIncomingChat(message, expires: taken.name == nil)
-            phoneArrivals.leave(message.id, in: line)
-            guard delivery != .deferred else { return }
-            await finish(message, delivery, under: secret)
-        }
-    }
-
-    private func finish(_ message: BridgeMessage, _ delivery: IncomingChatDelivery, under secret: Data) async {
+    func answer(_ taken: TakenPhoneMessage, under secret: Data) async -> Bool {
+        let message = taken.message
+        guard isSetUp, speaksToPhone, takenInFlight[message.id] == nil else { return false }
+        takenInFlight[message.id] = message.sessionID ?? message.id
+        defer { takenInFlight[message.id] = nil }
+        guard (try? await currentPairing()) == secret else { return false }
+        let delivery = await deliverIncomingChat(message, expires: taken.name == nil, device: taken.device)
+        guard delivery != .deferred else { return false }
+        await sync.zone.registered(message.id)
         let root = sync.dataRoot, zone = sync.zone, storage = sync.storage
         do {
             if delivery != .rejected {
                 guard await Self.appendInboundSuccessReceipt(message, transport: "cloudkit", secret: secret, dataRoot: root) else {
                     syncStatus = "iPhone request was handled; its required receipt remains owed."
-                    return
+                    return false
                 }
             }
             try await settle {
@@ -108,8 +84,10 @@ extension iCloudBridge {
             }
             lastSyncAt = Date()
             syncStatus = "Processed iPhone request (CloudKit)"
+            return true
         } catch {
             syncStatus = "The iPhone's message was answered, but this Mac could not settle its record: \(error.localizedDescription)"
+            return false
         }
     }
 }

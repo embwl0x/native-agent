@@ -46,7 +46,7 @@ struct ConversationFile: Sendable, Hashable {
 }
 
 enum ConversationFiles {
-    private static var root: URL { URL.cachesDirectory.appending(path: "Conversation", directoryHint: .isDirectory) }
+    static var root: URL { URL.cachesDirectory.appending(path: "Conversation", directoryHint: .isDirectory) }
 
     static func cached(_ file: ConversationFile, in zone: String) -> URL? {
         file.digest.map { root.appending(path: zone).appending(path: $0) }
@@ -78,10 +78,5 @@ enum ConversationFiles {
         try? files.removeItem(at: place)
         try files.moveItem(at: part, to: place)
         return try file.digest?.lowercased() ?? SHA256Hex.of(Data(contentsOf: place, options: .mappedIfSafe))
-    }
-
-    static func forget(allBut zone: String) {
-        for folder in (try? FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)) ?? []
-        where folder.lastPathComponent != zone { try? FileManager.default.removeItem(at: folder) }
     }
 }

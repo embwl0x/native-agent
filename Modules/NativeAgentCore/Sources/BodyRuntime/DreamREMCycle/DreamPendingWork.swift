@@ -17,12 +17,12 @@ struct DreamPendingWork: Codable, Sendable {
     let trigger: DreamTrigger
     let force: Bool
     let sessionsProcessed: Int
-    let sourcePeerIds: [String]?
+    var sourcePeerIds: [String]?
     var lessons: [DreamLesson]
     var goals: [QuietGoals.Answer]?
     var lessonReceipt: LessonReceipt?
     var reflection: [String: CognitiveReflectionCause]?
-    var care: Care?
+    var care: CognitiveCareNight?
     var affect: Double?
     var studioEntries: [String]
     var publication: Publication?
@@ -113,6 +113,7 @@ struct DreamPendingWork: Codable, Sendable {
     }
 
     mutating func finish(_ step: String, result: String = "done") {
+        if step == Self.completionStep { completion = nil }
         if completedSteps == nil { completedSteps = [:] }
         completedSteps?[step] = result
         notes?[step] = nil
@@ -163,6 +164,7 @@ struct DreamPendingWork: Codable, Sendable {
         if pendingCompletion != nil {
             finish(Self.completionStep, result: "skipped: mind cleared")
         }
+        completion = nil
         notes = nil
         finish("clear", result: "discarded")
     }
@@ -173,63 +175,27 @@ struct DreamPendingWork: Codable, Sendable {
         root.appendingPathComponent("dream_diary/work", isDirectory: true)
     }
 
-    func save(in root: URL) throws {
+    mutating func compact() -> Bool {
+        let steps = completedSteps?.filter { !$0.key.hasPrefix("lesson:[") }
+        var changed = steps != completedSteps || (completion != nil && pendingCompletion == nil)
+        completedSteps = steps
+        completion = pendingCompletion
+        if isSettled {
+            changed = changed || notes != nil || sourcePeerIds != nil || goals != nil
+            notes = nil
+            sourcePeerIds = nil
+            goals = nil
+        }
+        return changed
+    }
+
+    mutating func save(in root: URL) throws {
+        _ = compact()
         let directory = Self.directory(root)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
         try DurableFiles.writeDataAtomicDurable(encoder.encode(self),
             to: directory.appendingPathComponent(id.uuidString + ".json"))
-    }
-
-    struct Care: Codable, Sendable {
-        struct Merge: Codable, Sendable {
-            let keep: UUID?
-            let intoIt: [UUID]
-            let why: String
-        }
-        struct Stance: Codable, Sendable {
-            let care: UUID
-            let pressure: [Int]
-            let stance: CognitiveCare.Stance
-        }
-        let block: String
-        let readAt: Date
-        let keys: [String: CognitiveCare]
-        let questions: [String: [UUID]]?
-        let answers: [String]
-        let source: String
-        let clusters: [[UUID]]
-        let merges: [Merge]
-        let mergesMalformed: Int
-        let stanceChanges: [Stance]
-        let mindEpoch: UInt64?
-        let selfStoryRefs: Set<String>
-        let selfChangeRefs: Set<String>
-        let selfPeople: Set<String>
-        let traits: [CognitiveSelfKnowledge.Trait]
-        let story: [CognitiveSelfKnowledge.Story]
-        let people: [CognitiveSelfKnowledge.Person]
-
-        init(_ night: CognitiveCareNight) {
-            block = night.block; readAt = night.readAt; keys = night.keys; questions = night.questions; answers = night.answers; source = night.source
-            clusters = night.clusters
-            merges = night.merges.map { Merge(keep: $0.keep, intoIt: $0.intoIt, why: $0.why) }
-            mergesMalformed = night.mergesMalformed
-            stanceChanges = night.stanceChanges.map { Stance(care: $0.care, pressure: $0.pressure, stance: $0.stance) }
-            mindEpoch = night.mindEpoch; selfStoryRefs = night.selfStoryRefs
-            selfChangeRefs = night.selfChangeRefs; selfPeople = night.selfPeople
-            traits = night.traits; story = night.story; people = night.people
-        }
-
-        var night: CognitiveCareNight {
-            CognitiveCareNight(block: block, readAt: readAt, keys: keys,
-                questions: questions ?? keys.mapValues { $0.questions.map(\.id) }.filter { $0.value.count == 1 }, answers: answers, source: source,
-                clusters: clusters, merges: merges.map { .init(keep: $0.keep, intoIt: $0.intoIt, why: $0.why) },
-                mergesMalformed: mergesMalformed,
-                stanceChanges: stanceChanges.map { .init(care: $0.care, pressure: $0.pressure, stance: $0.stance) },
-                mindEpoch: mindEpoch, selfStoryRefs: selfStoryRefs, selfChangeRefs: selfChangeRefs,
-                selfPeople: selfPeople, traits: traits, story: story, people: people)
-        }
     }
 }

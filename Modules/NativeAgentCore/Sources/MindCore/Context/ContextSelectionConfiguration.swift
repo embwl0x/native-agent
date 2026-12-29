@@ -38,7 +38,6 @@ public struct ContextSelectionConfiguration: Equatable, Sendable {
     public let minimumRelevance: Double = 0.05
     public let memorySemanticFloors: [String: Double] = ["bge-large-en-v1.5": 0.55]
     public let memoryRetoldMarks: [String: Double] = ["bge-large-en-v1.5": 0.9]
-    public let shortMessageMemoryRowCap: Int = 6
     public let maximumTellings: Int = 3
     public static let memoryStandoutDeviations: Double = 2.0
     public static let ambientStandoutDeviations: Double = 3.0
@@ -46,7 +45,8 @@ public struct ContextSelectionConfiguration: Equatable, Sendable {
 
     public static let shortMessageWeight: Double = 2.0
     public static let topicWeight: Double = 0.2
-    static let namingCoverage = topicWeight / shortMessageWeight
+    static let topicWordWeight: Double = 0.25
+    static let topicWords = 2
 
     public init() {}
 

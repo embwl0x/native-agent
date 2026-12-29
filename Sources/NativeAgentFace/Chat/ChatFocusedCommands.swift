@@ -34,8 +34,9 @@ final class ChatCommandSeat {
     var actions: ChatFocusedCommandActions? {
         var window = NSApp.keyWindow
         while let at = window {
-            if let held = held[ObjectIdentifier(at)] { return held.actions }
-            window = at.sheetParent ?? at.parent
+            if held[ObjectIdentifier(at)] != nil { return exposed(in: at) }
+            guard at.sheetParent == nil else { return nil }
+            window = at.parent
         }
         return nil
     }
@@ -46,7 +47,13 @@ final class ChatCommandSeat {
         read()
     }
 
-    private func read() {
+    func exposed(in window: NSWindow) -> ChatFocusedCommandActions? {
+        guard window.attachedSheet == nil, let actions = held[ObjectIdentifier(window)]?.actions,
+              actions.transcript.controller?.isExposed != false else { return nil }
+        return actions
+    }
+
+    func read() {
         let now = actions
         if session != now?.session { session = now?.session }
         if stops != (now?.stop != nil) { stops = now?.stop != nil }
@@ -57,7 +64,7 @@ private struct ChatCommandHold: NSViewRepresentable {
     let actions: ChatFocusedCommandActions?
 
     func makeNSView(context: Context) -> Holder { Holder() }
-    func updateNSView(_ view: Holder, context: Context) { view.actions = actions }
+    func updateNSView(_ view: Holder, context: Context) { view.actions = context.environment.isEnabled ? actions : nil }
     static func dismantleNSView(_ view: Holder, coordinator: ()) { view.actions = nil }
 
     final class Holder: NSView {

@@ -164,16 +164,16 @@ extension ContextPreparation {
 
     package typealias AssociationReader = @Sendable ([String: ContextAtomID], ContextStoredGeneration, NeedSignal) async throws -> (verified: Set<ContextAtomID>, studioAllowed: Bool)
 
-    private func associate(_ direct: ContextPacket, seeds: [ContextAtomID], rowLimit: Int?, need: NeedSignal, generation: ContextStoredGeneration,
+    private func associate(_ direct: ContextPacket, seeds: [ContextAtomID], places: ContextSelector.Places, need: NeedSignal, generation: ContextStoredGeneration,
                            graph: Result<ContextAssociationGraph, any Error>?, reader: AssociationReader?) async throws -> ContextPacket {
-        guard let reader, let graph, !seeds.isEmpty, selector.hasAssociationRoom(in: direct, rowLimit: rowLimit) else { return direct }
+        guard let reader, let graph, !seeds.isEmpty, selector.hasAssociationRoom(in: direct, places: places) else { return direct }
         do {
             let graph = try graph.get()
             guard !graph.edges.isEmpty else { return direct }
             let eligible = Set(direct.receipt.eligibility.filter(\.eligible).map(\.atomID))
             let (verified, studioAllowed) = try await reader(graph.records.filter { eligible.contains($0.value) }, generation, need)
             try Task.checkCancellation()
-            return selector.addingAssociations(to: direct, seeds: seeds, rowLimit: rowLimit, graph: graph, verified: verified, studioAllowed: studioAllowed,
+            return selector.addingAssociations(to: direct, seeds: seeds, places: places, graph: graph, verified: verified, studioAllowed: studioAllowed,
                                                need: need, generation: generation)
         } catch is CancellationError { throw CancellationError() }
         catch {
@@ -224,7 +224,7 @@ extension ContextPreparation {
                 selector: selector, request: request, generation: generation, snapshot: lease.snapshot,
                 derived: generationDerived, cacheState: cacheState, readFailures: readFailures, taught: taught)
             let verifier = Self.verifier(compiledProjectionProviders, generation: generation, surface: request.surface)
-            let associated = try await associate(selection.packet, seeds: selection.seeds, rowLimit: selection.rowLimit, need: selection.need, generation: generation,
+            let associated = try await associate(selection.packet, seeds: selection.seeds, places: selection.places, need: selection.need, generation: generation,
                                                  graph: graph, reader: associationReader)
             let packet = await Self.verified(associated, by: verifier, in: generation, seeds: selection.seeds)
             let recordsFeedback = !Self.isTestSession(request.sessionID)
@@ -273,32 +273,31 @@ extension ContextPreparation {
         selector: ContextSelector, request: ContextTurnRequest, generation: ContextStoredGeneration,
         snapshot: ContextGenerationSnapshot, derived: GenerationDerivedTurnState, cacheState: ContextSelectionCacheState,
         readFailures: [ContextDegradedSourceNotice], taught: ContextFeedbackState.Reading
-    ) async throws -> (packet: ContextPacket, seeds: [ContextAtomID], rowLimit: Int?, need: NeedSignal, expansion: ContextFlowBudgetExpansion?) {
+    ) async throws -> (packet: ContextPacket, seeds: [ContextAtomID], places: ContextSelector.Places, need: NeedSignal, expansion: ContextFlowBudgetExpansion?) {
         let embedding = request.queryEmbedding
         let scope = ContextCorrectionScope.TurnScope(message: request.userMessage,
-            lastExchange: request.recallSubject == nil ? request.recentTurns.suffix(2) : [],
-            plainReadings: embedding?.readings.plain ?? [],
+            plainReadings: embedding?.readings.message ?? [],
             fingerprint: embedding?.modelFingerprint, model: embedding?.modelID)
+        let (suppressed, activation) = request.attention(in: generation, learned: taught.activation)
         let mandatory = derived.protectedAgreementAtomIDs.filter { id in
             snapshot.table.row(of: id).map { snapshot.table[$0] }.map {
                 ($0.atom.draft.kind == .correction
-                    || !request.suppressedAtomIDs.contains(id) && !derived.precoveredSourceIDs.contains($0.atom.draft.sourceID))
+                    || !suppressed.contains(id) && !derived.precoveredSourceIDs.contains($0.atom.draft.sourceID))
                     && $0.occasion.protects(in: scope)
             } == true
         }
-        let activation = request.cognitiveActivation.merging(taught.activation) { max($0, $1) }
         func makeNeed(_ characterBudget: Int) -> NeedSignal {
             NeedSignal(
                 message: request.userMessage, recallSubject: request.recallSubject, surface: request.surface, origin: request.origin,
                 authorization: ContextSelectionAuthorization(allowedOrigins: [request.origin],
                     allowedPrivacy: request.allowedPrivacy, allowedSourceIDs: derived.allowedSourceIDs,
                     permissionLabels: request.permissionLabels),
-                sessionID: request.sessionID, recentTurns: request.recentTurns, activeTask: request.activeTask,
+                sessionID: request.sessionID, wordRarity: request.wordRarity, activeTask: request.activeTask,
                 unresolvedQuestion: request.unresolvedQuestion, goal: request.goal, cognitiveActivation: activation,
                 feedbackUtilityOverrides: taught.utility, feedbackDecayOverrides: taught.decay, memoryReachability: taught.reachability,
                 servedAhead: Dictionary(uniqueKeysWithValues: request.served.ahead.map { (ContextAtomID(rawValue: $0.key), $0.value) }),
                 passedReadings: request.served.passed, precoveredSourceIDs: derived.precoveredSourceIDs,
-                mandatoryAtomIDs: mandatory, deletedAtomIDs: request.suppressedAtomIDs.subtracting(mandatory),
+                mandatoryAtomIDs: mandatory, deletedAtomIDs: suppressed.subtracting(mandatory),
                 queryReadings: request.queryEmbedding?.readings,
                 participantNames: request.queryEmbedding?.participants ?? [],
                 queryEmbeddingModelFingerprint: request.queryEmbedding?.modelFingerprint,
@@ -309,7 +308,7 @@ extension ContextPreparation {
         let need = makeNeed(request.characterBudget)
         do {
             let selection = try selector.selectForTurn(need, from: generation, pinnedTo: snapshot, sourceReadFailures: readFailures)
-            return (selection.packet, selection.seeds, selection.rowLimit, need, nil)
+            return (selection.packet, selection.seeds, selection.places, need, nil)
         } catch ContextSelectionError.mandatoryBudgetExceeded(let required, _)
             where request.maximumCharacterBudget > request.characterBudget
         {
@@ -320,7 +319,7 @@ extension ContextPreparation {
             }
             let expandedNeed = makeNeed(expanded)
             let selection = try selector.selectForTurn(expandedNeed, from: generation, pinnedTo: snapshot, sourceReadFailures: readFailures)
-            return (selection.packet, selection.seeds, selection.rowLimit, expandedNeed, ContextFlowBudgetExpansion(
+            return (selection.packet, selection.seeds, selection.places, expandedNeed, ContextFlowBudgetExpansion(
                 requestedCharacterBudget: request.characterBudget, effectiveCharacterBudget: expanded,
                 maximumCharacterBudget: request.maximumCharacterBudget, mandatoryCharacterBudget: required,
                 grantedPostMandatoryReserve: max(0, expanded - required)))
@@ -366,13 +365,17 @@ extension ContextPreparation {
         if !check.atomIDs.isDisjoint(with: seeds) {
             withheld.formUnion(packet.associationPointers.map(\.atomID))
         }
-        let removed = packet.selectedItems.filter { check.atomIDs.contains($0.pointer.atomID) }
+        let kept = ContextPacket.survivors(packet.selectedItems, excluding: check.atomIDs)
+        let associations = packet.associationPointers.filter { !withheld.contains($0.atomID) }
+        let pointerCost = associations.enumerated().reduce(0) {
+            $0 + ContextPacket.associationCost($1.element, first: $1.offset == 0)
+        }
         let budget = ContextBudgetUsage(characterLimit: packet.budget.characterLimit,
-            usedCharacters: packet.budget.usedCharacters - removed.reduce(0) { $0 + $1.characterCount },
-            mandatoryCharacters: packet.budget.mandatoryCharacters - removed.filter(\.mandatory).reduce(0) { $0 + $1.characterCount })
+            usedCharacters: kept.reduce(pointerCost) { $0 + $1.characterCount },
+            mandatoryCharacters: kept.filter(\.mandatory).reduce(0) { $0 + $1.characterCount })
         return ContextPacket(
             generationID: packet.generationID, sourceFingerprint: packet.sourceFingerprint,
-            selectedItems: packet.selectedItems.filter { !check.atomIDs.contains($0.pointer.atomID) },
+            selectedItems: kept,
             expandablePointers: packet.expandablePointers.filter { !withheld.contains($0.atomID) },
             degradedSources: packet.degradedSources + check.unverified,
             budget: budget, receipt: packet.receipt, associationWalkMicroseconds: packet.associationWalkMicroseconds)

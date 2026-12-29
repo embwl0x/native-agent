@@ -87,12 +87,15 @@ public enum GrokBotRoute {
             "status": .string(pending.state), "completed": .bool(pending.state == "answered"),
             "automatic_resend": .bool(false),
             "detail": .string(pending.state == "accepted" ? """
-                Accepted, waiting for Grok. The run started; it has not answered. Its answer arrives by itself as the next turn in this \
+                The webhook accepted it. I haven’t seen an answer from Grok. Its answer arrives by itself as the next turn in this \
                 conversation, so end this turn now without waiting, checking or reading for it. If none comes, Grok Bot may be waiting for the \
                 user to approve the local reply command.
                 """
                 : pending.state == "outcome_unknown" ? "outcome unknown"
                 : pending.state)]
+        if pending.state == "accepted" || pending.state == "answered" {
+            fields["recipient_evidence"] = MessageFacts.evidence("grok_webhook", pending.messageID)
+        }
         if let reply = pending.reply {
             fields["reply"] = .string(reply)
             fields["reply_evidence_id"] = .string(pending.messageID)

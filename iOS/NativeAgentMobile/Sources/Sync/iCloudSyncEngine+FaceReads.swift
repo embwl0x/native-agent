@@ -18,15 +18,23 @@ extension iCloudSyncEngine {
 
     func faceReadFace(page: String, request: FaceReadRequest) async throws -> PartFace {
         let document = DocumentRequest(id: request.id, subject: .pageItem(page: page, item: request.key), pageRead: request)
-        return try await readFacePages(document, structured: true).face
+        let answer = try await readFacePages(document)
+        let decoded = await Task.detached(priority: .userInitiated) {
+            try JSONDecoder().decode(PartFace.self, from: Data(answer.text.utf8))
+        }.result
+        try Task.checkCancellation()
+        guard answer.lifecycle == lifecycleGeneration else { throw CancellationError() }
+        return try decoded.get()
     }
 
     func faceRead(_ request: DocumentRequest) async throws -> String {
-        try await faceReadPresentation(request).text
+        try await readFacePages(request).text
     }
 
     func faceReadPresentation(_ request: DocumentRequest) async throws -> FaceDocumentPresentation {
-        try await readFacePages(request, structured: false)
+        let answer = try await readFacePages(request)
+        guard let face = answer.face else { throw SyncError.persistence("The document has no page presentation.") }
+        return FaceDocumentPresentation(text: answer.text, face: face)
     }
 
     private func faceReadResponse(_ payload: [String: String]) async throws -> [String: String] {
@@ -38,7 +46,8 @@ extension iCloudSyncEngine {
         }
     }
 
-    private func readFacePages(_ request: DocumentRequest, structured: Bool) async throws -> FaceDocumentPresentation {
+    private func readFacePages(_ request: DocumentRequest) async throws -> (text: String, face: PartFace?, lifecycle: UInt64) {
+        let structured = request.pageRead != nil
         let lifecycle = lifecycleGeneration
         let rawRequest = String(decoding: try JSONEncoder().encode(request), as: UTF8.self)
         var cursor = 0
@@ -65,7 +74,7 @@ extension iCloudSyncEngine {
                     : "The Mac document reply does not match this read and revision.")
             }
             chunks.append(page.text)
-            if cursor == 0 && !structured {
+            if cursor == 0 && request.presentation == true {
                 guard let projection = page.face else { throw SyncError.persistence("The Mac did not return this document's page.") }
                 face = projection
             }
@@ -77,19 +86,7 @@ extension iCloudSyncEngine {
                 revision = page.revision
                 continue
             }
-            if structured {
-                let collected = chunks
-                let decoded = await Task.detached(priority: .userInitiated) {
-                    let text = collected.joined()
-                    let face = try JSONDecoder().decode(PartFace.self, from: Data(text.utf8))
-                    return FaceDocumentPresentation(text: text, face: face)
-                }.result
-                try Task.checkCancellation()
-                guard lifecycle == lifecycleGeneration else { throw CancellationError() }
-                return try decoded.get()
-            }
-            guard let face else { throw SyncError.persistence("The document has no page presentation.") }
-            return FaceDocumentPresentation(text: chunks.joined(), face: face)
+            return (chunks.joined(), face, lifecycle)
         }
     }
 }

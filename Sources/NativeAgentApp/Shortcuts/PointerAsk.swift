@@ -11,7 +11,7 @@ import Observation
 
 @MainActor
 @Observable
-final class PointerAsk {
+@safe final class PointerAsk {
     static let shared = PointerAsk()
     static let storageKey = "nativeagent.whatIsThisShortcut"
     static let defaultShortcut = "⌃⌥⌘W"
@@ -44,8 +44,8 @@ final class PointerAsk {
     }
 
     func applyShortcut() {
-        if let hotKeyRef { UnregisterEventHotKey(hotKeyRef) }
-        hotKeyRef = nil
+        if let hotKeyRef = unsafe hotKeyRef { unsafe UnregisterEventHotKey(hotKeyRef) }
+        unsafe hotKeyRef = nil
         refused = nil
         guard Self.isOn else { return }
         let saved = Self.saved
@@ -55,8 +55,8 @@ final class PointerAsk {
             return
         }
         var ref: EventHotKeyRef?
-        let status = AppHotKey.pointer.register(parsed.key, modifiers: parsed.modifiers, into: &ref)
-        guard status == noErr, let ref else {
+        let status = unsafe AppHotKey.pointer.register(parsed.key, modifiers: parsed.modifiers, into: &ref)
+        guard status == noErr, let ref = unsafe ref else {
             refused = saved
             ModuleLog.app("[WhatIsThis] %@ could not be registered: %d", saved, status)
             if toldTaken.insert(saved).inserted {
@@ -67,11 +67,11 @@ final class PointerAsk {
             }
             return
         }
-        hotKeyRef = ref
+        unsafe hotKeyRef = ref
     }
 
     func ask() {
-        guard hotKeyRef != nil, let appModel, !asking else { return }
+        guard unsafe hotKeyRef != nil, let appModel, !asking else { return }
         let point = SystemMacPointerPositionSource().currentPosition()
         asking = true
         Task { @MainActor in

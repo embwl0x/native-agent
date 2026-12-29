@@ -1,4 +1,5 @@
 import Foundation
+import UIKit
 import NativeAgentShared
 
 // Blueprint: | `PhoneLocalSettings.swift` | Owner-declared local controls; signed requests read current owners and use consent sheets for raises |
@@ -46,7 +47,7 @@ enum PhoneSettingWrite: Sendable {
                 "The phone request ended or pairing changed before this effect. Read the current setting before another change.")
         }
         guard !raising || admission.approved else {
-            throw PhoneLocalSetting.failure("This now raises phone sharing authority. Ask again so the phone can show its approval sheet.")
+            throw PhoneLocalSetting.failure("This now raises phone sharing authority. Ask again so the \(PhoneDevice.name) can show its approval sheet.")
         }
     }
 }
@@ -72,8 +73,13 @@ struct PhoneLocalSetting {
         }
     }
 
+    static func openSettings() async throws {
+        guard let url = URL(string: UIApplication.openSettingsURLString) else { throw refusal("\(PhoneDevice.name) Settings has no URL.") }
+        guard await UIApplication.shared.open(url) else { throw failure("\(PhoneDevice.name) Settings could not be opened.") }
+    }
+
     static func boolean(_ value: String) throws -> Bool {
-        guard value == "true" || value == "false" else { throw failure("This phone switch takes true or false.") }
+        guard value == "true" || value == "false" else { throw failure("This switch takes true or false.") }
         return value == "true"
     }
 
@@ -116,7 +122,7 @@ enum PhoneLocalSettings {
         for owner in controls where owner.ownsChildSettings && id.hasPrefix(owner.id + ".") {
             _ = try owner.read()
         }
-        throw PhoneLocalSetting.failure("The phone supplied no control for this id. Read phone.settings for current ids and any owner-read errors.")
+        throw PhoneLocalSetting.failure("This \(PhoneDevice.name) supplied no control for this id. Read phone.settings for current ids and any owner-read errors.")
     }
 
     static func perform(_ request: PhoneRequest, approved: Bool, pairing: String,
@@ -127,7 +133,7 @@ enum PhoneLocalSettings {
         let controls = await controls()
         try authority.check()
         guard let id = request.params["id"] else {
-            guard request.kind == .settingsRead else { throw PhoneLocalSetting.failure("Name the phone setting.") }
+            guard request.kind == .settingsRead else { throw PhoneLocalSetting.failure("Name the \(PhoneDevice.name) setting.") }
             return (["settings": String(decoding: try JSONEncoder().encode(controls.map { $0.row() }), as: UTF8.self)], nil)
         }
         let control = try Self.control(id: id, among: controls)

@@ -44,7 +44,7 @@ final class SharedFolderEvents: Sendable {
         }
     }
 
-    private struct Handle: @unchecked Sendable { let stream: FSEventStreamRef }
+    @safe private struct Handle: @unchecked Sendable { let stream: FSEventStreamRef }
 
     let batches: AsyncStream<Batch>
     let from: UInt64
@@ -57,38 +57,38 @@ final class SharedFolderEvents: Sendable {
         let start = since.map { min($0, current) } ?? current
         let sink = Sink(pair.continuation)
         var context = unsafe FSEventStreamContext(version: 0, info: Unmanaged.passUnretained(sink).toOpaque(), retain: { info in
-            guard let info else { return nil }
+            guard let info = unsafe info else { return nil }
             _ = unsafe Unmanaged<Sink>.fromOpaque(info).retain()
             return unsafe info
         }, release: { info in
-            if let info { unsafe Unmanaged<Sink>.fromOpaque(info).release() }
+            if let info = unsafe info { unsafe Unmanaged<Sink>.fromOpaque(info).release() }
         }, copyDescription: nil)
         let options = FSEventStreamCreateFlags(kFSEventStreamCreateFlagFileEvents | kFSEventStreamCreateFlagIgnoreSelf
             | kFSEventStreamCreateFlagWatchRoot)
         guard let stream = unsafe FSEventStreamCreate(nil, { _, info, count, paths, flags, ids in
             let paths: UnsafeMutableRawPointer? = unsafe paths
-            if let info, let paths {
+            if let info = unsafe info, let paths = unsafe paths {
                 unsafe Unmanaged<Sink>.fromOpaque(info).takeUnretainedValue().receive(count: count, paths: paths, flags: flags, ids: ids)
             }
         }, &context, [folder] as CFArray, start, gathering, options) else { return nil }
         withExtendedLifetime(sink) {}
-        FSEventStreamSetDispatchQueue(stream, DispatchQueue(label: "com.nativeagent.senses.shared-folder", qos: .utility))
-        guard FSEventStreamStart(stream) else {
-            FSEventStreamInvalidate(stream)
-            FSEventStreamRelease(stream)
+        unsafe FSEventStreamSetDispatchQueue(stream, DispatchQueue(label: "com.nativeagent.senses.shared-folder", qos: .utility))
+        guard unsafe FSEventStreamStart(stream) else {
+            unsafe FSEventStreamInvalidate(stream)
+            unsafe FSEventStreamRelease(stream)
             return nil
         }
         batches = pair.stream
         feed = pair.continuation
         from = start
-        handle = Mutex(Handle(stream: stream))
+        handle = unsafe Mutex(Handle(stream: stream))
     }
 
     func cancel() {
         guard let held = handle.withLock({ $0.take() }) else { return }
-        FSEventStreamStop(held.stream)
-        FSEventStreamInvalidate(held.stream)
-        FSEventStreamRelease(held.stream)
+        unsafe FSEventStreamStop(held.stream)
+        unsafe FSEventStreamInvalidate(held.stream)
+        unsafe FSEventStreamRelease(held.stream)
         feed.finish()
     }
 

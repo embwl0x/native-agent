@@ -8,18 +8,25 @@ import NativeAgentShared
 // Blueprint: | `TurnCheckpointWriter.swift` | Serialize continuation checkpoint writes and advance retained receipts |
 
 actor TurnCheckpointWriter {
-    private var record: TurnCheckpoint
+    private(set) var record: TurnCheckpoint
     private let dataRoot: URL
-    private var pendingCalls = 0
+    private(set) var pending: Set<String> = [] {
+        didSet { record.runningStep = pending.isEmpty ? nil : 1 }
+    }
     private(set) var admitsWithdrawal = true
 
     init(record: TurnCheckpoint, dataRoot: URL) {
         self.record = record
         self.dataRoot = dataRoot
-        pendingCalls = record.runningStep == nil ? 0 : 1
+    }
+
+    func restorePending(_ ids: Set<String>) {
+        pending.formUnion(ids)
     }
 
     private func captureTurn(_ turn: Turn) {
+        record.replyChoices = turn.replyChoices?.selections(for: turn) ?? record.replyChoices
+        record.careNumbers = turn[CareNumbers.self]?.shown
         let jobs = turn.outstandingJobs
         record.outstandingJobs = jobs.isEmpty ? nil : jobs
         record.peerSources = turn.peerSteering?.checkpointSources ?? record.peerSources
@@ -29,24 +36,24 @@ actor TurnCheckpointWriter {
 
     @discardableResult
     func capture(prose: String, commentaryCharacters: Int, log: [JSONValue],
-                 startingCalls: Int = 0, turn: Turn) -> (saved: TurnCheckpoint, unsaved: String?) {
+                 starting: Set<String> = [], turn: Turn) -> TurnCheckpoint? {
         record.log = log
         record.keptProse = prose
         record.workingCommentaryCharacters = commentaryCharacters
-        pendingCalls += startingCalls
-        record.runningStep = pendingCalls > 0 ? 1 : nil
+        pending.formUnion(starting)
         captureTurn(turn)
-        let unsaved = persist()
-        return (record, unsaved)
+        return persist() == nil ? record : nil
     }
 
     @discardableResult
-    func receiptWritten(turn: Turn) -> Bool {
-        pendingCalls = max(0, pendingCalls - 1)
-        record.runningStep = pendingCalls > 0 ? 1 : nil
-        record.replyChoices = turn.replyChoices?.selections(for: turn) ?? record.replyChoices
+    func receiptWritten(_ invocation: String, turn: Turn) -> Bool {
+        pending.remove(invocation)
         captureTurn(turn)
         return persist() == nil
+    }
+
+    func saveForClaim() throws {
+        if let failure = persist() { throw ChatOrchestrationError.underlying(failure) }
     }
 
     func confirmDelivery(_ runs: Set<String>) throws -> (ids: Set<String>, saved: TurnCheckpoint) {
@@ -67,11 +74,10 @@ actor TurnCheckpointWriter {
         return (ids, record)
     }
 
-    func messagesBound() throws {
-        var proposed = record
-        proposed.pendingMessageRuns = nil
-        proposed.messagesConfirmedAt = nil
-        if let failure = persist(proposed) { throw ChatOrchestrationError.underlying(failure) }
+    func messagesBound() {
+        record.pendingMessageRuns = nil
+        record.messagesConfirmedAt = nil
+        persist()
     }
 
     var withdrawsUnstarted: Bool { record.withdrawsUnstarted == true }
@@ -104,15 +110,20 @@ actor TurnCheckpointWriter {
         _ = persist(record, dataRoot: dataRoot)
     }
 
+    private static func report(_ words: String, record: TurnCheckpoint) {
+        TurnTraceBus.fire(TurnTraceEvent(turnId: record.turnId, kind: "turn.checkpoint_failed", sessionId: record.sessionId,
+            surface: record.surface, payload: .object(["cause": .string(TurnTraceRedactor.redactText(words))]), turn: nil),
+            on: TurnTraceContext.bus ?? .shared)
+    }
+
     static func persist(_ record: TurnCheckpoint, dataRoot: URL) -> String? {
         do {
             try record.write(dataRoot: dataRoot)
             return nil
         } catch {
             let owner = "chat/session_state/\(record.sessionId)/turn-\(record.turnId).json"
-            let words = "This turn's checkpoint was not written to \(owner): \(error.localizedDescription). "
-                + "The turn runs; a relaunch before it finishes will not resume it."
-            nativeLog("[turns] %@", words)
+            let words = "This turn's checkpoint was not written to \(owner): \(error.localizedDescription)"
+            report(words, record: record)
             return words
         }
     }

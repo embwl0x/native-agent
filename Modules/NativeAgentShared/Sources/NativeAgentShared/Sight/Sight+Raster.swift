@@ -16,11 +16,21 @@ extension Sight {
         }
     }
 
+    @concurrent public static func look(image: Data, holding area: CGRect, maximumPixels: Int) async throws -> (frame: CGImage, detail: CGImage) {
+        guard let source = Raster.Original.bytes(image).open() else { throw undrawn }
+        let seen = try Raster.open(.bytes(image), source, maximumPixels: maximumPixels, at: nil)
+        let side = Int(max(seen.shape.width, seen.shape.height))
+        let frame = try await looked(seen, at: seen.first, area: whole, side: side).image
+        try Task.checkCancellation()
+        return (frame, try part(area, of: frame))
+    }
+
     @concurrent public static func look(image: Data, at moment: Double?, area: CGRect, side: Int, interval: Range<Double>?,
-                                        maximumPixels: Int) async throws -> Sight {
-        guard let source = CGImageSourceCreateWithData(image as CFData, nil) else { throw undrawn }
+                                        maximumPixels: Int, firstIfCropped: Bool = false) async throws -> Sight {
+        guard let source = Raster.Original.bytes(image).open() else { throw undrawn }
         let seen = try Raster.open(.bytes(image), source, maximumPixels: maximumPixels, at: moment)
-        return try await looked(seen, at: moment, area: area, side: side, interval: interval)
+        let at = firstIfCropped && area != whole && moment == nil ? seen.first : moment
+        return try await looked(seen, at: at, area: area, side: side, interval: interval)
     }
 }
 
@@ -31,8 +41,8 @@ struct Raster: Paged {
 
         func open() -> CGImageSource? {
             switch self {
-            case .file(let url): CGImageSourceCreateWithURL(url as CFURL, nil)
-            case .bytes(let data): CGImageSourceCreateWithData(data as CFData, nil)
+            case .file(let url): CGImageSourceCreateWithURL(url as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary)
+            case .bytes(let data): CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary)
             }
         }
     }
@@ -85,7 +95,7 @@ struct Raster: Paged {
             let size = try Self.dimensions(source, index, maximumPixels)
             let longest = Int(max(size.width, size.height))
             let limit = area == Sight.whole ? min(side, longest) : longest
-            guard let image = TranscriptAttachmentPreview.thumbnail(from: source, index: index, maxDimension: limit) else { throw Sight.undrawn }
+            guard let image = TranscriptAttachmentPreview.thumbnail(from: source, index: index, maxDimension: limit, caching: false) else { throw Sight.undrawn }
             return try Sight.part(area, of: image)
         }
     }
@@ -99,9 +109,9 @@ private struct GIFAnimation: TimedPictures {
     let first = 0.0
     let unit = "frame"
     var count: Int { starts.count }
-    var extent: String { String(format: "%.2f seconds", seconds) }
+    var extent: String { unsafe String(format: "%.2f seconds", seconds) }
     func holds(_ at: Double) -> Bool { at >= 0 && at <= seconds }
-    func name(_ at: Double) -> String { String(format: "%.2fs", at) }
+    func name(_ at: Double) -> String { unsafe String(format: "%.2fs", at) }
     var moments: [Double] { count <= Sight.onSheet ? starts : Sight.samples(0..<seconds, count: Sight.onSheet) }
 
     @concurrent func frames(at moments: [Double], area: CGRect, side: Int) async throws -> [(image: CGImage, at: Double)] {

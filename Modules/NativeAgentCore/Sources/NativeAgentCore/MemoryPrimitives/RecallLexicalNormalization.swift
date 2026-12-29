@@ -52,22 +52,27 @@ public enum RecallLexicalNormalization {
     }
 
     public static func tellingWords(_ text: String) -> [String] {
-        let joining = grammar.withLock { grammar in
+        let joining = joiningWords(text, and: [.number])
+        return words(text.lowercased()).filter { $0.utf8.count >= 4 && !joining.contains($0) }
+    }
+
+    public static func joiningWords(_ text: String, and more: Set<NLTag> = []) -> Set<String> {
+        let classes = joiningClasses.union(more)
+        return grammar.withLock { grammar in
             var joining = Set<String>()
             grammar.string = text
             grammar.enumerateTags(in: text.startIndex..<text.endIndex, unit: .word, scheme: .lexicalClass,
                                   options: [.omitPunctuation, .omitWhitespace]) { tag, range in
-                switch tag {
-                case .pronoun?, .determiner?, .particle?, .preposition?, .number?, .conjunction?, .interjection?, .classifier?, .adverb?:
-                    joining.formUnion(words(text[range].lowercased()))
-                default: break
-                }
+                if let tag, classes.contains(tag) { joining.formUnion(words(text[range].lowercased())) }
                 return true
             }
             return joining
         }
-        return words(text.lowercased()).filter { $0.utf8.count >= 4 && !joining.contains($0) }
     }
+
+    private static let joiningClasses: Set<NLTag> = [
+        .pronoun, .determiner, .particle, .preposition, .conjunction, .interjection, .classifier, .adverb,
+    ]
 
     private static let grammar = Mutex(NLTagger(tagSchemes: [.lexicalClass]))
 

@@ -146,7 +146,6 @@ public struct Pursuit: Sendable, Equatable {
 
     public func validationError() -> String? {
         if why.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return "pursuit: 'why' is required" }
-        if aim.unless == nil { return "pursuit: the aim needs 'unless', what would end it unmet" }
         if let e = evidence.validationError() { return e }
         return nil
     }

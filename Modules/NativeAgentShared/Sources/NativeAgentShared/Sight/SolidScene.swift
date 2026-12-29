@@ -24,7 +24,7 @@ public final class SolidScene {
         } else { loaded = try SCNScene(url: file) }
         let model = SCNNode()
         for node in loaded.rootNode.childNodes { model.addChildNode(node) }
-        model.enumerateHierarchy { node, _ in (node.light, node.camera) = (nil, nil) }
+        unsafe model.enumerateHierarchy { node, _ in (node.light, node.camera) = (nil, nil) }
         if type == "stl" { model.simdOrientation = simd_quatf(angle: -.pi / 2, axis: [1, 0, 0]) }
         let upright = SCNNode()
         upright.addChildNode(model)

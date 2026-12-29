@@ -41,8 +41,10 @@ public extension MacChatTurnPresentationPort {
         heardTo: HeardTo? = nil,
         draftRevision: DraftRevision? = nil,
         answerIsHeard: Bool = false,
+        interruptedReading: TalkPlayback.Pause? = nil,
         spokenExchange: SpokenExchange? = nil,
         cardShown: String? = nil,
+        viewpoint: MessageViewpoint? = nil,
         cardAnswer: Bool = false,
         stillCurrent: (@MainActor () async throws -> String?)? = nil,
         userMessageID: String? = nil
@@ -58,37 +60,8 @@ public extension MacChatTurnPresentationPort {
         }
         let userMessageID = userMessageID.flatMap { UUID(uuidString: $0) == nil ? nil : $0 } ?? UUID().uuidString
         if !hideUserBubble, origin == nil, draftRevision == nil, UserMessageIntentSignals.isControlHandoff(text) {
-            guard knownChatSessionIDs.contains(targetSessionId),
-                  !requireActiveSession || activeChatSessionId == targetSessionId else {
-                return MacChatStartedTurn(
-                    acceptance: rejectMacChatTurn("That chat session is no longer available. Your message was not sent."),
-                    task: nil
-                )
-            }
-            let activity = macChatTurns.lifecycle(for: targetSessionId)?.presentation.currentAction
-            var handoffTurn = TurnRequest(message: text, sessionID: targetSessionId, surface: "chat",
-                envelope: TurnEnvelope.personOnMac("mac_ui:handoff")).turn(dataRoot: macChatTurns.dataRoot)
-                .with(\.rows.pinnedUserMessageID, userMessageID).with(\.rows.inHand, inHand).with(\.rows.heardTo, heardTo)
-            handoffTurn[MessageDelivery.Taken.self] = true
-            do {
-                _ = try await macChatClient.enqueueUserMessage(message: text, sessionId: targetSessionId, persona: nil, surface: "chat",
-                                                               awaitingConsumption: false, turn: handoffTurn)
-            } catch let standing as TurnRunner.ArrivalStands {
-                return MacChatStartedTurn(acceptance: .accepted(sessionId: targetSessionId), task: nil, turnId: standing.turnID)
-            } catch { ModuleLog.app("[chat] handoff message not saved before release: %@", error.localizedDescription) }
-            await releaseControlForHandoff(sessionId: targetSessionId) {
-                self.cancelICloudChatTurnForControlHandoff(sessionId: targetSessionId)
-            }
-            let reply = UserMessageIntentSignals.controlHandoffReply(lastActivity: activity)
-            presentMacChatTurn(.status(reply))
-            let task = Task { @MainActor [handoffTurn] in
-                do {
-                    try await recordMacControlHandoff(text: text, reply: reply, sessionId: targetSessionId, turn: handoffTurn)
-                } catch {
-                    presentMacChatTurn(.status("Control released, but the handoff could not be saved: \(error.localizedDescription)"))
-                }
-            }
-            return MacChatStartedTurn(acceptance: .accepted(sessionId: targetSessionId), task: task)
+            return await startControlHandoff(text, in: targetSessionId, requireActiveSession: requireActiveSession,
+                                             userMessageID: userMessageID, inHand: inHand, heardTo: heardTo, viewpoint: viewpoint)
         }
         let reservation = macChatTurns.reserveTurn(sessionId: targetSessionId)
         var handedOff = false
@@ -114,11 +87,13 @@ public extension MacChatTurnPresentationPort {
         if let continuation { turn.macContinuation = continuation }
         if let renderer { turn[FacePresentationPart.self] = renderer }
         turn.rows.inHand = inHand
-        turn.rows.heardTo = heardTo
+        turn.rows.heardTo = interruptedReading == nil ? heardTo : heardTo?.asking(userMessageID)
         turn.rows.draftRevision = draftRevision
         turn.answerIsHeard = answerIsHeard
+        if let interruptedReading { turn[ReadAloud.Interruption.self] = interruptedReading }
         turn[ReadAloud.Timing.self] = ReadAloud.Timing(turn: turn, exchange: spokenExchange)
         turn.cardShown = cardShown
+        turn.rows.viewpoint = hideUserBubble || cardAnswer ? nil : viewpoint?.checked(in: targetSessionId)
         let registered = ScopedWaiter()
         let arrival: TurnArrival = {
             var arrival = TurnArrival(words: trimmed, attachments: attachments, surface: "chat",
@@ -127,28 +102,8 @@ public extension MacChatTurnPresentationPort {
             if !cardAnswer { arrival.registered = registered }
             return arrival
         }()
-        await awaitPendingCancelFlagWrite(for: targetSessionId)
-        let repairAvailable = await repairChatTurnLifecyclesIfNeeded(
-            knownSessionIds: knownChatSessionIDs
-        ) { identity in
-            await self.readCanonicalChatTurnTerminalProof(identity: identity)
-        }
-        guard repairAvailable else {
-            let rejection = rejectMacChatTurn(
-                "Chat could not start safely because lifecycle recovery is unavailable"
-            )
-            return MacChatStartedTurn(acceptance: rejection, task: nil)
-        }
-        guard knownChatSessionIDs.contains(targetSessionId) else {
-            let rejection = rejectMacChatTurn(
-                "That chat session is no longer available. Your message was not sent."
-            )
-            return MacChatStartedTurn(acceptance: rejection, task: nil)
-        }
-        if let expected = expectedSelection ?? (requireActiveSession ? targetSessionId : nil), activeChatSessionId != expected {
-            let rejection = rejectMacChatTurn(
-                "The active chat changed before send. Your message was not sent."
-            )
+        if let rejection = await chatAdmissionRejection(targetSessionId, expectedSelection: expectedSelection,
+                                                        requireActiveSession: requireActiveSession) {
             return MacChatStartedTurn(acceptance: rejection, task: nil)
         }
         var expectedTail: String?
@@ -185,21 +140,6 @@ public extension MacChatTurnPresentationPort {
         let card = cardAnswer ? AsyncStream<MacChatAdmissionReceipt>.makeStream(bufferingPolicy: .bufferingOldest(1)) : nil
         let report = card?.continuation
         let accepted = MacChatTurnAcceptance.accepted(sessionId: targetSessionId)
-        func started(_ task: Task<Void, Never>) async -> MacChatStartedTurn {
-            guard let card else {
-                await registered.park()
-                return .init(acceptance: accepted, task: task)
-            }
-            let outcome = Task {
-                var pending = card.stream.makeAsyncIterator()
-                return await pending.next()
-            }
-            return await withTaskCancellationHandler {
-                let admitted: MacChatAdmissionReceipt = await outcome.value
-                    ?? (MacChatTurnAcceptance.rejected(message: "The card's turn stopped before admission."), nil)
-                return .init(acceptance: admitted.acceptance, task: task, turnId: admitted.turn)
-            } onCancel: { task.cancel() }
-        }
         guard let generation = reservation else {
             let task = Task { @MainActor in
                 defer { registered.resume() }
@@ -207,7 +147,7 @@ public extension MacChatTurnPresentationPort {
                                          arrival: arrival, identity: identity, turn: held, report: report)
             }
             handedOff = true
-            return await started(task)
+            return await started(task, card: card, registered: registered, accepted: accepted)
         }
         if let rejection = await beginMacChatTurn(identity: identity, generation: generation, turn: held) {
             return MacChatStartedTurn(acceptance: .rejected(message: rejection), task: nil)
@@ -235,7 +175,90 @@ public extension MacChatTurnPresentationPort {
             }
         }
         handedOff = true
-        return await started(task)
+        return await started(task, card: card, registered: registered, accepted: accepted)
+    }
+
+    @MainActor
+    private func startControlHandoff(_ text: String, in targetSessionId: String, requireActiveSession: Bool,
+                                     userMessageID: String, inHand: InHand?, heardTo: HeardTo?, viewpoint: MessageViewpoint?) async -> MacChatStartedTurn {
+        guard knownChatSessionIDs.contains(targetSessionId),
+              !requireActiveSession || activeChatSessionId == targetSessionId else {
+            return MacChatStartedTurn(
+                acceptance: rejectMacChatTurn("That chat session is no longer available. Your message was not sent."),
+                task: nil
+            )
+        }
+        let activity = macChatTurns.lifecycle(for: targetSessionId)?.presentation.currentAction
+        var handoffTurn = TurnRequest(message: text, sessionID: targetSessionId, surface: "chat",
+            envelope: TurnEnvelope.personOnMac("mac_ui:handoff")).turn(dataRoot: macChatTurns.dataRoot)
+            .with(\.rows.pinnedUserMessageID, userMessageID).with(\.rows.inHand, inHand).with(\.rows.heardTo, heardTo)
+        handoffTurn.rows.viewpoint = viewpoint?.checked(in: targetSessionId)
+        handoffTurn[MessageDelivery.Taken.self] = true
+        do {
+            _ = try await macChatClient.enqueueUserMessage(message: text, sessionId: targetSessionId, persona: nil, surface: "chat",
+                                                           awaitingConsumption: false, turn: handoffTurn)
+        } catch let standing as TurnRunner.ArrivalStands {
+            return MacChatStartedTurn(acceptance: .accepted(sessionId: targetSessionId), task: nil, turnId: standing.turnID)
+        } catch { ModuleLog.app("[chat] handoff message not saved before release: %@", error.localizedDescription) }
+        await releaseControlForHandoff(sessionId: targetSessionId) {
+            self.cancelICloudChatTurnForControlHandoff(sessionId: targetSessionId)
+        }
+        let reply = UserMessageIntentSignals.controlHandoffReply(lastActivity: activity)
+        presentMacChatTurn(.status(reply))
+        let task = Task { @MainActor [handoffTurn] in
+            do {
+                try await recordMacControlHandoff(text: text, reply: reply, sessionId: targetSessionId, turn: handoffTurn)
+            } catch {
+                presentMacChatTurn(.status("Control released, but the handoff could not be saved: \(error.localizedDescription)"))
+            }
+        }
+        return MacChatStartedTurn(acceptance: .accepted(sessionId: targetSessionId), task: task)
+    }
+
+    @MainActor
+    private func chatAdmissionRejection(_ targetSessionId: String, expectedSelection: String?,
+                                        requireActiveSession: Bool) async -> MacChatTurnAcceptance? {
+        await awaitPendingCancelFlagWrite(for: targetSessionId)
+        let repairAvailable = await repairChatTurnLifecyclesIfNeeded(
+            knownSessionIds: knownChatSessionIDs
+        ) { identity in
+            await self.readCanonicalChatTurnTerminalProof(identity: identity)
+        }
+        guard repairAvailable else {
+            return rejectMacChatTurn(
+                "Chat could not start safely because lifecycle recovery is unavailable"
+            )
+        }
+        guard knownChatSessionIDs.contains(targetSessionId) else {
+            return rejectMacChatTurn(
+                "That chat session is no longer available. Your message was not sent."
+            )
+        }
+        if let expected = expectedSelection ?? (requireActiveSession ? targetSessionId : nil), activeChatSessionId != expected {
+            return rejectMacChatTurn(
+                "The active chat changed before send. Your message was not sent."
+            )
+        }
+        return nil
+    }
+
+    @MainActor
+    private func started(_ task: Task<Void, Never>, card: (stream: AsyncStream<MacChatAdmissionReceipt>,
+                         continuation: AsyncStream<MacChatAdmissionReceipt>.Continuation)?,
+                         registered: NativeAgentShared.ScopedWaiter, accepted: MacChatTurnAcceptance) async -> MacChatStartedTurn {
+        guard let card else {
+            await registered.park()
+            return .init(acceptance: accepted, task: task)
+        }
+        let outcome = Task {
+            var pending = card.stream.makeAsyncIterator()
+            return await pending.next()
+        }
+        return await withTaskCancellationHandler {
+            let admitted: MacChatAdmissionReceipt = await outcome.value
+                ?? (MacChatTurnAcceptance.rejected(message: "The card's turn stopped before admission."), nil)
+            return .init(acceptance: admitted.acceptance, task: task, turnId: admitted.turn)
+        } onCancel: { task.cancel() }
     }
 
     @MainActor

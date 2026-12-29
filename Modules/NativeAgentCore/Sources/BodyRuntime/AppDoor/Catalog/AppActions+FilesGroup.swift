@@ -15,13 +15,13 @@ extension AppActions {
         .fold("image_generate", "chat"),
 
         .fold("read_file", "files", """
-            Compare images side by side with paths or folder path + sheet:true. Hear movies and sound. at picks second, page from 1 or angle. \
+            Pictures via paths or folder + sheet:true. sheet://id whole, /next, /N original. Sound. at picks second, page from 1 or angle. \
             interval:[start,end] samples seconds. crop:[x,y,w,h] in fractions from top left. query finds lines, PDF pages or Word paragraphs. \
             Check unread and next. tail:true reads last lines. position follows text
-            """, read: true, brief: "Images together via paths or folder + sheet:true. query finds text, tail reads last lines",
+            """, read: true, brief: "Read paths together. Pictures compare. query finds text, tail reads last lines",
               answer: ["content", "excerpt", "files", "records", "sense_page"]),
         .fold("list_dir", "files", """
-            Folders, /Volumes or ~/Library/CloudStorage. recursive:true with name_contains or pictures:true searches trees including ~. \
+            Folders, /Volumes, ~/Library/CloudStorage. recursive:true with name_contains or pictures:true (read sheet) under ~. \
             sort:newest by creation, added by arrival, size by allocation
             """, read: true, brief: "Search names or pictures under ~, newest by creation, size by allocation", answer: ["entries"]),
         .fold("file_info", "files", "Read a file's details without following the final symbolic link", read: true),

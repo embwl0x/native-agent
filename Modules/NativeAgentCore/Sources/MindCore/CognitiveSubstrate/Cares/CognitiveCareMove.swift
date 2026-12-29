@@ -14,9 +14,13 @@ public struct CognitiveCareMove: Sendable, Equatable {
     public var attended: UUID?
     public var question: String?
     public var outside: String?
+    public var again = false
+    package var look: CognitiveCare.Look?
+    public var unless: String?
     public var folds = false
     public var answered: String?
     public var which: String?
+    package var shown: [UUID: [UUID]] = [:]
     public var stance: String?
     public var because: String?
     public var rests = false
@@ -27,9 +31,12 @@ public struct CognitiveCareMove: Sendable, Equatable {
         self.source = source
     }
 
-    var identity: UUID {
-        StableHash.sha256UUID(utf8: ["care.move", source, care ?? "", attended?.uuidString ?? "", question ?? "", outside ?? "", answered ?? "",
-            which ?? "", stance ?? "", because ?? "", "\(folds) \(rests) \(letsGo)"].joined(separator: "\u{1F}"))
+    package var identity: UUID {
+        var fields: [String] = ["care.move", source, care ?? "", attended?.uuidString ?? "", question ?? "", outside ?? "", answered ?? "",
+            which ?? "", stance ?? "", because ?? "", "\(folds) \(rests) \(letsGo)"]
+        if again { fields.append("again") }
+        if let unless { fields.append("unless:" + unless) }
+        return StableHash.sha256UUID(utf8: fields.joined(separator: "\u{1F}"))
     }
 
     package var changesQuestionOrStance: Bool { question != nil || answered != nil || stance != nil || rests }
@@ -46,24 +53,30 @@ public struct CognitiveCareMove: Sendable, Equatable {
 public enum CognitiveCareMoveRefusal: Error, Sendable, Equatable, CustomStringConvertible {
     case noCare(String)
     case root(String)
-    case whichQuestion([String])
+    case whichQuestion(UUID, [CognitiveCare.Question])
     case sameQuestion(String)
+    case needsQuestion
 
     public var reason: String {
         switch self {
         case .noCare: "no_such_care"
         case .root: "root_care"
         case .whichQuestion: "which_question"
+        case .needsQuestion: "no_question_for_again"
         case .sameQuestion: "same_question"
         }
     }
 
-    public var description: String {
+    public var description: String { description(numberedBy: nil) }
+
+    package func description(numberedBy numbers: CareNumbers?) -> String {
         switch self {
         case .noCare(let words): "I found no care called \"\(words)\". Use its full title"
         case .root(let about): "I can’t let go of a root like \(about) this way"
-        case .whichQuestion(let open) where open.isEmpty: "I have no open question on that care"
-        case .whichQuestion(let open): "I need \"which\" to name an open question by number or words. Open: " + open.joined(separator: " | ")
+        case .whichQuestion(_, let open) where open.isEmpty: "I have no open question on that care"
+        case .whichQuestion(let id, let open):
+            "Use the number shown in this turn or the question’s words. Open: " + CognitiveCare.told(open, on: id, numberedBy: numbers).joined(separator: " | ")
+        case .needsQuestion: "For another try I need a question to keep on a care of my own"
         case .sameQuestion(let told): "That closes the question it asks next: \(told). Leave out \"outside\" and \"folds\", or ask a different next question"
         }
     }

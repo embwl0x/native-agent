@@ -58,7 +58,9 @@ final class BodyFaceTranscripts {
         await maker.forget(session)
     }
 
-    func handle(_ act: FaceAct) async throws -> FaceActReply? {
+    func holds(_ id: UUID) -> Bool { subscribers[id] != nil }
+
+    func handle(_ act: FaceAct) async throws -> FaceActReply {
         switch act {
         case .readConversation(let ask): return .conversation(try await answer(ask))
         case .visibleReplies(let receipt):
@@ -101,7 +103,7 @@ final class BodyFaceTranscripts {
             }
             return .observation(id: id)
         case .unobserve(let id):
-            guard let session = subscribers.removeValue(forKey: id) else { return nil }
+            guard let session = subscribers.removeValue(forKey: id) else { throw FaceWireError.invalidFeedOrder }
             await engine.face.leave(id)
             if !subscribers.values.contains(session), let task = observations.removeValue(forKey: session) {
                 task.cancel()
@@ -109,7 +111,7 @@ final class BodyFaceTranscripts {
                 await letGo(session)
             }
             return .acknowledged
-        default: return nil
+        default: throw FaceWireError.invalidFeedOrder
         }
     }
 
@@ -125,7 +127,7 @@ final class BodyFaceTranscripts {
         let matters = try await person.matters()
         var saved = messages.last { $0.id == entered && $0.role == "assistant" }
         var lookedUp = saved != nil
-        let names = Self.names(of: [entered], in: messages)
+        let names = Self.replies([entered], in: messages).names
         var matched = false
         for matter in matters {
             let evidence = matter.evidence.filter { $0.source.hasPrefix(Matter.conversations) }
@@ -154,15 +156,10 @@ final class BodyFaceTranscripts {
         sights[receipt.reader] = receipt.session
         let messages = engine.transcripts.displayedTranscript(for: receipt.session).messages
         let live = engine.turns.streamingBubbleID(for: receipt.session)
-        var ended = receipt.ended ?? []
-        if !ended.isEmpty {
-            for message in messages where message.role != "assistant" || message.id == live || message.macChatPartial {
-                ended.remove(message.id)
-            }
-        }
-        InFront.shared.show(receipt.session, messages: Self.names(of: receipt.messages, in: messages), ended: ended, reader: receipt.reader)
+        let replies = Self.replies(receipt.messages, in: messages, ended: receipt.ended ?? [], live: live)
+        InFront.shared.show(receipt.session, messages: replies.names, ended: replies.ended, reader: receipt.reader)
         let painted = receipt.painted ?? receipt.messages
-        guard let message = messages.last(where: { $0.role == "assistant" }), painted.contains(message.id) else { return }
+        guard let message = replies.newest, painted.contains(message.id) else { return }
         let writing = live == message.id
             ? engine.transcripts.streamingTailBox(forMessage: message.id).content : nil
         await TurnFirstRenderRegistry.shared.observeFirstRender(role: message.role, content: writing ?? message.content,
@@ -170,14 +167,23 @@ final class BodyFaceTranscripts {
             observedBy: "NativeAgentFace.TranscriptDocumentView")
     }
 
-    private static func names(of replies: Set<String>, in messages: [ChatMessage]) -> Set<String> {
-        guard !replies.isEmpty else { return [] }
-        var names = replies, runs: Set<String> = []
-        for message in messages.reversed() where message.role == "assistant" {
+    private static func replies(_ visible: Set<String>, in messages: [ChatMessage], ended: Set<String> = [], live: String? = nil)
+        -> (names: Set<String>, ended: Set<String>, newest: ChatMessage?) {
+        var names = visible, ended = ended, runs: Set<String> = []
+        var newest: ChatMessage?
+        for message in messages.reversed() {
+            let assistant = message.role == "assistant"
+            if !ended.isEmpty, !assistant || message.id == live || message.macChatPartial { ended.remove(message.id) }
+            guard assistant else { continue }
+            if newest == nil { newest = message }
+            if visible.isEmpty {
+                if ended.isEmpty { break }
+                continue
+            }
             let isLast = message.runId.map { runs.insert($0).inserted } ?? true
-            if isLast, replies.contains(message.id) { names.formUnion([message.runId, message.metadata?.turnTraceId].compactMap { $0 }) }
+            if isLast, visible.contains(message.id) { names.formUnion([message.runId, message.metadata?.turnTraceId].compactMap { $0 }) }
         }
-        return names
+        return (names, ended, newest)
     }
 
     private func export(_ request: ConversationExportRequest) async throws -> FaceActReply {

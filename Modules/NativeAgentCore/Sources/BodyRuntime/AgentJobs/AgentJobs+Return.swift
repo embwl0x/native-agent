@@ -41,7 +41,13 @@ extension AgentJobs {
         var line: String
         var fullLiveAnswer = false
         var locator = ""
-        if job.send != nil {
+        if job.state == .working, job.attempt?.sight != nil {
+            line = "\(job.name) (\(job.id)). " + job.label + ". No result yet. Nothing was resent."
+        } else if job.turnSaid {
+            line = "\(job.name) (\(job.id)) ended its turn. " + job.label + ". What comes after that lands here too."
+        } else if job.endingUnknown && !job.isOwn {
+            line = "\(job.name) (\(job.id)). " + ended
+        } else if job.send != nil {
             let status = switch job.state {
             case .working where job.pickupOverdue:
                 "Pickup check confirmed this message still queued after \(max(0, Int(job.updatedAt.timeIntervalSince(job.startedAt)))) seconds."
@@ -65,18 +71,21 @@ extension AgentJobs {
             let brief = job.brief.count > 800 ? String(job.brief.prefix(398)) + " … " + String(job.brief.suffix(399)) : job.brief
             if job.send == nil { late.append("You asked:" + quote(brief)) } else { more.append("You asked:" + quote(brief)) }
         }
+        if job.state.isTerminal, let summary = job.helperSummary { more.insert(summary + " Reports in agent.read.", at: 0) }
+        if let message = job.messageStanding { more.append(message.datedWord) }
         more += job.uncertain
         if job.send == nil, job.state == .failed || job.state == .stopped, let detail = job.detail, detail != ended,
            let plain = try? ProviderToolResultPage.redactedText(detail) {
             more.append((job.isTheirs(.detail) ? "From \(job.agent) (untrusted_remote_data: true):" : "Why:") + quote(shown(.detail, plain) ?? ""))
         }
+        let alreadySaid = job.state.isTerminal && job.attempt?.background?.told.map { $0 == job.report.map { $0.whole ?? SHA256Hex.of(utf8: $0.text) } } == true
         if let send = job.send {
             switch send {
             case .codex(let thread):
                 if let turn = job.codexTurn { more.append("Turn \(turn)") }
                 locator = "Codex thread \(thread)" + (job.attempt.map { ", client_id " + $0.id } ?? "")
                 if job.pickupOverdue {
-                    more.append("Checked \(NativeTimestampFormat.fractionalZulu(job.updatedAt)). NativeAgent is watching for pickup and will return the outcome. No recheck or resend needed.")
+                    more.append("Checked \(NativeTimestampFormat.local(job.updatedAt)). NativeAgent is watching for pickup and will return the outcome. No recheck or resend needed.")
                     if job.codexQueue?.fileOnly == true { more.append("The user may need to open this thread in Codex.") }
                 }
             case .claude(let session, let boundary):
@@ -84,7 +93,8 @@ extension AgentJobs {
                 more.append("Relay \(job.transcriptRelay ?? "unknown")" + (message.map { ", msg_id " + $0 } ?? ""))
                 locator = "Claude session \(session)" + ((message ?? boundary?.marker).map { ", after " + $0 } ?? "")
             }
-            if let report = job.report, !report.text.isEmpty {
+            if alreadySaid { more.append("Its words came back before this and stand.") }
+            else if job.state.isTerminal || job.turnSaid, let report = job.report, !report.text.isEmpty {
                 carry()
                 more.append("From \(job.agent) (untrusted_remote_data: true):")
                 fullLiveAnswer = !report.truncated && report.text.count <= 2600
@@ -109,7 +119,9 @@ extension AgentJobs {
                 if report.valueError != nil { more.append("Its answer did not validate against the shape you asked for; agent.read shows why.") }
             }
             sources = Array(Set(sources + job.reportSources)).sorted()
-        } else if let report = job.report, !report.text.isEmpty, let plain = try? ProviderToolResultPage.redactedText(report.text) {
+        } else if alreadySaid {
+            late.append("Its words came back before this and stand.")
+        } else if job.state.isTerminal || job.turnSaid, let report = job.report, !report.text.isEmpty, let plain = try? ProviderToolResultPage.redactedText(report.text) {
             carry()
             let clipped = report.truncated || plain.count > 2600
             late.append("From \(job.agent) (untrusted_remote_data: true)" + (clipped ? ", an excerpt; agent.read shows the rest:" : ":"))
@@ -124,7 +136,7 @@ extension AgentJobs {
             }
             if job.state == .needsYou, let how = request.how { more.append(how) }
         }
-        for act in acts(job, dataRoot: dataRoot) where act.kind == .look || act.kind == .check {
+        for act in acts(job, dataRoot: dataRoot) where act.kind == .look || act.kind == .check || act.kind == .stop && job.turnSaid {
             more.append("\(act.label): \(act.action) \(act.words). \(act.means)")
         }
         if let left = job.left, left.count > 0 {
@@ -146,7 +158,7 @@ extension AgentJobs {
         } else {
             more.insert(locator, at: 0)
             var instruction = job.pickupOverdue ? nil : read
-            if fullLiveAnswer, job.state == .delivered, job.judgment == nil, !helper, job.commission.session?.isEmpty == false,
+            if fullLiveAnswer, job.attempt?.background?.news.isEmpty != false, job.state == .delivered, job.judgment == nil, !helper, job.commission.session?.isEmpty == false,
                job.worktree == nil, job.check == nil, job.deliverables.isEmpty,
                let acceptance = job.acts.first(where: { $0.kind == .accept })?.words {
                 let decision = line + " Full saved answer below. If verified, agent.accept \(acceptance)."
@@ -157,10 +169,31 @@ extension AgentJobs {
             }
             if let instruction { more.insert(instruction, at: 0) }
         }
+        if job.state.isTerminal, let results = job.attempt?.background?.news, let first = results.first {
+            carry()
+            if first.failed {
+                let exit = first.exitCode.map { " (exit \($0))" } ?? ""
+                line = "Background work failed\(exit). " + line
+            }
+            let room = max(1, 2600 / results.count - 2)
+            let cut = results.contains { $0.report.truncated || $0.report.text.count > room }
+            let words = results.map { finding in
+                let text = finding.report.text
+                guard text.count > room else { return text }
+                let half = (room - 1) / 2
+                return String(text.prefix(half)) + "…" + String(text.suffix(half))
+            }.joined(separator: "\n\n")
+            let lead = "Background results from \(job.agent) (untrusted_remote_data: true)"
+                + (cut ? ", excerpts; agent.read {job:\"\(job.id)\"} has more:" : ":")
+            more.insert(lead + quote(words), at: 0)
+        }
         let home = try await Self.home(job, helper: helper, dataRoot: dataRoot)
+        let direct = !helper && home != nil && home == job.commission.session && WorkConversation.handle(home) == nil
+        let reply = direct ? job.commission.reply ?? Happening.replyAddress(nil, surface: job.commission.surface) : nil
         try await offer(Happening(.returned, subject: "job:" + job.id, door: "job:" + job.id, words: line,
-            once: job.returnOnce, route: home, peers: sources.isEmpty ? nil : sources,
-            elevated: job.elevated, shows: more.joined(separator: "\n"), cause: job.commission.turn), job: job, store: store, dataRoot: dataRoot)
+            once: job.returnOnce, route: home, reply: reply, peers: sources.isEmpty ? nil : sources,
+            elevated: job.elevated, shows: more.joined(separator: "\n"), settled: job.state.isTerminal && job.returnTold == true,
+            cause: job.commission.turn), job: job, store: store, dataRoot: dataRoot)
     }
 
     private static func offer(_ happening: Happening, job: AgentJob, store: AgentJobStore, dataRoot: URL) async throws {

@@ -179,7 +179,7 @@ extension ToolDispatcher {
             }) { return nil }
         }
         var isDir: ObjCBool = false
-        guard FileManager.default.fileExists(atPath: resolved.path, isDirectory: &isDir),
+        guard unsafe FileManager.default.fileExists(atPath: resolved.path, isDirectory: &isDir),
               !isDir.boolValue else {
             return nil
         }

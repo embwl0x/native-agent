@@ -40,72 +40,8 @@ public struct ResearchSearchResponse: Sendable, Equatable {
         catch { throw ResearchClientError.malformedResponse("SearXNG body is not JSON: \(error)") }
         guard case .object(let payload) = parsed else { throw ResearchClientError.malformedResponse("SearXNG body is not a JSON object") }
         guard case .array(let items)? = payload["results"] else { throw ResearchClientError.malformedResponse("SearXNG results is missing or is not an array") }
-        var laneIndex: [String: Int] = [:]
-        var lanes: [[ResearchSearchResult]] = []
         var gaps: [String] = []
-        for (index, item) in items.enumerated() {
-            try Task.checkCancellation()
-            do {
-                guard case .object(let entry) = item else { throw ResearchClientError.malformedResponse("SearXNG results[\(index)] is not an object") }
-                func string(_ key: String) throws -> String {
-                    guard case .string(let value)? = entry[key] else {
-                        throw ResearchClientError.malformedResponse("SearXNG results[\(index)].\(key) must be a string")
-                    }
-                    return value
-                }
-                func optionalString(_ key: String) throws -> String? {
-                    guard let value = entry[key], value != .null else { return nil }
-                    return try string(key)
-                }
-                let title = try string("title"), url = try string("url"), content = try optionalString("content") ?? ""
-                guard let link = URLComponents(string: url), let scheme = link.scheme, !scheme.isEmpty,
-                      link.url != nil,
-                      !["http", "https"].contains(scheme.lowercased()) || link.host?.isEmpty == false,
-                      !url.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-                    throw ResearchClientError.malformedResponse("SearXNG results[\(index)].url must be an absolute URL")
-                }
-                var source: String?
-                switch entry["engines"] {
-                case .array(let engines)?:
-                    let names = try engines.enumerated().map { engineIndex, engine -> String in
-                        guard case .string(let name) = engine, !name.isEmpty else {
-                            throw ResearchClientError.malformedResponse("SearXNG results[\(index)].engines[\(engineIndex)] must be an engine name")
-                        }
-                        return name
-                    }
-                    source = names.isEmpty ? nil : names.joined(separator: ",")
-                case nil: source = nil
-                default: throw ResearchClientError.malformedResponse("SearXNG results[\(index)].engines must be an array when present")
-                }
-                if let engine = entry["engine"] {
-                    guard case .string(let name) = engine else {
-                        throw ResearchClientError.malformedResponse("SearXNG results[\(index)].engine must be a string when present")
-                    }
-                    if source == nil && !name.isEmpty { source = name }
-                }
-                let date: String?
-                do { date = try optionalString("publishedDate") }
-                catch { gaps.append(error.localizedDescription); date = nil }
-                let engine = source?.split(separator: ",", maxSplits: 1).first.map(String.init) ?? ""
-                let lane = laneIndex[engine] ?? lanes.count
-                if lane == lanes.count {
-                    laneIndex[engine] = lane
-                    lanes.append([])
-                }
-                lanes[lane].append(ResearchSearchResult(title: title, url: url, snippet: content, source: source, publishedDate: date))
-            } catch let error as ResearchClientError {
-                gaps.append(error.localizedDescription)
-            }
-        }
-        var results: [ResearchSearchResult] = []
-        var active = Array(lanes.indices)
-        var round = 0
-        while !active.isEmpty {
-            try Task.checkCancellation()
-            for index in active { results.append(lanes[index][round]) }
-            round += 1
-            active.removeAll { lanes[$0].count == round }
-        }
+        let results = try Self.interleavedResults(items, gaps: &gaps)
 
         let engines: [JSONValue]
         switch payload["unresponsive_engines"] {
@@ -185,6 +121,75 @@ public struct ResearchSearchResponse: Sendable, Equatable {
         }
         self.init(results: results, unresponsiveEngines: failures, gaps: gaps, answers: answers, infoboxes: Array(infoboxes.prefix(3)),
                   suggestions: hints("suggestions"), corrections: hints("corrections"))
+    }
+
+    private static func interleavedResults(_ items: [JSONValue], gaps: inout [String]) throws -> [ResearchSearchResult] {
+        var laneIndex: [String: Int] = [:]
+        var lanes: [[ResearchSearchResult]] = []
+        for (index, item) in items.enumerated() {
+            try Task.checkCancellation()
+            do {
+                guard case .object(let entry) = item else { throw ResearchClientError.malformedResponse("SearXNG results[\(index)] is not an object") }
+                func string(_ key: String) throws -> String {
+                    guard case .string(let value)? = entry[key] else {
+                        throw ResearchClientError.malformedResponse("SearXNG results[\(index)].\(key) must be a string")
+                    }
+                    return value
+                }
+                func optionalString(_ key: String) throws -> String? {
+                    guard let value = entry[key], value != .null else { return nil }
+                    return try string(key)
+                }
+                let title = try string("title"), url = try string("url"), content = try optionalString("content") ?? ""
+                guard let link = URLComponents(string: url), let scheme = link.scheme, !scheme.isEmpty,
+                      link.url != nil,
+                      !["http", "https"].contains(scheme.lowercased()) || link.host?.isEmpty == false,
+                      !url.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                    throw ResearchClientError.malformedResponse("SearXNG results[\(index)].url must be an absolute URL")
+                }
+                var source: String?
+                switch entry["engines"] {
+                case .array(let engines)?:
+                    let names = try engines.enumerated().map { engineIndex, engine -> String in
+                        guard case .string(let name) = engine, !name.isEmpty else {
+                            throw ResearchClientError.malformedResponse("SearXNG results[\(index)].engines[\(engineIndex)] must be an engine name")
+                        }
+                        return name
+                    }
+                    source = names.isEmpty ? nil : names.joined(separator: ",")
+                case nil: source = nil
+                default: throw ResearchClientError.malformedResponse("SearXNG results[\(index)].engines must be an array when present")
+                }
+                if let engine = entry["engine"] {
+                    guard case .string(let name) = engine else {
+                        throw ResearchClientError.malformedResponse("SearXNG results[\(index)].engine must be a string when present")
+                    }
+                    if source == nil && !name.isEmpty { source = name }
+                }
+                let date: String?
+                do { date = try optionalString("publishedDate") }
+                catch { gaps.append(error.localizedDescription); date = nil }
+                let engine = source?.split(separator: ",", maxSplits: 1).first.map(String.init) ?? ""
+                let lane = laneIndex[engine] ?? lanes.count
+                if lane == lanes.count {
+                    laneIndex[engine] = lane
+                    lanes.append([])
+                }
+                lanes[lane].append(ResearchSearchResult(title: title, url: url, snippet: content, source: source, publishedDate: date))
+            } catch let error as ResearchClientError {
+                gaps.append(error.localizedDescription)
+            }
+        }
+        var results: [ResearchSearchResult] = []
+        var active = Array(lanes.indices)
+        var round = 0
+        while !active.isEmpty {
+            try Task.checkCancellation()
+            for index in active { results.append(lanes[index][round]) }
+            round += 1
+            active.removeAll { lanes[$0].count == round }
+        }
+        return results
     }
 
     public func toJSON() -> JSONValue {

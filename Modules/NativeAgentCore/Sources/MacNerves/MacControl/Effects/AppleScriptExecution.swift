@@ -244,7 +244,7 @@ public final class AppleScriptExecution: Sendable {
         if args["dictionary"] == .bool(true), args["script"] == nil {
             return try await Self.onAppleScriptQueue { _ in
                 var definition: Unmanaged<CFData>?
-                let code = OSACopyScriptingDefinitionFromURL(url as CFURL, 0, &definition)
+                let code = unsafe OSACopyScriptingDefinitionFromURL(url as CFURL, 0, &definition)
                 guard code == 0, let data = unsafe definition?.takeRetainedValue(),
                       let text = String(data: data as Data, encoding: .utf8) else {
                     throw SenseFailure(code: "dictionary_unavailable", message: "Scripting dictionary unavailable for \(url.path) (\(code)).")
@@ -298,34 +298,8 @@ public final class AppleScriptExecution: Sendable {
                     value = try Self.scriptValue(program, leading: carried == nil ? 1 : 2, pid: pid, readOnly: read, cancelled: cancelled,
                         consentRoot: consentRoot, effects: &effects, stopped: &stopped, context: context)
                 } else {
-                    let event = NSAppleEventDescriptor.appleEvent(withEventClass: try Self.fourCode(args["event_class"]),
-                        eventID: try Self.fourCode(args["event_id"]), targetDescriptor: NSAppleEventDescriptor(processIdentifier: pid),
-                        returnID: AEReturnID(kAutoGenerateReturnID), transactionID: AETransactionID(kAnyTransactionID))
-                    if let value = args["parameters"] {
-                        guard case .object(let parameters) = value else { throw Self.badEvent() }
-                        for (key, value) in parameters { event.setParam(try Self.descriptor(value), forKeyword: try Self.fourCode(.string(key))) }
-                    }
-                    let options: NSAppleEventDescriptor.SendOptions = [.waitForReply, .neverInteract,
-                        .init(rawValue: UInt(kAEDoNotPromptForUserConsent))]
-                    guard !cancelled.requested.load(ordering: .acquiring) else {
-                        throw NSError(domain: "NativeAgentAppleEvent", code: -128,
-                                      userInfo: [NSLocalizedDescriptionKey: "The call was cancelled before its event was sent."])
-                    }
-                    if !read, let refusal = MacAppActGate.refusal(pid: pid, throughAppleEvents: true, dataRoot: consentRoot, context: context) { throw refusal }
-                    let reply: NSAppleEventDescriptor
-                    do {
-                        reply = try event.sendEvent(options: options, timeout: TimeInterval(kAEDefaultTimeout))
-                    } catch {
-                        rawWriteAttempted = ![-1743, -1744].contains((error as NSError).code)
-                        throw error
-                    }
-                    rawWriteAttempted = true
-                    let code = reply.paramDescriptor(forKeyword: keyErrorNumber)?.int32Value ?? 0
-                    guard code == 0 else {
-                        throw NSError(domain: "NativeAgentAppleEvent", code: Int(code), userInfo: [NSLocalizedDescriptionKey:
-                            reply.paramDescriptor(forKeyword: keyErrorString)?.stringValue ?? "Apple Event failed (\(code))."])
-                    }
-                    value = reply.paramDescriptor(forKeyword: keyDirectObject)
+                    value = try Self.eventValue(args, pid: pid, read: read, cancelled: cancelled,
+                        rawWriteAttempted: &rawWriteAttempted, context: context)
                 }
                 var done: [String: JSONValue] = ["bundle_id": .string(bundleID), "app_path": .string(url.path), "read_only": .bool(read),
                                                  "code": .int(0), "value": Self.json(value)]
@@ -392,6 +366,38 @@ public final class AppleScriptExecution: Sendable {
         return .object(done)
     }
 
+    private static func eventValue(_ args: [String: JSONValue], pid: pid_t, read: Bool, cancelled: Cancellation,
+                                   rawWriteAttempted: inout Bool, context: MacOperationContext) throws -> NSAppleEventDescriptor? {
+        let event = NSAppleEventDescriptor.appleEvent(withEventClass: try Self.fourCode(args["event_class"]),
+            eventID: try Self.fourCode(args["event_id"]), targetDescriptor: NSAppleEventDescriptor(processIdentifier: pid),
+            returnID: AEReturnID(kAutoGenerateReturnID), transactionID: AETransactionID(kAnyTransactionID))
+        if let value = args["parameters"] {
+            guard case .object(let parameters) = value else { throw Self.badEvent() }
+            for (key, value) in parameters { event.setParam(try Self.descriptor(value), forKeyword: try Self.fourCode(.string(key))) }
+        }
+        let options: NSAppleEventDescriptor.SendOptions = [.waitForReply, .neverInteract,
+            .init(rawValue: UInt(kAEDoNotPromptForUserConsent))]
+        guard !cancelled.requested.load(ordering: .acquiring) else {
+            throw NSError(domain: "NativeAgentAppleEvent", code: -128,
+                          userInfo: [NSLocalizedDescriptionKey: "The call was cancelled before its event was sent."])
+        }
+        if !read, let refusal = MacAppActGate.refusal(pid: pid, throughAppleEvents: true, dataRoot: context.dataRoot, context: context) { throw refusal }
+        let reply: NSAppleEventDescriptor
+        do {
+            reply = try event.sendEvent(options: options, timeout: TimeInterval(kAEDefaultTimeout))
+        } catch {
+            rawWriteAttempted = ![-1743, -1744].contains((error as NSError).code)
+            throw error
+        }
+        rawWriteAttempted = true
+        let code = reply.paramDescriptor(forKeyword: keyErrorNumber)?.int32Value ?? 0
+        guard code == 0 else {
+            throw NSError(domain: "NativeAgentAppleEvent", code: Int(code), userInfo: [NSLocalizedDescriptionKey:
+                reply.paramDescriptor(forKeyword: keyErrorString)?.stringValue ?? "Apple Event failed (\(code))."])
+        }
+        return reply.paramDescriptor(forKeyword: keyDirectObject)
+    }
+
     private static func appError(_ error: Error, pid: pid_t, app: String, context: MacOperationContext) -> Error {
         let ns = error as NSError
         guard (ns.userInfo["apple_event_code"] as? Int ?? ns.code) == -1712 else { return error }
@@ -432,12 +438,12 @@ public final class AppleScriptExecution: Sendable {
             cancelled: Cancellation, consentRoot: URL, appRefusal: MacAppActRefusal?, deadline: Date, context: MacOperationContext)
         var target: Target = (pid, readOnly, false, false, false, false, cancelled, consentRoot, nil, Date().addingTimeInterval(30), context)
         return try withUnsafeMutablePointer(to: &target) { pointer in
-            let sendCode = OSASetSendProc(instance.componentInstance, { event, reply, _, _, timeout, _, _, refCon in
-                guard let event, let reply, let refCon else { return OSErr(-50) }
+            let sendCode = unsafe OSASetSendProc(instance.componentInstance, { event, reply, _, _, timeout, _, _, refCon in
+                guard let event = unsafe event, let reply = unsafe reply, let refCon = unsafe refCon else { return OSErr(-50) }
                 let target = unsafe refCon.assumingMemoryBound(to: Target.self)
                 var pid: pid_t = 0
                 var size = 0
-                let addressCode = AEGetAttributePtr(event, keyAddressAttr, typeKernelProcessID, nil, &pid,
+                let addressCode = unsafe AEGetAttributePtr(event, keyAddressAttr, typeKernelProcessID, nil, &pid,
                                                   MemoryLayout<pid_t>.size, &size)
                 guard addressCode == 0, size == MemoryLayout<pid_t>.size,
                       pid == (unsafe target.pointee.pid) else {
@@ -446,8 +452,8 @@ public final class AppleScriptExecution: Sendable {
                 }
                 if unsafe target.pointee.cancelled.requested.load(ordering: .acquiring) || Date() >= target.pointee.deadline { return OSErr(-128) }
                 var eventClass: OSType = 0, eventID: OSType = 0
-                AEGetAttributePtr(event, keyEventClassAttr, typeType, nil, &eventClass, MemoryLayout<OSType>.size, &size)
-                AEGetAttributePtr(event, keyEventIDAttr, typeType, nil, &eventID, MemoryLayout<OSType>.size, &size)
+                unsafe AEGetAttributePtr(event, keyEventClassAttr, typeType, nil, &eventClass, MemoryLayout<OSType>.size, &size)
+                unsafe AEGetAttributePtr(event, keyEventIDAttr, typeType, nil, &eventID, MemoryLayout<OSType>.size, &size)
                 let read = AuthoredToolEffects.appReadOnly(["event_class": .string(AppleScriptExecution.codeText(eventClass)),
                                                             "event_id": .string(AppleScriptExecution.codeText(eventID))])
                 if unsafe target.pointee.readOnly && !read {
@@ -463,24 +469,24 @@ public final class AppleScriptExecution: Sendable {
                     }
                 }
                 let remainingTicks = max(1, Int(unsafe target.pointee.deadline.timeIntervalSinceNow * 60))
-                let sent = OSErr(AESendMessage(event, reply, AESendMode(kAEWaitReply | kAENeverInteract | kAEDoNotPromptForUserConsent),
+                let sent = unsafe OSErr(AESendMessage(event, reply, AESendMode(kAEWaitReply | kAENeverInteract | kAEDoNotPromptForUserConsent),
                                                min(timeout > 0 ? Int(timeout) : remainingTicks, remainingTicks)))
                 if !read, ![-1743, -1744].contains(sent) {
                     var number: Int32 = 0
-                    let errorReply = AEGetParamPtr(reply, keyErrorNumber, typeSInt32, nil, &number, MemoryLayout<Int32>.size, &size) == noErr && number != 0
+                    let errorReply = unsafe AEGetParamPtr(reply, keyErrorNumber, typeSInt32, nil, &number, MemoryLayout<Int32>.size, &size) == noErr && number != 0
                     if sent == noErr, !errorReply { unsafe target.pointee.wrote = true } else { unsafe target.pointee.attempted = true }
                 }
                 return sent
             }, pointer)
-            let activeCode = OSASetActiveProc(instance.componentInstance, { refCon in
-                guard let refCon else { return OSErr(-50) }
+            let activeCode = unsafe OSASetActiveProc(instance.componentInstance, { refCon in
+                guard let refCon = unsafe refCon else { return OSErr(-50) }
                 let target = unsafe refCon.assumingMemoryBound(to: Target.self).pointee
                 return target.cancelled.requested.load(ordering: .acquiring) || Date() >= target.deadline ? OSErr(-128) : 0
             }, pointer)
             defer {
                 effects = unsafe pointer.pointee.attempted ? "unknown" : pointer.pointee.wrote ? "occurred" : "none"
-                OSASetSendProc(instance.componentInstance, nil, nil)
-                OSASetActiveProc(instance.componentInstance, nil, nil)
+                unsafe OSASetSendProc(instance.componentInstance, nil, nil)
+                unsafe OSASetActiveProc(instance.componentInstance, nil, nil)
             }
             guard sendCode == 0, activeCode == 0 else {
                 throw NSError(domain: "NativeAgentAppleEvent", code: Int(sendCode == 0 ? activeCode : sendCode),
@@ -488,7 +494,7 @@ public final class AppleScriptExecution: Sendable {
             }
             let script = OSAScript(source: source, from: nil, languageInstance: instance, using: [])
             var error: NSDictionary?
-            let value = script.compileAndReturnError(&error) ? script.executeAndReturnError(&error) : nil
+            let value = unsafe script.compileAndReturnError(&error) ? script.executeAndReturnError(&error) : nil
             if let refusal = unsafe pointer.pointee.appRefusal { throw refusal }
             if unsafe pointer.pointee.refusedRead {
                 throw NSError(domain: "NativeAgentAppleEvent", code: -1743, userInfo: ["state": "read_only",
@@ -551,7 +557,7 @@ public final class AppleScriptExecution: Sendable {
             if let value = fields["ordinal"] {
                 var ordinal = try fourCode(value)
                 guard [OSType(kAEAll), OSType(kAEFirst), OSType(kAELast), OSType(kAEMiddle), OSType(kAEAny)].contains(ordinal),
-                      let descriptor = NSAppleEventDescriptor(descriptorType: DescType(typeAbsoluteOrdinal),
+                      let descriptor = unsafe NSAppleEventDescriptor(descriptorType: DescType(typeAbsoluteOrdinal),
                           bytes: &ordinal, length: MemoryLayout<OSType>.size) else { throw badEvent() }
                 return descriptor
             }

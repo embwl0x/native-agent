@@ -1,7 +1,7 @@
 import AppKit
 import NativeAgentShared
 import SwiftUI
-// Blueprint: | `HUDTouch.swift` | `HUDTouch`: what is drawn takes the click and nothing else does: a pane takes clicks as it stands, so one that lands before the pointer's move is heard is the pane's and never the app's behind it, and passes them while the pointer is over its margin (Presence over its surface as drawn, `placesGlass`; an orb over its circle as drawn this frame; the 3-point reach past the glass is only a pane's that has edges to resize); settled in the frame an edge moves, under a still pointer too: a pane moving, growing, folding or changing depth, the places unfolding or folding away, a Space or a display change, and held off only while a drag has the pointer; a pane the agent sets down under the resting pointer, and one that grows or glides under where the pointer already was with no button down, passes clicks until the pointer leaves it; one pass settles which windows take clicks and which pane owns the click (`owner`: the frontmost pane under the pointer that is not passing clicks), against each pane's cached hit area (`HUDPanel.touchRect`) and the panes' window order cached until it changes, and a pane that owes its leaving is asked again after each; each move, each press or release of any button (a press with the window it landed in) and an unmodified Escape with its window reach the places' hold, a view or a row being carried follows each of them first (`ViewCarry`, `RowCarry`), a drag whose button is found up ends (`HUDDrag.buttonsUp`), the pane the left button went down in is kept as where a drag of what is in it began (`pressed`), and each press reaches the command palette, which a press outside its glass closes; once per display frame, one pending update at most, it publishes the owner to each pane's glass and the latest pointer to each pane within reach of it or still lit |
+// Blueprint: | `HUDTouch.swift` | `HUDTouch`: what is drawn takes the click and nothing else does: a pane takes clicks as it stands, so one that lands before the pointer's move is heard is the pane's and never the app's behind it, and passes them while the pointer is over its margin (Presence over its surface as drawn, `placesGlass`; an orb over its circle as drawn this frame; the 3-point reach past the glass is only a pane's that has edges to resize); settled in the frame an edge moves, under a still pointer too: a pane moving, growing, folding or changing depth, the places unfolding or folding away, a Space or a display change, and held off only while a drag has the pointer; a pane the agent sets down under the resting pointer, and one that grows or glides under where the pointer already was with no button down, passes clicks until the pointer leaves it; one pass settles which windows take clicks and which pane owns the click (`owner`: the frontmost pane under the pointer that is not passing clicks), against each pane's cached hit area (`HUDPanel.touchRect`) and the panes' window order cached until it changes, and a pane that owes its leaving is asked again after each; each move, each press or release of any button (a press with the window it landed in) and an unmodified Escape with its window reach the places' hold, a view or a row being carried follows each of them first (`ViewCarry`, `RowCarry`), a drag whose button is found up ends (`HUDDrag.buttonsUp`), the pane the left button went down in is kept as where a drag of what is in it began (`pressed`), and each press reaches the command palette, which a press outside its glass closes; ownership and yielding reach the glass with the hit, only nearby moving light asks for a display frame |
 
 @MainActor
 final class HUDTouch {
@@ -10,7 +10,6 @@ final class HUDTouch {
     private var yielding: Set<ObjectIdentifier> = []
     private var clear: Set<ObjectIdentifier> = []
     private var last = NSPoint.zero
-    private let display = DisplayFrame()
     private var lighting = false
     private var order: [Int]?
     private(set) weak var owner: HUDPanel?
@@ -51,6 +50,7 @@ final class HUDTouch {
         yielding = []
         clear = []
         order = nil
+        owner?.feel.own(false)
         owner = nil
         pressed = nil
     }
@@ -93,6 +93,7 @@ final class HUDTouch {
         let panels = HUDController.shared.visiblePanels
         if !yielding.isEmpty { yielding.formIntersection(panels.lazy.map { ObjectIdentifier($0) }) }
         var under: [HUDPanel] = [], off: Set<ObjectIdentifier> = []
+        var lights = false
         for panel in panels {
             let id = ObjectIdentifier(panel)
             let over = Self.takes(panel, point)
@@ -102,7 +103,21 @@ final class HUDTouch {
             } else if !pressed, clear.contains(id), Self.takes(panel, last) {
                 yielding.insert(id)
             }
-            let solid = over && !yielding.contains(id)
+            let yields = yielding.contains(id)
+            if panel.feel.yielding != yields {
+                panel.feel.yielding = yields
+                panel.feel.follow(point, in: panel.paneBounds)
+            }
+            if !lighting, !panel.isResizing, panel.feel.needsLight(at: point, in: panel.paneBounds) {
+                if HUDMotion.reduceMotion {
+                    if !yields { panel.feel.follow(point, in: panel.paneBounds) }
+                } else if !yields, NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast {
+                    panel.feel.follow(point, in: panel.paneBounds)
+                } else {
+                    lights = true
+                }
+            }
+            let solid = over && !yields
             if solid { under.append(panel) }
             let passes = !solid && panel.frame.contains(point)
             if pressed, passes { continue }
@@ -112,14 +127,19 @@ final class HUDTouch {
         }
         clear = off
         last = point
-        owner = under.count < 2 ? under.first : frontmost(of: under)
+        let next = under.count < 2 ? under.first : frontmost(of: under)
+        if next !== owner {
+            owner?.feel.own(false)
+            owner = next
+            next?.feel.own(true)
+        }
         HUDController.shared.payOwed(panels)
-        lightNextFrame()
+        if lights { lightNextFrame() }
     }
 
     static func takes(_ panel: HUDPanel, _ point: NSPoint) -> Bool {
         let rect = panel.touchRect ?? solid(panel)
-        panel.touchRect = rect
+        if panel.touchRect == nil { panel.touchRect = rect }
         guard rect.contains(point) else { return false }
         return !panel.lift.away || hypot(point.x - rect.midX, point.y - rect.midY) <= rect.width / 2
     }
@@ -135,21 +155,16 @@ final class HUDTouch {
         guard !lighting else { return }
         lighting = true
         Task {
-            await display.next()
+            await FaceSession.displayFrame.next()
             lighting = false
-            light()
-        }
-    }
-
-    private func light() {
-        guard !monitors.isEmpty else { return }
-        let point = NSEvent.mouseLocation
-        let approach = HUDGlass.approach - HUDPanel.margin
-        for panel in HUDController.shared.visiblePanels where !panel.isResizing {
-            panel.feel.own(panel === owner)
-            let pane = panel.paneBounds
-            guard panel.feel.lit || pane.insetBy(dx: -approach, dy: -approach).contains(point) else { continue }
-            panel.sense(point, pane: pane)
+            guard !monitors.isEmpty else { return }
+            let point = NSEvent.mouseLocation
+            for panel in HUDController.shared.visiblePanels where !panel.isResizing {
+                let feel = panel.feel, pane = panel.paneBounds
+                if feel.needsLight(at: point, in: pane), !feel.yielding || !HUDMotion.reduceMotion {
+                    feel.follow(point, in: pane)
+                }
+            }
         }
     }
 
@@ -157,8 +172,8 @@ final class HUDTouch {
         if let glass = HUDController.shared.placesGlass(on: panel) { return glass }
         let glass = panel.paneBounds.insetBy(dx: HUDPanel.margin, dy: HUDPanel.margin)
         guard panel.lift.away else { return HUDPanel.resizable(panel.pane) ? glass.insetBy(dx: -reach, dy: -reach) : glass }
-        let side = HUDPanel.orbGlass
+        let side = HUDPanel.orbGlass, offset = panel.lift.orbOffset
         return NSRect(x: panel.lift.corner.x == 0 ? glass.minX : glass.maxX - side, y: panel.lift.corner.y == 0 ? glass.maxY - side : glass.minY,
-                      width: side, height: side)
+                      width: side, height: side).offsetBy(dx: offset.width, dy: -offset.height)
     }
 }

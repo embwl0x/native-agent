@@ -8,12 +8,11 @@ import UIKit
 
 struct PhoneThinkingLight: View {
     @Environment(PairedMacClient.self) private var client
-    @AppStorage(HazeColor.key) private var colorRaw = HazeColor.defaultValue.rawValue
     @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
         if PhoneTurnActivity.shared.display(for: client).working {
-            PhoneThinkingGlow(color: UIColor(HazeColor(stored: colorRaw).control(dark: colorScheme == .dark, labelled: false)))
+            PhoneThinkingGlow(color: UIColor(HazeColor(stored: PhoneLook.shared.haze).control(dark: colorScheme == .dark, labelled: false)))
                 .allowsHitTesting(false)
                 .accessibilityHidden(true)
         }

@@ -343,7 +343,7 @@ public final class ConnectorReadiness: Sendable {
 
     static func restartSlackLane(root: URL) async {
         await BackgroundLoopLifetimes.shared.restartLoop(id: "slack_socket_mode") {
-            await NativeAgentEngine.makeSlackSocketModeLane(dataRoot: root)
+            NativeAgentEngine.makeSlackSocketModeLane(dataRoot: root)
         }
     }
 

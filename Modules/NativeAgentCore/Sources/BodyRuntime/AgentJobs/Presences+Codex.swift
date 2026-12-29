@@ -38,12 +38,12 @@ extension Presences {
                 let at = NativeTimestampFormat.parseOptionalISO8601FractionalFirst(row["timestamp"]?.stringValue)
                 switch event["type"]?.stringValue {
                 case "task_started"?:
-                    exchange = .init(id: CodexSessions.identifier(event["turn_id"]), askedAt: at)
+                    exchange = .init(id: SessionStory.identifier(event["turn_id"]), askedAt: at, writtenAt: exchange.writtenAt)
                     (request, progress, moved) = (nil, nil, at)
                     (running, ended, since, question, closing, why) = (true, nil, at, nil, nil, nil)
                 case "task_complete"?:
                     if let id = event["turn_id"]?.stringValue, let current = exchange.id, id != current { return }
-                    if exchange.id == nil { exchange.id = CodexSessions.identifier(event["turn_id"]) }
+                    if exchange.id == nil { exchange.id = SessionStory.identifier(event["turn_id"]) }
                     exchange.endedAt = at
                     let error = event["error"]?.objectValue
                     (running, ended, since) = (false, error == nil ? .answered : .failed, at)
@@ -54,16 +54,22 @@ extension Presences {
                     why = Presence.kept(error?["codex_error_info"]?.stringValue ?? error?["message"]?.stringValue, 300)
                 case "turn_aborted"?:
                     if let id = event["turn_id"]?.stringValue, let current = exchange.id, id != current { return }
+                    if exchange.id == nil { exchange.id = SessionStory.identifier(event["turn_id"]) }
                     exchange.endedAt = at
+                    moved = at
                     (running, ended, since, question) = (false, .stopped, at, nil)
                 default:
                     guard let item = event["item"]?.objectValue else { return }
                     switch item["type"]?.stringValue {
                     case "UserMessage"?:
-                        if request == nil { exchange.client = CodexSessions.identifier(item["client_id"]) }
+                        if request == nil { exchange.client = SessionStory.identifier(item["client_id"]) }
                         question = nil
                         let words = SessionWords(content: item["content"])
-                        if !words.isEmpty { request = Presence.kept(words.line.text, 1_200); moved = at }
+                        if !words.isEmpty {
+                            request = Presence.kept(words.line.text, 1_200)
+                            moved = at
+                            if !words.command, !words.text.isEmpty, let at { exchange.writtenAt = at }
+                        }
                     case "AgentMessage"?:
                         exchange.reply = item["id"]?.nonblankString
                         let parts = JSONValue.objectArray(item["content"]).compactMap { $0["text"]?.nonblankString }
@@ -86,7 +92,8 @@ extension Presences {
         private var unreadable = 0
         private var files: [String: Date] = [:]
         private var locks: SnapshotTailOpLog.FileStamp?
-        private var rollouts: [String: Rollout] = [:]
+        private var open: [String: Rollout] = [:]
+        private var closed: [String: Rollout] = [:]
         private var titles: (stamp: SnapshotTailOpLog.FileStamp?, names: [String: String]) = (nil, [:])
 
         func standing(_ id: String, path: String?) -> SessionStory.Standing {
@@ -148,22 +155,22 @@ extension Presences {
 
         @concurrent func reading(for contact: AgentPeerContact, in home: URL) async -> CodexLook {
             var next = self
-            (next.presences, next.standings, next.rollouts, next.unreadable) = ([], [:], [:], 0)
+            (next.presences, next.standings, next.open, next.unreadable) = ([], [:], [:], 0)
             next.names(Self.index(home))
             let reuse = swept && !sweepChanged && next.titles.stamp == titles.stamp
-            if reuse { next.rollouts = rollouts }
             for (path, process) in holders {
                 guard let id = Self.thread(path) else { continue }
-                guard let rollout = try? Self.rollout(path, from: rollouts[path]) else {
-                    next.rollouts[path] = rollouts[path]
+                let known = open[path] ?? closed[path]
+                guard let rollout = try? Self.rollout(path, from: known) else {
+                    next.open[path] = known
                     next.standings[id] = .unknown
                     next.unreadable += 1
                     next.presences.append(Presence(peer: contact.id, name: contact.name, session: id, title: Presence.kept(next.titles.names[id], 480),
-                                                   folder: rollouts[path]?.folder, standing: .unknown, known: .recorded(.codex),
-                                                   process: process, launcher: rollouts[path]?.launcher))
+                                                   folder: known?.folder, standing: .unknown, known: .recorded(.codex),
+                                                   process: process, launcher: known?.launcher))
                     continue
                 }
-                next.rollouts[path] = rollout
+                next.open[path] = rollout
                 next.standings[id] = rollout.standing
                 next.presences.append(next.presence(rollout, id: id, contact: contact, standing: rollout.standing, process: process))
             }
@@ -171,17 +178,17 @@ extension Presences {
                 next.presences += presences.filter { !$0.isOpen }
                 return next
             }
-            next.saved = []
+            (next.saved, next.closed) = ([], [:])
             guard swept else { return next }
             next.sweepChanged = false
             for (path, moved) in files where holders[path] == nil {
                 guard let id = Self.thread(path) else { continue }
-                guard let rollout = try? Self.rollout(path, from: rollouts[path], closed: true) else {
+                guard let rollout = try? Self.rollout(path, from: closed[path] ?? open[path], closed: true) else {
                     next.unreadable += 1
                     next.sweepChanged = true
                     continue
                 }
-                next.rollouts[path] = rollout
+                next.closed[path] = rollout
                 var last = next.presence(rollout, id: id, contact: contact, standing: .closed, process: nil)
                 last.since = rollout.since ?? moved
                 if rollout.running { last.stopped = moved; last.ended = .unrecorded }
@@ -208,14 +215,14 @@ extension Presences {
             guard stamp == nil || stamp != titles.stamp else { return }
             var names: [String: String] = [:]
             for line in ((try? Data(contentsOf: file)) ?? Data()).split(separator: 10) {
-                guard let row = try? JSONValue.parse(Data(line)).objectValue, let id = CodexSessions.identifier(row["id"]) else { continue }
+                guard let row = try? JSONValue.parse(Data(line)).objectValue, let id = SessionStory.identifier(row["id"]) else { continue }
                 names[id] = row["thread_name"]?.nonblankString
             }
             titles = (stamp, names)
         }
 
         private static func thread(_ path: String) -> String? {
-            CodexSessions.identifier(.string(String(path.dropLast(".jsonl".count).suffix(36))))
+            SessionStory.identifier(.string(String(path.dropLast(".jsonl".count).suffix(36))))
         }
 
         private static func files(in folder: URL) -> [String: Date] {
@@ -239,7 +246,7 @@ extension Presences {
                 throw JobDoorFailure("A Codex rollout does not begin with its thread.")
             }
             let child = meta["thread_source"] == .string("subagent") || meta["source"]?.objectValue != nil
-            let parent = CodexSessions.identifier(meta["parent_thread_id"])
+            let parent = SessionStory.identifier(meta["parent_thread_id"])
             let program = ["exec", "mcp"].first { meta["source"] == .string($0) }
             let launcher = parent ?? (child ? "subagent" : program)
             return Rollout(folder: meta["cwd"]?.nonblankString, launcher: launcher)

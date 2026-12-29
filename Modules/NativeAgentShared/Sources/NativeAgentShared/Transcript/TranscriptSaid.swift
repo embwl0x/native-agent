@@ -43,6 +43,16 @@ public enum TranscriptSaid {
         return text.isEmpty ? nil : text
     }
 
+    public static func crossing(_ held: InHand, in row: some TranscriptRow, face: TranscriptRowFace) -> InHand? {
+        guard let point = held.crossing, let start = held.start, start.offset == 0,
+              row.role == "assistant", held.message == row.id,
+              let edge = TranscriptBuilder.rowBlocks(row, face: face, slots: [], live: nil, prepared: nil)
+                .first(where: { $0.id == start.block })?.answerEdge,
+              var checked = edge.held(point, message: row.id, block: start.block) else { return nil }
+        checked.words = edge.quote(point)
+        return checked
+    }
+
     public static func containsCell(_ held: InHand, in row: some TranscriptRow, face: TranscriptRowFace) -> Bool {
         guard let start = held.start else { return false }
         return TranscriptBuilder.rowBlocks(row, face: face, slots: [], live: nil, prepared: nil, spells: true).contains { block in

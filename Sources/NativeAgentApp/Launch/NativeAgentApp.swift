@@ -163,9 +163,9 @@ struct NativeAgentApp: App {
         ), !Task.isCancelled else { return false }
         SensesAssembly.install(dataRoot: dataRoot)
         let appModel = AppModel()
-        let settingsActs = BodySettingsActHandler(appModel: appModel)
-        await settingsActs.configure()
-        do { try await appModel.engine.faceActs.installPlatform(settingsActs) }
+        let platformActs = BodyPlatformActHandler(appModel: appModel)
+        await platformActs.configure()
+        do { try await appModel.engine.faceActs.installPlatform(platformActs) }
         catch {
             appModel.setFailureStatus(error, action: "install the body settings owner")
             return false
@@ -174,7 +174,7 @@ struct NativeAgentApp: App {
         guard !Task.isCancelled else { return false }
         do {
             try AppDelegate.joinFaceProcess(source: appModel.engine.face,
-                handler: appModel.engine.faceActs, services: settingsActs)
+                handler: appModel.engine.faceActs, services: platformActs)
         } catch {
             appModel.setFailureStatus(error, action: "install the window process owner")
             AppDelegate.presentFaceUnavailable(error)
@@ -305,10 +305,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         didReceive response: UNNotificationResponse
     ) async {
         let action = NativeAgentNotificationActions.Response(response)
-        await NativeAgentNotificationActions.noteOpened(action)
         if let reply = action.typed() {
-            return await BannerReplies.shared.take(reply) { try await ApplicationLifetime.shared.prepare(quietly: true) }
+            do { try await BannerReplies.shared.take(reply, from: action).value }
+            catch { NativeAgentNotifications.post(title: "Your reply didn’t go", body: "I couldn’t save your reply on this Mac. " + error.localizedDescription) }
+            return
         }
+        await NativeAgentNotificationActions.noteOpened(action)
         do {
             try await ApplicationLifetime.shared.prepare()
             if action.action == UNNotificationDefaultActionIdentifier { try await Self.waitForInitialFaceWindow() }
@@ -341,7 +343,7 @@ extension NativeAgentEnginePorts {
             deviceSyncPlatform: AppDeviceSyncPlatform(),
             macIntegration: MacIntegrationDeliveryActions(),
             a2aPushConfiguration: { peer in
-                let port = await ClaudeBridgeRuntime.shared.activePort
+                let port = ClaudeBridgeRuntime.shared.activePort
                 guard port != 0 else {
                     throw ToolFailureError("The local A2A callback receiver is not listening. No message was sent.", effects: .none,
                         owner: "NativeAgent bridge listener", tap: "Open NativeAgent",
@@ -399,10 +401,7 @@ extension AttentionRouter {
            phoneReturned: { NativeAgentEngine.liveDeviceSync.phoneReturned },
            withdraw: { try await NativeAgentEngine.liveDeviceSync.tellPhone($0) }))
         let root = PersistenceCore.defaultDataRoot()
-        let doors = EventDeadlinePhysiology.storeAndFileEvents(paths: [
-            root.appendingPathComponent("notifications/push_tokens.json"), root.appendingPathComponent("paired_phones.json"),
-            root.appendingPathComponent("telegram/config.json"), root.appendingPathComponent("connectors/slack/auth.json")],
-            notifications: [UserDefaults.didChangeNotification])
+        let sources = deliverySources(root)
         NativeAgentNotifications.keepDeliveryWatch(Task {
             await withTaskGroup(of: Void.self) { group in
                 group.addTask { await router.watch() }
@@ -414,20 +413,8 @@ extension AttentionRouter {
                         await releaseDelivery("network", router: router)
                     }
                 }
-                group.addTask {
-                    var previous: JSONValue?
-                    do { previous = try await deliveryConfiguration(root) }
-                    catch { logDeliveryFailure("configuration", error) }
-                    for await _ in doors {
-                        guard !Task.isCancelled else { return }
-                        do {
-                            let current = try await deliveryConfiguration(root)
-                            guard current != previous else { continue }
-                            previous = current
-                            await releaseDelivery("configuration", router: router)
-                        } catch is CancellationError { return }
-                        catch { logDeliveryFailure("configuration", error) }
-                    }
+                for source in sources {
+                    group.addTask { await source.watch(router) }
                 }
                 await group.waitForAll()
             }
@@ -446,23 +433,74 @@ extension AttentionRouter {
                       TurnSecretRedactor.redactDisplayText(error.localizedDescription))
     }
 
-    @concurrent nonisolated private static func deliveryConfiguration(_ root: URL) async throws -> JSONValue {
-        func read(_ path: String) throws -> JSONValue {
-            do { return try JSONValue.parse(Data(contentsOf: root.appendingPathComponent(path))) }
-            catch let error as CocoaError where error.code == .fileReadNoSuchFile { return .null }
+    private struct DeliverySource: Sendable {
+        let name: String
+        let events: AsyncStream<Void>
+        let read: @Sendable () throws -> JSONValue
+
+        init(_ name: String, path: URL? = nil, read: @escaping @Sendable () throws -> JSONValue) {
+            self.name = name
+            self.read = read
+            events = EventDeadlinePhysiology.storeAndFileEvents(paths: path.map { [$0] } ?? [],
+                notifications: path == nil ? [UserDefaults.didChangeNotification] : [])
         }
-        let tokens = try read("notifications/push_tokens.json")
-        var phones: [String: JSONValue] = [:]
-        if tokens != .null {
-            guard case .object(let registrations) = tokens else { throw CocoaError(.fileReadCorruptFile) }
-            for (id, value) in registrations {
-                guard case .object(let fields) = value else { throw CocoaError(.fileReadCorruptFile) }
-                phones[id] = .object(fields.filter { ["token", "environment", "bundleId", "pairedDeviceID"].contains($0.key) })
+
+        @concurrent func watch(_ router: AttentionRouter) async {
+            var previous: JSONValue?
+            do { previous = try read() }
+            catch { report(error) }
+            for await _ in events {
+                guard !Task.isCancelled else { return }
+                do {
+                    let current = try read()
+                    guard previous != current else { continue }
+                    previous = current
+                    await AttentionRouter.releaseDelivery(name, router: router)
+                } catch is CancellationError { return }
+                catch {
+                    if previous != nil { report(error) }
+                    previous = nil
+                }
             }
         }
-        return .object(["phones": .object(phones), "pairing": try read("paired_phones.json"),
-            "telegram": try read("telegram/config.json"), "slack": try read("connectors/slack/auth.json"),
-            "push": .bool(NotificationChannelPreference.push()), "mac": .bool(NotificationChannelPreference.inApp()),
-            "telegramEnabled": .bool(NotificationChannelPreference.telegram())])
+
+        private func report(_ error: Error) {
+            ModuleLog.app("[delivery] %@ configuration unavailable: %@", name,
+                TurnSecretRedactor.redactDisplayText(error.localizedDescription))
+        }
+    }
+
+    nonisolated private static func deliverySources(_ root: URL) -> [DeliverySource] {
+        let tokens = root.appendingPathComponent("notifications/push_tokens.json")
+        let pairing = root.appendingPathComponent("paired_phones.json")
+        return [
+            DeliverySource("push", path: tokens) {
+                let data: Data
+                do { data = try Data(contentsOf: tokens) }
+                catch CocoaError.fileReadNoSuchFile { return .object([:]) }
+                guard case .object(let registrations) = try JSONValue.parse(data) else { throw CocoaError(.fileReadCorruptFile) }
+                return .object(try registrations.mapValues { value in
+                    guard case .object(let fields) = value else { throw CocoaError(.fileReadCorruptFile) }
+                    return .object(fields.filter { ["token", "deviceId", "environment", "bundleId", "pairedDeviceID"].contains($0.key) })
+                })
+            },
+            DeliverySource("pairing", path: pairing) {
+                .array(try PairedPhoneAuthority.deliveryIDs(at: pairing).map(JSONValue.string))
+            },
+            DeliverySource("Telegram", path: root.appendingPathComponent("telegram/config.json")) {
+                let fields = try TelegramConfig.validateSavedConfiguration(dataRoot: root) ?? [:]
+                return .object(fields.filter { ["enabled", "allowed_chat_ids", "allowed_user_ids", "bot_token_keychain_ref"].contains($0.key) })
+            },
+            DeliverySource("Slack", path: TransportAllowlist.slackMetadataPath(dataRoot: root)) {
+                let fields = try SlackCredentials.metadata(dataRoot: root)
+                _ = try TransportAllowlist.slackPolicy(fields: fields)
+                return .object(fields.filter { [SlackCredentials.referenceField, SlackCredentials.generationField,
+                    "allowed_channel_ids", "allowed_user_ids", "team_id", "user_id", "socket_mode_enabled"].contains($0.key) })
+            },
+            DeliverySource("notifications") {
+                .array([.bool(NotificationChannelPreference.push()), .bool(NotificationChannelPreference.inApp()),
+                        .bool(NotificationChannelPreference.telegram())])
+            },
+        ]
     }
 }

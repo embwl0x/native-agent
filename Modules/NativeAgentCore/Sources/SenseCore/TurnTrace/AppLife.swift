@@ -4,7 +4,7 @@ import NativeAgentCore
 import NativeAgentShared
 import PersistenceCore
 import Synchronization
-// Blueprint: | `AppLife.swift` | `AppLife`: each run of the app, from its own start and goodbye lines in `logs/lives.log`, and how it ended: a goodbye, the report macOS wrote (`SystemReport`), or neither. How the last run ended is a beat of the body, felt once, and a goodbye clears it |
+// Blueprint: | `AppLife.swift` | `AppLife`: each run of the app, from its own start and goodbye lines in `logs/lives.log`, and how it ended: a goodbye, the report macOS wrote (`SystemReport`), an incomplete read, or neither. How the last run ended is a beat of the body, felt once, and a goodbye clears it |
 
 package struct LifeEntry: Codable, Sendable {
     package let startedAt: String
@@ -16,7 +16,7 @@ package struct LifeEntry: Codable, Sendable {
 
 public struct AppLife: Sendable {
     public enum End: Sendable, Equatable {
-        case running, goodbye(Date?), report(SystemReport), unsaid
+        case running, goodbye(Date?), report(SystemReport), unsaid, unread(String)
     }
 
     public let started: Date
@@ -36,7 +36,7 @@ public struct AppLife: Sendable {
         guard log.withLock({ $0 == nil }) else { return }
         try files.createDirectory(at: lives.deletingLastPathComponent(), withIntermediateDirectories: true)
         if !files.fileExists(atPath: lives.path), files.fileExists(atPath: before.path) { try files.moveItem(at: before, to: lives) }
-        let opened = open(lives.path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC | O_NOFOLLOW, 0o600)
+        let opened = unsafe open(lives.path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC | O_NOFOLLOW, 0o600)
         guard opened >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
         log.withLock { $0 = FileHandle(fileDescriptor: opened, closeOnDealloc: true) }
         say(launchMark + Date().ISO8601Format() + " pid \(ProcessInfo.processInfo.processIdentifier) build " + NativeAgentBuildIdentity.current.version)
@@ -66,9 +66,16 @@ public struct AppLife: Sendable {
         if let last = lives.indices.last, lives[last].end == .unsaid, lives[last].pid == ProcessInfo.processInfo.processIdentifier { lives[last].end = .running }
         lives = lives.suffix(count).reversed()
         guard let first = lives.last(where: { $0.end == .unsaid })?.started else { return lives }
-        let reports = try SystemReport.all(since: first)
-        for index in lives.indices where lives[index].end == .unsaid {
-            guard let report = reports.last(where: { $0.pid == lives[index].pid && $0.at >= lives[index].started }) else { continue }
+        let scan = SystemReport.all(since: first)
+        var nextStart: [Int32: Date] = [:]
+        for index in lives.indices {
+            let life = lives[index]
+            let until = nextStart.updateValue(life.started, forKey: life.pid) ?? .distantFuture
+            guard life.end == .unsaid else { continue }
+            guard let report = scan.reports.last(where: { $0.pid == life.pid && $0.at >= life.started && $0.at < until }) else {
+                if let issue = scan.issue { lives[index].end = .unread(issue) }
+                continue
+            }
             lives[index].end = .report(report)
             lives[index].build = lives[index].build ?? report.build
         }
@@ -79,7 +86,7 @@ public struct AppLife: Sendable {
         switch end {
         case .goodbye(let at): at
         case .report(let report): report.at
-        case .running, .unsaid: nil
+        case .running, .unsaid, .unread: nil
         }
     }
 
@@ -88,7 +95,8 @@ public struct AppLife: Sendable {
         case .running: "running now"
         case .goodbye: "quit"
         case .report(let report): report.words
-        case .unsaid: "ended with no goodbye and no report from macOS: stopped from outside, force quit or power loss"
+        case .unread(let issue): "ended with no goodbye. I couldn’t read all macOS reports. " + issue
+        case .unsaid: "ended with no goodbye and no matching macOS report. The cause is unknown."
         }
         let report: String? = if case .report(let report) = end { report.file.path } else { nil }
         return LifeEntry(startedAt: NativeTimestampFormat.plainZulu(started), ended: words, endedAt: ended.map { NativeTimestampFormat.plainZulu($0) },
@@ -96,26 +104,40 @@ public struct AppLife: Sendable {
     }
 
     @concurrent public static func feelLastEnd(_ dataRoot: URL) async {
-        let events = FileChangeEvents(paths: [SystemReport.folders[0]], emitInitial: true)
-        defer { events.cancel() }
-        guard !feel(dataRoot) else { return }
-        OrganPulse.record(organ, .held, note: "it ended with no goodbye, and macOS has written no report of it")
-        for await _ in events.stream where feel(dataRoot) { return }
+        let (changes, signal) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        let watcher = FileChangeWatcher(paths: SystemReport.folders, onFailure: { folder in
+            nativeLog("[last_run] could not watch %@", folder.path)
+            signal.yield(())
+        }, handler: { _ in signal.yield(()) })
+        defer { watcher.cancel() }
+        var pending: End?
+        signal.yield(())
+        for await _ in changes {
+            if feel(dataRoot, pending: &pending) || watcher.unarmedPaths.count == SystemReport.folders.count { return }
+        }
     }
 
-    private static func feel(_ dataRoot: URL) -> Bool {
+    private static func feel(_ dataRoot: URL, pending: inout End?) -> Bool {
         let last: AppLife?
         do { last = try recent(dataRoot, count: 2).first { $0.end != .running } }
         catch {
             OrganPulse.record(organ, .failed, note: "how it ended could not be read: " + error.localizedDescription)
             return true
         }
+        if let pending, last?.end == pending { return false }
         switch last?.end {
         case .report(let report):
             OrganPulse.record(organ, .failed, note: (last?.build.map { "build " + $0 + " " } ?? "it ") + report.words
                 + ", at " + report.at.formatted(date: .abbreviated, time: .shortened))
         case .goodbye: OrganPulse.record(organ, .worked, note: "it ended when it was asked to")
-        case .unsaid: return false
+        case .unread(let issue):
+            OrganPulse.record(organ, .failed, note: "I couldn’t read all macOS reports. " + issue)
+            pending = last?.end
+            return false
+        case .unsaid:
+            OrganPulse.record(organ, .held, note: "it ended with no goodbye, and macOS has written no report of it")
+            pending = last?.end
+            return false
         case .running, nil: break
         }
         return true

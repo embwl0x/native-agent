@@ -30,7 +30,7 @@ extension AgentScreen {
         let subjects = items.compactMap { item -> String? in
             guard MyQueue.carries(item) else { return nil }
             switch item.nextMove {
-            case .agent, .event(.review), .event(.moment(.at)): return "queue:" + item.handle
+            case .agent, .event(.review), .event(.change), .event(.moment(.at)): return "queue:" + item.handle
             default: return nil
             }
         }
@@ -84,6 +84,18 @@ extension AgentScreen {
         var seen: Set<String> = [card]
         while let next = found.replacedBy, seen.insert(next).inserted, let taken = try saved(next) { found = taken }
         return .interaction(found)
+    }
+
+    static func cardAnswer(_ row: Experience, dataRoot: URL) async throws -> String? {
+        guard let ref = row.owes["decide"]?.evidence else { return nil }
+        if ref.source == Matter.approvals { return row.outcome?.status }
+        guard ref.source.hasPrefix(Matter.conversations), case .interaction(let card)? = try await standing(ref.id, dataRoot: dataRoot),
+              card.id == ref.id else { return nil }
+        switch card.state {
+        case .settled(let outcome): return TurnSecretRedactor.redactText(outcome.summary)
+        case .declined: return "declined"
+        default: return nil
+        }
     }
 
     package static func queueCard(_ card: String, dataRoot: URL) async throws -> QueueCard? {

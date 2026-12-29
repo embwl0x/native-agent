@@ -17,7 +17,9 @@ final class BodyFacePalette {
     private var closing = false
     init(model: AppModel) { self.model = model; engine = model.engine }
 
-    func handle(_ act: FaceAct) async throws -> FaceActReply? {
+    func holds(_ id: UUID) -> Bool { readers[id] != nil }
+
+    func handle(_ act: FaceAct) async throws -> FaceActReply {
         switch act {
         case .observe(let id, .palette(let view)): return try open(id, .palette(view)) { await $0.observe(view) }
         case .observe(let id, .palettePassages(let view, let query)):
@@ -26,14 +28,14 @@ final class BodyFacePalette {
                 await $0.passages(view, query: query)
             }
         case .unobserve(let id) where readers[id] != nil:
-            guard let reader = readers[id] else { return nil }
+            guard let reader = readers[id] else { throw FaceWireError.invalidFeedOrder }
             reader.task.cancel()
             if case .palettePassages(let view) = reader.key { queries[view] = nil }
             await reader.task.value
             await engine.face.remove(reader.key)
             if readers[id]?.task == reader.task { readers.removeValue(forKey: id) }
             return .acknowledged
-        default: return nil
+        default: throw FaceWireError.invalidFeedOrder
         }
     }
 
@@ -134,15 +136,13 @@ final class BodyFacePalette {
             await engine.face.post(PaletteFace(view: view, candidates: items, sourceFailures: failures,
                                                state: .waiting(on: "other results")), at: .palette(view))
         }
-        let settings: [PaletteCandidate]
-        do {
-            settings = try await SettingsActions.navigation(host: AppQuietSettingsHost(model)).map { row in
-                CommandPaletteInventory.candidate("setting." + row.id, row.label, .setting(row.id, page: row.page, tab: row.tab), "Setting",
-                    detail: QuietPages.page(named: row.page)?.title ?? row.page)
-            }
-        } catch {
-            settings = []
-            failures["settings"] = Self.failure("Settings could not be searched.", cause: error.localizedDescription)
+        let navigation = await SettingsActions.navigation(host: AppQuietSettingsHost(model))
+        let settings = navigation.rows.map { row in
+            CommandPaletteInventory.candidate("setting." + row.id, row.label, .setting(row.id, page: row.page, tab: row.tab), "Setting",
+                detail: QuietPages.page(named: row.page)?.title ?? row.page)
+        }
+        if !navigation.issues.isEmpty {
+            failures["settings"] = Self.failure("Some settings could not be searched.", cause: navigation.issues.joined(separator: " "))
         }
         await engine.cognitionView.refreshDiary()
         await engine.transcripts.refreshSavedSearch(bots: engine.bots, memory: engine.memory)

@@ -1,6 +1,5 @@
 import Foundation
-import Synchronization
-// Blueprint: | `PartFace.swift` | Shared page values, documents, typed forms, charts, canvases, compositions, views, columns and installed-phone notes; feed keys and catalog, the tone a face's line carries; a pane's snapshot naming the host it stands in while it is out of its conversation and the line it rests as; a call's `plain`, the body's mark that its catalog finds no authority in it, which call equality ignores; a row's control, read and ask and a section's block are each kept once and shared (`SharedValue`); the face a snapshot draws, its keyed levers riding the rows they name, worked out once (`FaceOnce`) |
+// Blueprint: | `PartFace.swift` | Shared page vocabulary and coding. Drawings include catalog marks, calls match taps by action and arguments. |
 
 public enum PartCallResult<Value: Codable & Sendable>: Codable, Sendable {
     case success(Value)
@@ -120,11 +119,18 @@ public struct PartFace: Codable, Sendable, Equatable {
         public var looks: Bool?
         public var grants: Bool?
         public init(_ action: String, _ args: [String: Value] = [:]) { self.action = action; self.args = args }
-        public static func == (lhs: Self, rhs: Self) -> Bool { lhs.action == rhs.action && lhs.args == rhs.args }
+        public func matches(_ other: Self?) -> Bool { action == other?.action && args == other?.args }
+        public var paneShowing: String? { action == "pane.set" ? args["shown"]?.stringValue : nil }
+        public var actionArguments: [String: Value] {
+            guard paneShowing != nil else { return args }
+            var values = args
+            values["shown"] = nil
+            return values
+        }
         public func setting(_ value: Value) -> Self {
             Self(action, args.merging(["value": value]) { _, new in new })
         }
-        public var text: String { args.isEmpty ? action : action + " " + Value.object(args).text }
+        public var text: String { actionArguments.isEmpty ? action : action + " " + Value.object(actionArguments).text }
 
         public func sets(row: String) -> Bool {
             (action == "pane.set" || action.hasPrefix("authored.")) && args["pane_row"] == .string(row)
@@ -149,6 +155,7 @@ public struct PartFace: Codable, Sendable, Equatable {
             self.id = id; self.label = label; self.role = role; self.doors = doors; self.call = call; self.open = open
             self.unavailable = unavailable; self.aside = aside; self.confirm = confirm
         }
+        public var needsConfirmation: Bool { role == .destructive || confirm != nil }
         public func runs(from door: String) -> Bool {
             guard let doors else { return true }
             return doors.contains(door)
@@ -268,7 +275,7 @@ public struct PartFace: Codable, Sendable, Equatable {
             } else if let number {
                 guard let amount = Double(value),
                       Number.accepts(amount, min: number.min, max: number.max) else { return nil }
-                typed = .double(amount)
+                typed = Int64(exactly: amount).map(Value.int) ?? .double(amount)
             } else if date != nil {
                 do { _ = try Date.ISO8601FormatStyle().parse(value) }
                 catch { return nil }
@@ -449,7 +456,7 @@ public struct PartFace: Codable, Sendable, Equatable {
             return issues
         }
         public static let inlineByteLimit = 16 * 1024
-        public static let phoneUpdateNote = "Update NativeAgent on this iPhone to see this."
+        public static let phoneUpdateNote = "Update NativeAgent on this \(PhoneDevice.name) to see this."
         #if os(macOS)
         public static let updateNote = "Update NativeAgent on this Mac to see this."
         #else
@@ -474,6 +481,12 @@ public struct PartFace: Codable, Sendable, Equatable {
     }
 
     public struct Section: Codable, Sendable, Equatable, Identifiable {
+        public static func collectionRevision(_ section: String?, _ more: String?) -> String? {
+            guard let value = section ?? more, !value.isEmpty, more == nil || more == value else { return nil }
+            return value
+        }
+        public var collectionRevision: String? { Self.collectionRevision(revision, more?.revision) }
+
         private static let continuationNote = "More rows are available on your Mac."
         public var allRows: [Row] { rows.flatMap(\.descendants) }
         func containsRow(where matches: (Row) -> Bool) -> Bool { rows.contains { $0.containsRow(where: matches) } }
@@ -567,7 +580,7 @@ public struct PartFace: Codable, Sendable, Equatable {
                         if action.runs(from: door) { return action }
                         guard action.aside != true, let doors = action.doorWords else { return nil }
                         return Action(id: action.id, label: action.label, role: action.role, doors: action.doors, call: action.call,
-                                      open: action.open, unavailable: action.unavailable ?? "Runs on your " + doors, aside: action.aside)
+                                      open: action.open, unavailable: action.unavailable ?? "Do this on your " + doors, aside: action.aside)
                     }
                     if kept.isEmpty, row.open == nil, row.control == nil, drawn.rows?.isEmpty != false, row.expands != true { return nil }
                     drawn.actions = kept
@@ -608,190 +621,4 @@ public struct PartFace: Codable, Sendable, Equatable {
         self.title = title; self.line = line; self.tone = tone; self.sections = sections; self.detail = detail; self.opened = opened
         self.columns = columns
     }
-}
-
-public struct PageTitleFace: FaceValue {
-    public let title: String?
-    public init(title: String?) { self.title = title }
-}
-
-public struct PartFaceSnapshot: FaceValue {
-    public enum Status: String, Codable, Sendable { case ready, unavailable, failed }
-    public let part: String
-    public let version: String?
-    public var sourceEpoch: UInt64
-    public let status: Status
-    public let face: PartFace?
-    public let error: PartCallError?
-    public let owed: Bool
-    public let levers: [PartFace.Section]?
-    public let keyLevers: [PartFace.Section]?
-    public let presentingTurn: String?
-    public let leaving: Bool?
-    public let glass: GlassLook?
-    public let host: ViewHost?
-    public let line: ViewLine?
-    public var pageRevision: String?
-    public var readingSources: [String: [String]] = [:]
-    private enum CodingKeys: String, CodingKey {
-        case part, version, sourceEpoch, status, face, error, owed, levers, keyLevers, presentingTurn, leaving, glass, host, line, pageRevision
-    }
-    public init(part: String, version: String?, sourceEpoch: UInt64, status: Status, face: PartFace?, error: PartCallError?, owed: Bool,
-                levers: [PartFace.Section]? = nil, keyLevers: [PartFace.Section]? = nil, pageRevision: String? = nil,
-                presentingTurn: String? = nil, leaving: Bool? = nil, glass: GlassLook? = nil,
-                host: ViewHost? = nil, line: ViewLine? = nil) {
-        self.part = part; self.version = version; self.sourceEpoch = sourceEpoch
-        self.status = status; self.face = face; self.error = error; self.owed = owed; self.levers = levers; self.keyLevers = keyLevers
-        self.pageRevision = pageRevision
-        self.presentingTurn = presentingTurn
-        self.leaving = leaving
-        self.glass = glass
-        self.host = host
-        self.line = line
-    }
-
-    public func sources(in sections: [PartFace.Section]) -> [String] {
-        guard !readingSources.isEmpty else { return [] }
-        let keys = sections.flatMap { section -> [String] in
-            if let block = section.block {
-                return block.text?.isEmpty == false || block.alt?.isEmpty == false || block.chart != nil || block.canvas != nil ? [block.key] : []
-            }
-            return section.folded == true ? [] : section.allRows.map(\.id)
-        }
-        return Array(Set(keys.flatMap { readingSources[$0] ?? [] })).sorted()
-    }
-
-    public func changes(since held: PartFaceSnapshot?) -> String {
-        guard let held else { return part + ":new" }
-        var names: [String] = []
-        if held.status != status { names.append("status") }
-        if held.face != face {
-            let before = held.face?.allRows ?? [], now = face?.allRows ?? []
-            let earlier = Dictionary(before.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-            let moved = now.filter { earlier[$0.id] != $0 }.count + max(0, before.count - now.count)
-            names.append("face(\(moved)/\(now.count))")
-        }
-        if held.levers != levers { names.append("levers") }
-        if held.keyLevers != keyLevers { names.append("keyLevers") }
-        if held.owed != owed { names.append("owed") }
-        if held.error != error { names.append("error") }
-        if held.readingSources != readingSources { names.append("sources") }
-        if held.presentingTurn != presentingTurn { names.append("turn") }
-        if held.glass != glass { names.append("glass") }
-        if held.leaving != leaving { names.append("leaving") }
-        if held.host != host { names.append("host") }
-        if held.line != line { names.append("line") }
-        if held.version != version { names.append("version") }
-        if held.sourceEpoch != sourceEpoch { names.append("epoch") }
-        return part + ":" + (names.isEmpty ? "revision" : names.joined(separator: ","))
-    }
-
-    private let once = FaceOnce()
-    public var drawnFace: PartFace? { once.face(riding) }
-
-    private func riding() -> PartFace? {
-        guard status == .ready, let face else { return nil }
-        let stemRows = (keyLevers ?? []).flatMap(\.allRows)
-        guard !stemRows.isEmpty else { return face }
-        let riding = Dictionary(stemRows.map { ($0.id, $0.actions ?? []) }, uniquingKeysWith: +)
-        let leading = Dictionary(stemRows.compactMap { row in row.open.map { (row.id, $0) } }, uniquingKeysWith: { first, _ in first })
-        let subjects = Dictionary(stemRows.map { ($0.id, $0.title) }, uniquingKeysWith: { first, _ in first })
-        let drawn = Set(face.allRows.map(\.id))
-        func ridingRow(_ row: PartFace.Row) -> PartFace.Row {
-            var result = row
-            result.rows = row.rows.map { $0.map(ridingRow) }
-            result.open = row.open ?? leading[row.id]
-            guard let levers = riding[row.id], !levers.isEmpty else { return result }
-            let named = subjects[row.id].flatMap { $0 == row.title ? nil : $0 }
-            result.actions = (row.actions ?? []) + levers.map { lever in
-                named.map { PartFace.Action(id: lever.id, label: lever.label + " \u{201C}" + $0 + "\u{201D}", role: lever.role,
-                    doors: lever.doors, call: lever.call, open: lever.open, unavailable: lever.unavailable, aside: lever.aside, confirm: lever.confirm) } ?? lever
-            }
-            return result
-        }
-        var sections = face.sections.map { section in
-            var drawn = section
-            drawn.rows = section.rows.map(ridingRow)
-            return drawn
-        }
-        sections += (keyLevers ?? []).compactMap { section in
-            func missingRows(_ rows: [PartFace.Row]) -> [PartFace.Row] {
-                rows.flatMap { row in
-                    if !drawn.contains(row.id) { return [row] }
-                    return missingRows(row.rows ?? [])
-                }
-            }
-            let missing = missingRows(section.rows)
-            guard !missing.isEmpty else { return nil }
-            var drawn = section
-            drawn.id = "stem:" + section.id
-            drawn.rows = missing
-            drawn.folded = true
-            drawn.footer = nil
-            return drawn
-        }
-        var drawnFace = face
-        drawnFace.sections = sections
-        return drawnFace
-    }
-}
-
-private final class FaceOnce: Sendable, Equatable {
-    private let made = Mutex<PartFace??>(nil)
-
-    func face(_ make: () -> PartFace?) -> PartFace? {
-        if let made = made.withLock({ $0 }) { return made }
-        let face = make()
-        made.withLock { $0 = .some(face) }
-        return face
-    }
-
-    static func == (lhs: FaceOnce, rhs: FaceOnce) -> Bool { true }
-}
-
-public enum PageFaceKey {
-    public static func item(_ page: String, _ item: String) -> FaceKey { .page(page + "/" + item) }
-    public static let catalog = FaceKey.page("catalog/own-pages")
-    public static func copy(_ key: String) -> FaceKey { .page("copy/" + key) }
-    private static let stepsOfTurn = "turn-steps/"
-    public static func turnSteps(_ session: String) -> String { stepsOfTurn + session }
-    static func turnStepsSession(_ page: String) -> String? {
-        page.hasPrefix(stepsOfTurn) ? String(page.dropFirst(stepsOfTurn.count)) : nil
-    }
-    public static let panes = "pane/"
-    public static let shelf = "make"
-    public static func pane(_ session: String, _ id: String) -> String { panes + session + "/" + id }
-    public static func paneParts(_ page: String) -> (session: String, id: String)? {
-        guard page.hasPrefix(panes) else { return nil }
-        let rest = page.dropFirst(panes.count)
-        guard let cut = rest.lastIndex(of: "/") else { return nil }
-        let session = String(rest[..<cut]), id = String(rest[rest.index(after: cut)...])
-        return session.isEmpty || id.isEmpty ? nil : (session, id)
-    }
-    public static func shelved(_ page: String) -> String? {
-        paneParts(page).flatMap { $0.session == shelf ? $0.id : nil }
-    }
-    public static let madeList = "made", madeLinks = "page:desk/made"
-    public static func made(_ ref: String, version: Int? = nil) -> String { "made:" + ref + (version.map { "/\($0)" } ?? "") }
-    public static func madeLink(_ ref: String, version: Int? = nil) -> String { "page:desk/" + made(ref, version: version) }
-    public static func madeRef(_ item: String) -> String? { madeParts(item)?.ref }
-    public static func madeVersion(_ item: String) -> Int? { madeParts(item)?.version }
-    private static func madeParts(_ item: String) -> (ref: String, version: Int?)? {
-        let parts = item.hasPrefix("made:") ? item.dropFirst(5).split(separator: "/", omittingEmptySubsequences: false).map(String.init) : []
-        switch parts.count {
-        case 1 where !parts[0].isEmpty: return (parts[0], nil)
-        case 2 where !parts[0].isEmpty: return Int(parts[1]).map { (parts[0], $0) }
-        default: return nil
-        }
-    }
-}
-
-public struct PartFaceCatalog: FaceValue {
-    public enum Claim: Sendable, Equatable, Codable {
-        case success(String)
-        case failure(PartCallError)
-    }
-    public let claims: [String: Claim]
-    public let failure: PartCallError?
-    public init(claims: [String: Claim], failure: PartCallError? = nil) { self.claims = claims; self.failure = failure }
 }

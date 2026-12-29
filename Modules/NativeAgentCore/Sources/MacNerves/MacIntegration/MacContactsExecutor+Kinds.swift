@@ -49,7 +49,7 @@ package struct ContactCard: DoorThing {
         }
         birthday = contact.isKeyAvailable(CNContactBirthdayKey) ? contact.birthday.flatMap { birthday in
             guard let month = birthday.month, let day = birthday.day else { return nil }
-            return (birthday.year.map { String(format: "%04d", $0) } ?? "-") + String(format: "-%02d-%02d", month, day)
+            return unsafe (birthday.year.map { unsafe String(format: "%04d", $0) } ?? "-") + String(format: "-%02d-%02d", month, day)
         } : nil
         relations = told(CNContactRelationsKey) { contact.contactRelations.compactMap { entry($0.label, $0.value.name) } }
         nickname = contact.isKeyAvailable(CNContactNicknameKey) && !contact.nickname.isEmpty

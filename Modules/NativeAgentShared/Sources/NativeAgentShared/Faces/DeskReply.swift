@@ -17,7 +17,11 @@ public struct DeskReply: Equatable, Sendable {
     private var place: String { "page:desk/" + handle }
 
     public func question(in waiting: WaitingFace) -> InHand? {
-        waiting.matters.first { $0.kind == .desk && $0.ref == handle }.map { Self.hand(on: $0) }
+        matter(in: waiting).map { Self.hand(on: $0) }
+    }
+
+    public func matter(in waiting: WaitingFace) -> WaitingMatter? {
+        waiting.matters.first { $0.kind == .desk && $0.ref == handle }
     }
 
     public static func hand(on matter: WaitingMatter, row: String? = nil) -> InHand {

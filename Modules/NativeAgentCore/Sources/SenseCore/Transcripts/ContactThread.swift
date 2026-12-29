@@ -252,11 +252,6 @@ public enum ContactThread {
 
         package var isWorkCopy: Bool { Self.original(id) != nil }
 
-        package static func isSavedMessage(_ row: [String: JSONValue]) -> Bool {
-            row["id"]?.stringValue?.isEmpty == false && row["role"]?.stringValue != nil && row["content"]?.stringValue != nil
-                && provenanceFailure(in: row, metadata: JSONValue.objectOrEmpty(row["metadata"])) == nil
-        }
-
         package static func provenanceFailure(in row: [String: JSONValue], metadata: [String: JSONValue]) -> String? {
             if let stamp = row["stamp"], TranscriptRowStamp(json: stamp) == nil { return "saved stamp is malformed" }
             if let source = row["source"], case .string = source {} else if row["source"] != nil { return "saved source is not text" }
@@ -313,7 +308,7 @@ public enum ContactThread {
         let count = data.count
         var cursor = data.startIndex
         unsafe data.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
-            guard let base = unsafe raw.baseAddress, count > 0 else { return }
+            guard let base = raw.baseAddress, count > 0 else { return }
             var search = 0
             while search < count,
                   let found = unsafe memchr(base.advanced(by: search), CInt(transcriptLineFeed), count - search) {
@@ -328,15 +323,47 @@ public enum ContactThread {
         return cursor
     }
 
+    package static func visitBatches(in range: Range<Int>, read: (Range<Int>) throws -> Data,
+                                     _ visit: (Data, Int) throws -> Void) throws {
+        var pending = Data(), offset = range.lowerBound
+        let newline = Data([transcriptLineFeed])
+        while offset < range.upperBound {
+            let start = offset - pending.count
+            let end = offset + min(1 << 20, range.upperBound - offset)
+            let chunk = try read(offset..<end)
+            guard !chunk.isEmpty else { throw CocoaError(.fileReadUnknown) }
+            offset += chunk.count
+            let through = offset == range.upperBound ? chunk.endIndex
+                : chunk.range(of: newline, options: .backwards)?.upperBound ?? chunk.startIndex
+            if pending.isEmpty {
+                if through > chunk.startIndex { try visit(chunk[..<through], start) }
+            } else {
+                pending.append(chunk[..<through])
+                if through > chunk.startIndex {
+                    try visit(pending, start)
+                    pending = Data()
+                }
+            }
+            pending.append(chunk[through...])
+        }
+    }
+
+    @discardableResult
+    static func visitBatches(at path: URL, _ visit: (Data) throws -> Void) throws -> SnapshotTailOpLog.FileStamp? {
+        let handle: FileHandle, info: stat
+        do { (handle, info) = try openLog(at: path) }
+        catch let error as NSError where error.domain == NSPOSIXErrorDomain && error.code == Int(ENOENT) { return nil }
+        defer { _ = close(handle.fileDescriptor) }
+        guard let size = Int(exactly: info.st_size) else { throw CocoaError(.fileReadTooLarge) }
+        try visitBatches(in: 0..<size, read: { try handle.read(upToCount: $0.count) ?? Data() }) { bytes, _ in
+            try autoreleasepool { try visit(bytes) }
+        }
+        return SnapshotTailOpLog.FileStamp(info)
+    }
+
     private static func visitRows(at path: URL, _ visit: (Data) throws -> Void) throws
         -> (report: JSONLReadReport, stamp: SnapshotTailOpLog.FileStamp) {
         var report = JSONLReadReport()
-        let handle: FileHandle, info: stat
-        do { (handle, info) = try openLog(at: path) }
-        catch let error as NSError where error.domain == NSPOSIXErrorDomain && error.code == Int(ENOENT) { return (report, .absent) }
-        defer { _ = close(handle.fileDescriptor) }
-        guard let size = Int(exactly: info.st_size) else { throw CocoaError(.fileReadTooLarge) }
-        var waiting = Data(), start = 0
         func take(_ row: Data, closed: Bool) {
             report.physicalLineCount += 1
             if !closed, isCut(row) { report.trailingPartialLine = true; return }
@@ -345,23 +372,14 @@ public enum ContactThread {
                 try visit(row)
             } catch { report.malformedLineCount += 1 }
         }
-        while start + waiting.count < size {
-            try autoreleasepool {
-                guard let more = try handle.read(upToCount: min(256 * 1024, size - start - waiting.count)), !more.isEmpty else {
-                    throw CocoaError(.fileReadUnknown)
-                }
-                waiting.append(more)
-                let first = waiting.startIndex, end = visitTerminatedRows(in: waiting) { row, _ in take(row, closed: true) }
-                start += end - first
-                waiting = Data(waiting[end...])
-            }
+        let stamp = try visitBatches(at: path) { batch in
+            visitPhysicalRows(in: batch) { row, _, closed in take(row, closed: closed) }
         }
-        if !waiting.isEmpty { take(waiting, closed: false) }
-        return (report, SnapshotTailOpLog.FileStamp(info))
+        return (report, stamp ?? .absent)
     }
 
     private static func openLog(at path: URL) throws -> (FileHandle, stat) {
-        let fd = open(path.path, O_RDONLY | O_NONBLOCK | O_CLOEXEC)
+        let fd = unsafe open(path.path, O_RDONLY | O_NONBLOCK | O_CLOEXEC)
         guard fd >= 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
         do {
             var info = stat()

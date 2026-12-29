@@ -36,40 +36,54 @@ public struct AppActionExecution: Sendable {
         get { invocation[NotesSnapshotPart.self] }
         set { invocation[NotesSnapshotPart.self] = newValue }
     }
-    public var handsBack = false
-    public var wake: JSONValue?
-    public var valueCall: (id: String, version: String)?
-    public var valueReach: OwnedProgramExecution.ValueReach?
+    public var handsBack: Bool {
+        get { invocation.handsBack }
+        set { invocation.handsBack = newValue }
+    }
+    public var wake: JSONValue? {
+        get { invocation.wake }
+        set { invocation.wake = newValue }
+    }
+    public var valueCall: (id: String, version: String)? {
+        get { invocation.valueCall }
+        set { invocation.valueCall = newValue }
+    }
+    public var valueReach: OwnedProgramExecution.ValueReach? {
+        get { invocation.valueReach }
+        set { invocation.valueReach = newValue }
+    }
     public var arrived: (@Sendable () -> Parts.Arrival?)?
     public var admissionOnly = false
     public var authoredCall: (tool: String, perform: @Sendable () async throws -> JSONValue)?
-    public var workspaceMacCall = false
-    public var lookSource = "direct"
-    public var readingRaw = false
+    public var workspaceMacCall: Bool {
+        get { invocation.insideWorkspace }
+        set { invocation.insideWorkspace = newValue }
+    }
+    public var lookSource: String {
+        get { invocation.frameSource }
+        set { invocation.frameSource = newValue }
+    }
+    public var readingRaw: Bool {
+        get { invocation.readingRaw }
+        set { invocation.readingRaw = newValue }
+    }
     public var verifyingActCorner: SenseCorner?
     public var senseAct = false
     public var retainBrowserRead: (@Sendable (BrowserVisibleCapture) -> Void)?
     var paneDesign: AppToolExecutor.HeldDesigns.Design?
-    public var localImageSink: LocalToolImage.Sink?
+    public var localImageSink: LocalToolImage.Sink? {
+        get { invocation.imageSink }
+        set { invocation.imageSink = newValue }
+    }
     var anatomyScrub: (@Sendable () async -> OwnedProgramExecution.AnatomyScrub)?
-    public init(invocation: ChatToolInvocation, deadlines: OperationDeadlines, turnWork: ChatTurnWork) {
+    public init(turnWork: ChatTurnWork = .init()) {
         self.turnWork = turnWork
-        self.invocation = invocation
-        self.deadlines = deadlines
-        self = receiving(self.invocation)
+        self = receiving(turnWork.toolInvocation)
     }
 
     public var toolInvocation: ChatToolInvocation {
         var invocation = invocation
-        invocation.handsBack = handsBack
-        invocation.wake = wake
-        invocation.valueCall = valueCall
-        invocation.valueReach = valueReach
         invocation.programHost = host
-        invocation.insideWorkspace = workspaceMacCall
-        invocation.frameSource = lookSource
-        invocation.readingRaw = readingRaw
-        invocation.imageSink = localImageSink
         if let authoredCall { invocation.authoredCall = authoredCall }
         var held = self
         held.invocation[CallExecution.self] = nil
@@ -81,15 +95,7 @@ public struct AppActionExecution: Sendable {
         var execution = self
         execution.invocation = invocation
         execution.invocation[CallExecution.self] = nil
-        execution.handsBack = invocation.handsBack
-        execution.wake = invocation.wake
-        execution.valueCall = invocation.valueCall
-        execution.valueReach = invocation.valueReach
         if let host = invocation.programHost { execution.host = host }
-        execution.workspaceMacCall = invocation.insideWorkspace
-        execution.lookSource = invocation.frameSource
-        execution.readingRaw = invocation.readingRaw
-        execution.localImageSink = invocation.imageSink
         if let door = invocation.appDoor {
             if execution.perform == nil {
                 execution.perform = { tool, input, turn, execution in
@@ -128,9 +134,7 @@ public struct AppActionExecution: Sendable {
     }
 
     public func macOperation(dataRoot: URL) -> MacOperationContext {
-        var context = invocation.macContext(dataRoot: dataRoot)
-        context.handsBack = handsBack
-        return context
+        invocation.macContext(dataRoot: dataRoot)
     }
 
     func serving(_ program: OwnedProgramExecution) -> Self {

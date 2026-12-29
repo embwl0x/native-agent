@@ -131,7 +131,7 @@ public actor MacAttentionSessionStore {
 
     private static func savedFullMac() async throws -> Bool {
         do {
-            let snapshot = try await TrustCenter().loadAuthorizationSnapshotChecked()
+            let snapshot = try TrustCenter().loadAuthorizationSnapshotChecked()
             return PermissionLaw.posture(snapshot.policy) == .fullMac
         } catch {
             throw TrustCenter.policyUnavailable(error.localizedDescription)

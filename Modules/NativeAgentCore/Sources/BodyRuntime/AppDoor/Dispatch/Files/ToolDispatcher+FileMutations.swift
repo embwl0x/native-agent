@@ -6,25 +6,20 @@ import MacNerves
 // Blueprint: | `ToolDispatcher+FileMutations.swift` | Checked writes, copies, moves and Trash |
 
 extension ToolDispatcher {
-    func dispatchNormalizedFileMutation(turn: Turn, invocation: ChatToolInvocation, tool: String, input: some FileMutationArgs,
-        surface: String) async throws -> JSONValue {
-        if try await fullMacToolAccess(turn: turn, surface: surface).fileOpsAllowed {
-            return try await impl_local_connector_tool(turn: turn, invocation: invocation, tool: tool, input: input.wire,
-                surface: surface)
+    static func mutateFile(_ context: ActionContext, _ input: some FileMutationArgs) async throws -> JSONValue {
+        let client = context.client, turn = context.turn, invocation = context.invocation, tool = context.tool
+        let destination = input.destinationForAdmission
+        invocation[FileActions.Touch.self]?(turn.act, tool, .write, [input.path, destination].compactMap { $0 })
+        if try await client.fullMacToolAccess(turn: turn, surface: context.surface).fileOpsAllowed {
+            return try await client.impl_local_connector_tool(turn: turn, invocation: invocation, tool: tool, input: input.wire, surface: context.surface)
         }
         do {
-            return try await impl_trusted_file_mutation(turn: turn, invocation: invocation, tool: tool, input: input)
+            return try await client.trustedFileMutation(turn: turn, invocation: invocation, tool: tool, path: input.path,
+                destination: destination, wire: input.wire)
         } catch {
-            guard let need = fileOpsNeedEnvelope(invocation: invocation,
-                mode: .write, path: input.path, error: error
-            ) else { throw error }
+            guard let need = client.fileOpsNeedEnvelope(invocation: invocation, mode: .write, path: input.path, error: error) else { throw error }
             return need
         }
-    }
-
-    func impl_trusted_file_mutation(turn: Turn, invocation: ChatToolInvocation, tool: String, input: some FileMutationArgs) async throws -> JSONValue {
-        try await trustedFileMutation(turn: turn, invocation: invocation, tool: tool, path: input.path,
-                                      destination: input.destinationForAdmission, wire: input.wire)
     }
 
     func impl_trusted_file_mutation(turn: Turn, invocation: ChatToolInvocation, tool: String, input: [String: JSONValue],

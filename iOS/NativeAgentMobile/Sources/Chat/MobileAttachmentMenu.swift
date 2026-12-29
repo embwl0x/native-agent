@@ -28,7 +28,7 @@ struct MobileAttachmentMenu: View {
                 .frame(width: 44, height: 44)
                 .contentShape(Circle())
         }
-        .disabled(!box.ready || box.photos.count + box.files.count >= ChatBox.most)
+        .disabled(!box.ready || box.attachments.count >= ChatBox.most)
         .accessibilityLabel("Add attachments")
     }
 }

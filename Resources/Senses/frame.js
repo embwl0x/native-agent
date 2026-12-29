@@ -1,3 +1,4 @@
+// Blueprint: | `frame.js` | Document addresses, folding, publication and live source changes |
 var NativeKit = (() => {
     const maximumTextBytes = 40000; // NativePage.maximumTextBytes
     const maximumItems = 100000;
@@ -24,7 +25,6 @@ var NativeKit = (() => {
     function bytes(material) {
         if (material.kind !== "file" || !material.data) fail("This sense needs file bytes from sense.source.read");
         const data = material.data instanceof Uint8Array ? material.data : Uint8Array.from(material.data);
-        if (data.length > 128 * 1024 * 1024) fail("File exceeds the 128 MiB reader limit");
         fileVersion = material.version;
         return data;
     }

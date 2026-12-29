@@ -41,7 +41,9 @@ conversations, memory writes and explicit searches available.
 
 ### My inner life
 
-Settings and Cognition show the same saved choices. **An inner life** starts on. Off suspends
+**An inner life** starts on. After onboarding with Chat configured and no saved master,
+`NativeCognitionRuntime` fills missing preferences, master last. `NativeContextFlowConfiguration`
+activates an absent mode. Saved choices stand. Off suspends
 the agent's own work, background thoughts, feelings and associations in replies, reflection,
 energy and body clock, automatic nights, dreams, weekly consolidation and overnight revision.
 The row names the suspended parts. Each keeps its own setting, including edits while paused.
@@ -54,7 +56,7 @@ stops dream reflections. Dream reflections do not spend the waking allowance.
 | Choice | What the agent draws on |
 | --- | --- |
 | My own voice (`reply.voice`) | Personal writing, style and growth, even while inner activity is paused |
-| How I feel (`reply.feelings`) | Current feelings, posture and echoes of earlier phrasing |
+| How I feel (`reply.feelings`) | Current feelings, posture, shared phrasing and verbal habits |
 | What comes to mind (`reply.associations`) | Personal associations, passing memories, [related names and pointers](MEMORY_SYSTEM_MAP.md#what-comes-at-the-opening), dream themes and news since the last conversation |
 
 The previous summary switch set the last two together. A saved Off leaves both off and keeps
@@ -69,7 +71,7 @@ off. On or no saved choice means **Whenever I like**. Setup, Settings and Cognit
 | Off (`off`) | No own hours or new own queue steps. The agent’s own work rests on the Desk. |
 | Once a day (`once`) | Up to one thought, round or fixed step. |
 | A few times a day (`few`) | Up to three thoughts, rounds or fixed steps in all. |
-| Whenever I like (`whenever`) | The agent takes hours as before and rounds can follow each other. |
+| Whenever I like (`whenever`) | The agent can take or leave free hours. Rounds can follow each other. |
 
 The user can choose here or ask in chat. The agent can lower any of these settings and **Raise things unasked** anytime and raise them only
 in a turn the user opened. A refused increase explains where to change it without raising a card.
@@ -194,7 +196,8 @@ dated reading. ChatGPT uses the Codex app server, Claude uses the signed-in acco
 balances by currency and OpenRouter separates credits from key limits. The same reading takes in
 usage reported on calls, including Anthropic and OpenAI API limits. There is no polling. Each account
 shows what is left and any known reset or grant deadline in the user's local date and time.
-An unavailable figure stays unknown. Buying credits and using a reset are the user's decisions
+An unavailable figure stays unknown. When only the reset count changes, grant details keep their original date.
+Buying credits and using a reset are the user's decisions
 and actions on the provider's side.
 
 **Accounts** lists the accounts by the names the user knows (`ProviderInfo.shownName`; the agent's
@@ -210,7 +213,7 @@ a key account takes its key and **Save**. Setup, Chat and Providers share one br
 account. Leaving the sheet keeps it going. VoiceOver announces the result once for the account.
 **Cancel sign-in** asks to stop the attempt. If the
 save already started, the account shows the result or explains what could not be confirmed.
-**Sign out** also removes the saved connection. The way to connect is inferred; any other way sits under
+**Sign out** also removes the saved connection, including the app’s Codex copy for ChatGPT. The way to connect is inferred; any other way sits under
 **Other ways to connect**, with an eligible Codex CLI sign-in's **Use it** and **Ignore** and, for
 Claude, **Paste a setup token instead**, which shows `claude setup-token` to copy and takes the
 token it prints. Switching the way with a pasted key asks before clearing it, and nothing changes
@@ -224,8 +227,8 @@ both rates listed, the sheet and Providers show input and output credits per mil
 These are list prices. [Reported costs](ANATOMY_OF_A_TURN.md#4-the-provider-request-is-assembled)
 belong to individual calls. DeepSeek's Think choices come from the selected model. A model whose default is **Off**
 starts with thinking disabled. Adding an account does not change Chat, except that when Chat has no
-usable account the first working one is taken up (`adoptProviderForBlankSurfaces`). A Claude setup
-token and a browser sign-in use the same selection and model refresh. **Manage this
+usable account the first working one is taken up (`adoptProviderForBlankSurfaces`). Pasting a Claude setup token
+keeps the chosen default model. **Manage this
 account** appears whenever something is saved, in any state, and holds **Sign in again**, **Sign out
 of …** and **Remove key** or **Remove sign-in**. While a save or test is in flight, Cancel, Escape
 and closing wait for it. Back in **Accounts**, **Test the connection** checks the saved account.
@@ -266,21 +269,25 @@ Reading aloud on the Mac uses a Mac voice by default. The optional cloud voice n
 as the Chat account and a separate key. With only a ChatGPT or Claude sign-in, ask the agent to
 use the Mac voice if cloud reading was switched on.
 
-See [Mac grant recovery](USER_GUIDE.md#turn-on-mac-computer-control-and-the-activity-watcher) for
-system prompts, privacy panes, and restart guidance.
+See [Control your Mac](USER_GUIDE.md#control-your-mac) before changing **Standing** or
+**Controlling your Mac**. It explains which actions need Full Mac and how to grant macOS access.
 
 **In chat → Read replies aloud automatically** controls new answers on the Mac. Ask the agent
 to turn on **Quiet mode** (`chat.quiet_mode`) to silence speech, including on request. The change
 stops Mac playback and goes to the phone through the regular snapshot, immediately requested
 for an active phone. It takes effect there on receipt. Dictation stays available.
 
-In **Activity capture**, `ActivityPolicy` defaults recording and access for answers to off. **Window
-titles** defaults to **App names only**, with **Window titles** and **Window and browser titles** as
+In **Activity capture**, recording and access for answers start off. Under **Full Mac**, turning
+on **Record which apps you use** also lets your agent answer from that history. **Let me answer
+from activity history** shows the status in place of a switch. Your earlier choice of Off
+doesn’t block access under Full Mac.
+[What happens when you stop recording](../PRIVACY.md#mac-activity-and-access)
+
+**Window titles** defaults to **App names only**, with **Window titles** and **Window and browser titles** as
 alternatives. **Keep history for** offers 7, 14, 30, or 90 days and defaults to 30. Use **Exclude an
 app → Choose an app on this Mac** to exclude it and request deletion of its prior activity. **Delete
 all recorded activity → Delete everything** clears the activity database and keeps the settings.
-Turning recording off stops history queries even under Full Mac. Without Full Mac it also stops
-daily front-app and place notes. A query discards its result if the recording policy changed during the read.
+A query discards its result if the recording policy changed during the read.
 **Window titles** excludes known browsers and checks the Mac’s registered web handlers when
 an app comes to the front and when answering from history.
 Live readings still follow [access to the Mac](SENSES.md#body-joints).
@@ -345,19 +352,20 @@ Connection shares [Chat’s next step](mobile_companion.md#transport-architectur
 checks pairing and Mac readings in iCloud. **Repair connection** reopens pairing. Mac health
 shows the Mac’s Doctor verdict and its reason when reported. **On your Mac** links to **Trust**,
 **Connectors** and **Providers**, and **How I work** to **Knowledge Graph**, **Turn Inspector**,
-**Mac Tools** and **Diagnostics**. Open it from the foot of the drawer. Use the updater on the Mac
-for new app versions. [Pairing and repair](ios-device-pairing.md#repair-connection) · [Phone
+**Mac Tools** and **Diagnostics**. Open it from the foot of the drawer. Use the Mac updater for the Mac app.
+Get companion updates in the App Store. [Upgrade notes](release-notes/0.6.35.md#updating-from-0631) · [Pairing and repair](ios-device-pairing.md#repair-connection) · [Phone
 senses](mobile_companion.md#where-the-user-is)
 
 `NativeAgentAppearance` defaults **iPhone color scheme** to **System**, with **Light** and **Dark**
-overrides. `HazeColor` defaults **iPhone haze** to **Teal**, saved independently of the Mac. What
-waits for the user shows in the [widget](mobile_companion.md#one-glance), which never carries the
+overrides. `HazeColor` defaults **iPhone haze** to **Teal**, saved independently of the Mac.
+`PhoneLook` holds both choices and puts the color scheme on every window, so each page and sheet
+follows it at once. What waits for the user shows in the [widget](mobile_companion.md#one-glance), which never carries the
 words.
 
 ## Where is my data?
 
 Use **Control → Trust → Your data → Privacy map** to find the active path, the recorded iCloud
-folder when known, export options and removal steps. Daily copies follow iCloud Drive for this
+folder when known, export options and removal steps. Monthly copies follow iCloud Drive for this
 Mac. Disabling it affects all apps and leaves earlier copies in place. `PrivacyMap` supplies the
 inventory. The `defaultDataRoot()` resolver honors `NATIVE_AGENT_DATA_ROOT`. `CopyLaw` says what a
 copy of the agent holds. [Canonical data paths](canonical_data_paths.md#root-resolution) ·

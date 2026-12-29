@@ -25,8 +25,8 @@ extension MacFourVerbs {
         return await MacActSerial.shared.holding(context: context.with(\.sentInput, sent)) { context async throws(Never) -> MacFourVerbsReply in
             await MacActSerial.shared.ownInputs(context.driver)
             turn.macRoom?.entering(call: turn.outerInvocationID)
-            let before = MacOwnWindows.before(context: context)
-            let worked = await work(context)
+            let before = MacOwnWindows.Before(context: context)
+            let worked = await work(context.with(\.windowsBeforeAct, before))
             let arrived = worked.detail[MacOwnWindows.arrivedKey]?.integerValue.flatMap(Int32.init(exactly:))
             MacOwnWindows.shared.settle(since: before, arrived: arrived, session: turn.verifiedSessionID ?? "", context: context)
             turn.macRoom?.leaving()

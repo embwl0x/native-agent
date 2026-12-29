@@ -22,6 +22,7 @@ extension ChatView {
 
     func conversationAppeared() {
         ChatStore.visibleStore = store
+        VoiceLine.shared.transcript = transcript
         transcript.controller?.visibilityChanged()
         box.restore()
         adoptMainSessionFromSnapshots()
@@ -58,6 +59,7 @@ extension ChatView {
     }
 
     func conversationDisappeared() {
+        if VoiceLine.shared.transcript === transcript { VoiceLine.shared.transcript = nil }
         if ChatStore.visibleStore === store { ChatStore.visibleStore = nil }
     }
 }

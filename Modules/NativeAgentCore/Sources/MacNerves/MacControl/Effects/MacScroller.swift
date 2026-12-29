@@ -17,7 +17,7 @@ final class MacScroller: @unchecked Sendable {
 
         var words: String {
             guard let minimum, let maximum, minimum < maximum else { return "\(value)" }
-            return String(format: "%.1f%%", (value - minimum) / (maximum - minimum) * 100)
+            return unsafe String(format: "%.1f%%", (value - minimum) / (maximum - minimum) * 100)
         }
     }
 
@@ -47,7 +47,7 @@ final class MacScroller: @unchecked Sendable {
                     let bar = source.prepareForRead(bar)
                     if needsRestore {
                         var settable = DarwinBoolean(false)
-                        guard AXUIElementIsAttributeSettable(bar, kAXValueAttribute as CFString, &settable) == .success,
+                        guard unsafe AXUIElementIsAttributeSettable(bar, kAXValueAttribute as CFString, &settable) == .success,
                               settable.boolValue else { return nil }
                     }
                     guard let original = MacAXAttributeRead.copyRaw(bar, kAXValueAttribute, context: context) as? NSNumber,

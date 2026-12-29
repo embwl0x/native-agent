@@ -1,28 +1,28 @@
-// Blueprint: | `page-agent+input.js` | Clicks, text, choices and switches on a page's own controls, whether the page itself shows that a press leaves nothing behind it, and the receipt of what each did |
+// Blueprint: | `page-agent+input.js` | Clicks, drags, text, choices and switches on a page's own controls, whether the page itself shows that a press leaves nothing behind it, and the receipt of what each did |
 
 globalThis.__nativeAgentInput = (page, fields, form) => {
-  const { requireActionableSnapshotNode, requireSnapshot, requireEnabledNode, requireModalAdmission, isVisible, isEditable, isSequentialEditable,
-    isCheckable, checkedState, selectDescription, controlIdentity, composedParent, elementShadowRoot, openModals, modalName,
+  const { requireActionableSnapshotNode, requireEnabledNode, requireModalAdmission, isVisible, isEditable, isSequentialEditable,
+    isCheckable, checkedState, controlIdentity, composedParent, elementShadowRoot, openModals, modalName,
     linkURL, bounded, nextTask, pageError } = page;
   const { withholds, secretKind, readField, discloseField, landing, unfit, refusal, unexpectedPlace } = fields;
   const MOVING_KEYS = ["Tab", "Escape", "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "Home", "End", "PageUp", "PageDown"];
   const { editingHost, boundTo } = form;
   const targets = new Map();
-  let clicked = null;
+  let press = null;
 
   function release(actionId) {
     targets.get(actionId)?.listening.abort();
     targets.delete(actionId);
   }
 
-  function releaseAll() { for (const id of [...targets.keys()]) release(id); }
+  function releaseAll() { press = null; for (const id of [...targets.keys()]) release(id); }
 
   function forgetKey(actionId) {
     const target = targets.get(actionId);
     if (target) target.expectedKeydown = null;
   }
 
-  function invalidate() { for (const target of targets.values()) { target.expectedKeydown = null; target.invalidated = true; } }
+  function invalidate() { press = null; for (const target of targets.values()) { target.expectedKeydown = null; target.invalidated = true; } }
 
   function takesKeydown(event) {
     for (const target of targets.values()) {
@@ -103,12 +103,11 @@ globalThis.__nativeAgentInput = (page, fields, form) => {
 
   async function clickNode(message, action) {
     const double = action === "double_click";
-    const element = requireActionableSnapshotNode(message.snapshotId, message.nodeId, action, double);
+    const modals = double || form.isHeld(message.snapshotId) ? openModals() : [];
+    const element = requireActionableSnapshotNode(message.snapshotId, message.nodeId, action, modals, message);
     if (form.isHeld(message.snapshotId)) form.requireRequested();
     requireInside(message.onlyInside, () => pressStaysInside(element));
     const link = enclosingLink(element), destination = link && linkURL(link);
-    const watched = { actionId: message.actionId, element, before: controlState(element), address: location.href, destination, dialogs: new Set(openModals()) };
-    clicked = watched;
     const parent = composedParent(element);
     let openIn = null;
     const away = event => {
@@ -117,12 +116,13 @@ globalThis.__nativeAgentInput = (page, fields, form) => {
       openIn = linkURL(link);
     };
     const intercepts = opensAnotherTab(link);
+    watchPress(message, element, modals, destination);
     if (intercepts) window.addEventListener("click", away);
     try {
       activateControl(element);
       if (double) {
         const recheck = () => {
-          if (composedParent(element) !== parent || requireActionableSnapshotNode(message.snapshotId, message.nodeId, action, true) !== element) {
+          if (composedParent(element) !== parent || requireActionableSnapshotNode(message.snapshotId, message.nodeId, action) !== element) {
             throw pageError("node_identity_changed", "The double-click target changed.");
           }
         };
@@ -135,28 +135,42 @@ globalThis.__nativeAgentInput = (page, fields, form) => {
           throw pageError("action_outcome_unknown", "A click was dispatched but the full double click could not be confirmed. Observe before acting again.");
         }
       }
+    } catch (error) {
+      if (error.code === "action_outcome_unknown") throw error;
+      throw pageError("action_outcome_unknown", "The click began but its effect could not be confirmed. Check before repeating it.");
     } finally { if (intercepts) window.removeEventListener("click", away); }
     await nextTask();
-    const { change, ...seen } = whatFollowed(watched);
     return { snapshotId: message.snapshotId, nodeId: message.nodeId, [double ? "doubleClicked" : "clicked"]: true,
-      targetChanged: change !== null, ...seen, ...(openIn && openIn.length <= 8_192 ? { openIn } : {}),
-      outcome: "succeeded", verification: change || seen.dialog !== undefined ? "verified" : "page_acknowledged" };
+      ...whatFollowed(message), ...(openIn && openIn.length <= 8_192 ? { openIn } : {}), outcome: "succeeded" };
   }
 
-  function whatFollowed({ element, before, address, destination, dialogs }) {
-    const change = element.isConnected ? controlChange(before, element) : null;
-    const opened = openModals().find(modal => !dialogs.has(modal));
-    return { change, ...(change ? { targetChange: change } : {}),
-      consequence: change ? "state_changed" : opened ? "dialog_opened" : element.isConnected ? "none_seen" : "target_gone",
+  function watchPress({ actionId, tabId, userSequence, snapshotId, nodeId }, element, dialogs, destination) {
+    press = { actionId, tabId, userSequence, snapshotId, nodeId, element, before: controlState(element),
+      address: location.href, destination, dialogs: new Set(dialogs) };
+  }
+
+  function whatFollowed(message) {
+    if (!press || !["actionId", "tabId", "userSequence", "snapshotId", "nodeId"].every(key => press[key] === message[key])) {
+      throw pageError("action_outcome_unknown", "The press can no longer be matched to this control.");
+    }
+    const { element, before, address, destination, dialogs } = press;
+    const here = element.isConnected && element.ownerDocument === document;
+    const change = here ? controlChange(before, element) : null;
+    let opened;
+    try { opened = openModals().find(modal => !dialogs.has(modal)); }
+    catch { throw pageError("action_outcome_unknown", "The page could not be fully checked for a dialog after the press."); }
+    return { targetChanged: !!change, ...(change ? { targetChange: change } : {}),
+      consequence: change ? "state_changed" : opened ? "dialog_opened" : here ? "none_seen" : "target_gone",
+      verification: change || opened ? "verified" : "page_acknowledged",
       ...(opened ? { dialog: modalName(opened) } : {}), ...(destination && destination.length <= 2_048 ? { destination } : {}),
       ...(location.href !== address ? { movedTo: bounded(location.href, 2_048),
         ...(destination ? { reachedDestination: location.href === destination } : {}) } : {}) };
   }
 
   function followed(message) {
-    if (clicked?.actionId !== message.watchedId) return { watched: false };
-    const { change: _change, ...seen } = whatFollowed(clicked);
-    clicked = null;
+    if (press?.actionId !== message.actionId) return { watched: false };
+    const seen = whatFollowed(message);
+    press = null;
     return { watched: true, ...seen };
   }
 
@@ -167,7 +181,7 @@ globalThis.__nativeAgentInput = (page, fields, form) => {
   }
 
   function prepareInput(message) {
-    const element = requireActionableSnapshotNode(message.snapshotId, message.nodeId, message.action);
+    const element = requireActionableSnapshotNode(message.snapshotId, message.nodeId, message.action, undefined, message);
     const host = editingHost(element);
     if (!isVisible(element) || !isVisible(host)) throw pageError("node_not_visible", "The editing target is no longer visible.");
     requireEnabledNode(host, message.action);
@@ -176,10 +190,9 @@ globalThis.__nativeAgentInput = (page, fields, form) => {
     const atomic = message.action === "fill" && !isSequentialEditable(host);
     if (atomic) requireFit(host, message.value);
     for (const [id, target] of targets) if (performance.now() >= target.expiresAt) release(id);
-    const target = { host, before: readField(host), withheld: withholds(host), action: message.action,
+    const target = { host, before: readField(host), withheld: withholds(host), action: message.action, key: message.key, onlyInside: message.onlyInside,
       identity: inputIdentity(host), parent: composedParent(host), bound: boundTo(host), atomic, offered: null, listening: new AbortController(),
       held: form.isHeld(message.snapshotId) ? message.snapshotId : null, expectedKeydown: null, expiresAt: performance.now() + 20_000 };
-    host.addEventListener("beforeinput", event => { if (event.isTrusted) target.offered = event; }, { capture: true, signal: target.listening.signal });
     targets.set(message.actionId, target);
     return { prepared: true, mode: atomic ? "atomic" : "keyboard" };
   }
@@ -195,10 +208,8 @@ globalThis.__nativeAgentInput = (page, fields, form) => {
   }
 
   function focusInput(message) {
-    checkInput({ ...message, requireFocus: false });
-    const target = targets.get(message.actionId), host = target.host;
-    const element = requireActionableSnapshotNode(message.snapshotId, message.nodeId, message.action);
-    if (editingHost(element) !== host) throw pageError("node_identity_changed", "The exact editing host changed before focus.");
+    const { host, target } = pinInput(message);
+    host.addEventListener("beforeinput", event => { if (event.isTrusted) target.offered = event; }, { capture: true, signal: target.listening.signal });
     focusWithoutActivation(host);
     if (activeElement() !== host || !document.hasFocus()) throw pageError("focus_failed", "The exact target did not take focus; no keys or text were sent.");
     target.before = readField(host);
@@ -223,9 +234,29 @@ globalThis.__nativeAgentInput = (page, fields, form) => {
     return null;
   }
 
-  function checkInput(message) {
+  function pinInput(message) {
+    const target = inputTarget(message);
+    const live = requireActionableSnapshotNode(message.snapshotId, message.nodeId, target.action, undefined, message);
+    const host = editingHost(live);
+    if (host !== target.host && !target.host.isConnected && !target.held && target.action !== "type"
+      && inputIdentity(host) === target.identity && target.atomic === (target.action === "fill" && !isSequentialEditable(host))) {
+      target.host = host;
+      target.parent = composedParent(host);
+      target.before = readField(host);
+    }
+    if (host !== target.host) throw pageError("node_identity_changed", "The exact editing host changed before input.");
+    checkInput({ ...message, requireFocus: false }, true);
+    return { host, target };
+  }
+
+  function inputTarget(message) {
     const target = targets.get(message.actionId);
     if (!target || target.invalidated || performance.now() >= target.expiresAt) throw pageError("input_target_expired", "The admitted input target expired; no further input was sent.");
+    return target;
+  }
+
+  function checkInput(message, pinning = false) {
+    const target = inputTarget(message);
     const { host } = target;
     if (!host.isConnected || host.ownerDocument !== document || editingHost(host) !== host
       || inputIdentity(host) !== target.identity || composedParent(host) !== target.parent) throw pageError("node_identity_changed", "The admitted editing host changed; no further input was sent.");
@@ -237,7 +268,12 @@ globalThis.__nativeAgentInput = (page, fields, form) => {
     requireEnabledNode(host, target.action);
     requireNoSecret(host);
     target.withheld ||= withholds(host);
-    if (target.atomic) requireModalAdmission(host);
+    if (target.action === "keypress") requireInside(target.onlyInside, () => keyStaysInside(host, target.key));
+    const dialogs = target.action === "keypress" && message.expectedKeydown ? (target.held ? openModals() : []) : undefined;
+    if (!pinning && (target.action === "keypress" || (target.action === "fill" && !target.started))) {
+      const live = requireActionableSnapshotNode(message.snapshotId, message.nodeId, target.action, dialogs, message);
+      if (editingHost(live) !== host) throw pageError("node_identity_changed", "The exact editing host changed before input.");
+    } else if (target.started) requireModalAdmission(host);
     if (message.requireFocus !== false && (activeElement() !== host || !document.hasFocus())) throw pageError("focus_changed", "The admitted editing host lost focus; no further input was sent.");
     if (target.action !== "keypress" && !(target.atomic ? isEditable(host) : isSequentialEditable(host))) throw pageError("node_not_editable", "The target is no longer editable.");
     if (typeof message.sentText === "string") {
@@ -252,6 +288,7 @@ globalThis.__nativeAgentInput = (page, fields, form) => {
       if (!form.isHeld(target.held)) throw pageError("node_stale", "The form this key was held to was released; nothing was sent.");
       form.requireRequested();
     }
+    if (dialogs) watchPress(message, host, dialogs);
     target.expectedKeydown = message.expectedKeydown ?? null;
     return { current: true };
   }
@@ -263,13 +300,18 @@ globalThis.__nativeAgentInput = (page, fields, form) => {
     if (target.atomic) throw pageError("input_readback_unavailable", "Atomic fill requires the setter receipt.");
     const withheld = target.withheld ||= withholds(host), key = action === "keypress" && !withheld ? { key: message.key } : {};
     if (!message.arrived) return { outcome: "refused", verification: "not_verified", landed: "not_sent", ...key };
-    if (!host.isConnected) return { outcome: "outcome_unknown", verification: "outcome_unknown", landed: "gone", ...key,
-      reason: "The field left the page after the input was sent; what it kept cannot be read." };
+    const effect = action === "keypress" ? whatFollowed(message) : null;
+    if (!host.isConnected || host.ownerDocument !== document) {
+      if (effect?.dialog !== undefined) return { ...effect, outcome: "succeeded", landed: "gone", ...key };
+      return { outcome: "outcome_unknown", verification: "outcome_unknown", landed: "gone", ...key,
+        reason: "The field left the page after the input was sent; what it kept cannot be read." };
+    }
     const after = readField(host);
     const seen = action === "keypress"
-      ? { outcome: "succeeded", verification: "page_acknowledged", landed: withheld ? "unreadable" : after === before ? "no_value_change" : "landed" }
+      ? { ...effect, outcome: "succeeded", landed: withheld ? "unreadable" : after === before ? "no_value_change" : "landed" }
       : target.offered?.defaultPrevented && after === before ? refusal(target, message.sentText, after, "not_landed")
       : landing(target, message.sentText, after);
+    if (action !== "keypress" && seen.outcome === "succeeded") form.edited(host);
     return { ...seen, ...key, ...discloseField(target, after), focused: activeElement() === host };
   }
 
@@ -279,8 +321,7 @@ globalThis.__nativeAgentInput = (page, fields, form) => {
   }
 
   async function fillAtomic(message) {
-    checkInput({ ...message, requireFocus: false });
-    const target = targets.get(message.actionId), { host: element } = target;
+    const { host: element, target } = pinInput(message);
     requireFit(element, message.value);
     const check = { ...message, requireFocus: false };
     let filled = false, vetoed = false;
@@ -290,6 +331,7 @@ globalThis.__nativeAgentInput = (page, fields, form) => {
       }));
       checkInput(check);
       if (!vetoed) {
+        target.started = true;
         setNativeValue(element, message.value);
         filled = true;
         dispatchEditableEvent(element, "input");
@@ -305,24 +347,16 @@ globalThis.__nativeAgentInput = (page, fields, form) => {
         readbackError: { code, message: "The atomic edit could not be confirmed. Observe the control before acting again." } };
     }
     const after = readField(element);
-    return { mode: "atomic", filled, vetoed,
-      ...(vetoed ? refusal(target, message.value, after, "not_sent") : landing(target, message.value, after)), ...discloseField(target, after) };
+    const seen = vetoed ? refusal(target, message.value, after, "not_sent") : landing(target, message.value, after);
+    if (seen.outcome === "succeeded") form.edited(element);
+    return { mode: "atomic", filled, vetoed, ...seen, ...discloseField(target, after) };
   }
 
   async function selectNode(message) {
-    const element = requireActionableSnapshotNode(message.snapshotId, message.nodeId, "select");
+    const element = requireActionableSnapshotNode(message.snapshotId, message.nodeId, "select", undefined, message);
     if (!isVisible(element)) throw pageError("node_not_visible", "The snapshot node is no longer visible.");
     requireEnabledNode(element, "select");
     const chosen = form.choicesFor(message, element);
-    if (!form.isHeld(message.snapshotId)) {
-      const proof = requireSnapshot(message.snapshotId).selectProofs.get(message.nodeId);
-      if (proof?.description !== JSON.stringify(selectDescription(element, 0, Infinity))) {
-        throw pageError("node_stale", "The select choices changed. Read a fresh snapshot before selecting.");
-      }
-      if (chosen.some(({ value }) => !proof.observed.some(option => option.value === value))) {
-        throw pageError("option_not_observed", "The requested choice was outside the bounded observed choices.");
-      }
-    }
     const withheld = withholds(element), wanted = new Set(chosen.map(({ option }) => option));
     try {
       for (const option of Array.from(element.options)) option.selected = wanted.has(option);
@@ -333,12 +367,13 @@ globalThis.__nativeAgentInput = (page, fields, form) => {
     } catch {
       throw pageError("action_outcome_unknown", "Selection was dispatched but its immediate state could not be confirmed. Observe before retrying; do not blindly repeat the selection.");
     }
+    form.edited(element);
     return {
       snapshotId: message.snapshotId,
       nodeId: message.nodeId,
       selected: true,
       outcome: "succeeded", verification: "verified",
-      ...(withheld || withholds(element) ? { valueWithheld: true } : { values: chosen.map(({ value }) => value), labels: chosen.map(({ label }) => label) }),
+      ...(withheld || withholds(element) ? { valueWithheld: true } : !form.canEcho(chosen) ? {} : { values: chosen.map(({ value }) => value), labels: chosen.map(({ label }) => label) }),
     };
   }
 
@@ -366,6 +401,7 @@ globalThis.__nativeAgentInput = (page, fields, form) => {
     } catch {
       throw pageError("action_outcome_unknown", "Checkable control was dispatched but its immediate state could not be confirmed. Observe before retrying; do not blindly repeat the action.");
     }
+    if (before !== after && after === message.checked) form.edited(element);
     return {
       snapshotId: message.snapshotId,
       nodeId: message.nodeId,
@@ -396,6 +432,72 @@ globalThis.__nativeAgentInput = (page, fields, form) => {
     element.dispatchEvent(new Event(type, { bubbles: true, composed: true }));
   }
 
-  return { clickNode, followed, prepareInput, focusInput, checkInput, readInput, fillAtomic, selectNode, setCheckedNode,
+  function dragNode(message) {
+    const initial = openModals();
+    const source = requireActionableSnapshotNode(message.snapshotId, message.nodeId, "drag", initial);
+    const target = requireActionableSnapshotNode(message.snapshotId, message.targetNodeId, "drop", initial);
+    if (source === target) throw pageError("invalid_drag_target", "Drag requires two different observed nodes.");
+    if (typeof DataTransfer !== "function" || typeof DragEvent !== "function") {
+      throw pageError("drag_unavailable", "This page cannot construct HTML drag events.");
+    }
+    const sourceParent = composedParent(source), targetParent = composedParent(target);
+    const check = () => {
+      const modals = openModals();
+      requireActionableSnapshotNode(message.snapshotId, message.nodeId, "drag", modals);
+      requireActionableSnapshotNode(message.snapshotId, message.targetNodeId, "drop", modals);
+      if (!source.draggable || composedParent(source) !== sourceParent || composedParent(target) !== targetParent) {
+        throw pageError("node_stale", "A drag endpoint changed.");
+      }
+    };
+    if (!source.draggable) throw pageError("node_stale", "A drag endpoint changed.");
+    const dataTransfer = new DataTransfer();
+    dataTransfer.effectAllowed = "all";
+    const emit = (element, type, cancelable = true) => element.dispatchEvent(new DragEvent(type, {
+      bubbles: true, cancelable, dataTransfer,
+    }));
+    let started = false, dropDispatched = false, dropAcknowledged = false, reason = null;
+    try {
+      started = true;
+      if (!emit(source, "dragstart")) reason = "dragstart_cancelled";
+      else {
+        const allowed = dataTransfer.effectAllowed.toLowerCase();
+        dataTransfer.dropEffect = ["all", "uninitialized"].includes(allowed) || allowed.includes("move") ? "move"
+          : allowed.includes("copy") ? "copy" : allowed.includes("link") ? "link" : "none";
+        check(); emit(target, "dragenter");
+        check();
+        const accepts = !emit(target, "dragover");
+        const effect = dataTransfer.dropEffect;
+        if (!accepts || effect === "none" || !(allowed === "all" || allowed === "uninitialized" || allowed.includes(effect))) reason = "target_did_not_accept";
+        else {
+          check();
+
+          // A dragover acceptance only permits delivery. Observe the drop's
+          // own handler/effect before claiming that the page acknowledged it.
+          const observer = new MutationObserver(() => {});
+          observer.observe(document.body, { subtree: true, childList: true, attributes: true, characterData: true });
+          try {
+            dropAcknowledged = !emit(target, "drop");
+            dropDispatched = true;
+            dropAcknowledged ||= observer.takeRecords().length > 0;
+          } finally { observer.disconnect(); }
+          if (!dropAcknowledged) reason = "dispatched_unconfirmed";
+        }
+        if (!dropDispatched && target.isConnected) emit(target, "dragleave", false);
+      }
+      emit(source, "dragend", false);
+    } catch {
+      if (started) {
+        try { emit(source, "dragend", false); } catch {}
+        throw pageError("action_outcome_unknown", "Drag events were dispatched but the sequence could not be confirmed. Observe before retrying.");
+      }
+      throw pageError("drag_unavailable", "The drag could not start.");
+    }
+    return { snapshotId: message.snapshotId, nodeId: message.nodeId, targetNodeId: message.targetNodeId,
+      outcome: dropAcknowledged ? "succeeded" : "outcome_unknown", verification: dropAcknowledged ? "page_acknowledged" : "not_verified",
+      dropDispatched, dropAcknowledged, reason, inputMechanism: "synthetic_html_drag", verificationRequired: "fresh_snapshot" };
+  }
+
+
+  return { dragNode, clickNode, followed, prepareInput, focusInput, checkInput, readInput, fillAtomic, selectNode, setCheckedNode,
     release, releaseAll, forgetKey, invalidate, takesKeydown };
 };

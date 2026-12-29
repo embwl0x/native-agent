@@ -59,7 +59,7 @@ open class TranscriptAttachmentHosts<Box: AnyObject, Root: View> {
                 entry.ref = ref
                 rebind(entry.box)
                 remeasure(blockID)
-            } else if entry.host.view.superview == nil, bringCurrent(entry.box) || entry.measuredWidth != columnWidth {
+            } else if unsafe entry.host.view.superview == nil, bringCurrent(entry.box) || entry.measuredWidth != columnWidth {
                 measure(entry)
             }
             return entry.attachment
@@ -152,7 +152,7 @@ open class TranscriptAttachmentHosts<Box: AnyObject, Root: View> {
         var ancestor = view
         while let current = ancestor {
             if mounted.contains(ObjectIdentifier(current)) { return true }
-            ancestor = current.superview
+            ancestor = unsafe current.superview
         }
         return false
     }
@@ -252,10 +252,10 @@ open class TranscriptAttachmentHosts<Box: AnyObject, Root: View> {
                 if bringCurrent(entry.box) { remeasure(blockID) }
                 sighted(entry.box, true)
             }
-            if view.superview !== textView {
+            if unsafe view.superview !== textView {
                 mounted.insert(ObjectIdentifier(view))
 #if canImport(AppKit)
-                if let top, top.superview === textView { textView.addSubview(view, positioned: .below, relativeTo: top) }
+                if let top, unsafe top.superview === textView { textView.addSubview(view, positioned: .below, relativeTo: top) }
                 else { textView.addSubview(view) }
 #else
                 if let parent = Self.viewController(of: textView), entry.host.parent !== parent {

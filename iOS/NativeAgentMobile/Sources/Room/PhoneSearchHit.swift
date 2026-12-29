@@ -21,7 +21,7 @@ struct PhoneSearchLine: View {
     var body: some View {
         let bytes = hit.file?.said.bytes ?? hit.attachment?.byteSize
         let size = bytes.flatMap { $0 > 0 ? ByteCountFormatter.string(fromByteCount: Int64($0), countStyle: .file) : nil }
-        let details = [referenceOnly ? "Reference only on this iPhone" : nil, hit.speaker, size, title]
+        let details = [referenceOnly ? "Reference only on this \(PhoneDevice.name)" : nil, hit.speaker, size, title]
         PhoneDrawerLine(title: hit.excerpt, detail: details.compactMap { $0 }.joined(separator: " · "),
                         symbol: hit.made?.symbol ?? "text.bubble", value: hit.line.date.formatted(date: .abbreviated, time: .omitted))
             .task(id: hit.file) {
@@ -38,7 +38,7 @@ struct PhoneSearchHit: View {
 
     var body: some View {
         if PhoneHand.shared.hold?.zone != hit.line.zone {
-            Text("I don’t have this conversation on this iPhone anymore.")
+            Text("I don’t have this conversation on this \(PhoneDevice.name) anymore.")
         } else if let made = hit.made {
             MadeThingView(thing: made, preview: hit.attachment, shown: nil, source: .captured(hit.file))
         } else {

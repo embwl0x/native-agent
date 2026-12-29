@@ -34,7 +34,7 @@ public struct FaceBeside<Listing: View, Reading: View>: View {
                     }
                     .frame(width: wide ? room.size.width - list : room.size.width, height: room.size.height, alignment: .topLeading)
                     .offset(x: wide ? list : 0)
-                    .transition(reduceMotion ? AnyTransition.opacity.animation(NativeAgentMotion.quickCurve)
+                    .transition(unsafe reduceMotion ? AnyTransition.opacity.animation(NativeAgentMotion.quickCurve)
                         : AnyTransition.opacity.combined(with: .move(edge: .trailing)).animation(NativeAgentMotion.glideCurve))
                 }
             }

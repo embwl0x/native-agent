@@ -31,11 +31,11 @@ ${evidence.world || none}
 ${evidence.memories || none}
 ${surprises}${felt}${evidence.goals || ""}${evidence.cares}Dream from what is shown and give each part the weight it earns.${both} The summary is YOUR reflective voice: neither a recap of the user's side nor a status report.`;
     const {title, summary, mood, affect, emerging_themes, surprising_moments, claims,
-        cares, lessons, goals, merge, stance_changes, traits, story, people} = host.model.call({purpose: "dream", prompt});
+        cares, lessons, goals, merge, traits, story, people} = host.model.call({purpose: "dream", prompt});
     return {title, summary, mood, affect, emerging_themes, surprising_moments, claims,
         ...(cares === undefined ? {} : {cares}), ...(lessons === undefined ? {} : {lessons}),
         ...(goals === undefined ? {} : {goals}),
-        ...(merge === undefined ? {} : {merge}), ...(stance_changes === undefined ? {} : {stance_changes}),
+        ...(merge === undefined ? {} : {merge}),
         ...(traits === undefined ? {} : {traits}), ...(story === undefined ? {} : {story}),
         ...(people === undefined ? {} : {people})};
 }

@@ -102,24 +102,18 @@ public enum RuntimeReadouts {
     public static func getActivityReadout(root: URL) async throws -> ActivityTailReadout {
         let read = try DurableFiles.tailPhysicalLines(
             DurableFiles.activityEventsPath(dataRoot: root), limit: .max, maxBytes: 1_048_576)
-        let tail = (read?.lines ?? []).dropFirst(read?.leadingFragment == true ? 1 : 0).filter { bytes in
-            guard let line = String(data: Data(bytes), encoding: .utf8) else { return true }
-            return !line.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        }.suffix(200)
-        guard !tail.isEmpty else { return ActivityTailReadout(records: [], malformedRowCount: 0) }
-
         let decoder = JSONDecoder.nativeAgent
         var records: [ActivityTailRecord] = []
         var malformedRowCount = 0
-        for bytes in tail {
-            let data = Data(bytes)
-            guard String(data: data, encoding: .utf8) != nil,
-                  let record = try? decoder.decode(ActivityTailRecord.self, from: data) else {
-                malformedRowCount += 1
-                continue
-            }
-            records.append(record)
+        for data in (read?.lines ?? []).reversed() {
+            if let line = String(data: data, encoding: .utf8) {
+                if line.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { continue }
+                if let record = try? decoder.decode(ActivityTailRecord.self, from: data) { records.append(record) }
+                else { malformedRowCount += 1 }
+            } else { malformedRowCount += 1 }
+            if records.count + malformedRowCount == 200 { break }
         }
+        records.reverse()
         return ActivityTailReadout(records: records, malformedRowCount: malformedRowCount)
     }
 }

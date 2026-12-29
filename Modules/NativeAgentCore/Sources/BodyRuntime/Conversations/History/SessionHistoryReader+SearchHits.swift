@@ -44,7 +44,7 @@ extension SessionHistoryReader {
             guard let hit = page.withLock({ $0[file] }), let stats = hit.stats, let row = hit.rows[id], row.message.session == session, !row.message.row.isOver,
                   let safeID = NativeAgentChatSessionID.normalizedPathComponent(session),
                   let path = try? reader.transcriptPath(for: safeID, transcriptURL: file),
-                  access(path.path, R_OK) == 0, ContactThread.regularFileRevision(at: path) == hit.revision else { return nil }
+                  unsafe access(path.path, R_OK) == 0, ContactThread.regularFileRevision(at: path) == hit.revision else { return nil }
             return (row.index, row.message, stats)
         }
     }

@@ -45,7 +45,7 @@ enum EarlierLives {
                     return DiskStorageOwner.Outcome(relativePath: path, skippedReason: "it changed since it was offered; kept")
                 }
                 do {
-                    try FileManager.default.trashItem(at: url(path, root: root), resultingItemURL: nil)
+                    try unsafe FileManager.default.trashItem(at: url(path, root: root), resultingItemURL: nil)
                     return DiskStorageOwner.Outcome(relativePath: path, sizeBytes: token.sizeBytes, skippedReason: nil)
                 } catch { return DiskStorageOwner.Outcome(relativePath: path, skippedReason: "kept: \(error.localizedDescription)") }
             }

@@ -53,6 +53,9 @@ extension QuietLowerOnlySettingsHost {
             do {
                 let peers = try AgentPeerStore(dataRoot: root).list()
                 peerRows = peerLowerOnlyRows(forPage: page, connectedPeers: peers, root: root)
+            } catch where page == "trust" {
+                peerRows = [QuietSetting(id: "trust.agent_elevation", page: "trust", label: "Connected agent permissions", kind: .boolean,
+                    read: { _ in throw error })]
             } catch where page == "connectors" {
                 peerRows = [QuietSetting(id: "agent.reads_desk", page: "connectors", label: "Reads my Desk", kind: .boolean,
                     read: { _ in throw error })]
@@ -63,7 +66,7 @@ extension QuietLowerOnlySettingsHost {
         return lowerOnlyRows(root: root, peerRows: peerRows)
     }
 
-    public func lowerOnlyRows(forPage page: String?, connectedPeers: [AgentPeerContact]) throws -> [QuietSetting] {
+    public func lowerOnlyRows(forPage page: String?, connectedPeers: [AgentPeerContact]) -> [QuietSetting] {
         let root = dataRootOverride ?? PersistenceCore.defaultDataRoot()
         return lowerOnlyRows(root: root, peerRows: peerLowerOnlyRows(forPage: page, connectedPeers: connectedPeers, root: root))
     }
@@ -71,6 +74,12 @@ extension QuietLowerOnlySettingsHost {
     private func lowerOnlyRows(root: URL, peerRows: [QuietSetting]) -> [QuietSetting] {
         trustLowerOnlyRows(root: root) + peerRows + macIntegrationLowerOnlyRows(root: root)
             + telegramLowerOnlyRows(root: root) + slackLowerOnlyRows(root: root)
+    }
+
+    private static func macPresetValue(_ policy: TrustPolicy) -> JSONValue {
+        if TrustAccessModeCapabilityCatalog.fullMacGrantIsActive(policy) { return .string(MacIntegrationPreset.full.rawValue) }
+        return TrustAccessModeCapabilityCatalog.effectiveMacControlPolicy(policy)
+            .map { .string(TrustAccessModeCapabilityCatalog.macIntegrationPreset(for: $0).rawValue) } ?? .null
     }
 
     private func trustLowerOnlyRows(root: URL) -> [QuietSetting] {
@@ -166,14 +175,19 @@ extension QuietLowerOnlySettingsHost {
                 guard let policy = self.trustPolicy else { throw QuietSettingError.unavailable("""
                     Trust policy is unavailable. Read Trust and repair its saved policy before reading the Mac access preset.
                     """) }
-                if TrustAccessModeCapabilityCatalog.fullMacGrantIsActive(policy) { return .string(MacIntegrationPreset.full.rawValue) }
-                return TrustAccessModeCapabilityCatalog.effectiveMacControlPolicy(policy)
-                    .map { .string(TrustAccessModeCapabilityCatalog.macIntegrationPreset(for: $0).rawValue) } ?? .null
+                return Self.macPresetValue(policy)
             },
             write: { _, value, context in
                 let preset = try SettingsActions.choiceValue(value, "Mac access preset", SettingsActions.macPresetChoices)
-                let saved = try await TrustPolicyActions(dataRoot: root).saveMacIntegrationPreset(preset)
-                self.applySavedTrustPolicy(saved, status: "Mac access saved")
+                let patch = TrustPolicyActions.macIntegrationPatch(preset).mapValues { JSONValue(fromFoundation: $0) }
+                if let restore = context.detail.restoring, restore != patch {
+                    throw QuietSettingError.unavailable("The preset no longer restores that policy.")
+                }
+                let write = try await TrustCenter(dataRoot: root).writeSetting(patch, expecting: context.detail.expecting, guardedByLockedPolicy: nil)
+                let prior = Self.macPresetValue(write.previous).stringValue
+                let inverse = prior.map { TrustPolicyActions.macIntegrationPatch($0).mapValues { JSONValue(fromFoundation: $0) } }
+                context.detail.record(write, reversible: inverse == write.before) { Self.macPresetValue($0) }
+                self.applySavedTrustPolicy(write.policy, status: "Mac access saved")
             }
         ).onTab("mac"))
         return rows
@@ -189,10 +203,10 @@ extension QuietLowerOnlySettingsHost {
                     label: "\(peer.name) may use your permissions",
                     whereUserDoesIt: "Trust → Connected agents → \(peer.name)",
                     read: { _ in
-                        guard let current = try peers.list().first(where: { $0.id == peer.id }) else {
+                        guard let current = try await Task.detached(operation: { try peers.list().first { $0.id == peer.id } }).value else {
                             throw QuietSettingError.unavailable("\(peer.name) is no longer in the checked contact list. Read connected agents again.")
                         }
-                        return current.elevationAllowed ?? false
+                        return current.elevationAllowed
                     },
                     write: { _, allowed, context in
                         guard try peers.setElevation(peerID: peer.id, allowed: allowed) != nil else {

@@ -34,7 +34,7 @@ struct FaceSourceWeb: View {
 }
 
 @MainActor @Observable
-final class FaceSourcePage: NSObject, FaceSourceThing, WKNavigationDelegate, WKUIDelegate {
+final class FaceSourcePage: NSObject, FaceSourceThing, WKNavigationDelegate {
     @ObservationIgnored let web: WKWebView
     @ObservationIgnored let source: URL
     private(set) var failure: String?
@@ -60,7 +60,7 @@ final class FaceSourcePage: NSObject, FaceSourceThing, WKNavigationDelegate, WKU
         typing.listen(in: configuration.userContentController)
         web.allowsLinkPreview = false
         web.navigationDelegate = self
-        web.uiDelegate = self
+        web.uiDelegate = FaceWebUI.shared
         latest = web.load(URLRequest(url: url))
     }
 
@@ -110,27 +110,6 @@ final class FaceSourcePage: NSObject, FaceSourceThing, WKNavigationDelegate, WKU
     func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
         latest = navigation
     }
-
-    func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration,
-                 for action: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? { nil }
-
-    func webView(_ webView: WKWebView, requestMediaCapturePermissionFor origin: WKSecurityOrigin,
-                 initiatedByFrame frame: WKFrameInfo, type: WKMediaCaptureType,
-                 decisionHandler: @escaping @MainActor (WKPermissionDecision) -> Void) { decisionHandler(.deny) }
-
-    func webView(_ webView: WKWebView, runOpenPanelWith parameters: WKOpenPanelParameters,
-                 initiatedByFrame frame: WKFrameInfo,
-                 completionHandler: @escaping @MainActor ([URL]?) -> Void) { completionHandler(nil) }
-
-    func webView(_ webView: WKWebView, runJavaScriptAlertPanelWithMessage message: String,
-                 initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping @MainActor () -> Void) { completionHandler() }
-
-    func webView(_ webView: WKWebView, runJavaScriptConfirmPanelWithMessage message: String,
-                 initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping @MainActor (Bool) -> Void) { completionHandler(false) }
-
-    func webView(_ webView: WKWebView, runJavaScriptTextInputPanelWithPrompt prompt: String,
-                 defaultText: String?, initiatedByFrame frame: WKFrameInfo,
-                 completionHandler: @escaping @MainActor (String?) -> Void) { completionHandler(nil) }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         guard navigation === latest else { return }

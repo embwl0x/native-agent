@@ -47,13 +47,13 @@ extension ForPerson {
             COALESCE((SELECT json_extract(f.event, '$.face._0') FROM event f WHERE f.experience_id = x.id \
             AND json_extract(f.event, '$.face') IS NOT NULL ORDER BY f.seq DESC LIMIT 1), json_extract(x.born, '$.face'))
             """
-        func says(_ field: String) -> String {
-            "EXISTS (SELECT 1 FROM event g WHERE g.experience_id = x.id AND json_extract(g.event, '$.\(field)') IS NOT NULL)"
-        }
         let matching = """
             experience.id IN (
             WITH born AS MATERIALIZED (
-                SELECT x.id, COALESCE(x.updated_at, x.at) AS touched, \(says("outcome")) AS settled, \(says("known")) AS known,
+                SELECT x.id, COALESCE(x.updated_at, x.at) AS touched,
+                    EXISTS (SELECT 1 FROM event g WHERE g.experience_id = x.id AND json_extract(g.event, '$.outcome') IS NOT NULL) AS settled,
+                    (SELECT json_extract(g.event, '$.known._0') FROM event g WHERE g.experience_id = x.id
+                        AND json_extract(g.event, '$.known') IS NOT NULL ORDER BY g.seq LIMIT 1) AS first_known,
                     json_extract(x.born, '$.owes.decide') IS NOT NULL AS decide, \(face) AS face,
                     (json_type(x.born, '$.notice.inbox') IS NOT NULL OR json_type(x.born, '$.notice.onReturn') IS NOT NULL) AS inbox,
                     (json_type(x.born, '$.notice.requested') IS NOT NULL AND json_type(x.born, '$.owes."deliver:conversation"') IS NOT NULL) AS requested_copy,
@@ -61,13 +61,14 @@ extension ForPerson {
                         OR json_extract(o.value, '$.to') GLOB 'slack:*' OR json_extract(o.value, '$.to') GLOB 'conversation:*') AS told
                 FROM experience x WHERE \(addressed) AND NOT x.open
             ), faced AS MATERIALIZED (
-                SELECT *, COALESCE(json_extract(face, '$.row.tone') = 'failed', 0) AS failed FROM born
+                SELECT *, first_known IS NOT NULL AS known, COALESCE(json_extract(first_known, '$.onToday'), 0) AS on_today,
+                    COALESCE(json_extract(first_known, '$.by') = 'seen', 0) AS seen, COALESCE(json_extract(face, '$.row.tone') = 'failed', 0) AS failed FROM born
             ), matter AS MATERIALIZED (
                 SELECT id, touched, is_row, CASE WHEN is_row THEN NOT settled AND (NOT decide OR failed)
                     ELSE NOT settled AND NOT known END AS held
-                FROM (SELECT *, COALESCE(json_extract(face, '$.from'), '') <> '\(finishedPiece)' AND
+                FROM (SELECT *, on_today OR CASE WHEN json_extract(face, '$.from') = '\(finishedPiece)' THEN seen ELSE
                     (inbox OR decide OR failed OR (requested_copy AND COALESCE(json_extract(face, '$.from'), '') = 'intention')
-                    OR NOT (told OR COALESCE(json_extract(face, '$.row.open'), '') GLOB 'chat:?*')) AS is_row FROM faced)
+                    OR NOT (told OR COALESCE(json_extract(face, '$.row.open'), '') GLOB 'chat:?*')) END AS is_row FROM faced)
             )
             SELECT id FROM matter WHERE held
             UNION ALL SELECT id FROM (SELECT id FROM matter WHERE touched > ? AND is_row AND NOT held ORDER BY touched DESC LIMIT ?)

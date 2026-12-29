@@ -49,7 +49,7 @@ struct MacStatusDetail: View {
             if let seen = client.lastSeenAt {
                 let state = StatusConnectionPresentation.syncState(lastSyncedAt: seen)
                 if case .clockMismatch(let by) = state {
-                    Text("Your Mac’s last contact is \(StatusConnectionPresentation.ageText(by)) ahead of this phone.")
+                    Text("Your Mac’s last contact is \(StatusConnectionPresentation.ageText(by)) ahead of this \(PhoneDevice.name).")
                 } else { LabeledContent("Mac last seen") { Text(seen, style: .relative) } }
             }
             if let read = iCloudSyncEngine.shared.lastSyncAt {
@@ -66,7 +66,7 @@ struct AliveUnpairedReason: View {
 
     var body: some View {
         AliveStatusNote(systemImage: "lock", text: AliveConnection.pairToChange + ".",
-                        actionTitle: "Pair with Mac", actionHint: "Connects this iPhone to your Mac") {
+                        actionTitle: "Pair with Mac", actionHint: "Connects this \(PhoneDevice.name) to your Mac") {
             showsPairing = true
         }
         .sheet(isPresented: $showsPairing) {
@@ -85,7 +85,7 @@ struct AliveFreshnessNote: View {
         let reason = MacSnapshotGroupStaleness.reason(in: sync.staleSnapshotGroups, group: group)
         VStack(spacing: 0) {
             if !pairingStore.usesICloudTransport {
-                AliveNoteAction(title: "Pair with Mac", hint: "Connects this iPhone to your Mac") { showsPairing = true }
+                AliveNoteAction(title: "Pair with Mac", hint: "Connects this \(PhoneDevice.name) to your Mac") { showsPairing = true }
                     .padding(.horizontal, NativeAgentSpacing.xs)
                     .frame(maxWidth: .infinity, alignment: .leading)
             } else {

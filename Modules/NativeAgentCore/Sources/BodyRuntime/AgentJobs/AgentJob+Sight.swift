@@ -10,14 +10,14 @@ extension AgentJob {
                 switch self {
                 case .gone: "the session went away before its ending was seen"
                 case .compacted: "the transcript was compacted past it"
-                case .unmatched: "its turn was never found in that session"
+                case .unmatched: "I couldn’t match a result there to it"
                 case .unreadable: "its source could not be read through to an ending"
                 case .ambiguous: "more than one turn could be it"
                 }
             }
         }
 
-        let why: Why
+        var why: Why
         var seen: Date?
     }
 

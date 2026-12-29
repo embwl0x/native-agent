@@ -52,6 +52,20 @@ extension AppToolExecutor {
 
     private func resolveChromeRow(_ actionId: String, _ input: inout [String: JSONValue], turn: Turn, execution: AppActionExecution) -> JSONValue? {
         if actionId == "browser.chrome_select", case .string(let one)? = input["values"] { input["values"] = .array([.string(one)]) }
+        func qualifier(_ value: JSONValue?) -> String? {
+            value?.stringValue?.lowercased().split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        }
+        let role = qualifier(input["role"]), nearby = qualifier(input["near"])
+        let live = ["browser.chrome_click", "browser.chrome_fill", "browser.chrome_select", "browser.chrome_keypress"].contains(actionId)
+        if live, input["role"] != nil || input["near"] != nil {
+            guard let name = input["node_id"]?.stringValue, !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                  !name.trimmingCharacters(in: .whitespacesAndNewlines).allSatisfy(\.isNumber),
+                  input["role"] == nil || role?.isEmpty == false, input["near"] == nil || nearby?.isEmpty == false,
+                  (nearby?.utf16.count ?? 0) <= 240, input["fields"] == nil, input["submit"] == nil else {
+                return .object(["ok": .bool(false), "error": .string("bad_input"),
+                    "reason": .string("Use role and near with one whole name in node_id. Give nonempty words, at most 240 for near. Nothing was sent.")])
+            }
+        }
         guard let wants = Self.chromeWants[actionId],
               let node = input["node_id"]?.scalarText?.trimmingCharacters(in: .whitespacesAndNewlines), !node.isEmpty else { return nil }
         if execution.verifyingActCorner != nil { return nil }
@@ -119,15 +133,20 @@ extension AppToolExecutor {
         } else {
             let verb = actionId.replacingOccurrences(of: "browser.chrome_", with: "").replacingOccurrences(of: "_", with: " ")
             let found: ChromePageMirror.Row
-            switch ChromePageMirror.find(node, wants: wants, in: page) {
-            case .row(let match): found = match
+            switch ChromePageMirror.find(node, wants: wants, in: page, role: role, nearby: nearby) {
+            case .row(let match):
+                found = match
+                if live {
+                    input["__chrome_by_name"] = .bool(true)
+                    input["near"] = nearby.map(JSONValue.string)
+                }
             case .ambiguous(let rows):
                 return .object(["ok": .bool(false), "error": .string("ambiguous_row"),
                     "reason": .string("More than one row that can \(verb) matches \"\(ChromePageText.safe(node))\": "
-                        + ChromePageMirror.named(rows) + ". Use its row number or its whole label. Nothing was sent.")])
+                        + ChromePageMirror.named(rows) + ". Use its row number or narrow the name. Nothing was sent.")])
             case .near(let rows):
                 return .object(["ok": .bool(false), "error": .string("no_such_row"),
-                    "reason": .string("No row is named exactly \"\(ChromePageText.safe(node))\". Close to it: " + ChromePageMirror.named(rows)
+                    "reason": .string("No matching row for \"\(ChromePageText.safe(node))\". Close to it: " + ChromePageMirror.named(rows)
                         + ". Use the row number or the whole label of the one that is meant. Nothing was sent.")])
             case .none:
                 switch observed {
@@ -138,9 +157,13 @@ extension AppToolExecutor {
                             + ChromePageMirror.named(rows) + ". Use its row number. Nothing was sent.")])
                 case .none, .near: break
                 }
+                let offered = page.rows.filter { row in
+                    row.number != nil && !row.acts.isDisjoint(with: wants) && (role == nil || role == row.role.lowercased())
+                }
+                let choices = offered.isEmpty ? "" : " Available here: " + ChromePageMirror.named(offered) + "."
                 return .object(["ok": .bool(false), "error": .string("no_such_row"),
                     "reason": .string("No row named \"\(ChromePageText.safe(node))\" was observed on the page last read ("
-                        + ChromePageText.safe(page.title) + "). Use its row number, or read the page again with browser.chrome_snapshot. Nothing was sent.")])
+                        + ChromePageText.safe(page.title) + ")." + choices + " Nothing was sent.")])
             }
             input["node_id"] = .string(found.node)
             if given.isEmpty { input["snapshot_id"] = .string(page.snapshotID) }
@@ -207,7 +230,8 @@ extension AppToolExecutor {
         ChromePageMirror.publish(.init(tab: tab, title: ChromePageText.safe(page["title"]?.scalarText ?? ""),
                                        url: ChromePageText.safe(page["url"]?.scalarText ?? ""), snapshotID: id, text: text,
                                        rows: projection.rows, scope: page["reading"]?.objectValue?["scope"]?.stringValue,
-                                       sequence: page["userSequence"]?.strictInt64), dataRoot: securityCenter.dataRoot, session: turn.verifiedSessionID)
+                                       document: page["documentId"]?.nonemptyString, sequence: page["userSequence"]?.strictInt64),
+                                 dataRoot: securityCenter.dataRoot, session: turn.verifiedSessionID)
     }
 
     public static func chromePageUnchanged(before: String, after: String) -> Bool {

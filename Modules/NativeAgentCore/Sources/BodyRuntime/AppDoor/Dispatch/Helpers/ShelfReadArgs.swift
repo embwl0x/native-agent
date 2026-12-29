@@ -8,7 +8,7 @@ struct ShelfReadArgs: StandingBotArgs {
         conversation as agent.read does, with limit only.
         """)), required: false)
     static let sinceField = DoorFieldDescriptor.string("since",
-        "Exclusive start as a local date word, YYYY-MM-DD or ISO 8601 time with time zone.", format: "date-time").nullable()
+        "Exclusive start: a local day, a length like 3h or an ISO 8601 time with time zone.", format: "date-time").nullable()
     static let topicField = DoorFieldDescriptor("topic", ToolSchema.nullable(ToolSchema.strSchema("Text to find in replies.")), required: false)
     static let limitField = DoorFieldDescriptor("limit", ToolSchema.nullable(ToolSchema.intSchema("Replies, default 20, at most 100.", minimum: 1)), required: false)
     static let includeReadField = DoorFieldDescriptor("include_read", ToolSchema.nullable(ToolSchema.boolSchema()), required: false)

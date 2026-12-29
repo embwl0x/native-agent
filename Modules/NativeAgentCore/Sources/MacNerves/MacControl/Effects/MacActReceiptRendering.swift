@@ -1,7 +1,7 @@
 import Foundation
 import PersistenceCore
 import DeskCore
-// Blueprint: | `MacActReceiptRendering.swift` | `MacActReceiptRendering` enum; `actedReadout`, `actedElementJSON` |
+// Blueprint: | `MacActReceiptRendering.swift` | Acted controls, readouts and effect changes, with dense receipts limited to the focus container and its first ten children |
 
 enum MacActReceiptRendering {
     static func actedReadout(
@@ -61,33 +61,43 @@ enum MacActReceiptRendering {
             "added_by_role": census(diff.addedByRole),
             "removed_by_role": census(diff.removedByRole),
         ]
-        let redactedText = MacPerceptionCompiler.redactedNodeTextMap(snapshot)
         if let focusPath = after.focus?.path, !focusPath.isEmpty {
             let containerPath = Array(focusPath.dropLast())
-            let children = snapshot.nodes.filter { $0.path.count == containerPath.count + 1
-                && Array($0.path.dropLast()) == containerPath }
-            let container = snapshot.nodes.first { $0.path == containerPath }
-            var block: [String: JSONValue] = [
-                "role": container.map { .string($0.attributes.role) } ?? .null,
-                "child_count": .int(Int64(children.count)),
-                "path": .array(containerPath.map { .int(Int64($0)) }),
-            ]
-            block["label"] = container?.attributes.title == nil
-                ? .null
-                : (redactedText[containerPath] ?? MacInjectionResultRedaction.redactedSecret(
-                    container?.attributes.title ?? ""
-                ))
-            block["first_children"] = .array(
-                children.prefix(10).map { child in
-                    guard (child.attributes.title ?? child.attributes.value) != nil else {
-                        return .string(child.attributes.role)
-                    }
-                    return redactedText[child.path]
-                        ?? MacInjectionResultRedaction.redactedSecret(
-                            child.attributes.title ?? child.attributes.value ?? ""
-                        )
+            var container: MacAXNode?
+            var children: [MacAXNode] = []
+            var childCount = 0
+            var lastByPath: [[Int]: Int] = [:]
+            for (index, node) in snapshot.nodes.enumerated() {
+                if node.path == containerPath {
+                    if container == nil { container = node }
+                } else if node.path.count == focusPath.count, node.path.starts(with: containerPath) {
+                    childCount += 1
+                    if childCount <= 10 { children.append(node) }
+                    else if lastByPath[node.path] == nil { continue }
+                } else { continue }
+                lastByPath[node.path] = index
+            }
+            lazy var captions = MacScreenViewTextRedaction.nodeSecretContext(snapshot.nodes)
+            func text(_ index: Int?, raw: String) -> JSONValue {
+                guard let index else { return MacInjectionResultRedaction.redactedSecret(raw) }
+                let node = snapshot.nodes[index]
+                let limit = MacPerceptionCompiler.affordanceValueChars
+                if let title = node.attributes.title {
+                    return MacScreenViewTextRedaction.redactedLegendString(title, valueChars: limit, caption: captions.caption(for: title, of: node))
                 }
-            )
+                return MacScreenViewTextRedaction.redactedNodeValue(node.attributes, valueChars: limit, caption: captions.caption(at: node.path))
+                    ?? MacInjectionResultRedaction.redactedSecret(raw)
+            }
+            let block: [String: JSONValue] = [
+                "role": container.map { .string($0.attributes.role) } ?? .null,
+                "child_count": .int(Int64(childCount)),
+                "path": .array(containerPath.map { .int(Int64($0)) }),
+                "label": container?.attributes.title.map { text(lastByPath[containerPath], raw: $0) } ?? .null,
+                "first_children": .array(children.map { child in
+                    guard let raw = child.attributes.title ?? child.attributes.value else { return .string(child.attributes.role) }
+                    return text(lastByPath[child.path], raw: raw)
+                }),
+            ]
             summary["new_focus_container"] = .object(block)
         }
         return .object(summary)

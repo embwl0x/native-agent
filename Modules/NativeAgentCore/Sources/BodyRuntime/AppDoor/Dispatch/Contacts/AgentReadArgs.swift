@@ -19,20 +19,22 @@ struct AgentReadArgs: DoorArgs {
         Use read_with for a cut answer. The user or Stop releases the wait and leaves jobs running.
         """).nullable()
     static let waitSecondsField = DoorFieldDescriptor.int("wait_seconds", """
-        Wait 1–300 seconds on job, await_jobs, a conversation, exchange or exact reply IDs. Omit cursor and listing filters. \
+        Wait 1–300 seconds on job, await_jobs, a conversation, exchange or exact reply IDs. Filters apply after waiting. \
         Untracked reply IDs read once. Nothing is resent.
         """, minimum: 1).nullable()
     static let cursorField = DoorFieldDescriptor.string("cursor", """
-        Reads on in a conversation: next_cursor from the page before. Omit for the newest. An exchange the page cut short \
-        carries its own cursor, which with limit 1 opens it whole; a send opens whole by its exchange, cut or not.
+        With job, opens one background result via read_with. In conversation use next_cursor for more or a cut exchange's \
+        cursor with limit 1 for all of it. A send opens whole by exchange.
         """).nullable()
+    static let sinceField = DoorFieldDescriptor.string("since", """
+        In a conversation, only exchanges with something said since: a local day, a length like 3h or an ISO time.
+        """, format: "date-time").nullable()
     static let messageIDField = DoorFieldDescriptor.string("message_id", """
         Advanced exact message/request or bot shelf-entry identity. Normally omit; the app retains it. A reply is not independent proof \
         that work finished.
         """).nullable()
     static let exchangeField = DoorFieldDescriptor.string("exchange", """
-        One send's exchange id, as a read shows it on each message you sent (also message_facts.read_with, a conversation's awaiting list or a held \
-        answer's return): reads that send and its answer whole, for its whole life, however old.
+        Open a saved exchange, message, return or relay by id alone, including a unique short id. Shows what came of it.
         """).nullable()
     static let conversationIDField = DoorFieldDescriptor.string("conversation_id", """
         Advanced exact conversation identity for NativeAgent reply recovery; bots may use bot:<UUID>. Normally omit. Coding receipt \
@@ -57,7 +59,7 @@ struct AgentReadArgs: DoorArgs {
         The text window of an exact NativeAgent reply, in characters; default 8000, more than 16000 reads 16000.
         """, minimum: 1).nullable()
     static let doorFields = [
-        agentField, AgentMessageArgs.conversationField, jobField, Projects.Destination.field, attemptField, awaitJobsField, AgentContactsArgs.detailsField, waitSecondsField, cursorField,
+        agentField, AgentMessageArgs.conversationField, jobField, Projects.Destination.field, attemptField, awaitJobsField, AgentContactsArgs.detailsField, waitSecondsField, cursorField, sinceField,
         exchangeField, messageIDField, conversationIDField, taskIDField, pageSizeField, pageTokenField,
         contextIDField, statusField, historyLengthField, includeArtifactsField, statusTimestampAfterField,
         limitField, offsetField, maxCharsField,
@@ -91,6 +93,7 @@ struct AgentReadArgs: DoorArgs {
     let details: Bool?
     let waitSeconds: Int?
     let cursor: String?
+    let since: String?
     let exchange: String?
     let messageID: String?
     let conversationID: String?
@@ -116,6 +119,7 @@ struct AgentReadArgs: DoorArgs {
         details = try door.bool(AgentContactsArgs.detailsField)
         waitSeconds = try door.int(Self.waitSecondsField)
         cursor = try door.string(Self.cursorField)
+        since = try door.string(Self.sinceField)
         exchange = try door.string(Self.exchangeField)
         messageID = try door.string(Self.messageIDField)
         conversationID = try door.string(Self.conversationIDField)
@@ -143,6 +147,7 @@ struct AgentReadArgs: DoorArgs {
         fields[AgentContactsArgs.detailsField.name] = details.map(JSONValue.bool)
         fields[Self.waitSecondsField.name] = waitSeconds.map { .int(Int64($0)) }
         fields[Self.cursorField.name] = cursor.map(JSONValue.string)
+        fields[Self.sinceField.name] = since.map(JSONValue.string)
         fields[Self.exchangeField.name] = exchange.map(JSONValue.string)
         fields[Self.messageIDField.name] = messageID.map(JSONValue.string)
         fields[Self.conversationIDField.name] = conversationID.map(JSONValue.string)

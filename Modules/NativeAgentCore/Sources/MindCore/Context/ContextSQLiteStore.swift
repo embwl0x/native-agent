@@ -95,128 +95,8 @@ public actor ContextSQLiteStore {
                 arguments: [generationID, parentID, createdAt, reason]
             )
 
-            let affected = Set(draft.changedSources.map(\.descriptor.id)).union(draft.removedSourceIDs)
-            for sourceID in affected.sorted() {
-                try db.execute(
-                    sql: """
-                    UPDATE context_atom_versions
-                    SET valid_to_generation = ?
-                    WHERE source_id = ? AND valid_to_generation IS NULL
-                    """,
-                    arguments: [generationID - 1, sourceID.rawValue]
-                )
-                try db.execute(
-                    sql: """
-                    UPDATE context_source_versions
-                    SET valid_to_generation = ?
-                    WHERE source_id = ? AND valid_to_generation IS NULL
-                    """,
-                    arguments: [generationID - 1, sourceID.rawValue]
-                )
-            }
-
-            for sourceID in draft.removedSourceIDs.sorted() {
-                try db.execute(
-                    sql: """
-                    UPDATE context_sources
-                    SET health = 'removed'
-                    WHERE id = ?
-                    """,
-                    arguments: [sourceID.rawValue]
-                )
-            }
-
-            for source in draft.changedSources.sorted(by: { $0.descriptor.id < $1.descriptor.id }) {
-                let descriptorJSON = try Self.encodeJSON(source.descriptor)
-                try db.execute(
-                    sql: """
-                    INSERT INTO context_sources (id, source_hash, health)
-                    VALUES (?, ?, 'healthy')
-                    ON CONFLICT(id) DO UPDATE SET
-                        source_hash = excluded.source_hash,
-                        health = 'healthy'
-                    """,
-                    arguments: [source.descriptor.id.rawValue, source.sourceHash]
-                )
-
-                let sourceVersionKey = Self.versionKey(
-                    stableID: source.descriptor.id.rawValue,
-                    generationID: generationID
-                )
-                try db.execute(
-                    sql: """
-                    INSERT INTO context_source_versions (
-                        version_key, source_id, valid_from_generation,
-                        valid_to_generation, descriptor_json, source_hash,
-                        health, last_error
-                    ) VALUES (?, ?, ?, NULL, ?, ?, 'healthy', NULL)
-                    """,
-                    arguments: [
-                        sourceVersionKey,
-                        source.descriptor.id.rawValue,
-                        generationID,
-                        descriptorJSON,
-                        source.sourceHash,
-                    ]
-                )
-
-                for atom in source.atoms.sorted(by: { $0.id < $1.id }) {
-                    if let owner: String = try String.fetchOne(
-                        db,
-                        sql: """
-                        SELECT source_id FROM context_atom_versions
-                        WHERE atom_id = ? AND valid_to_generation IS NULL
-                        LIMIT 1
-                        """,
-                        arguments: [atom.id.rawValue]
-                    ), owner != source.descriptor.id.rawValue {
-                        throw ContextFlowStoreError.duplicateAtom(atom.id.rawValue)
-                    }
-
-                    let versionKey = Self.versionKey(
-                        stableID: atom.id.rawValue,
-                        generationID: generationID
-                    )
-                    let payload = PersistedAtomPayload(atom: atom)
-                    let payloadJSON = try Self.encodeJSON(payload)
-                    try db.execute(
-                        sql: """
-                        INSERT INTO context_atom_versions (
-                            version_key, atom_id, source_id,
-                            valid_from_generation, valid_to_generation,
-                            body, summary, payload_json
-                        ) VALUES (?, ?, ?, ?, NULL, ?, ?, ?)
-                        """,
-                        arguments: [
-                            versionKey,
-                            atom.id.rawValue,
-                            atom.sourceID.rawValue,
-                            generationID,
-                            atom.body,
-                            atom.deterministicSummary,
-                            payloadJSON,
-                        ]
-                    )
-
-                    if let embedding = atom.embedding {
-                        try db.execute(
-                            sql: """
-                            INSERT INTO context_embeddings (
-                                atom_version_key, model_fingerprint, dimensions, vector
-                            ) VALUES (?, ?, ?, ?)
-                            """,
-                            arguments: [
-                                versionKey,
-                                embedding.modelFingerprint,
-                                embedding.values.count,
-                                Self.encodeVector(embedding.values),
-                            ]
-                        )
-                    }
-
-                }
-            }
-
+            try Self.closeVersions(for: draft, generationID: generationID, in: db)
+            try Self.writeVersions(for: draft, generationID: generationID, in: db)
             try Self.keep(madeFrom: madeFrom, in: db)
             let sourceFingerprint = try Self.currentSourceFingerprint(db: db)
             let atomCount = try Int.fetchOne(
@@ -247,6 +127,131 @@ public actor ContextSQLiteStore {
                 atomCount: atomCount,
                 sourceCount: sourceCount
             )
+        }
+    }
+
+    private static func closeVersions(for draft: ContextGenerationDraft, generationID: Int64, in db: Database) throws {
+        let affected = Set(draft.changedSources.map(\.descriptor.id)).union(draft.removedSourceIDs)
+        for sourceID in affected.sorted() {
+            try db.execute(
+                sql: """
+                UPDATE context_atom_versions
+                SET valid_to_generation = ?
+                WHERE source_id = ? AND valid_to_generation IS NULL
+                """,
+                arguments: [generationID - 1, sourceID.rawValue]
+            )
+            try db.execute(
+                sql: """
+                UPDATE context_source_versions
+                SET valid_to_generation = ?
+                WHERE source_id = ? AND valid_to_generation IS NULL
+                """,
+                arguments: [generationID - 1, sourceID.rawValue]
+            )
+        }
+
+        for sourceID in draft.removedSourceIDs.sorted() {
+            try db.execute(
+                sql: """
+                UPDATE context_sources
+                SET health = 'removed'
+                WHERE id = ?
+                """,
+                arguments: [sourceID.rawValue]
+            )
+        }
+    }
+
+    private static func writeVersions(for draft: ContextGenerationDraft, generationID: Int64, in db: Database) throws {
+        for source in draft.changedSources.sorted(by: { $0.descriptor.id < $1.descriptor.id }) {
+            let descriptorJSON = try Self.encodeJSON(source.descriptor)
+            try db.execute(
+                sql: """
+                INSERT INTO context_sources (id, source_hash, health)
+                VALUES (?, ?, 'healthy')
+                ON CONFLICT(id) DO UPDATE SET
+                    source_hash = excluded.source_hash,
+                    health = 'healthy'
+                """,
+                arguments: [source.descriptor.id.rawValue, source.sourceHash]
+            )
+
+            let sourceVersionKey = Self.versionKey(
+                stableID: source.descriptor.id.rawValue,
+                generationID: generationID
+            )
+            try db.execute(
+                sql: """
+                INSERT INTO context_source_versions (
+                    version_key, source_id, valid_from_generation,
+                    valid_to_generation, descriptor_json, source_hash,
+                    health, last_error
+                ) VALUES (?, ?, ?, NULL, ?, ?, 'healthy', NULL)
+                """,
+                arguments: [
+                    sourceVersionKey,
+                    source.descriptor.id.rawValue,
+                    generationID,
+                    descriptorJSON,
+                    source.sourceHash,
+                ]
+            )
+
+            for atom in source.atoms.sorted(by: { $0.id < $1.id }) {
+                if let owner: String = try String.fetchOne(
+                    db,
+                    sql: """
+                    SELECT source_id FROM context_atom_versions
+                    WHERE atom_id = ? AND valid_to_generation IS NULL
+                    LIMIT 1
+                    """,
+                    arguments: [atom.id.rawValue]
+                ), owner != source.descriptor.id.rawValue {
+                    throw ContextFlowStoreError.duplicateAtom(atom.id.rawValue)
+                }
+
+                let versionKey = Self.versionKey(
+                    stableID: atom.id.rawValue,
+                    generationID: generationID
+                )
+                let payload = PersistedAtomPayload(atom: atom)
+                let payloadJSON = try Self.encodeJSON(payload)
+                try db.execute(
+                    sql: """
+                    INSERT INTO context_atom_versions (
+                        version_key, atom_id, source_id,
+                        valid_from_generation, valid_to_generation,
+                        body, summary, payload_json
+                    ) VALUES (?, ?, ?, ?, NULL, ?, ?, ?)
+                    """,
+                    arguments: [
+                        versionKey,
+                        atom.id.rawValue,
+                        atom.sourceID.rawValue,
+                        generationID,
+                        atom.body,
+                        atom.deterministicSummary,
+                        payloadJSON,
+                    ]
+                )
+
+                if let embedding = atom.embedding {
+                    try db.execute(
+                        sql: """
+                        INSERT INTO context_embeddings (
+                            atom_version_key, model_fingerprint, dimensions, vector
+                        ) VALUES (?, ?, ?, ?)
+                        """,
+                        arguments: [
+                            versionKey,
+                            embedding.modelFingerprint,
+                            embedding.values.count,
+                            Self.encodeVector(embedding.values),
+                        ]
+                    )
+                }
+            }
         }
     }
 

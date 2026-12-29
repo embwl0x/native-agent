@@ -53,7 +53,7 @@ extension ToolDispatcher {
             closed["on_screen"] = .string(onScreen)
             return .object(closed)
         }
-        var state = Self.innerState(reading, requestedWindowHours: input.windowHours)
+        var state = Self.innerState(reading, requestedWindowHours: input.windowHours, numbers: turn[CareNumbers.self])
         if detail == .full, reading.detail != .full {
             state.fullDetail = "outside this turn's view: felt_moments is not read here, so its empty list says nothing; a turn with the user reads it"
         }
@@ -112,7 +112,7 @@ extension ToolDispatcher {
         return ["status": .string(reading.availability == .disabled ? "ok" : "unavailable"), "available": .bool(false), "reason": .string(reason)]
     }
 
-    private static func innerState(_ reading: CognitiveInnerStateReading, requestedWindowHours: Double?) -> InnerStateAnswer {
+    private static func innerState(_ reading: CognitiveInnerStateReading, requestedWindowHours: Double?, numbers: CareNumbers?) -> InnerStateAnswer {
         func at(_ date: Date?) -> String? { date.map { NativeTimestampFormat.plainZulu($0) } }
         func safe(_ text: String?, _ limit: Int) -> String? { text.map { innerStateSafeText($0, limit: limit) } }
         func register(_ chosen: CognitiveChosenRegister) -> InnerStateAnswer.Register {
@@ -138,13 +138,16 @@ extension ToolDispatcher {
                 startedAt: at(toward.peerStartedAt))
         }
         let cares = reading.cares.map { care in
-            let more = care.questions.enumerated().dropFirst().map { index, question in
-                InnerStateAnswer.OpenQuestion(number: index + 1,
+            let shown = numbers?.show(care.id, care.questions) ?? care.questions.indices.map { $0 + 1 }
+            var open = safe(care.open, CognitiveCare.openCharacters)
+            if let first = shown.first, first != 1 { open = open.map { "\(first). " + $0 } }
+            let more = zip(shown, care.questions).dropFirst().map { number, question in
+                InnerStateAnswer.OpenQuestion(number: number,
                     question: innerStateSafeText(question.text, limit: CognitiveCare.openCharacters), since: at(question.askedAt))
             }
             return InnerStateAnswer.Care(id: care.id.uuidString, about: innerStateSafeText(care.about, limit: CognitiveCare.aboutCharacters),
                 depth: care.depth, with: care.with.map { innerStateSafeText($0, limit: 160) }, felt: safe(care.felt, CognitiveCare.feltCharacters),
-                charge: (care.charge * 100).rounded() / 100, open: safe(care.open, CognitiveCare.openCharacters),
+                charge: (care.charge * 100).rounded() / 100, open: open,
                 openSince: at(care.questions.first?.askedAt), alsoOpen: more.isEmpty ? nil : more,
                 stance: safe(care.stance, CognitiveCare.stanceCharacters), because: safe(care.because, CognitiveCare.stanceCharacters),
                 wouldChangeMind: safe(care.wouldChangeMind, CognitiveCare.stanceCharacters))

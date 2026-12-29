@@ -43,7 +43,8 @@ enum AgentMarkField {
     static let travelFade = 0.15
     static let contrastLine: CGFloat = 1
 
-    struct Phases: Equatable, Sendable {
+    final class Phases {
+        private var last = 0.0
         var spin = 0.0
         var radial = 0.0
         var wander = 0.0
@@ -51,8 +52,10 @@ enum AgentMarkField {
 
         private static let wanderPeriod = 2 * Double.pi * 10
 
-        mutating func advance(by dt: Double, under u: AgentMarkUniforms) {
+        func advance(to time: Double, by elapsed: Double, under u: AgentMarkUniforms) {
+            let dt = min(elapsed, time - last)
             guard dt > 0 else { return }
+            last = time
             spin = (spin + dt * u.spin).truncatingRemainder(dividingBy: 1)
             radial = (radial + dt * abs(u.flow) * AgentMarkField.flowRate).truncatingRemainder(dividingBy: 1)
             wander = (wander + dt * u.energy * AgentMarkField.wanderRate).truncatingRemainder(dividingBy: Self.wanderPeriod)

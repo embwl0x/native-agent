@@ -37,7 +37,7 @@ extension FileSystemActions {
             try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
             defer { try? FileManager.default.removeItem(at: folder) }
             let copy = folder.appendingPathComponent("pages.pdf")
-            guard fclonefileat(handle.fileDescriptor, AT_FDCWD, copy.path, 0) == 0 else {
+            guard unsafe fclonefileat(handle.fileDescriptor, AT_FDCWD, copy.path, 0) == 0 else {
                 throw FileReadFailure(message: "I couldn't take a stable copy of this large PDF on this volume.", code: "read_failed")
             }
             data = try Data(contentsOf: copy, options: .alwaysMapped)
@@ -114,6 +114,7 @@ extension FileSystemActions {
                 }
                 if single && (retain == nil || ctx.readOptions.imageSink == nil) { answer.notShown = .string("No image output here.") }
                 if let retain, ctx.readOptions.imageSink != nil {
+                    PictureRead.remember(admitted.version, in: ctx.turn)
                     if kind == .pdf {
                         if single || read.next == nil {
                             retain(raw, .pdf(source.data, look, read.hidden.union(read.waiting)))

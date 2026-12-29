@@ -25,7 +25,6 @@ public func makeChatOrchestrationClient(
     providerLifecycleObserver: (any LLMCallLifecycleObserving)? = nil,
     modelCallObserver: TurnPresentationModelCall.Observer? = nil,
     contextFlow: (any ContextTurnPreparing)? = nil,
-    memoryAtomTranslator: (@Sendable (String) -> ContextAtomID?)? = nil,
     clock: @escaping @Sendable () -> Date = { Date() }
 ) -> TurnRunner {
     let persona = dataRoot.standardizedFileURL
@@ -50,8 +49,7 @@ public func makeChatOrchestrationClient(
         memoryPromoter: promoter,
         turnTraceBus: turnTraceBus,
         contextFlow: contextFlow,
-        cognitiveRuntime: cognitiveRuntime,
-        memoryAtomTranslator: memoryAtomTranslator
+        cognitiveRuntime: cognitiveRuntime
     )
     return TurnRunner(
         engine: engine,

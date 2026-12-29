@@ -17,11 +17,7 @@ public enum AgentConversationRouting {
             return false
         }
         let peers = try AgentPeerStore(dataRoot: dataRoot).list()
-        let matches = peers.filter { peer in
-            agent == "peer:" + peer.id || agent.lowercased() == peer.id
-                || peer.name.caseInsensitiveCompare(agent) == .orderedSame
-                || (peer.handles ?? []).contains { $0.caseInsensitiveCompare(agent) == .orderedSame }
-        }
+        let matches = peers.filter { $0.isCalled(agent) }
         guard matches.count == 1, let peer = matches.first else {
             throw invalid("The addressed contact is missing or ambiguous. Choose its exact contact before sending.")
         }
@@ -59,6 +55,13 @@ public enum AgentConversationRouting {
         guard ["agent_message", "agent_read", "agent_cancel"].contains(tool), let dataRoot,
               case .string(let raw)? = input["agent"], !raw.contains(":") else { return input }
         let name = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if tool == "agent_read" {
+            var read = input
+            if let contact = try AgentPeerStore(dataRoot: dataRoot).readingContact(name, field: "agent") {
+                read["agent"] = .string(contact)
+            }
+            return read
+        }
         var matches = try AgentPeerStore(dataRoot: dataRoot).references(named: name)
         matches.formUnion(try BotDefinitionStore(dataRoot: dataRoot).list().filter {
             $0.id.uuidString.lowercased() == name.lowercased() || $0.name.caseInsensitiveCompare(name) == .orderedSame
@@ -80,7 +83,7 @@ public enum AgentConversationRouting {
         let sending = tool == "agent_message"
         let allowed: Set<String> = sending
             ? ["agent", "text", "conversation_id", "message_id", "expects_reply", "session_id", "__session_id"]
-            : ["agent", "conversation_id", "message_id", "limit", "offset", "cursor", "session_id", "__session_id"]
+            : ["agent", "conversation_id", "message_id", "limit", "offset", "cursor", "since", "session_id", "__session_id"]
         let agent = try string(input["agent"], field: "agent", maximum: 180)
         if agent.hasPrefix("peer:") {
             guard UUID(uuidString: String(agent.dropFirst(5))) != nil else { throw invalid("peer reference must contain a UUID.") }
@@ -109,16 +112,17 @@ public enum AgentConversationRouting {
         guard input["offset"] == nil else { throw invalid("A helper's replies read on with cursor; offset is unsupported.") }
         if let message {
             guard let id = UUID(uuidString: message) else { throw invalid("A bot message_id must be the exact returned shelf entry UUID.") }
-            guard input["limit"] == nil, input["cursor"] == nil else { throw invalid("limit and cursor do not apply to an exact bot message.") }
+            guard input["limit"] == nil, input["cursor"] == nil, input["since"] == nil else { throw invalid("limit, cursor and since do not apply to an exact bot message.") }
             args["id"] = .string(id.uuidString)
             args["bot_id"] = .string(botID.uuidString)
             return Route(tool: "shelf_entry", input: args, agent: canonical)
         }
         let cursor = try optionalString(input["cursor"], field: "cursor", maximum: 4_096)
-        if input["limit"] != nil || cursor != nil {
+        if input["limit"] != nil || cursor != nil || input["since"] != nil {
             args["id"] = .string(botID.uuidString)
             args["limit"] = try input["limit"].map { try integer($0, field: "limit", range: 1...Int64(Int32.max)) }
             args["cursor"] = cursor.map(JSONValue.string)
+            args["since"] = input["since"]
             return Route(tool: "shelf_read", input: args, agent: canonical)
         }
         args["bot_id"] = .string(botID.uuidString)

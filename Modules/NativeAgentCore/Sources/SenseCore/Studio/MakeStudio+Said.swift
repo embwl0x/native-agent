@@ -17,7 +17,7 @@ extension MakeStudio {
         }
 
         public var place: String {
-            let moment = spot?.at.flatMap { Int(exactly: $0.rounded(.down)) }.map { String(format: ", at %ld:%02ld", $0 / 60, $0 % 60) } ?? ""
+            let moment = spot?.at.flatMap { Int(exactly: $0.rounded(.down)) }.map { unsafe String(format: ", at %ld:%02ld", $0 / 60, $0 % 60) } ?? ""
             let copy: String
             switch spot?.rendition {
             case .smaller: copy = " (smaller phone copy)"

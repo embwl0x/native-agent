@@ -15,24 +15,24 @@ means navigation and reading end on document evidence or cancellation. Until rel
 
 | Action | Payload | Behavior |
 | --- | --- | --- |
-| `attach` | Optional `clientName`, `clientVersion` | Returns `connected: true`, host, protocol and extension identity, `capabilities` (every action, plus `receipts.observed`, `forms.held`, `presses.inside_only` and `reads.document`), `lastExtensionError`, and `tabs` with `tabId`, `windowId`, `groupId`, `title`, `url`, `userSequence`. An extension missing any of the first three capabilities still reads, and the app refuses every act on a page with `extension_upgrade`. Puts the reader back into grouped tabs without waiting for it. |
+| `attach` | Optional `clientName`, `clientVersion`, `confirmAttach` | Returns `connected: true`, host, protocol and extension identity, `capabilities` (every action, plus `receipts.observed`, `forms.held`, `presses.inside_only`, `reads.document` and `attach.accepted`), optional `returningFrom`, `lastExtensionError`, and `tabs` with `tabId`, `windowId`, `groupId`, `title`, `url`, `userSequence`. An extension missing any of the first three capabilities still reads, and the app refuses every act on a page with `extension_upgrade`. Puts the reader back into grouped tabs without waiting for it. |
 | `extension.reload` | `reloadId` | Acknowledges with `beforeVersion`, lets accepted requests finish, then reloads; new ones refuse `extension_reloading`. The next attach reports `reloadEvidence: {reloadId, attempts, runningVersion}`. |
 | `navigate` | Either `url` or `search` (words, up to 2,048 characters); optional `tabId`, `newTab`, `forRead`, `expectedUserSequence` | Uses the exact owned tab, or makes an inactive grouped one when `tabId` is omitted. `newTab:true` needs a destination and takes no `tabId`; `back` and `forward` need an owned tab and reach the exact neighboring history entry. `search` opens the user's own search engine through `chrome.search`. `forRead` says the tab exists only to be read, so it is closed if it never arrives. Returns at arrival. A blocked reader after commit is named in `missing`. Loss of the document after dispatch leaves the outcome unknown. |
 | `tab.close` | `tabId`; optional `expectedUserSequence` | Closes an owned tab. |
 | `tab.hand_over` | `tabId`, `wallId`, `url` (the address the errand needs); optional `expectedUserSequence` | Gives the tab to the user (reason `handed_over`) and keeps it under `wallId` until that is past; another tab under the same `wallId` joins it. A tab that shows no http(s) page is `not_a_wall`. |
-| `page.snapshot.read` | `tabId`; optional `expectedUserSequence`, `readCursor`, `maxNodes`, `maxTextChars`, `scope`, `find`; private `expectedDocumentId`, `expectedURL`, `navigationStartedAtMs` | Reads the current document once as soon as its reader answers. A different document or address cannot answer for one requested. `reading.arrival` is `{by, missing}` and `timings` holds `arrivalMs`, `readerMs` and `readMs`. A PDF or image returns a picture with `reading: {mode: "picture", domAccessible: false, reason}`; an internal page returns `mode: "none"`. |
+| `page.snapshot.read` | `tabId`; optional `expectedUserSequence`, `readCursor`, `maxNodes`, `maxTextChars`, `scope`, `find`; private `expectedDocumentId`, `expectedURL`, `navigationStartedAtMs` | Without a document, URL or cursor, follows pending navigation. A noncommit leaves `reading.navigationEnded` on the standing page. Named documents and URLs stay exact. `reading.arrival` is `{by, missing}` and `timings` holds `arrivalMs`, `readerMs` and `readMs`. A PDF or image returns a picture with `reading: {mode: "picture", domAccessible: false, reason}`; an internal page returns `mode: "none"`. |
 | `page.look` | `tabId`; optional `expectedUserSequence` | Returns `tabId`, `url`, `title`, `userSequence`, `width`, `height`, `format: "jpeg"` and base64 `data`, [covered](#pictures-of-a-page). |
 | `page.preview` | `tabId`, `maxWidth` (1–4,096); optional `expectedUserSequence` | A private [Screen preview](#local-screen-preview): tab identity plus `state: frame\|background\|unavailable`, with the picture or a `reason`. |
 | `page.form.hold` | `tabId`, `expectedUserSequence`, `frameId`, `documentId`, `holdId`, `fields: [{id, element, label, act, value \| checked \| choices}]`; optional `submit` with `act: "click"` | [Holds a form](#a-held-form). Changes nothing on the page. |
 | `page.form.release` | `tabId`, `expectedUserSequence`, `holdId` | Lets that hold go. Releasing one that is gone is no error. |
-| `page.element.click` | `tabId`, `expectedUserSequence`, `snapshotId`, `nodeId`; optional `button`, `onlyInside` | Clicks the observed node. |
+| `page.element.click` | `tabId`, `expectedUserSequence`, `snapshotId`, `nodeId`; optional `button`, `onlyInside` | Clicks the control the read identified. |
 | `page.element.double_click` | The same identity; optional `onlyInside` | One double click, with the target and dialogs checked before each click. |
 | `page.element.fill` | The same identity plus `value` | Replaces the text, by trusted input or a cancellable atomic setter. A file input can only be cleared. A missing `value` is refused; an empty string clears. |
 | `page.element.type` | The same identity plus `text`; optional `delayMs` | Sequential text controls only: puts the caret at the end, inserts and reads back. |
 | `page.element.select` | The same identity plus `values` | Chooses native options by value, label or `label=value`. |
 | `page.element.keypress` | The same identity plus `key`; optional `onlyInside` | One real key down and up. |
 | `page.element.set_checked` | The same identity plus `checked` | Activates the control once if its state differs, then reads it. |
-| `page.element.drag` | The same identity plus `targetNodeId` | Drags between two nodes of one frame and snapshot. |
+| `page.element.drag` | Same identity plus `targetNodeId` | One frame and snapshot. Both endpoints carry their form when present. |
 | `page.wait` | `tabId`, `expectedUserSequence`, `condition`; optional `timeoutMs`, `settleMs`, `text`, `snapshot` | [One wait](#waits), and with `snapshot` the page that ended it. |
 | `page.scroll` | `tabId`, `expectedUserSequence`, `deltaX`, `deltaY`; optional `snapshotId`, `targetNodeId` | Scrolls the page or an observed element and returns a `viewportObservationId` for the read after it. |
 | `page.media` | `tabId`, `expectedUserSequence`, `operation: play\|pause\|seek`; seek needs `seconds` | Controls the first eligible audio or video of the main frame. Play needs the clock to advance and seek a `seeked` event within 0.1 s of the asked place, each within 5 s; pause answers on the player's own event. |
@@ -52,13 +52,14 @@ snapshot. Callers that omit a limit get these. An omitted `scope` uses the tab's
 
 - **A snapshot** holds `tabId`, `userSequence`, `capturedAt`, address, title, language, viewport, summary, nodes and frames.
   Snapshot and node ids are proofs for an act, never selectors. A node's `elementIdentity` is stable for that element while
-  its document stands. A node in an embedded frame carries `frameOrigin`.
+  its document stands. Embedded nodes carry `frameOrigin`. A control can carry `near` and an opaque, document-local
+  `accountContext` for comparing reads. Account evidence itself stays in the reader.
 - **A cursor** (`readCursor`, from `readMore` or a node's `more`) carries `tabId`, top `documentId`, `readLayer` (`content` or
-  `overlay`), `url`, `frameURL`, `frameId`, `frameDocumentId` and `position` (`scrollX`, `scrollY`, `distance`, `y`, `x`,
-  `ordinal`, `flow`, and the offsets of a split paragraph or list of options). An `anchor: {identity, key}` follows an
-  unchanged element that moved. A replaced top document, a changed address, a changed scroll offset or a position without
-  its flow starts again from the current view and says the page moved. A cursor describes reading; it never authorizes an
-  act. A cursor with only a viewport is the whole view from there; any other reads on.
+  `overlay`), `url`, `frameURL`, `frameId`, `frameDocumentId` and optionally `position` (`scrollX`, `scrollY`, `distance`, `y`, `x`,
+  `ordinal`, `flow`). The optional `textOffset` and `optionOffset` sit beside `position`. A position without its layout
+  order or an offset without a position is `invalid_payload`. An `anchor: {identity, key}` follows an unchanged element
+  that moved. A replaced top document, changed address or changed scroll offset starts again from the current view
+  and reports movement. A cursor describes reading and never authorizes an act. A viewport alone names the whole view.
 - **`find`** is text of up to 2,048 characters and excludes `readCursor`. `reading.find` says the text, whether it was
   matched and whether the walk was limited; an unmatched search goes on in the next cursor, across frames.
 - **Gaps** in `summary.gaps` name a frame, address, code and message. A frame whose embedding element cannot be found is
@@ -68,12 +69,18 @@ snapshot. Callers that omit a limit get these. An omitted `scope` uses the tab's
   not be read is not asked twice. A committed subframe invalidates only its own routes; only a new top document fences the
   whole read. An embedded page finds its embedding element through a nonce-bound message between the two windows, never by
   address.
-- **A split** keeps each paragraph with all its link proofs. A unit that cannot fit an empty window is
-  `read_budget_too_small`, never the same cursor again.
+- **A split** keeps a prose fragment with every link proof it names. Names, text, options and proofs spend one
+  `maxTextChars` allowance across frames and layers. An identity-only read spends none. If the remaining allowance
+  cannot fit the first group, `readMore` names its frame and layer. A group too large for a fresh window gives
+  `read_budget_too_small`. The encoded byte limit applies separately.
 - **A refused row** keeps its observed cause: `modal_target_required`, `node_not_visible`, `node_disabled`,
   `node_not_actionable`. `no_such_row` means only that this read did not show it.
-- A stale snapshot, stale node or changed form or section before a press is a refusal. The app keeps its code and attaches a single current read
-  with [the row choices](../../../docs/ONE_DOOR.md#a-press-on-a-page) or explains why it could not read the tab.
+- Click, fill, select and keypress resolve the read’s control live. Optional `byName` requires one role/name match,
+  narrowed by `near` (up to 240 surrounding characters). A redraw must preserve address, account evidence, dialogs,
+  nearby words, row, state and form. `exact`, submitters, form actions, `data-method` and `data-confirm` pin the
+  original target and marked control, including links.
+  Submits check even hidden and associated values.
+  Only verified edits advance them. Refusals keep [choices](../../../docs/ONE_DOOR.md#a-press-on-a-page) or the cause.
 
 Navigation `timings` are `startedAtMs` and, relative to it, `dispatchedMs`, `committedMs`, `contentPresentMs`,
 `documentLoadedMs` and `readReturnedMs`. A stage not observed is null.
@@ -111,14 +118,13 @@ checkbox or tab, a control that says it unfolds something, the button or Enter o
 get, it holds no password or file and it says so), a key that moves, a character typed into a field. Everything else is
 `refused` with `effect_not_shown` before anything is sent. No words of any language are read.
 
-**What a click did** is separate from that it was made. The page answers one task after the gesture: `state_changed` (with
+**What a click or key did** is checked against the same connected control and already open dialogs at dispatch: `state_changed` (with
 `targetChange`), `dialog_opened`, `target_gone` or `none_seen`. The worker, watching from before the act, adds
 `destination_reached`, `other_destination`, `navigated`, `redirected`, `form_sent`, `navigation_started` or `tab_opened`. Only
 `state_changed`, `dialog_opened`, `form_sent`, `tab_opened` and `destination_reached` are `verified`; the rest are `page_acknowledged`. A
 link's `destination` is left out past 2,048 characters, since a cut address proves nothing. A tab the page opened is named in
 `opened` and never becomes the agent's; a link that opens in another tab answers `opens_another_tab` with `openIn`, and the
-app opens that address as the agent's own. The first snapshot after an act carries `followed`, the same judgment made again
-for what came later.
+app opens that address as the agent's own. The first snapshot after an act carries `followed`, the same verdict for later changes in that frame and document under the same custody.
 
 **Checkable controls** whose state does not come out as asked are `refused` with the state seen; a changed identity or an
 unreadable state is `outcome_unknown`. HTML controls take one native click, SVG controls one bubbling click event. Losing
@@ -126,21 +132,23 @@ admission after a click is `outcome_unknown`.
 
 ### A held form
 
-`page.form.hold` takes one fact per control from the page as it was read: the element and its identity, the form that owns
-it and where that sends, the section heading it stands under, that it is enabled, and the chosen option’s identity, full value, label and group. It
-answers each control with its name and whether it is already `satisfied`, or with an `issue`. With any issue nothing is held;
-fields of two forms are `forms_mixed`.
+The read records the element and its identity, its form and destination, and its section.
+`page.form.hold` checks those facts and current availability. It resolves requested choices at the hold, or at the
+field's act if a preceding choice first has to make the option available. Each answer gives the control name and
+whether it is already `satisfied`, or an `issue`. Any issue prevents the hold. Fields of two forms give `forms_mixed`.
 
 `page.element.*` then take the `holdId` as `snapshotId` and the control's `id` as `nodeId`. The facts are compared at each act
 and, for every field, right before the send: `node_stale`, `node_identity_changed`, `form_changed`, `section_changed`,
 `option_changed` and `node_disabled` refuse before anything is sent. A field's receipt carries `form`: `next`, `changed` and
 `appeared`. A click or key through a hold reads the whole requested state back in the task that sends it; a difference is
-`requested_state_differs`, names the fields, and nothing goes. A trusted input of the user, a new document, a new hold and the
-end of ownership or connection end a hold.
+`requested_state_differs` and names the fields. Other changed submission values give `form_changed`. Nothing goes.
+User input, a new document, a new hold and the end of ownership or connection end a hold.
 
 **A choice is one option.** Words match a value, a label or `label=value` exactly, then without case and spacing. Several
 enabled fits are `option_ambiguous`, a disabled one `option_disabled`, and a partial one is only named in
-`option_not_found`.
+`option_not_found`. A standalone selection must match an actual option in the returned slice, except when the
+list is withheld. Across redraws, order, full values, labels, groups, disabled and selected states must match.
+Held forms track the options themselves for `form.changed`. Oversized `chosen`, `values` and `labels` echoes can be absent.
 
 ### Text and keys
 
@@ -205,7 +213,8 @@ visible tab is normally `unavailable`.
 
 | Event | Says |
 |---|---|
-| `page.changed` | `tabId`, `userSequence`, `changeGeneration`, `changedFrameId` and an actionable `snapshot`. Sent on readiness, address changes and mutations, with captures spaced so a changing page gives at most a twentieth of its time. It repeats the last whole view served, never a `find` or a further page. |
+| `attach.accepted` | When requested by `confirmAttach`, sends `returnId` and watched `pages` with tab, sequence and whole view limits. The first passive capture keeps this view across explicit reads. |
+| `page.changed` | `tabId`, `userSequence`, `changeGeneration`, `changedFrameId` and an actionable `snapshot`. Newer notices supersede captures in flight. Passive capture takes at most a twentieth of the page’s time. After restoration it follows the latest whole view, never a `find` or a further page. |
 | `page.change_unavailable` | The tab, its sequence and the error. |
 | `page.invalidated` | `tabId`, at a navigation's dispatch, a top document's commit and the end of ownership. The app drops its snapshot and lets no pending reply bring it back. |
 | `page.frame_invalidated` | `tabId`, `frameId`: the app drops its cached whole without fencing pending replies. |
@@ -218,10 +227,12 @@ visible tab is normally `unavailable`.
 
 ## Transport
 
-A request belongs to one channel. A disconnection returns that request's own outcome and never sends it again on another; a
-dispatched change with no confirmation is unknown. On Stop the app lets a read go at once, without waiting for the
+An unsent tab request waits for attach and rechecks browser, tab, group and user sequence. No resend after writing starts.
+An unconfirmed change has unknown outcome. Observe the page before acting again. On Stop the app lets a read go at once, without waiting for the
 extension's cancellation, and a dispatched navigation goes with `outcome_unknown`; late replies publish nothing.
 
-One repeating Chrome alarm reconnects native messaging when the app is absent. The relay waits for the app's listener on
+An accepted port lost unexpectedly dials once with its `returnId` as `returningFrom`. A stale return cannot
+replace a live worker. Only another acceptance arms the next immediate dial. Chrome's existing alarm covers
+an absent app. The relay waits for the app's listener on
 socket-file events with no time limit, until it connects or Chrome closes, and dials once more when the app relaunched
 during the greeting.

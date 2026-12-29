@@ -88,17 +88,17 @@ extension TurnRunner {
         else { return heard }
         heard.readable = true
         let asks: [(row: HistoryChatMessage, author: String?, peer: String?)] = heard.found ? [] : history.messages.filter { $0.role == "user" }.map {
-            ($0, ToolDispatcher.persistedHistoryAuthor(role: $0.role, row: $0.heading), $0.row.line.speakers.first)
+            ($0, ChatHistorySearchRow.persistedHistoryAuthor(role: $0.role, row: $0.heading), $0.row.line.speakers.first)
         }
         let historyPeers: [String] = asks.flatMap { item -> [String] in
-            let persons = item.author == ToolDispatcher.ownerAuthor
+            let persons = item.author == ChatHistorySearchRow.ownerAuthor
                 || (item.peer == nil && envelope.verifiedUserId != nil && item.author == envelope.verifiedUserId)
             guard !persons, item.author != "human via bridge", let peer = item.peer else { return [] }
             return peer.split(separator: "\n").map(String.init)
         }
         let trust = PeerTrust.read(historyPeers, dataRoot: turn.dataRoot)
         for item in asks where !heard.found {
-            let persons = item.author == ToolDispatcher.ownerAuthor
+            let persons = item.author == ChatHistorySearchRow.ownerAuthor
                 || (item.peer == nil && envelope.verifiedUserId != nil && item.author == envelope.verifiedUserId)
             if persons || item.author == "human via bridge"
                 || item.peer.map({ $0.split(separator: "\n").allSatisfy { trust.ownerTrusts(String($0)) } }) == true {
@@ -136,8 +136,8 @@ extension TurnRunner {
         if let history = try? await SessionHistoryReader(dataRoot: dataRoot).messagesWithStats(forSessionId: session) {
             for row in history.messages where row.role == "user" {
                 guard let run = row.savedRunID, runs.contains(run) else { continue }
-                let author = ToolDispatcher.persistedHistoryAuthor(role: row.role, row: row.heading), peer = row.row.line.speakers.first
-                guard author == ToolDispatcher.ownerAuthor || (peer == nil && envelope.verifiedUserId != nil && author == envelope.verifiedUserId)
+                let author = ChatHistorySearchRow.persistedHistoryAuthor(role: row.role, row: row.heading), peer = row.row.line.speakers.first
+                guard author == ChatHistorySearchRow.ownerAuthor || (peer == nil && envelope.verifiedUserId != nil && author == envelope.verifiedUserId)
                 else { continue }
                 if let words = row.directWords { said.append(words) }
                 if let date = row.recordedDate { at = max(at ?? date, date) }

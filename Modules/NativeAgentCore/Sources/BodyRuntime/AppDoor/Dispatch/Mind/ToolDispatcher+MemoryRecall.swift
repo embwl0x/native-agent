@@ -177,7 +177,7 @@ extension ToolDispatcher {
                 after: after,
                 closeTogether: true,
                 past: true
-            ))
+            ), recordingUsage: false)
             TurnTraceBus.fireFromContext(kind: "memory.recall", surface: surface,
                 payload: .object(response.timings.mapValues { .double($0) }), turn: turn)
         } catch {
@@ -240,7 +240,7 @@ extension ToolDispatcher {
                 "detail": .string("I can’t recall \(id). Search memory.recall by query or choose an id from memory.list."),
                 "next_call": .object(["tool": .string("app"), "input": .object(["action": .string("memory.list")])])])
         }
-        let text = MemoryTextClip.memoryDisplayText(record.text, kind: record.memoryKind)
+        let text = MemoryTextClip.memoryDisplayText(record.wording, kind: record.memoryKind)
         let contentHash = SHA256Hex.of(Data(text.utf8))
         if let expectedHash, expectedHash != contentHash {
             return .object([

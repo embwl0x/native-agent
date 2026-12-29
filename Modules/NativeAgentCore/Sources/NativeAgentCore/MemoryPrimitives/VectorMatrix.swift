@@ -11,7 +11,7 @@ package struct VectorReading: Sendable, Equatable {
         var wide = vDSP.floatToDouble(values)
         let norm = vDSP.sumOfSquares(wide).squareRoot()
         guard norm > 0, norm.isFinite else { return nil }
-        cblas_dscal(Int32(values.count), 1 / norm, &wide, 1)
+        unsafe cblas_dscal(Int32(values.count), 1 / norm, &wide, 1)
         unit = vDSP.doubleToFloat(wide)
     }
 
@@ -22,12 +22,12 @@ package struct VectorReading: Sendable, Equatable {
     let values: UnsafeBufferPointer<Float>
 
     init(count: Int, fill: (UnsafeMutableBufferPointer<Float>) -> Void) {
-        let storage = unsafe UnsafeMutableRawPointer.allocate(byteCount: max(1, count) * MemoryLayout<Float>.stride, alignment: 64)
+        let storage = UnsafeMutableRawPointer.allocate(byteCount: max(1, count) * MemoryLayout<Float>.stride, alignment: 64)
         let base = unsafe storage.bindMemory(to: Float.self, capacity: max(1, count))
         let buffer = unsafe UnsafeMutableBufferPointer(start: base, count: count)
         unsafe buffer.initialize(repeating: 0)
         unsafe fill(buffer)
-        values = unsafe UnsafeBufferPointer(buffer)
+        unsafe values = UnsafeBufferPointer(buffer)
     }
 
     deinit { unsafe UnsafeMutableRawPointer(mutating: values.baseAddress!).deallocate() }
@@ -47,7 +47,7 @@ package struct VectorMatrix<ID: Hashable & Sendable>: Sendable, Equatable {
             if i == ids.count { ids.append(id) } else { ids[i] = id }
             let width = unit.count
             let updated = unsafe AlignedRows(count: ids.count * width) { output in
-                let base = unsafe output.baseAddress!
+                let base = output.baseAddress!
                 unsafe base.update(from: units.values.baseAddress!, count: self.ids.count * width)
                 unsafe base.advanced(by: i * width).update(from: unit.baseAddress!, count: width)
             }

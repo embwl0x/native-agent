@@ -25,7 +25,7 @@ enum MacSnapshotPageFreshness {
         case .current(let age): return "Last updated \(spokenAge(age)) ago"
         case .stale(let age, _): return "Hasn\u{2019}t updated in \(spokenAge(age))"
         case .neverSynced: return "Nothing has arrived from your Mac yet"
-        case .clockMismatch: return "Your Mac\u{2019}s clock and this iPhone\u{2019}s disagree"
+        case .clockMismatch: return "Your Mac\u{2019}s clock and this \(PhoneDevice.name)\u{2019}s disagree"
         }
     }
 }

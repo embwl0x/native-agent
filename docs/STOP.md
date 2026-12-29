@@ -16,8 +16,10 @@ admission wait as well as execution, and the producer releases it after settleme
 owner records intent before a surface cancels its task, signals the registered work, and durably binds the named run to
 its session. A named Stop can arrive before the run.
 
-A tagged marker covers its named runs and an empty one every run in the session. A missing record leaves the run
-eligible. An unreadable one stops the affected work, keeps its bytes and is reported through settlement; the Turn Steps
+For a named run, `ChatCancelFlag` checks [saved Stop intent](canonical_data_paths.md#saved-stop-intent)
+in the session marker first, then the run record for that session. With neither match,
+a delivered live Stop still counts. An unreadable record stops the affected work,
+preserves its bytes and reports the failure through settlement. The Turn Steps
 page then shows the request as unconfirmed.
 
 **Stop always stops what the user was shown.** Every Mac Stop control (the composer in the main and detached windows and
@@ -127,8 +129,8 @@ with a recorded Stop or a stop reason from an earlier data-root life, unless a s
 `turn.ended`. The transcript owner first saves any prose the checkpoint holds, and the checkpoint retires only when that
 prose is confirmed saved. Evidence that cannot be read keeps the checkpoint owed. `MindStream` settles a stopped reader's
 confirmed thought deliveries and accepts its own carried inputs when a confirmed act already used them; unread joined
-thoughts keep their own admission. The stopped run cannot reopen for execution. Everything that was not stopped
-[resumes](TURN_RESILIENCE.md#9-process-continuation).
+thoughts keep their own admission. The stopped run cannot reopen for execution.
+[Process continuation](TURN_RESILIENCE.md#9-process-continuation) covers the other cases.
 
 An arriving message withdraws [unstarted proposals](ANATOMY_OF_A_TURN.md#an-arrival-joins-a-running-turn), which is not a
 Stop: running calls finish and keep their evidence.

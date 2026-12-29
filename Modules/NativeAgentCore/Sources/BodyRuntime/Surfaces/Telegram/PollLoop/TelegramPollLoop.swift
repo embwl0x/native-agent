@@ -198,18 +198,18 @@ public struct TelegramPollLoop: LoopRunner {
         guard let claim = savedClaim else { throw TelegramBotError.underlying("Saved answer has no Telegram update claim.") }
         if let reason = claim.quarantineReason { throw TelegramBotError.underlying(reason) }
         guard destination == nil || claim.update.message?.destination == destination else { throw TelegramBotError.invalidRequest }
-        guard !(await turnCoordinator.isUpdateProcessing(claim.updateId)) else { return "owed" }
-        if let verdict = claim.settledAssistantRuns[runId] {
-            await settleReplyCheckpoint(sessionId: sessionId, runId: runId, verdict: verdict, update: claim.update)
+        if let verdict = claim.replyVerdict(run: runId) {
+            guard await settleReplyCheckpoint(sessionId: sessionId, runId: runId, verdict: verdict, update: claim.update) else { return "owed" }
             return verdict
         }
+        guard !(await turnCoordinator.isUpdateProcessing(claim.updateId)) else { return "owed" }
         if claim.assistantRunId != runId {
-            guard let prior = claim.assistantDelivery, prior.isDelivered || prior.isUnconfirmed else { return "owed" }
+            guard let prior = claim.assistantDelivery, prior.settled else { return "owed" }
             try await inbox.withAssistantDeliveryLock(updateId: claim.updateId) {
                 try await inbox.prepareSuccessor(updateId: claim.updateId, runId: runId, sessionId: sessionId,
                     delivery: TelegramAssistantDeliveryState(answer: reply, files: files, silent: prior.silent ?? silent))
             }
-        } else if claim.assistantDelivery == nil {
+        } else if claim.assistantDelivery == nil || claim.assistantDelivery?.isPreview == true {
             try await inbox.withAssistantDeliveryLock(updateId: claim.updateId) {
                 _ = try await inbox.recordAssistantDelivery(updateId: claim.updateId,
                     delivery: TelegramAssistantDeliveryState(answer: reply, files: files, silent: silent), recovering: true)
@@ -258,26 +258,29 @@ public struct TelegramPollLoop: LoopRunner {
             return "completed"
         }
         var retained = try await retainedAssistantDelivery(for: claim)
-        if retained == nil || retained?.previewPending == true && retained?.outcomeUnknown == false {
+        if retained == nil || retained?.isPreview == true {
             if let session = claim.assistantSessionId, let run = claim.assistantRunId,
                try ChatCancelFlag.inFlightTurns(dataRoot: dataRoot).contains(where: { $0.sessionId == session && $0.runId == run })
                 || TurnRunner.hasReplyCheckpoint(dataRoot: dataRoot, sessionId: session, runId: run) { return "owed" }
-            if claim.updateId < 0, retained?.previewMessageIds?.isEmpty ?? true {
+            let uncertain = retained?.status == .uncertainPreview
+            if claim.updateId < 0, retained?.previewMessageIds?.isEmpty ?? true, !uncertain {
                 guard await settleReplyCheckpoint(sessionId: claim.assistantSessionId, runId: claim.assistantRunId,
                     verdict: "failed_before_answer", update: claim.update) else { return "owed" }
                 _ = try await inbox.transition(updateId: claim.updateId, from: [.processing, .outcomeUnknown],
                     to: .completed, noRecoverableAnswer: true)
                 return "failed_before_answer"
             }
-            var notice = TelegramAssistantDeliveryState(answer: Self.interruptedNotice(claim), files: [], silent: retained?.silent)
+            let uncertainty = uncertain ? "Telegram didn't confirm the preview. " : ""
+            var notice = TelegramAssistantDeliveryState(answer: uncertainty + Self.interruptedNotice(claim), files: [], silent: retained?.silent)
             notice.previewMessageIds = retained?.previewMessageIds
             retained = try await inbox.recordAssistantDelivery(updateId: claim.updateId, delivery: notice, failedBeforeAnswer: true)
         }
         guard let delivery = retained else { return "owed" }
         let phase: TelegramUpdateClaimPhase
-        if delivery.isDelivered { phase = .completed }
-        else if delivery.isUnconfirmed { phase = .sentUnconfirmed }
-        else {
+        switch delivery.status {
+        case .delivered: phase = .completed
+        case .unconfirmed: phase = .sentUnconfirmed
+        case .pending, .preview, .uncertainPreview:
             let driver = makeAssistantDelivery(destination: message.destination, draftKey: "telegram:update:\(claim.updateId)", turn: nil,
                 errorContext: "recover_saved_reply", update: claim.update, message: message, text: nil,
                 silent: delivery.silent == true)
@@ -382,6 +385,7 @@ public struct TelegramPollLoop: LoopRunner {
                                                  persistedOffset: &persistedOffset) { return outcome }
         }
 
+        let firstPoll = await lastSuccessfulPollAt == nil
         var result: TelegramPollResult
         switch await pollForUpdates(offset: persistedOffset) {
         case .proceed(let polled): result = polled
@@ -411,8 +415,9 @@ public struct TelegramPollLoop: LoopRunner {
                 return .failed(error: "Telegram final poll offset could not be persisted")
             }
         }
-        await updateInbox.pruneTerminalClaims(dataRoot: dataRoot)
-        await turnCardRestartRepairer.scheduleRepair { await repairInterruptedTurnCardsIfNeeded() }
+        let worked = firstPoll || !pending.isEmpty || !updates.isEmpty || finalOffset != offset
+        if worked { await updateInbox.pruneTerminalClaims(dataRoot: dataRoot) }
+        await turnCardRestartRepairer.scheduleRepair(afterWork: worked) { await repairInterruptedTurnCardsIfNeeded() }
         return .completed(result: "Telegram poll processed \(pending.count + updates.count) update(s)")
     }
 
@@ -484,10 +489,10 @@ public struct TelegramPollLoop: LoopRunner {
         } catch is CancellationError {
             return .end(.skipped(reason: "Telegram poll cancelled"))
         } catch {
-            let retryDelay = await pollBackoff.recordFailure()
+            let retryDelay = await pollBackoff.recordFailure(error)
             let failures = await pollBackoff.failureCount()
             FileHandle.standardError.write(Data(
-                """
+                unsafe """
                     TelegramPollLoop: poll failed (failure #\(failures), next attempt in \(String(format: "%.1f", retryDelay))s): \
                     \(TurnSecretRedactor.redactText(String(describing: error)))\n
                     """.utf8

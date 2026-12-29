@@ -25,37 +25,22 @@ extension AppActions {
     }
 
     static let queueAddSchema = arguments("my_queue", ["text": ToolSchema.strSchema(),
-        "when": SchedulerJobNormalizer.intentionWhenSchema, "until": .object([:]),
+        "when": queueWaitSchema, "until": .object([:]),
         "say": ToolSchema.strSchema(), "action": .object([:]),
         "pursuit": .object(["type": .string("object"), "additionalProperties": .bool(false),
             "properties": .object(["title": ToolSchema.strSchema(), "why": ToolSchema.strSchema()]),
             "required": .array(["title", "why"].map(JSONValue.string))]),
-        "aim": aimSchema, "best": .object([:]), "wait_for": causeSchema], required: ["text"])
+        "aim": aimSchema, "best": .object([:]), "needs": .object([:]), "wait_for": causeSchema], required: ["text"])
     static let aimSchema: JSONValue = .object(["type": .string("object"), "additionalProperties": .bool(false),
-        "properties": .object(["met": ToolSchema.strSchema(), "against": ToolSchema.strSchema(), "unless": ToolSchema.strSchema()]),
-        "required": .array([.string("met")])])
-    static let causeSchema: JSONValue = {
-        func exact(_ fields: [String: JSONValue]) -> JSONValue {
-            .object(["type": .string("object"), "properties": .object(fields),
-                     "required": .array(fields.keys.sorted().map(JSONValue.string)), "additionalProperties": .bool(false)])
-        }
-        return .object(["oneOf": .array([
-            .object(["type": .string("object"), "additionalProperties": .bool(false),
-                     "properties": .object(["start": ToolSchema.strSchema(), "end": ToolSchema.strSchema(), "due": ToolSchema.strSchema(),
-                        "minutes": ToolSchema.intSchema(), "occurrence": ToolSchema.strSchema()])]),
-            exact(["at": ToolSchema.strSchema()]), exact(["desk": ToolSchema.strSchema()]),
-            exact(["happening": exact(["kind": ToolSchema.enumStringSchema(Happening.Kind.allCases.map(\.rawValue)),
-                                      "subject": ToolSchema.strSchema()])]),
-            .object(["type": .string("object"), "required": .array([.string("row")]), "additionalProperties": .bool(false),
-                     "properties": .object(["row": .object(["description": .string("One of " + DeskWaitRow.forms)])])]),
-        ])])
-    }()
+            "properties": .object(["met": ToolSchema.strSchema(), "against": ToolSchema.strSchema(), "unless": ToolSchema.strSchema()]),
+            "required": .array([.string("met")])])
+    static let causeSchema = SchedulerJobNormalizer.intentionWhenSchema
     static let queueWaitSchema = ToolSchema.nullable(causeSchema)
     static let queueUpdateSchema = arguments("my_queue", ["id": ThingArgument.schema(QueueEntry.self),
         "text": ToolSchema.strSchema("The step's new words, whole; they replace the old ones."),
-        "action": .object([:]), "say": .object([:]), "when": SchedulerJobNormalizer.intentionWhenSchema,
+        "action": .object([:]), "say": .object([:]), "when": queueWaitSchema,
         "until": .object([:]), "aim": ToolSchema.nullable(aimSchema), "best": .object([:]),
-        "wait_for": queueWaitSchema], required: ["id"])
+        "needs": .object([:]), "wait_for": queueWaitSchema], required: ["id"])
 
     static let agentJobSchema = arguments("agent_job", [
         "destination": Projects.Destination.field.schema,

@@ -14,7 +14,7 @@ extension Parts {
         let given: [String: JSONValue] = ["type": .string("cron"), "expression": .string(expression)]
         do {
             let next = try SchedulerJobNormalizer.checkedNextOccurrence(given, after: date, zone: zone)
-            guard let rhythm = SchedulerJobNormalizer.rhythm(.object(given), zone: zone) else {
+            guard let rhythm = try SchedulerJobNormalizer.rhythm(.object(given), zone: zone) else {
                 throw PartError.invalid("the clock did not accept its rhythm.")
             }
             return (rhythm, next)

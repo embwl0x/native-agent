@@ -31,11 +31,11 @@ extension AgentConversationStore {
             return exchange.words == .stay
         }
         func said() throws -> [ContactThread.Line] {
-            let files = try ChatSessionRetention.transcriptFiles(dataRoot: root, archived: [:])
-            let newest = try ContactThread.newestLines(dataRoot: root, owner: owner, reaching: Set(owed.map(\.exchange.id)), identity: identity,
-                transcripts: files)
+            let read = ContactTranscriptRead(root, doors: identity.doors), owners = identity.owners(owner)
+            let newest = try ContactThread.newestLines(read: read, owners: owners, reaching: Set(owed.map(\.exchange.id)),
+                transcripts: read.entries(owners, archives: false).map(\.file))
             guard owed.contains(where: { leaves($0.exchange, in: newest) }) else { return newest }
-            return try ContactThread.mergedLines(dataRoot: root, owner: owner, identity: identity)
+            return try ContactThread.mergedTranscript(read: read, owners: owners, transcripts: read.entries(owners, archives: true).map(\.file)).lines
         }
         var lines = try said()
         let missing = owed.filter { $0.exchange.isMissingItsReply(in: lines) }

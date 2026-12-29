@@ -72,12 +72,12 @@ extension VoiceLine {
         }
         if send?.reached == .accepted { return Standing(line: waiting ?? "Waiting for your Mac") }
         if send?.reached == .leaving { return Standing(line: "Checking delivery") }
-        return Standing(line: waiting ?? "Saved on this iPhone", cue: .saved)
+        return Standing(line: waiting ?? PhoneDevice.savedLine, cue: .saved)
     }
 
     var status: String {
         switch phase {
-        case .closed: return ""
+        case .closed: return paused != nil ? "Listening paused" : output.isSpeaking ? "Reading aloud" : ""
         case .held, .open:
             guard liveSince != nil else { return "Opening the microphone" }
             if let preparation { return preparation }
@@ -89,7 +89,7 @@ extension VoiceLine {
         return standing.line
     }
 
-    var speaksAnswers: Bool { !isInterrupted && iCloudSyncEngine.shared.voicePreference?.quiet == false && !cannotSpeak }
+    var speaksAnswers: Bool { phase != .closed && iCloudSyncEngine.shared.voicePreference?.quiet == false && !cannotSpeak }
 
     func checkVoice() {
         cannotSpeak = false
@@ -122,7 +122,7 @@ extension VoiceLine {
 
     @discardableResult
     private func play(_ cue: VoiceLineSpeaker.Cue) -> Bool {
-        guard speaksAnswers, question?.aloud != false, !backgroundIsSpent, playback.isIdle,
+        guard speaksAnswers, question?.aloud != false, !backgroundIsSpent, playback.isIdle, !holdingAnswer,
               phase == .open && ready || phase == .answering && cue == .saved else { return false }
         if let question, question.place.pairing != ChatStore.shared.currentPairing { return false }
         if let take {
@@ -168,7 +168,6 @@ extension VoiceLine {
     func followStatus() async {
         var told: Delay?
         var lastQuestion: String?
-        var lastState: VoiceActivity.State?
         var wasDisconnected = false
         for await _ in Observations({ [self] in
             (status, canPlace, ready, question?.id, speaksAnswers, playback.isHeld, speaker.isPlayingCue)
@@ -191,10 +190,7 @@ extension VoiceLine {
                     wasDisconnected = ready && disconnected
                 }
             }
-            if let state = activityState, lastState != state {
-                lastState = state
-                activity?.show(state)
-            }
+            updateActivity()
             settleAnswers()
         }
     }

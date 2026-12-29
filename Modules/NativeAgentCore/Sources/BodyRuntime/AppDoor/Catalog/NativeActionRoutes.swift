@@ -48,53 +48,20 @@ public enum NativeActionRoutes {
         }
     }
 
-    public static func swiftNativeActionRecords() -> [NativeActionRecord] {
-        LocalConnectorActions.nativeActionRecords + [
-            NativeActionRecord(
-                id: "browser.open_url",
-                name: "Open Browser URL",
-                kind: "browser",
-                risk: "medium",
-                requiresApproval: false,
-                dryRunAvailable: true
-            ),
-            NativeActionRecord(
-                id: "browser.navigate",
-                name: "Navigate Browser",
-                kind: "browser",
-                risk: "medium",
-                requiresApproval: false,
-                dryRunAvailable: true
-            ),
-            NativeActionRecord(
-                id: "browser.read_text",
-                name: "Read Browser Text",
-                kind: "browser",
-                risk: "low",
-                requiresApproval: false,
-                dryRunAvailable: true
-            ),
-            NativeActionRecord(
-                id: "browser.read_links",
-                name: "Read Browser Links",
-                kind: "browser",
-                risk: "low",
-                requiresApproval: false,
-                dryRunAvailable: true
-            ),
-            NativeActionRecord(
-                id: "browser.screenshot",
-                name: "Capture Browser Screenshot",
-                kind: "browser",
-                risk: "low",
-                requiresApproval: false,
-                dryRunAvailable: true
-            ),
-        ]
+    private static let records = LocalConnectorActions.nativeActionRecords + [
+        ("browser.open_url", "Open Browser URL", "medium"),
+        ("browser.navigate", "Navigate Browser", "medium"),
+        ("browser.read_text", "Read Browser Text", "low"),
+        ("browser.read_links", "Read Browser Links", "low"),
+        ("browser.screenshot", "Capture Browser Screenshot", "low"),
+    ].map { id, name, risk in
+        NativeActionRecord(id: id, name: name, kind: "browser", risk: risk, requiresApproval: false, dryRunAvailable: true)
     }
 
+    public static func swiftNativeActionRecords() -> [NativeActionRecord] { records }
+
     public static func swiftRunnableNativeAction(id: String) -> NativeActionRecord? {
-        swiftNativeActionRecords().first { $0.id == id }
+        records.first { $0.id == id }
     }
 
     public static func appendNativeActionReceipt(

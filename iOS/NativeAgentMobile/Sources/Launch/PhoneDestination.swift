@@ -4,6 +4,7 @@ import NativeAgentShared
 
 struct PhoneDestination: Codable, Identifiable, Equatable, Sendable {
     enum Place: Codable, Equatable, Sendable {
+        case alert(String)
         case page(String)
         case chat(String)
         case desk(String)
@@ -12,7 +13,7 @@ struct PhoneDestination: Codable, Identifiable, Equatable, Sendable {
         case item(String)
     }
 
-    private enum CodingKeys: String, CodingKey { case id, place, pairing, since, message }
+    private enum CodingKeys: String, CodingKey { case id, place, pairing, since, message, event }
 
     private struct Earlier: Decodable {
         struct Work: Decodable {
@@ -27,6 +28,7 @@ struct PhoneDestination: Codable, Identifiable, Equatable, Sendable {
     var pairing: String?
     var since: Date?
     var message: String?
+    var event: String?
 
     init(_ place: Place, pairing: String? = nil, since: Date? = nil) {
         self.place = place
@@ -38,6 +40,7 @@ struct PhoneDestination: Codable, Identifiable, Equatable, Sendable {
         let kept = try decoder.container(keyedBy: CodingKeys.self)
         id = try kept.decode(UUID.self, forKey: .id)
         pairing = try kept.decodeIfPresent(String.self, forKey: .pairing)
+        event = try kept.decodeIfPresent(String.self, forKey: .event)
         message = try kept.decodeIfPresent(String.self, forKey: .message)
         since = try kept.decodeIfPresent(Date.self, forKey: .since)
         if let earlier = try? kept.decode(Earlier.self, forKey: .place) {
@@ -52,7 +55,11 @@ struct PhoneDestination: Codable, Identifiable, Equatable, Sendable {
             NativeAgentRemoteNotificationPayload.string(directKey: key, cloudKitRecordKey: recordKey, in: userInfo)
         }
         let screen = value("screen", "notificationScreen")?.lowercased() ?? "activity"
-        if screen == "inbox", userInfo["source"] as? String == "inbox_digest" {
+        let source = userInfo["source"] as? String
+        let alert = NativeAgentRemoteNotificationPayload.eventID(in: userInfo)
+        if let alert, source == nil || source == "notification_preparation_failed" {
+            place = .alert(alert)
+        } else if screen == "inbox", userInfo["source"] as? String == "inbox_digest" {
             place = .page("inbox")
         } else if let approval = value("approvalId", "notificationApprovalId") {
             place = .request(approval)
@@ -67,6 +74,8 @@ struct PhoneDestination: Codable, Identifiable, Equatable, Sendable {
         } else {
             place = .page(screen)
         }
+        if case .item = place { event = alert }
+        if case .request = place { event = alert }
         pairing = envelope?.metadata?[BridgeMessage.notificationPairingKey] ?? userInfo[BridgeMessage.notificationPairingKey] as? String
         since = envelope?.timestamp ?? (userInfo["notificationSentAt"] as? Double).map(Date.init(timeIntervalSince1970:))
         if case .chat(let session) = place, let metadata = envelope?.metadata, MobileNotificationRouting.replySession(metadata) == session {
@@ -77,10 +86,14 @@ struct PhoneDestination: Codable, Identifiable, Equatable, Sendable {
     var conversation: String? { if case .chat(let session) = place { session } else { nil } }
 
     init?(link url: URL) {
+        if let voice = PhoneGlance.voiceLink, url == voice {
+            self.init(.page("chat"))
+            return
+        }
         guard url.scheme == PhoneGlance.linkScheme,
               let asked = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems else { return nil }
-        func value(_ name: String) -> String? { asked.first { $0.name == name }?.value }
-        guard let id = value("id"), !id.isEmpty else { return nil }
+        func value(_ name: String) -> String? { asked.first { $0.name == name }?.value?.trimmedNonEmpty }
+        guard let id = value("id"), let pairing = value("pairing") else { return nil }
         switch url.host() {
         case "chat": self.init(.chat(id))
         case "ask": self.init(.ask(id))
@@ -90,7 +103,8 @@ struct PhoneDestination: Codable, Identifiable, Equatable, Sendable {
         case "page": self.init(.page(id))
         default: return nil
         }
-        pairing = value("pairing")
-        since = value("since").flatMap(Double.init).map(Date.init(timeIntervalSince1970:))
+        self.pairing = pairing
+        if case .chat = place { message = value("message") }
+        since = value("since").flatMap(Double.init).flatMap { $0.isFinite ? Date(timeIntervalSince1970: $0) : nil }
     }
 }

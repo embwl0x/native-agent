@@ -24,8 +24,8 @@ extension ToolDispatcher {
             cooldown: nonblankDoorText(input.cooldown), requested: QuietSetting.userOpened(turn)
         )
         let store = deskStore()
-        let op = try await store.setNotify(handle, policy: policy)
-        return try await deskConfirm(store, ops: [op], handle: handle, prefix: "notify \(level.rawValue)")
+        let edit = try await store.setNotify(handle, policy: policy)
+        return try deskConfirm(edit.item, ops: [edit.op], prefix: "notify \(level.rawValue)")
     }
 
     func impl_desk_nag_control(turn: Turn, invocation: ChatToolInvocation, input: DeskNagControlArgs, surface: String) async throws -> JSONValue {

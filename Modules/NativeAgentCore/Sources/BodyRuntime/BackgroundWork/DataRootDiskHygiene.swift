@@ -169,6 +169,6 @@ public enum DataRootDiskHygiene {
             value /= 1024
             unit += 1
         }
-        return String(format: unit == 0 ? "%.0f %@" : "%.1f %@", value, units[unit])
+        return unsafe String(format: unit == 0 ? "%.0f %@" : "%.1f %@", value, units[unit])
     }
 }

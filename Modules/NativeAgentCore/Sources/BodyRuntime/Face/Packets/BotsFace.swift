@@ -25,7 +25,7 @@ enum BotsFace {
             guard let helper = owner.helpers.first(where: { $0.definition.id == id }) else {
                 throw PartCallError(code: "helper_not_found", message: "This helper is absent from the owner's checked definitions.")
             }
-            return helper.definition.brief
+            return (helper.definition.brief, String(helper.definition.updatedAt.timeIntervalSinceReferenceDate))
         }
     }
 

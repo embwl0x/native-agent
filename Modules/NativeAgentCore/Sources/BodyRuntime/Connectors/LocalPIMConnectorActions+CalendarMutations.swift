@@ -8,7 +8,7 @@ import MacNerves
 // Blueprint: | `LocalPIMConnectorActions+CalendarMutations.swift` | Checked EventKit calendar creation, modification and deletion. |
 
 extension LocalPIMConnectorActions {
-    public static func calendarCreateEvent(input: [String: JSONValue], handsBack: Bool) async throws -> JSONValue {
+    public static func calendarCreateEvent(input: [String: JSONValue], handsBack: Bool, turn: Turn? = nil) async throws -> JSONValue {
         let access = currentEventKitAuthorization(for: .event)
         let isWriteOnly = access == .limited
         guard access == .granted || isWriteOnly else {
@@ -126,7 +126,7 @@ extension LocalPIMConnectorActions {
         event.calendar = targetCalendar
 
         do {
-            try store.save(event)
+            try store.save(event, consequences: turn?[ActConsequences.self])
         } catch is CancellationError {
             throw CancellationError()
         } catch {
@@ -199,14 +199,12 @@ extension LocalPIMConnectorActions {
         return arguments
     }
 
-    public static func calendarModifyEvent(input: [String: JSONValue], handsBack: Bool) async throws -> JSONValue {
+    public static func calendarModifyEvent(input: [String: JSONValue], handsBack: Bool, turn: Turn? = nil) async throws -> JSONValue {
         let arguments: CalendarModifyArguments
         do { arguments = try calendarModifyArguments(input: input) }
         catch { return error.result }
         if let refusal = readRefusal(.event, actionId: "mac.calendar_modify_event", handsBack: handsBack) { return refusal }
-        let store = LocalPIMStore()
-
-        guard let found = store.event(withIdentifier: arguments.event.id) else {
+        guard let match = try await LocalPIMStore.occurrence(id: arguments.event.id, expectedStart: arguments.event.start) else {
             return .object([
                 "status": .string("failed"),
                 "effects": .string("none"),
@@ -215,9 +213,10 @@ extension LocalPIMConnectorActions {
                 "detail": .string("No calendar event has that id, so nothing changed. List the calendar for current ids."),
             ])
         }
-        guard let event = try await store.occurrence(of: found, expectedStart: arguments.event.start) else {
+        guard let event = match.event else {
             return occurrenceNeeded("mac.calendar_modify_event", arguments.event)
         }
+        let store = LocalPIMStore(match.store)
         guard !changed(event, since: arguments.event) else { return eventChanged("mac.calendar_modify_event") }
 
         guard event.calendar.allowsContentModifications else {
@@ -250,7 +249,7 @@ extension LocalPIMConnectorActions {
         if let location = arguments.location { event.location = location }
 
         do {
-            try store.save(event)
+            try store.save(event, consequences: turn?[ActConsequences.self])
         } catch is CancellationError {
             throw CancellationError()
         } catch {
@@ -274,7 +273,7 @@ extension LocalPIMConnectorActions {
             reason: "occurrence_needed: the event recurs; give the event itself from calendar.upcoming as id, or {id, start_at}.").result
     }
 
-    public static func calendarDeleteEvent(input: [String: JSONValue], handsBack: Bool) async throws -> JSONValue {
+    public static func calendarDeleteEvent(input: [String: JSONValue], handsBack: Bool, turn: Turn? = nil) async throws -> JSONValue {
         let actionId = "mac.calendar_delete_event"
         func failed(_ reason: String, effects: String = "none") -> JSONValue {
             .object(["status": .string("failed"), "actionId": .string(actionId), "effects": .string(effects), "reason": .string(reason)])
@@ -283,17 +282,17 @@ extension LocalPIMConnectorActions {
         do { expected = try expectedEvent(input, action: actionId) }
         catch { return error.result }
         if let refusal = readRefusal(.event, actionId: actionId, handsBack: handsBack) { return refusal }
-        let store = LocalPIMStore()
-        guard let found = store.event(withIdentifier: expected.id) else {
+        guard let match = try await LocalPIMStore.occurrence(id: expected.id, expectedStart: expected.start) else {
             return failed("event_not_found")
         }
-        guard let event = try await store.occurrence(of: found, expectedStart: expected.start) else {
+        guard let event = match.event else {
             return occurrenceNeeded(actionId, expected)
         }
+        let store = LocalPIMStore(match.store)
         guard !changed(event, since: expected) else { return eventChanged(actionId) }
         guard event.calendar.allowsContentModifications else { return failed("calendar_read_only") }
         do {
-            try store.remove(event)
+            try store.remove(event, consequences: turn?[ActConsequences.self])
         } catch is CancellationError {
             throw CancellationError()
         } catch {

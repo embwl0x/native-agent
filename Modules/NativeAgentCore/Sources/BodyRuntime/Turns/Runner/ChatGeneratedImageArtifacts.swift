@@ -1,4 +1,3 @@
-import CryptoKit
 import Foundation
 import MindCore
 import NativeAgentCore
@@ -119,7 +118,8 @@ public enum ChatGeneratedImageArtifacts {
     }
 
     static func replyAttachment(_ url: URL) -> MultimodalAttachment? {
-        if let image = attachment(url) { return image }
+        let sheet = FileSystemActions.Original.sheetID(url.path) != nil && url.deletingLastPathComponent().deletingLastPathComponent().lastPathComponent == "replies"
+        if let image = attachment(url, name: sheet ? "Pictures." + url.pathExtension : nil) { return image }
         guard FileManager.default.fileExists(atPath: url.path) else { return nil }
         return MultimodalAttachment(
             id: "file-" + stableAttachmentId(for: url), type: "file", base64: "",
@@ -140,6 +140,14 @@ public enum ChatGeneratedImageArtifacts {
     @concurrent static func replyCopy(of file: URL, dataRoot: URL) async throws -> URL {
         try checkReply(file)
         return try KeptCopy.clone(file, named: file.lastPathComponent, in: repliesFolder(dataRoot))
+    }
+
+    static func sheetMap(_ file: URL, dataRoot: URL) -> FileSystemActions.PictureSheet.Map? {
+        guard let id = FileSystemActions.Original.sheetID(file.path),
+              file.deletingLastPathComponent().deletingLastPathComponent().standardizedFileURL.path == repliesFolder(dataRoot).path,
+              let map = ProviderToolResultRecoveryStore.sheet(id, dataRoot: dataRoot),
+              InHand.Rendition.chat(map.digest).matches(file) else { return nil }
+        return map
     }
 
     private static func repliesFolder(_ dataRoot: URL) -> URL {
@@ -163,7 +171,7 @@ public enum ChatGeneratedImageArtifacts {
     }
 
     private static func stableAttachmentId(for url: URL) -> String {
-        "image-" + SHA256Hex.encode(SHA256.hash(data: Data(url.path.utf8)).prefix(12))
+        "image-" + SHA256Hex.of(utf8: url.path, prefixBytes: 12)
     }
 }
 

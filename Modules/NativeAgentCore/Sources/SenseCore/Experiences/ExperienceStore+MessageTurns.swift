@@ -47,7 +47,7 @@ extension ExperienceStore {
     }
 
     @concurrent package nonisolated func recordedCalls(_ query: DetailQuery, messages: [MessageTurn], rows: Bool) async throws
-        -> (tally: Tally, items: [Detail], scopeUnchecked: Bool, messages: [MessageTurn]) {
+        -> (tally: Tally, items: [Detail], scopeUnchecked: Bool, messages: [MessageTurn], looks: Int) {
         try readRecorded { db in
             var query = query
             if !messages.isEmpty {
@@ -63,11 +63,20 @@ extension ExperienceStore {
                     }
                 }
             }
+            let total = try Self.tally(of: query, in: db)
+            var looks = 0
+            if query.deskLooks == false {
+                var all = query
+                all.deskLooks = true
+                all.before = nil
+                all.by = nil
+                looks = try Self.tally(of: all, in: db).count
+            }
             let items = rows ? try Self.selectDetails(query, in: db) : []
             if !items.isEmpty, links.contains(where: { $0.additions != nil }) {
                 try Self.markAdditions(&links, among: items, in: db)
             }
-            return try (Self.tally(of: query, in: db), items, Self.hasUnreadableScope(query, in: db), links)
+            return try (total, items, Self.hasUnreadableScope(query, in: db), links, looks)
         }
     }
 

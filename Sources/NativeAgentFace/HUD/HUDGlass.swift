@@ -1,4 +1,4 @@
-// Blueprint: | `HUDGlass.swift` | `HUDGlass`: the one material every HUD pane and every surface inside one is drawn in (a ground, resting sheen, a 1 pt rim), coated by the look in force (`Coat`: today's black at 0.67 with a white sheen and rim when no look is set, else the legible ground `GlassLook` draws, its rim, sheen, lifted outline, shadow and status well taking their colour from it, crossfading to a new look unless Reduce Motion is on), with depth by state (flat at rest; the surface under the pointer in the pane that owns the click risen a hair; deepest while lifted, its outline concentric with the glass; set down from raised to rest over the glide), each surface's rim lit at its point nearest the pointer (`HUDGlassFeel`, the pointer in the pane's own coordinates, read by that highlight alone: depth follows only which surfaces the pointer is in, `under`, the pane's ownership, the lift and the set-down), animating only while its window is shown and Reduce Motion is off, the look's solid ground under Reduce Transparency and in offscreen reads, one plain white 1 pt line under Increase Contrast, the resting rim under Reduce Motion; the words' dark edge (`hudInk`, today's faint halo, deepening and widening with a clearer look as `GlassLook.edge` says, the edge the legibility law counts on), their white ink at three levels, the third no fainter than the second so every word on the glass keeps the legibility law's 4.5:1 (`hudWords`, for a live pane, its drawn capture and a view the transcript hosts on the glass alike, a no-op when off so a hosted view keeps its identity and state as the HUD comes and goes, naming the secondary level as the drawings' quiet ink so a chart's or canvas's captions and a pane's title wear it exactly; `plateWords`, the shell's own inks again on an opaque plate the glass carries, such as a card or an attachment chip) and a dark well that keeps status words legible over any desktop (`hudStatusWell`, at least as deep as the words' edge, nothing outside the HUD); a surface carried by the glass around it (`hudCarried`, the presence card inside its places) draws none of its own |
+// Blueprint: | `HUDGlass.swift` | `HUDGlass`: the one material every HUD pane and every surface inside one is drawn in (a ground, resting sheen, a 1 pt rim), coated by the look in force (`Coat`: today's black at 0.67 with a white sheen and rim when no look is set, else the legible ground `GlassLook` draws, its rim, sheen, lifted outline, shadow and status well taking their colour from it, crossfading to a new look unless Reduce Motion is on), with depth by state (flat at rest; the surface under the pointer in the pane that owns the click risen a hair; deepest while lifted, its outline concentric with the glass; set down from raised to rest over the glide), each surface's rim lit at its point nearest the pointer (`HUDGlassFeel`, the pointer in the pane's own coordinates, lighting the rim or breaking it while presses pass through, the break still under Reduce Motion: depth follows only which surfaces the pointer is in, `under`, the pane's ownership, the lift and the set-down), animating only while its surface shows and Reduce Motion is off, the look's solid ground under Reduce Transparency and in offscreen reads, one plain white 1 pt line under Increase Contrast, the resting rim under Reduce Motion; the words' dark edge (`hudInk`, today's faint halo, deepening and widening with a clearer look as `GlassLook.edge` says, the edge the legibility law counts on), their white ink at three levels, the third no fainter than the second so every word on the glass keeps the legibility law's 4.5:1 (`hudWords`, for a live pane, its drawn capture and a view the transcript hosts on the glass alike, a no-op when off so a hosted view keeps its identity and state as the HUD comes and goes, naming the secondary level as the drawings' quiet ink so a chart's or canvas's captions and a pane's title wear it exactly; `plateWords`, the shell's own inks again on an opaque plate the glass carries, such as a card or an attachment chip) and a dark well that keeps status words legible over any desktop (`hudStatusWell`, at least as deep as the words' edge, nothing outside the HUD); a surface carried by the glass around it (`hudCarried`, the presence card inside its places) draws none of its own |
 
 import AppKit
 import NativeAgentShared
@@ -106,40 +106,47 @@ enum HUDGlass {
 @MainActor
 @Observable
 final class HUDGlassFeel {
+    @ObservationIgnored lazy var markPhases = AgentMarkField.Phases()
+    var measuring = false
     private(set) var owns = false
+    var yielding = false
     private(set) var lit = false
     private(set) var pointer = CGPoint.zero
     private(set) var setDowns = 0
-    private(set) var shown = false
     private(set) var under: Set<UUID> = []
-    @ObservationIgnored private var surfaces: [UUID: CGRect] = [:]
+    private(set) var surfaces: [UUID: CGRect] = [:]
 
     func own(_ owns: Bool) {
         if self.owns != owns { self.owns = owns }
     }
 
-    func follow(_ point: CGPoint, near: Bool) {
-        guard lit != near || (near && pointer != point) else { return }
-        if near { pointer = point }
+    private static let reach = HUDPanel.margin - HUDGlass.approach
+
+    func needsLight(at point: CGPoint, in pane: CGRect) -> Bool {
+        let near = pane.insetBy(dx: Self.reach, dy: Self.reach).contains(point)
+        return near != lit || near && (point.x - pane.minX != pointer.x || pane.maxY - point.y != pointer.y)
+    }
+
+    func follow(_ point: CGPoint, in pane: CGRect) {
+        let near = pane.insetBy(dx: Self.reach, dy: Self.reach).contains(point)
+        if near { pointer = CGPoint(x: point.x - pane.minX, y: pane.maxY - point.y) }
         if lit != near { lit = near }
         settle()
     }
 
     func lay(_ surface: UUID, _ frame: CGRect?) {
         surfaces[surface] = frame
+        if frame == nil, under.contains(surface) { under.remove(surface) }
         settle()
     }
 
     private func settle() {
-        var now: Set<UUID> = []
-        if lit {
-            for (id, frame) in surfaces where frame.contains(pointer) { now.insert(id) }
+        for (id, frame) in surfaces {
+            let inside = lit && frame.contains(pointer)
+            if under.contains(id) != inside {
+                if inside { under.insert(id) } else { under.remove(id) }
+            }
         }
-        if under != now { under = now }
-    }
-
-    func show(_ shown: Bool) {
-        if self.shown != shown { self.shown = shown }
     }
 
     func setDown() {
@@ -232,6 +239,7 @@ private struct HUDGlassSurface<S: Shape>: ViewModifier {
     @Environment(\.hudInk) private var ink
     @Environment(\.hudLifted) private var lifted
     @Environment(\.hudSurfaced) private var surfaced
+    @Environment(\.faceDrawing) private var drawing
     @Environment(\.hudFeel) private var feel
     @Environment(\.hudCoat) private var coat
     @Environment(\.hudCarried) private var carried
@@ -258,7 +266,7 @@ private struct HUDGlassSurface<S: Shape>: ViewModifier {
         }
         .background {
             ZStack {
-                if outermost, let feel { HUDGlassShadow(shape: shape, id: id, feel: feel, lifted: lifted, room: HUDPanel.margin, shade: coat.shade) }
+                if outermost, drawing.shown, let feel { HUDGlassShadow(shape: shape, id: id, feel: feel, lifted: lifted, room: HUDPanel.margin, shade: coat.shade) }
                 if outermost, solid {
                     shape.fill(coat.solid)
                 } else {
@@ -271,7 +279,7 @@ private struct HUDGlassSurface<S: Shape>: ViewModifier {
         }
         .overlay {
             ZStack {
-                HUDGlassRim(shape: shape, id: id, feel: outermost ? feel : nil, lifted: outermost && lifted, plain: plain, light: coat.light)
+                HUDGlassRim(shape: shape, id: id, feel: outermost && drawing.shown ? feel : nil, lifted: outermost && lifted, plain: plain, light: coat.light)
                 if lifted, outermost, !plain { outline }
             }
             .animation(fade, value: coat)
@@ -302,13 +310,24 @@ private struct HUDGlassRim<S: Shape>: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        if plain {
+        if let feel, feel.yielding, let frame = feel.surfaces[id] {
+            let rim = breakPoint(feel.pointer, in: frame)
+            line(plain ? .white : light, plain ? HUDGlass.rimContrast : HUDGlass.rimRest)
+                .mask(RadialGradient(colors: [.clear, .white], center: rim, startRadius: 12, endRadius: 16))
+        } else if plain {
             line(.white, HUDGlass.rimContrast)
         } else if let feel, !reduceMotion {
             HUDGlassLiveRim(shape: shape, id: id, feel: feel, lifted: lifted, light: light)
         } else {
             line(light, HUDGlass.rimRest)
         }
+    }
+
+    private func breakPoint(_ point: CGPoint, in frame: CGRect) -> UnitPoint {
+        guard shape is Circle else { return HUDGlass.reach(of: point, on: frame).rim }
+        let dx = point.x - frame.midX, dy = point.y - frame.midY
+        let diameter = 2 * hypot(dx, dy)
+        return diameter == 0 ? .top : UnitPoint(x: 0.5 + dx / diameter, y: 0.5 + dy / diameter)
     }
 
     private func line(_ color: Color, _ amount: Double) -> some View {
@@ -329,20 +348,20 @@ private struct HUDGlassLiveRim<S: Shape>: View {
         ZStack {
             shape.stroke(light.opacity(HUDGlass.rimRest + (HUDGlass.rimRaised - HUDGlass.rimRest) * depth), lineWidth: HUDGlass.rimWidth)
                 .clipShape(shape)
-                .animation(feel.shown ? HUDGlass.rise : nil, value: depth)
-            if feel.shown { HUDGlassHighlight(shape: shape, feel: feel, light: light) }
+                .animation(HUDGlass.rise, value: depth)
+            HUDGlassHighlight(shape: shape, id: id, feel: feel, light: light)
         }
     }
 }
 
 private struct HUDGlassHighlight<S: Shape>: View {
     let shape: S
+    let id: UUID
     let feel: HUDGlassFeel
     let light: Color
-    @State private var frame = CGRect.zero
 
     var body: some View {
-        let reach = HUDGlass.reach(of: feel.pointer, on: frame)
+        let reach = HUDGlass.reach(of: feel.pointer, on: feel.surfaces[id] ?? .zero)
         let strength = feel.lit ? reach.strength : 0
         let dark = strength == 0
         shape.stroke(RadialGradient(colors: [light.opacity(HUDGlass.rimLight), light.opacity(0)],
@@ -351,7 +370,6 @@ private struct HUDGlassHighlight<S: Shape>: View {
             .clipShape(shape)
             .opacity(strength)
             .animation(dark ? HUDGlass.lightOut : HUDGlass.lightIn, value: dark)
-            .onGeometryChange(for: CGRect.self, of: { $0.frame(in: .named(HUDGlass.space)) }, action: { frame = $0 })
     }
 }
 
@@ -372,7 +390,7 @@ private struct HUDGlassShadow<S: Shape>: View {
             .shadow(color: shade.opacity(HUDGlass.shadowOpacity), radius: HUDGlass.shadowRadius, y: HUDGlass.shadowDrop)
             .mask { HUDGlassOutside(shape: shape, room: room).fill(style: FillStyle(eoFill: true)) }
         Group {
-            if feel.shown, !reduceMotion {
+            if !reduceMotion {
                 cast
                     .keyframeAnimator(initialValue: 0.0, trigger: feel.setDowns) { layer, raised in
                         layer.opacity(max(base, raised))

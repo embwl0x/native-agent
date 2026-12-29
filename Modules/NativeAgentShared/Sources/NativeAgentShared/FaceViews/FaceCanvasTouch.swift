@@ -112,7 +112,7 @@ struct FaceCanvasTouch: View {
     private func take(_ press: Press, _ k: Double) -> Bool {
         guard let controls, let mark = press.mark, let held = mark.meaning.handle,
               let now = placed.first(where: { $0.id == mark.id })?.meaning.handle,
-              now.id == held.id, now.handle.grip?.call == held.handle.grip?.call else { return false }
+              now.id == held.id, let grip = held.handle.grip, grip.call.matches(now.handle.grip?.call) else { return false }
         return hand.take(now, at: at(press.start, k), controls)
     }
 
@@ -130,7 +130,7 @@ struct FaceCanvasTouch: View {
         }
         if held.handle != nil, press.drags { return }
         if let asked = held.ask, asked.ask.held == nil, let call = asked.ask.call, let ask {
-            if !asking, let current = now?.meaning.ask, current.id == asked.id, current.ask.held == nil, current.ask.call == call { ask(call) }
+            if !asking, let current = now?.meaning.ask, current.id == asked.id, current.ask.held == nil, call.matches(current.ask.call) { ask(call) }
             return
         }
         if let about = held.about, now?.meaning.about == about { attention?.hold(about.name, canvas: true) }

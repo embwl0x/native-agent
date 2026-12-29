@@ -173,7 +173,7 @@ extension MakeStudio {
     public static func exportDestination(projectPath: String?, name: String) -> (project: URL?, target: URL?) {
         let project = projectPath.flatMap { path -> URL? in
             var isDirectory: ObjCBool = false
-            return FileManager.default.fileExists(atPath: path, isDirectory: &isDirectory) && isDirectory.boolValue
+            return unsafe FileManager.default.fileExists(atPath: path, isDirectory: &isDirectory) && isDirectory.boolValue
                 ? URL(fileURLWithPath: path, isDirectory: true) : nil
         }
         let target = project?.appendingPathComponent(name)

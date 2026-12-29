@@ -13,7 +13,7 @@ enum MacKeyFront {
             guard unsafe AXUIElementCopyAttributeValue(system, kAXFocusedApplicationAttribute as CFString, &raw) == .success,
                   let raw, CFGetTypeID(raw) == AXUIElementGetTypeID() else { return nil }
             var pid: pid_t = 0
-            return AXUIElementGetPid(raw as! AXUIElement, &pid) == .success ? pid : nil
+            return unsafe AXUIElementGetPid(raw as! AXUIElement, &pid) == .success ? pid : nil
         }
         guard let holder, holder != front?.pid, !PersonOnlyWindows.isOwnProcess(holder),
               let app = NSRunningApplication(processIdentifier: holder), !app.isTerminated,

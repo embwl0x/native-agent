@@ -199,11 +199,6 @@ public struct StudioStore: Sendable {
               Self.logLabel, doomed.count, archive.lastPathComponent)
     }
 
-    public func readJournal() async throws -> (entries: [StudioJournalEntry], holes: [String]) {
-        let read = try await rawJournalEntries(path: journalPath)
-        return (await applyAmendments(read.entries), read.holes)
-    }
-
     @concurrent private func rawJournalEntries(path: URL) async throws -> (entries: [StudioJournalEntry], holes: [String]) {
         let (rows, report) = try await DurableFiles.readJSONLReporting(path)
         let entries = rows.compactMap { StudioJournalEntry.fromJSON($0) }

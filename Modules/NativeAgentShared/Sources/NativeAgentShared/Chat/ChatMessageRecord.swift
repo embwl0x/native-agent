@@ -14,6 +14,7 @@ public struct ChatMessageRecord: Identifiable, Codable, Hashable, Sendable {
     public var sessionId: String? = nil
     public var role: String
     public var content: String
+    public var retryQuestion: String?
     public var textExtent: TextExtent? = .complete
     public var createdAt: String
     public var runId: String? = nil

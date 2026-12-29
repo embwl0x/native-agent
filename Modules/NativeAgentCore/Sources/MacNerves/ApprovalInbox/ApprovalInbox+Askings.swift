@@ -122,9 +122,13 @@ extension ApprovalInbox {
     }
 
     public static func standing(_ id: String, in records: [ApprovalRecord]) -> ApprovalRecord? {
-        guard var record = records.first(where: { $0.id == id }) else { return nil }
+        standing(id) { name in records.first { $0.id == name } }
+    }
+
+    package static func standing(_ id: String, lookup: (String) -> ApprovalRecord?) -> ApprovalRecord? {
+        guard var record = lookup(id) else { return nil }
         var seen: Set<String> = [id]
-        while let next = record.replacedBy, seen.insert(next).inserted, let taken = records.first(where: { $0.id == next }) { record = taken }
+        while let next = record.replacedBy, seen.insert(next).inserted, let taken = lookup(next) { record = taken }
         return record
     }
 }

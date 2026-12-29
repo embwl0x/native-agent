@@ -73,13 +73,13 @@ enum CapabilitiesFace {
         { [weak engine] item in
             guard let engine else { throw PartCallError(code: "unavailable", message: "The Capabilities owner has closed.") }
             if item.hasPrefix("ability."), let tool = engine.tools.authored.first(where: { abilityRowID($0) == item }) {
-                return try await abilityDocument(tool, dataRoot: engine.dataRoot)
+                return (try await abilityDocument(tool, dataRoot: engine.dataRoot), nil)
             }
             if item.hasPrefix("sense."), let record = try await SensesHub.shared.presentationRecords().0.first(where: { senseRowID($0) == item }) {
-                return await senseDocument(record, dataRoot: engine.dataRoot)
+                return (await senseDocument(record, dataRoot: engine.dataRoot), nil)
             }
             if item.hasPrefix("capability."), let document = await featureDocument(String(item.dropFirst("capability.".count)), engine: engine) {
-                return document
+                return (document, nil)
             }
             throw PartCallError(code: "stale_row", message: "That row is no longer on Capabilities. Read Capabilities again.")
         }

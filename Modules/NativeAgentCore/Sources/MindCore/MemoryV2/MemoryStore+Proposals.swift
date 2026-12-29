@@ -15,6 +15,7 @@ extension MemoryStore {
         supportingSessionIDs: [String] = [],
         recurrenceCount: Int? = nil,
         extraMetadata: [String: JSONValue] = [:],
+        replacing target: MemoryManagerReviewedTarget? = nil,
         context: MemoryWriteContext
     ) async throws -> ProposalRecord {
         guard ["confidence", "recurrence_count", "supporting_session_ids"].allSatisfy({ extraMetadata[$0] == nil }) else {
@@ -73,13 +74,22 @@ extension MemoryStore {
             } else {
                 merged.removeValue(forKey: "recurrence_count")
             }
+            let limited = merged[MemoryLimit.key]?.objectValue != nil
+            let incomingLimit = extraMetadata[MemoryLimit.key]
+            if limited, incomingLimit != nil {
+                merged["valid_to"] = nil
+            }
             if let confidence {
                 if let recorded = merged["confidence"] {
                     guard let prior = recorded.numberValue(coercingStrings: false, finiteOnly: true),
                           (0...1).contains(prior) else {
                         throw MemoryV2Error.underlying("stage proposal: saved confidence is malformed")
                     }
-                    merged["confidence"] = .double(max(confidence, prior))
+                    if incomingLimit == .null {
+                        merged["confidence"] = .double(confidence)
+                    } else if !limited {
+                        merged["confidence"] = incomingLimit == nil ? .double(max(confidence, prior)) : .double(confidence)
+                    }
                 } else { merged["confidence"] = .double(confidence) }
             }
             if merged["kind"] == nil, let kind, !kind.isEmpty {
@@ -88,6 +98,9 @@ extension MemoryStore {
             if extraMetadata["evidence"] != nil { merged[MemoryPersonNames.key] = nil }
             for (key, value) in extraMetadata where key != "kind" && key != "sense_versions" {
                 merged[key] = value
+            }
+            if limited, let held = existing.metadata?.objectValue, incomingLimit?.objectValue != nil {
+                MemoryLimit.carry(from: held, into: &merged)
             }
             return merged.isEmpty ? nil : .object(merged)
         }
@@ -111,7 +124,7 @@ extension MemoryStore {
 
         if let merged = try await storage.stagePendingProposal(
             proposal,
-            insertIfAbsent: false,
+            replacing: target, insertIfAbsent: false,
             merge: mergedMetadata, context: context
         ) {
             return ProposalRecord(stored: merged)
@@ -121,7 +134,7 @@ extension MemoryStore {
         proposal.embeddingEpoch = embedded.epoch.rawValue
         guard let staged = try await storage.stagePendingProposal(
             proposal,
-            insertIfAbsent: true,
+            replacing: target, insertIfAbsent: true,
             merge: mergedMetadata, context: context
         ) else { throw MemoryV2Error.storageUnavailable }
         return ProposalRecord(stored: staged)
@@ -140,7 +153,7 @@ extension MemoryStore {
             requestEmbeddingEpochReconcile()
             throw MemoryV2Error.rejectedCandidate("\(reason); the proposal was marked rejected.", effects: .occurred)
         }
-        if try await storage.isTombstoned(content: proposal.content) {
+        if try await storage.repeatsTombstone(content: proposal.content) {
             try await storage.rejectProposal(id: id, reason: "tombstoned at acceptance")
             requestEmbeddingEpochReconcile()
             throw MemoryV2Error.forgottenContent("Proposal content matches a forgotten or rejected memory; the proposal was marked rejected.",
@@ -172,11 +185,10 @@ extension MemoryStore {
         metadata?.objectValue?[MemoryManagerLane.supersedesKey]?.nonemptyString
     }
 
-    @discardableResult
-    public func supersedeProposal(id: String, by successorId: String) async throws -> Bool {
+    func replayReplacement(_ target: MemoryManagerReviewedTarget, successor: String, operation: String) async throws {
         try await ensureCanonicalAttachment()
         guard let storage else { throw MemoryV2Error.storageUnavailable }
-        return try await storage.supersedeProposal(id: id, by: successorId)
+        try await storage.replayReplacement(target, successor: successor, operation: operation)
     }
 
     public func repairSupersededProposals() async {

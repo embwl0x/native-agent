@@ -1,59 +1,14 @@
-import Synchronization
 import MindCore
 import NativeAgentCore
 import Foundation
 import NativeAgentShared
 import PersistenceCore
-// Blueprint: | `MemoryContext.swift` | `MemoryContext`: canonical records, untrusted-source entities, and the stamp of what the compiled memories were made from, so only what changed since is read |
+// Blueprint: | `MemoryContext.swift` | `MemoryContext`: canonical records, the exchange each came from, untrusted-source entities, and the stamp of what the compiled memories were made from, so only what changed since is read |
 
 private enum NativeMemoryContextProjectionLimits {
     static let maximumTextUTF8Bytes = 16 * 1_024
     static let maximumTagsPerRecord = 32
     static let maximumTagUTF8Bytes = 128
-}
-
-public final class MemoryAtomRecordIndex: Sendable {
-    private let recordToAtom = Mutex<[String: ContextAtomID]>([:])
-
-    func publish(_ generation: ContextStoredGeneration) {
-        let records = Dictionary(generation.sources.compactMap { source -> (ContextSourceID, String)? in
-            guard source.descriptor.owner == MemoryContext.owner,
-                  let recordID = MemoryContext.recordID(inLocator: source.descriptor.canonicalLocator) else { return nil }
-            return (source.descriptor.id, recordID)
-        }, uniquingKeysWith: { first, _ in first })
-        let mapping = Dictionary(generation.atoms.compactMap { atom -> (String, ContextAtomID)? in
-            guard atom.validToGeneration == nil, let recordID = records[atom.draft.sourceID] else { return nil }
-            return (recordID, atom.draft.id)
-        }, uniquingKeysWith: { first, _ in first })
-        recordToAtom.withLock { recordToAtom in
-            recordToAtom = mapping
-        }
-    }
-
-    func patch(_ ids: Set<ContextSourceID>, from old: ContextStoredGeneration, to new: ContextStoredGeneration) {
-        recordToAtom.withLock { recordToAtom in
-            for id in ids {
-                if let source = old.sources(id: id).first, source.descriptor.owner == MemoryContext.owner,
-                   let record = MemoryContext.recordID(inLocator: source.descriptor.canonicalLocator) {
-                    recordToAtom.removeValue(forKey: record)
-                }
-                if let source = new.sources(id: id).first, source.descriptor.owner == MemoryContext.owner,
-                   let record = MemoryContext.recordID(inLocator: source.descriptor.canonicalLocator),
-                   let atom = new.atoms(sourceID: id).first {
-                    recordToAtom[record] = atom.draft.id
-                }
-            }
-        }
-    }
-
-    func atomID(forRecordID recordID: String) -> ContextAtomID? {
-        let normalized = MemoryContext.normalizedRecordID(recordID)
-        return recordToAtom.withLock { recordToAtom in recordToAtom[normalized] }
-    }
-
-    var count: Int {
-        recordToAtom.withLock { recordToAtom in recordToAtom.count }
-    }
 }
 
 struct MemoryContext: ContextCompiledProjectionProvider, Sendable {
@@ -65,15 +20,12 @@ struct MemoryContext: ContextCompiledProjectionProvider, Sendable {
     private let dataRoot: URL
 
     private let memory: MemoryStore
-    private let provenanceIndex: MemoryAtomRecordIndex
 
     init(
         memory: MemoryStore = MemoryStore.shared,
-        provenanceIndex: MemoryAtomRecordIndex,
         dataRoot: URL = PersistenceCore.defaultDataRoot()
     ) {
         self.memory = memory
-        self.provenanceIndex = provenanceIndex
         self.dataRoot = dataRoot
         self.invalidationSourceURL = dataRoot.appendingPathComponent("memory/memory.sqlite")
             .standardizedFileURL
@@ -241,14 +193,6 @@ struct MemoryContext: ContextCompiledProjectionProvider, Sendable {
     static func recordID(inLocator locator: String) -> String? {
         ContextPersonaSourceNaming.memoryRecord(in: locator).map { String($0.id) }
     }
-
-    func didPublish(generation: ContextStoredGeneration, replacedSourceIDs: Set<ContextSourceID>?, previous: ContextStoredGeneration?) {
-        if let replacedSourceIDs, let previous {
-            provenanceIndex.patch(replacedSourceIDs, from: previous, to: generation)
-        } else {
-            provenanceIndex.publish(generation)
-        }
-    }
 }
 
 private extension MemoryContext {
@@ -285,7 +229,7 @@ private extension MemoryContext {
             return nil
         }
 
-        let embeddingText = normalizedText(record.text)
+        let embeddingText = normalizedText(record.wording)
         guard !embeddingText.isEmpty,
               embeddingText.utf8.count <= NativeMemoryContextProjectionLimits.maximumTextUTF8Bytes,
               !NativeContextProjectionText.containsDisallowedControl(embeddingText),
@@ -353,6 +297,55 @@ private extension MemoryContext {
             blockAnchor: "memory-record"
         )
 
+        let (entities, withAct) = try Self.entities(for: record, locatorDigest: locatorDigest, correction: correction,
+                                                   pinned: pinned, names: names, trust: trust)
+        let confidence = finite(record.confidence) ?? 1
+        let importance = finite(record.importance) ?? 0
+        let decayState: Double = 1
+        let embedding: ContextEmbedding?
+        if let epoch = stored.embeddingEpoch, !epoch.isEmpty,
+           let vector = stored.embedding, !vector.isEmpty, vector.allSatisfy(\.isFinite) {
+            embedding = ContextEmbedding(modelFingerprint: epoch, values: vector)
+        } else {
+            embedding = nil
+        }
+        let parts = passages.filter { $0.epoch == embedding?.modelFingerprint && $0.content == stored.content }
+            .map { ContextPassage(text: normalizedText(record.wording(of: $0.text)), embedding: ContextEmbedding(modelFingerprint: $0.epoch, values: $0.vector)) }
+        let atom = try ContextAtomDraft(
+            id: atomID,
+            sourceID: sourceID,
+            kind: atomKind,
+            headingPath: [],
+            sourceRange: ContextSourceRange(utf8Start: 0, utf8End: body.utf8.count),
+            sourceHash: "",
+            body: body,
+            authority: authority,
+            confidence: confidence,
+            freshness: ContextFreshness(updatedAt: updatedAt, expiresAt: NativeTimestampFormat.parseTrimmedISO8601FractionalFirst(record.validTo),
+                createdAt: createdAt, recallSeedAt: recallSeedAt, startsAt: record.validFrom.flatMap(MemoryRecallScoring.parseTimestamp)),
+            privacy: descriptor.privacy,
+            permittedSurfaces: descriptor.permittedSurfaces,
+            injectionPolicy: withAct ? .withAct : .adaptive,
+            contentRole: contentRole,
+            entities: entities,
+            memoryRoots: roots,
+            triggers: tags,
+            heard: MemoryRecallScoring.heard(in: record.evidence),
+            personSpellings: person,
+            activation: importance,
+            recentUsefulness: 0,
+            decayState: decayState
+        ).sealed(embedding: embedding, passages: parts.isEmpty ? nil : parts)
+        return ContextCompiledSource(
+            descriptor: descriptor,
+            sourceHash: atom.sourceHash,
+            atoms: [atom]
+        )
+    }
+
+    static func entities(for record: MindCore.MemoryRecord, locatorDigest: String, correction: Bool, pinned: Bool,
+                         names: Result<MemoryRecallQueryExpansion.Names, any Error>,
+                         trust: MemoryDataProvenance.TrustRead) throws -> (entities: [ContextEntity], withAct: Bool) {
         var entities = [ContextEntity(
             kind: "memory_record",
             id: locatorDigest,
@@ -360,6 +353,9 @@ private extension MemoryContext {
         )]
         let acts = correction || pinned ? [] : KnowHow.acts(in: record).sorted()
         entities += acts.map { ContextEntity(kind: ContextEntity.actKind, id: $0, label: $0) }
+        if let turn = (record.evidence?.objectValue?["turn_id"] ?? record.extras?.objectValue?["turn_id"])?.nonemptyString {
+            entities.append(ContextEntity(kind: ContextEntity.exchangeKind, id: turn, label: ""))
+        }
         for source in MemoryDataProvenance.sources(in: record.extras, trust: trust) {
             entities.append(ContextEntity(kind: "untrusted_source", id: ContextStableID.digest(parts: [source]), label: source))
         }
@@ -381,48 +377,7 @@ private extension MemoryContext {
                 ))
             }
         }
-        let confidence = finite(record.confidence) ?? 1
-        let importance = finite(record.importance) ?? 0
-        let decayState: Double = 1
-        let embedding: ContextEmbedding?
-        if let epoch = stored.embeddingEpoch, !epoch.isEmpty,
-           let vector = stored.embedding, !vector.isEmpty, vector.allSatisfy(\.isFinite) {
-            embedding = ContextEmbedding(modelFingerprint: epoch, values: vector)
-        } else {
-            embedding = nil
-        }
-        let parts = passages.filter { $0.epoch == embedding?.modelFingerprint && $0.content == stored.content }
-            .map { ContextPassage(text: normalizedText($0.text), embedding: ContextEmbedding(modelFingerprint: $0.epoch, values: $0.vector)) }
-        let atom = try ContextAtomDraft(
-            id: atomID,
-            sourceID: sourceID,
-            kind: atomKind,
-            headingPath: [],
-            sourceRange: ContextSourceRange(utf8Start: 0, utf8End: body.utf8.count),
-            sourceHash: "",
-            body: body,
-            authority: authority,
-            confidence: confidence,
-            freshness: ContextFreshness(updatedAt: updatedAt, expiresAt: NativeTimestampFormat.parseTrimmedISO8601FractionalFirst(record.validTo),
-                createdAt: createdAt, recallSeedAt: recallSeedAt, startsAt: record.validFrom.flatMap(MemoryRecallScoring.parseTimestamp)),
-            privacy: descriptor.privacy,
-            permittedSurfaces: descriptor.permittedSurfaces,
-            injectionPolicy: acts.isEmpty ? .adaptive : .withAct,
-            contentRole: contentRole,
-            entities: entities,
-            memoryRoots: roots,
-            triggers: tags,
-            heard: MemoryRecallScoring.heard(in: record.evidence),
-            personSpellings: person,
-            activation: importance,
-            recentUsefulness: 0,
-            decayState: decayState
-        ).sealed(embedding: embedding, passages: parts.isEmpty ? nil : parts)
-        return ContextCompiledSource(
-            descriptor: descriptor,
-            sourceHash: atom.sourceHash,
-            atoms: [atom]
-        )
+        return (entities, !acts.isEmpty)
     }
 
     static let personalKinds: Set<String> = ["relationship", "lesson_origin"]
@@ -466,7 +421,8 @@ private extension MemoryContext {
                   !NativeContextProjectionText.containsDisallowedControl(value), NativeTimestampFormat.parseTrimmedISO8601FractionalFirst(value) != nil else { return nil }
             return String(value.prefix(10))
         }
-        let from = day(record.validFrom), until = day(record.validTo), observed = day(record.observedAt)
+        let from = day(record.validFrom), observed = day(record.observedAt)
+        let until = record.limitDay == nil ? day(record.validTo) : nil
         let fields = [
             from.map { "from " + $0 },
             until.map { "until " + $0 },
@@ -522,10 +478,6 @@ extension MemoryContext {
 
     static func isPinned(_ draft: ContextAtomDraft) -> Bool {
         draft.entities.contains { $0.kind == authorityKind && $0.id == "pinned" }
-    }
-
-    static func normalizedRecordID(_ value: String) -> String {
-        normalizedID(value)
     }
 
     static func source(ofRecord id: String) -> ContextSourceID { sourceID(normalizedID(id)) }

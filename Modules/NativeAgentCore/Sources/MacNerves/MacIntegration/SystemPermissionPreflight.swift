@@ -282,14 +282,14 @@ public enum SystemPermissionPreflight {
 
     public static func fullDiskAccessSnapshot() -> SystemPermissionSnapshot {
         let path = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Messages").path
-        guard let directory = opendir(path) else {
+        guard let directory = unsafe opendir(path) else {
             let code = errno
             let denied = code == EACCES || code == EPERM
             let detail = "Full Disk Access probe at \(path) failed (POSIX \(code)): \(unsafe String(cString: strerror(code)))."
             logger.error("\(detail, privacy: .public)")
             return SystemPermissionSnapshot(capability: .fullDiskAccess, status: denied ? .denied : .unknown, detail: detail)
         }
-        closedir(directory)
+        unsafe closedir(directory)
         return SystemPermissionSnapshot(capability: .fullDiskAccess, status: .granted)
     }
 

@@ -36,12 +36,6 @@ public struct PlanUse: Codable, Sendable, Equatable {
         let request: String?
         var answered = false
 
-        func over(_ last: Fact) -> Fact {
-            guard case let .resets(count?, credits) = value, count > 0, credits.isEmpty,
-                  case let .resets(_, known) = last.value else { return self }
-            return Fact(value: .resets(count: count, credits: known), at: at, request: request, answered: answered)
-        }
-
         func stands(at now: Date) -> Bool {
             switch value {
             case .window(_, _, _, let reset?), .detail(_, let reset?): return reset > now
@@ -104,7 +98,10 @@ public struct PlanUse: Codable, Sendable, Equatable {
     }
 
     mutating func merge(_ other: Self) {
-        facts.merge(other.facts) { $0.at > $1.at ? $0 : $1.over($0) }
+        facts.merge(other.facts) { $0.at > $1.at ? $0 : $1 }
+        if let rows = facts["resets"], let count = facts["private.resetCount"], rows.at >= count.at {
+            facts.removeValue(forKey: "private.resetCount")
+        }
         if let budgets = facts["budgets"] {
             facts = facts.filter { !$0.key.hasPrefix("private.budget.") || $0.value.at >= budgets.at }
         }
@@ -129,7 +126,7 @@ public struct PlanUse: Codable, Sendable, Equatable {
     static func heard(_ facts: [String: Fact], root: URL) -> String? {
         guard !facts.isEmpty, let receipt = LLMCallTraceRecorder.requestRecorded else { return nil }
         let reading = receipt.withLock { value -> Self? in
-            value.plan?.facts.merge(facts) { $1.over($0) }
+            value.plan?.facts.merge(facts) { _, new in new }
             return value.plan
         }
         guard let reading, identity(reading.provider, root: root) == reading.account else { return nil }

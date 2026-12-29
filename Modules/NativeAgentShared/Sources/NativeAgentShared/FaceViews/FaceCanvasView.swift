@@ -12,6 +12,7 @@ struct FaceCanvasView: View {
     @Environment(\.faceSecondaryInk) private var quiet
     @Environment(\.legibilityWeight) private var legibilityWeight
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @Environment(\.faceDrawing) private var drawing
     @Environment(\.facePageStage) private var pageStage
     @Environment(FaceAttention.self) private var attention: FaceAttention?
     @Environment(\.accessibilityVoiceOverEnabled) private var voiceOver
@@ -31,7 +32,7 @@ struct FaceCanvasView: View {
         let scene = self.scene ?? FaceCanvasScene(laid(canvas), original: canvas)
         let seen = scene.seen
         let look = self.look(scene, FaceSourceStills.shared.states(seen))
-        let watched = windowShown && inView && pageShown
+        let watched = drawing.shown && windowShown && inView && pageShown
         let held = hand.standing.flatMap { scene.grips[$0.control] }
         VStack(alignment: .leading, spacing: NativeAgentSpacing.sm) {
             Fit(width: CGFloat(scene.width), height: CGFloat(scene.height)) {

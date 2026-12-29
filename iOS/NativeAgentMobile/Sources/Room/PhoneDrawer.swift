@@ -12,14 +12,14 @@ struct PhoneDrawer: View {
     private let room = PhoneRoom.shared
 
     private struct RecentRequest: Equatable {
-        let zone: String?
+        let store: ObjectIdentifier?
         let pairing: String?
         let front: UUID?
     }
 
     private var recentRequest: RecentRequest? {
         guard room.isDrawerOpen || room.showsDrawerColumn || room.drawerDrag > 0 else { return nil }
-        return RecentRequest(zone: PhoneHand.shared.hold?.zone, pairing: sync.pairingFingerprint, front: room.front?.id)
+        return RecentRequest(store: PhoneHand.shared.hold.map { ObjectIdentifier($0.store) }, pairing: sync.pairingFingerprint, front: room.front?.id)
     }
 
     var body: some View {
@@ -34,10 +34,20 @@ struct PhoneDrawer: View {
         .scrollDismissesKeyboard(.interactively)
         .scrollEdgeEffectStyle(.soft, for: .bottom)
         .safeAreaInset(edge: .bottom, spacing: NativeAgentSpacing.sm) {
-            AliveSearchField(prompt: "Search", text: $query)
-                .focused($searches)
-                .padding(.horizontal, AliveMetrics.pageInset)
-                .padding(.bottom, NativeAgentSpacing.sm)
+            let layout = large ? AnyLayout(VStackLayout()) : AnyLayout(HStackLayout())
+            layout {
+                AliveSearchField(prompt: "Search", text: $query).focused($searches)
+                if !searches {
+                    PhoneOpens(PhoneThing(.agent)) {
+                        Text(sync.displayName(fallback: "Agent")).lineLimit(1).frame(minWidth: 44, maxWidth: large ? .infinity : 100, minHeight: 44)
+                    }.accessibilityLabel("Who I am")
+                    PhoneOpens(PhoneThing(.settings(connection: false))) {
+                        Image(systemName: "gearshape").frame(width: 44, height: 44)
+                    }.accessibilityLabel("Settings")
+                }
+            }
+            .padding(.horizontal, AliveMetrics.pageInset)
+            .padding(.bottom, NativeAgentSpacing.sm)
         }
         .background { AliveRoom() }
         .phoneFaceStyle()
@@ -50,9 +60,16 @@ struct PhoneDrawer: View {
             guard let pairing = request.pairing, let held = PhoneHand.shared.hold,
                   AgentNameCache.fingerprint(held.secret) == pairing else { recent = []; return }
             let opened = await MadeShelf.shared.recent(pairing: pairing)
-            for await gathered in Observations({ PhoneRecent.gather(opened: opened) }) {
+            let shelf = ConversationShelf.shared
+            while !Task.isCancelled, request == recentRequest {
+                let rooms = PhoneRecent.rooms
+                await shelf.warm(rooms) { request == recentRequest && rooms == PhoneRecent.rooms }
                 guard !Task.isCancelled, request == recentRequest else { return }
-                if recent != gathered { recent = gathered }
+                for await gathered in Observations({ PhoneRecent.gather(in: rooms, opened: opened) }) {
+                    guard !Task.isCancelled, request == recentRequest else { return }
+                    guard let gathered else { break }
+                    if recent != gathered { recent = gathered }
+                }
             }
         }
         .onChange(of: room.isSearchAsked, initial: true) { _, asked in
@@ -70,15 +87,15 @@ struct PhoneDrawer: View {
                 }
                 .accessibilityLabel("The table")
             } else {
-                Text("The table hasn't reached this iPhone yet.").font(.footnote).foregroundStyle(AlivePalette.secondary)
+                Text(MobileDeskBoard.unavailable).font(.footnote).foregroundStyle(AlivePalette.secondary)
             }
             PhoneOpens(PhoneThing(.page(.page("today")))) { PhoneDrawerLine(title: "Today", detail: sync.faces["today"]?.face?.line, symbol: "sun.max") }
             PhoneOpens(PhoneThing(.page(.page("inbox")))) {
                 PhoneDrawerLine(title: "Inbox", symbol: "tray", value: waiting > 0 ? "\(waiting) waiting" : nil)
             }
         }
-        if !recent.isEmpty {
-            section("Recent things") {
+        section("Recent things", made: true) {
+            if !recent.isEmpty {
                 ScrollView(.horizontal, showsIndicators: false) {
                     LazyHStack(alignment: .top, spacing: NativeAgentSpacing.md) {
                         ForEach(recent.prefix(24)) { PhoneRecentTile(recent: $0) }
@@ -88,15 +105,10 @@ struct PhoneDrawer: View {
             }
         }
         section("Conversations", startsNew: true) { PhoneConversationRows() }
-        section(sync.displayName(fallback: "Agent")) {
-            PhoneOpens(PhoneThing(.agent)) {
-                PhoneDrawerLine(title: "Who I am", detail: "Memories, personality, dreams, and what I can do", symbol: "person.crop.circle")
-            }
-            PhoneOpens(PhoneThing(.settings(connection: false))) {
-                PhoneDrawerLine(title: "Settings", detail: "This iPhone and its link to your Mac", symbol: "gearshape")
-            }
-        }
     }
+
+    @Environment(\.dynamicTypeSize) private var size
+    private var large: Bool { size >= .xxxLarge }
 
     private var waiting: Int { WaitingCard.rows(sync).count }
 
@@ -109,12 +121,17 @@ struct PhoneDrawer: View {
         .disabled(ChatStore.shared.isSwitchingSession)
     }
 
-    private func section(_ title: String, startsNew: Bool = false, @ViewBuilder rows: () -> some View) -> some View {
+    private func section(_ title: String, startsNew: Bool = false, made: Bool = false, @ViewBuilder rows: () -> some View) -> some View {
         VStack(alignment: .leading, spacing: NativeAgentSpacing.xs) {
             HStack {
                 Text(title).font(.footnote.weight(.semibold)).foregroundStyle(AlivePalette.secondary).accessibilityAddTraits(.isHeader)
                 Spacer(minLength: 0)
                 if startsNew { newChat }
+                if made {
+                    PhoneOpens(PhoneThing(.page(.item(page: "desk", item: PageFaceKey.madeList)))) {
+                        Text("What I made").font(.subheadline.weight(.semibold)).frame(minHeight: 44)
+                    }
+                }
             }
             rows()
         }

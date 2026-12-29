@@ -39,6 +39,8 @@ public struct BotRunQueue: Sendable {
         public typealias Subject = NSURL
         public let root: URL?
     }
+    static let busy = ToolFailureError("This helper is busy. I didn’t queue the new question.", effects: .none,
+                                       code: "already_running", status: .refused)
     public static let alreadyExecutingWords = """
         This helper is executing its standing job now. Complete the work and return its result in this turn; do not queue or \
         wait on your own Run control.
@@ -142,12 +144,7 @@ public struct BotRunQueue: Sendable {
                 let bot = try disk.definition(id).definition
                 guard bot.deleted != true else { throw StandingBotsError.notFound(id) }
                 var requests = try readRequests()
-                if origin == .manual, admission.active[rootKey]?[id] != nil {
-                    guard let claim = try disk.read(Claim.self, at: claimRecord(id)) else {
-                        throw StandingBotsError.corruptStore("exact bot run claim unavailable")
-                    }
-                    return BotRunReceipt(runID: claim.requestID, accepted: false, reason: BotRunAdmissionError.alreadyRunning.rawValue)
-                }
+                if origin == .manual, admission.active[rootKey]?[id] != nil || requests[id] != nil { throw Self.busy }
                 let text = (context?.isEmpty ?? true) ? nil : context
                 if origin == .event {
                     if let hold = bot.automaticHold {
@@ -156,9 +153,6 @@ public struct BotRunQueue: Sendable {
                     try reconcileAbandoned(id, requests: &requests)
                 }
                 if var existing = requests[id] {
-                    guard origin == .event else {
-                        return BotRunReceipt(runID: existing.runID, accepted: false, reason: BotRunAdmissionError.alreadyRunning.rawValue)
-                    }
                     guard existing.isEvent else {
                         return BotRunReceipt(runID: existing.runID, accepted: false, reason: """
                             A run that no event started is already waiting for this helper; this event was not held.
@@ -219,7 +213,7 @@ public struct BotRunQueue: Sendable {
         guard try disk.bytes(at: claimRecord(id)) != nil else { return }
         let lock = disk.root.appendingPathComponent(id.uuidString).appendingPathComponent("run.lock")
         try disk.validatePath(lock)
-        let fd = open(lock.path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW)
+        let fd = unsafe open(lock.path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW)
         guard fd >= 0 else { throw StandingBotsError.corruptStore("bot run claim unavailable") }
         defer { close(fd) }
         if flock(fd, LOCK_EX | LOCK_NB) == 0 { try reconcileClaim(id, requests: &requests) }
@@ -276,7 +270,7 @@ public struct BotRunQueue: Sendable {
                 var requests = try readRequests()
                 let claim = disk.root.appendingPathComponent(id.uuidString).appendingPathComponent("run.lock")
                 try disk.validatePath(claim)
-                let fd = open(claim.path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW)
+                let fd = unsafe open(claim.path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW)
                 if fd < 0 {
                     if errno == ENOENT { return requests[id]?.runID == requestID ? .queued : .absent }
                     throw StandingBotsError.corruptStore("bot run claim unavailable")
@@ -377,7 +371,7 @@ public struct BotRunQueue: Sendable {
                 let claimPath = disk.root.appendingPathComponent(id.uuidString).appendingPathComponent("run.lock")
                 try disk.validatePath(claimPath)
                 try FileManager.default.createDirectory(at: claimPath.deletingLastPathComponent(), withIntermediateDirectories: true)
-                let descriptor = open(claimPath.path, O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, S_IRUSR | S_IWUSR)
+                let descriptor = unsafe open(claimPath.path, O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, S_IRUSR | S_IWUSR)
                 guard descriptor >= 0 else { throw StandingBotsError.corruptStore("bot run claim unavailable") }
                 var retained = false
                 defer { if !retained { close(descriptor) } }

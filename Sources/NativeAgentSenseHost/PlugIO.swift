@@ -37,7 +37,7 @@ final class PlugIO {
             material["data"] = try read(size)
             object["material"] = material
         } else if flags == 2, let type = object["type"] as? String,
-                  ["host_reply", "source_reply", "act_reply", "app_reply", "state_reply"].contains(type) {
+                  type == "host_reply" || SenseWire.Reply(rawValue: type)?.carriesJSON == true {
             object["payload"] = try read(size)
         } else if flags != 0 {
             throw SenseFailure(code: "bad_frame", message: "Unexpected plug attachment.")

@@ -445,6 +445,9 @@ public actor CognitiveSQLiteStore {
                 table: "cognitive_nodes", id: node.id.uuidString, detail: "drive must be finite and nonnegative"
             )
         }
+        var metadata = node.metadata
+        if metadata["replyCharacterCount"] != nil { metadata.removeValue(forKey: "replyCharacterCount") }
+        if metadata["replyTail"] != nil { metadata.removeValue(forKey: "replyTail") }
         let fields: [(any DatabaseValueConvertible)?] = [
             node.id.uuidString,
             node.kind.rawValue,
@@ -459,7 +462,7 @@ public actor CognitiveSQLiteStore {
             node.lastActivatedAt.timeIntervalSince1970,
             node.decayHalfLife,
             node.summary,
-            try jsonString(.object(node.metadata)),
+            try jsonString(.object(metadata)),
             node.emotionalValence,
             node.emotionalArousal,
             node.emotionalWarmth,

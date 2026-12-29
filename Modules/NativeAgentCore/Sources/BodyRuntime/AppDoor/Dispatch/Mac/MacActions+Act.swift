@@ -1,9 +1,9 @@
 import MacNerves
 import NativeAgentCore
 import PersistenceCore
-// Blueprint: | `MacActions+Act.swift` | One admitted Mac act and compound steps; an act or batch may name one of the app's windows by title |
+// Blueprint: | `MacActions+Act.swift` | Bind Mac act arguments and parsed steps for preview and execution |
 
-private struct MacActArgs: MacWireArgs {
+struct MacActArgs: DoorArgs {
     private static let holdingSchema = ToolSchema.strSchema("""
         Optional keys/modifiers held around a physical action, such as `w d`, `shift`, or `cmd+w`. Works with pointer hold, including \
         right-button hold while movement keys are down. Not valid with a keyboard hold (put all keys in its target) or literal type.
@@ -170,7 +170,7 @@ private struct MacActArgs: MacWireArgs {
         not open is opened behind first and the act runs once it has landed; the result says when it launched the app. \"Dock\" presses the Dock's item target names; right_click opens that item's menu.
         """)
     static let windowField = DoorFieldDescriptor.string("window", """
-        Title in app (default front app) or latest look's frame_id. The act and its steps stay in that window and document.
+        Title in app (default front app), or how it begins, or latest look's frame_id. The act and its steps stay in that window and document.
         """)
     static let frontField = DoorFieldDescriptor.bool("front", """
         Only when the task asks for the user to see it: with app, bring that app forward as mac.go does, then act, and leave it \
@@ -242,96 +242,30 @@ private struct MacActArgs: MacWireArgs {
     ]), required: false)
     static let doorFields: [DoorFieldDescriptor] = [verbField, targetField, handleField, frameIdField, textField, valueField, modeField, directionField, scrollAmountField, toField, atField, fromField, imageField, toAppField, againField, stepsField, appField, windowField, frontField, secondsField, repeatCountField, intervalField, holdingField, buttonField, afterField, cleanupField]
 
-    let verb: String?
-    let target: JSONValue?
-    let handle: String?
-    let frameId: String?
-    let text: String?
-    let mode: String?
-    let direction: String?
-    let scrollAmount: DoorNumberLiteral?
-    let to: JSONValue?
-    let at: JSONValue?
-    let from: JSONValue?
-    let image: String?
-    let toApp: String?
-    let again: Bool?
-    let steps: JSONValue?
-    let app: String?
-    let window: String?
-    let front: Bool?
-    let seconds: DoorNumberLiteral?
-    let repeatCount: DoorNumberLiteral?
-    let interval: DoorNumberLiteral?
-    let holding: String?
-    let button: String?
-    let after: JSONValue?
-    let cleanup: JSONValue?
+    let wire: [String: JSONValue]
+    let steps: [MacActStep]
 
     init(door: inout DoorObjectDecoder) throws(DoorDecodeError) {
-        verb = try door.string(Self.verbField)
-        target = try door.value(Self.targetField)
-        handle = try door.string(Self.handleField)
-        frameId = try door.string(Self.frameIdField)
-        let written = try door.string(Self.textField)
-        let valued = try door.string(Self.valueField)
-        text = written ?? valued
-        mode = try door.string(Self.modeField)
-        direction = try door.string(Self.directionField)
-        scrollAmount = try door.numberLiteral(Self.scrollAmountField)
-        to = try door.value(Self.toField)
-        at = try door.value(Self.atField)
-        from = try door.value(Self.fromField)
-        image = try door.string(Self.imageField)
-        toApp = try door.string(Self.toAppField)
-        again = try door.bool(Self.againField)
-        steps = try door.value(Self.stepsField)
-        app = try door.string(Self.appField)
-        window = try door.string(Self.windowField)
-        front = try door.bool(Self.frontField)
-        seconds = try door.numberLiteral(Self.secondsField)
-        repeatCount = try door.numberLiteral(Self.repeatCountField)
-        interval = try door.numberLiteral(Self.intervalField)
-        holding = try door.string(Self.holdingField)
-        button = try door.string(Self.buttonField)
-        after = try door.value(Self.afterField)
-        cleanup = try door.value(Self.cleanupField)
-        if case .object(let expected)? = after, expected["expect"] == .string("text"), expected["text"] == nil, expected["value"] == nil,
-           !(verb == "type" && handle != nil && [nil, "", "replace"].contains(mode) && text != nil && (steps == nil || steps == .null)) {
+        var fields: [String: JSONValue] = [:]
+        for field in Self.doorFields { fields[field.name] = try door.value(field) }
+        let value = fields.removeValue(forKey: Self.valueField.name)
+        if fields[Self.textField.name] == nil { fields[Self.textField.name] = value }
+        let singleReplace = fields["verb"] == .string("type") && fields["handle"] != nil && fields["text"] != nil
+            && fields["steps"] == nil && [nil, "", "replace"].contains(fields["mode"]?.stringValue)
+        if case .object(let expected)? = fields["after"], expected["expect"] == .string("text"), expected["text"] == nil,
+           expected["value"] == nil, !singleReplace {
             throw DoorDecodeError(path: "after.text",
                 accepted: "the expected text (it may be left out only on one type into a handle that replaces, where the text typed is expected; "
                     + "a type at the keyboard focus inserts at the caret, so to replace there press cmd+a first)")
         }
+        wire = fields
+        steps = try Self.decodeSteps(fields["steps"], frame: fields["frame_id"]?.trimmedString ?? fields["image"]?.trimmedString)
     }
 
-    var wire: [String: JSONValue] {
-        var fields: [String: JSONValue] = [:]
-        fields[Self.verbField.name] = verb.map(JSONValue.string)
-        fields[Self.targetField.name] = target
-        fields[Self.handleField.name] = handle.map(JSONValue.string)
-        fields[Self.frameIdField.name] = frameId.map(JSONValue.string)
-        fields[Self.textField.name] = text.map(JSONValue.string)
-        fields[Self.modeField.name] = mode.map(JSONValue.string)
-        fields[Self.directionField.name] = direction.map(JSONValue.string)
-        fields[Self.scrollAmountField.name] = scrollAmount?.wire
-        fields[Self.toField.name] = to
-        fields[Self.atField.name] = at
-        fields[Self.fromField.name] = from
-        fields[Self.imageField.name] = image.map(JSONValue.string)
-        fields[Self.toAppField.name] = toApp.map(JSONValue.string)
-        fields[Self.againField.name] = again.map(JSONValue.bool)
-        fields[Self.stepsField.name] = steps
-        fields[Self.appField.name] = app.map(JSONValue.string)
-        fields[Self.windowField.name] = window.map(JSONValue.string)
-        fields[Self.frontField.name] = front.map(JSONValue.bool)
-        fields[Self.secondsField.name] = seconds?.wire
-        fields[Self.repeatCountField.name] = repeatCount?.wire
-        fields[Self.intervalField.name] = interval?.wire
-        fields[Self.holdingField.name] = holding.map(JSONValue.string)
-        fields[Self.buttonField.name] = button.map(JSONValue.string)
-        fields[Self.afterField.name] = after
-        fields[Self.cleanupField.name] = cleanup
-        return fields
+    static func run(_ context: ActionContext, _ args: Self) async throws -> JSONValue {
+        let input = args.wire.merging(context.transportMetadata) { argument, _ in argument }
+        return try await context.client.impl_mac_four_verbs_tool(turn: context.turn, invocation: context.invocation,
+            tool: context.tool, input: input, surface: context.surface, steps: args.steps)
     }
 }
 
@@ -340,7 +274,7 @@ extension MacActions {
         [
             ActionDescriptor(MacActArgs.self,
                 name: "act", answers: MacActed.self,
-                availability: .accessibility, courier: .act, run: MacActArgs.verbs,
+                availability: .accessibility, courier: .act, run: MacActArgs.run,
                 toolClass: .write, reach: .person, capabilities: [.axInjection, .macControl, .toolCall],
                 description: """
                     Act by name or visible ordinal, or run up to 12 steps in order. The act takes or reuses a current look and includes the \

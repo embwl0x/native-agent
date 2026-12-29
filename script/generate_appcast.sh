@@ -569,35 +569,21 @@ PUBLISH_CMD="${NATIVEAGENT_APPCAST_PUBLISH_CMD:-}"
        upload these artifacts plus every delta referenced by the feed."
 
 echo ""
+rm "$OUT_DIR/.nativeagent-appcast-dir"
 echo "==> Publishing via NATIVEAGENT_APPCAST_PUBLISH_CMD"
 VERIFY_STATUS=0
 nativeagent_publish_appcast_and_verify \
   "$PUBLISH_CMD" "$APPCAST_XML" "$DMG_PATH" "$APPCAST_URL" "$DOWNLOAD_URL" \
   "$VERSION" "$REHEARSAL" "$ENCLOSURE_LEN" "$MOUNT_BASE/verify" || VERIFY_STATUS=$?
 
-if [[ $VERIFY_STATUS -eq 3 ]]; then
-  fail "$NATIVEAGENT_APPCAST_PUBLISH_VERIFY_REASON"
-elif [[ $VERIFY_STATUS -eq 2 ]]; then
-  fail "$NATIVEAGENT_APPCAST_PUBLISH_VERIFY_REASON"
-elif [[ $VERIFY_STATUS -ne 0 ]]; then
-  VERIFY_ATTEMPTS="$NATIVEAGENT_APPCAST_PUBLISH_VERIFY_ATTEMPTS"
-  verify_note="$NATIVEAGENT_APPCAST_PUBLISH_VERIFY_REASON"
-  # Keep the valid local feed with a warning: its advertised DMG was not verified live.
+if [[ $VERIFY_STATUS -ne 0 ]]; then
   cat > "$OUT_DIR/.PUBLISH-FAILED-DO-NOT-UPLOAD.txt" <<TXT
-Publication of this feed was attempted and could NOT be verified live.
-
-  reason: $verify_note
-
-appcast.xml here is correctly signed for its DMG, but the DMG was not confirmed
-present at $DOWNLOAD_URL. Uploading this feed by hand would advertise an update
-that users cannot download. Re-run ./script/release.sh --publish-appcast instead.
+Live feed unverified. The tag and assets may already be public.
+$NATIVEAGENT_APPCAST_PUBLISH_VERIFY_REASON
+Keep the exact feed, deltas, DMG and receipts. Check the tag and asset digests
+first, then Latest and the live URLs. Do not rebuild or upload by hand.
 TXT
-  fail "PUBLISH NOT VERIFIED after $VERIFY_ATTEMPTS attempt(s): $verify_note
-
-       NATIVEAGENT_APPCAST_PUBLISH_CMD exited 0, but the feed and DMG are not
-       both live at the URLs this build was stamped with. Treating that exit code
-       as proof is exactly how a shipped app ends up polling a 404.
-       The release is NOT published."
+  fail "$(cat "$OUT_DIR/.PUBLISH-FAILED-DO-NOT-UPLOAD.txt")"
 fi
 
 echo "    appcast: $APPCAST_URL  (sha256 $NATIVEAGENT_APPCAST_PUBLISH_VERIFY_REMOTE_APPCAST_SHA — matches local)"

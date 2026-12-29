@@ -79,10 +79,10 @@ public final class FileBytes: Sendable {
         }
 
         let temporaryName = ".nativeagent-\(UUID().uuidString).tmp"
-        let temporaryFD = openat(parent.fd, temporaryName, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,
+        let temporaryFD = unsafe openat(parent.fd, temporaryName, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,
                                  source == nil ? 0o666 : 0o600)
         guard temporaryFD >= 0 else { throw VerifiedPath.Failure.posix(errno) }
-        defer { _ = unlinkat(parent.fd, temporaryName, 0) }
+        defer { _ = unsafe unlinkat(parent.fd, temporaryName, 0) }
         let staged = FileHandle(fileDescriptor: temporaryFD, closeOnDealloc: true)
         defer { try? staged.close() }
         if let source {
@@ -107,7 +107,7 @@ public final class FileBytes: Sendable {
             }
         }
         let flags = source == nil ? UInt32(RENAME_EXCL) : 0
-        guard renameatx_np(parent.fd, temporaryName, parent.fd, parent.name, flags) == 0 else {
+        guard unsafe renameatx_np(parent.fd, temporaryName, parent.fd, parent.name, flags) == 0 else {
             throw VerifiedPath.Failure.posix(errno)
         }
     }
@@ -123,7 +123,7 @@ public final class FileBytes: Sendable {
     }
     public func trashItem(at url: URL) throws {
         var resulting: NSURL? = nil
-        try FileManager.default.trashItem(at: url, resultingItemURL: &resulting)
+        try unsafe FileManager.default.trashItem(at: url, resultingItemURL: &resulting)
     }
     public func entry(at url: URL) -> CheckedRead<Void> {
         checkedRead {
@@ -187,7 +187,7 @@ enum MacFileText {
                 sample = Data(sample.prefix(utf8End))
             } else {
                 var lossy = ObjCBool(false)
-                let detected = NSString.stringEncoding(for: sample,
+                let detected = unsafe NSString.stringEncoding(for: sample,
                     encodingOptions: [.allowLossyKey: false],
                     convertedString: nil, usedLossyConversion: &lossy)
                 guard detected != 0, !lossy.boolValue else { return nil }

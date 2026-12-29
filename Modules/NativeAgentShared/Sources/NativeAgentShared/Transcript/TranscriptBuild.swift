@@ -58,12 +58,11 @@ public enum TranscriptBuilder {
         var blocks = thread.door.leading
         blocks.reserveCapacity(blocks.count + groups.count * 2)
         var lastDrawn: Date?, joints: [String: TranscriptJoint] = [:], joint: TranscriptJoint?
-        for group in groups {
+        for (index, group) in groups.enumerated() {
             if let apart = group.messages.first.flatMap({ thread.door.apart[$0.id] }) { (joint, lastDrawn) = (apart, nil) }
             let place = joint?.start == 0 ? 0 : blocks.count
             let drawn = cache.blocks(group, slots: slots(group, hosts: hosts, relocated: relocated, cards: thread.cards, views: views),
-                                     standing: standing[group.id] ?? [],
-                                     heard: ends.filter { end in group.messages.contains { end.isOf($0) } }, thread: thread)
+                                     standing: standing[group.id] ?? [], heard: ends[index] ?? [], thread: thread)
             let drawnIDs = group.messages.count > 1 ? Set(drawn.lazy.map(\.messageID)) : nil
             let rows = group.messages.lazy.filter { row in
                 thread.door.after[row.id] != nil || (drawnIDs?.contains(row.id) ?? drawn.contains { $0.messageID == row.id })
@@ -245,7 +244,13 @@ public enum TranscriptBuilder {
         if let label {
             pieces.insert(TranscriptPiece(kind: .reply(runs: [TranscriptRun(text: label, bold: true)], ink: .quiet), source: ""), at: 0)
         }
-        let words = TranscriptDocument.stamp(pieces, messageID: id, role: role, lead: lead)
+        var words = TranscriptDocument.stamp(pieces, messageID: id, role: role, lead: lead)
+        if role == "assistant", live?.rowID != id, let saved = row.metadata?.answerEdge,
+           row.metadata?.partial != true, row.metadata?.cancelled != true, row.metadata?.completionState == "completed",
+           saved.matches(row.content), text == row.content, let last = words.indices.last,
+           case .reply(let runs, .primary) = words[last].kind, runs.map(\.text).joined() == saved.edge.words {
+            words[last].answerEdge = saved.edge
+        }
         guard !placed.isEmpty else { return out + words + cardBlocks(slots) }
         let standing = Dictionary(grouping: placed) { index in
             TranscriptPlace.edge(of: attachments[index].wordsBefore ?? 0, in: passages) + (label == nil ? 0 : 1)

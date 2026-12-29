@@ -1,4 +1,5 @@
 #!/usr/bin/env ruby
+# Blueprint: | `script/sync_build_declarations.rb` | Synchronize shared package and Xcode build declarations |
 # Package.swift owns external requirements; project.yml owns installed assembly.
 # Materialize their shared declarations so plain SwiftPM/XcodeGen need no extra reader.
 # Source files are UTF-8 whatever the shell's locale (a C/ASCII locale crashed every build).

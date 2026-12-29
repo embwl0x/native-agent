@@ -38,7 +38,7 @@ public struct TurnPresentationActivity: Sendable, Equatable {
     public internal(set) var runningCall: String?
     public internal(set) var title: String?
     public internal(set) var link: String?
-    var callID: String?
+    package internal(set) var callID: String?
 }
 
 public struct TurnCallWriting: Sendable, Equatable {

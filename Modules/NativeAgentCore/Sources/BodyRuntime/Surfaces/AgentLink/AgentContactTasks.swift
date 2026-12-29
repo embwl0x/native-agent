@@ -20,7 +20,6 @@ public actor AgentContactTasks {
         var worker: Task<Void, Never>?
         var cancelling = false
         var rawTool = false
-        var draftCoverage = RangeSet<Int>()
         var subscribers: [UUID: AsyncStream<AgentContactEvent>.Continuation] = [:]
         var waiters: [UUID: TaskWait] = [:]
     }
@@ -114,7 +113,7 @@ public actor AgentContactTasks {
                                     principal: principal, parts: send.parts,
                                     attribution: .contact(credential: principal.peerID, via: protocolName,
                                         conversationID: acceptedTask.context, replyTo: acceptedTask.replyTo,
-                                        identity: identity, reportedCodexThread: reportedCodexThread),
+                                        identity: identity, reportedCodexThread: reportedCodexThread, speakingAs: naming?.name),
                                     bindRun: { session, run in
                                         try await self.bindRun(acceptedTask.id, session: session, run: run, awaitingInputCommit: true)
                                     },
@@ -329,11 +328,12 @@ public actor AgentContactTasks {
             next = try JSONSerialization.data(withJSONObject: ["filter": fingerprint, "updated": last.updated.timeIntervalSinceReferenceDate,
                 "id": last.id], options: [.sortedKeys]).base64EncodedString()
         }
-        let tasks = try page.map { entry in
-            var task: AgentContactTask
-            if let live = records[entry.id]?.task, live.owner == owner { task = live }
-            else {
-                guard let retained = try retainedTask(id: entry.id, owner: owner) else { throw AgentContactFailure.missing }
+        let keys = page.map { records[$0.id]?.task.owner == owner ? nil : AgentContactTask.key(id: $0.id, owner: owner) }
+        let answers = try asked.rows(.task, keys: keys.compactMap { $0 })
+        let tasks = try zip(page, keys).map { entry, key in
+            var task = entry
+            if let key {
+                guard let retained = try retainedTask(key: key, in: answers) else { throw AgentContactFailure.missing }
                 task = retained
                 task.projectRestoredState(currentLife: life)
             }
@@ -397,11 +397,6 @@ public actor AgentContactTasks {
             record.task.state = .inputRequired
             record.task.detail = "Waiting for the user to answer the permission card"
             event = .status(record.task, final: false)
-        case .text(let delta):
-            guard record.task.text.utf8.count + delta.utf8.count <= 1_048_576 else { return }
-            let append = !record.task.text.isEmpty
-            record.task.text += delta
-            event = .artifact(task: record.task, artifactID: id + "-reply", parts: [.text(delta)], append: append, last: false)
         }
         let previousState = records[id]?.task.state
         records[id] = record
@@ -428,7 +423,7 @@ public actor AgentContactTasks {
                     }
                 }
             } catch {
-                recovery = AgentContactReplyRecovery(source: record.task.canonicalSession.map { "chat/messages/\($0).jsonl" } ?? id,
+                recovery = AgentContactReplyRecovery(source: record.task.canonicalSession.map { DataRootPaths.transcriptSource($0) } ?? id,
                     detail: """
                         The produced reply could not be read: \(error.localizedDescription). Repair its retained transcript and read this task \
                         again; do not resend the work.
@@ -436,14 +431,6 @@ public actor AgentContactTasks {
             }
         }
         let silent = executionState == .completed && toolResult?.objectValue?["silence"]?.stringValue != nil
-        if !silent && (outcome.state == .failed || outcome.state == .canceled || record.cancelling) {
-            if !parts.contains(where: { if case .text(let text) = $0 { return !text.isEmpty }; return false }),
-               !record.task.text.isEmpty,
-               let draft = AgentContactPart.text(record.task.text).accepted(in: acceptedOutputModes) {
-                parts.removeAll { if case .text = $0 { return true }; return false }
-                parts.insert(draft, at: 0)
-            }
-        }
         let answeredHeldSend = executionState == .completed && record.task.canonicalRunID == nil && record.task.replyTo != nil
         if !record.task.state.terminal { record.task.state = record.cancelling && !silent && !answeredHeldSend ? .canceled : executionState }
         record.task.detail = executionState == .completed ? detail : detail ?? record.task.detail
@@ -453,10 +440,6 @@ public actor AgentContactTasks {
         record.task.updated = Date()
         record.task.parts = parts
         let text = parts.compactMap { if case .text(let text) = $0 { return text }; return nil }.joined(separator: "\n")
-        if !record.draftCoverage.isEmpty {
-            let unchanged = Self.matchingPrefixBytes(record.task.text.utf8, text.utf8)
-            record.draftCoverage.formIntersection(RangeSet(0..<unchanged))
-        }
         record.task.text = text
         record.worker = nil
         if let session = record.task.canonicalSession, let run = record.task.canonicalRunID {
@@ -469,12 +452,6 @@ public actor AgentContactTasks {
                     The reply settlement could not be saved: \(error.localizedDescription). Repair the receipt store and read this task again; do \
                     not resend the work.
                     """)
-        }
-        if record.task.state.terminal, !record.draftCoverage.isEmpty,
-           let session = record.task.canonicalSession, let run = record.task.canonicalRunID {
-            ContactReplyReads.record(dataRoot: dataRoot, session: session, request: id, run: run,
-                                     text: text, delivered: record.draftCoverage)
-            record.draftCoverage = RangeSet()
         }
         records[id] = record
         for artifact in record.task.replyArtifacts(parts) {

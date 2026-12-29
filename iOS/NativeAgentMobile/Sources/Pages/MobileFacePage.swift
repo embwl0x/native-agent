@@ -9,7 +9,7 @@ struct MobileFacePage: View {
 
     var body: some View {
         let face = sync.faces[page]?.face
-        AlivePage(title: face?.title ?? QuietToolPage.page(named: page)?.title ?? page, line: face?.line) {
+        AlivePage(title: face?.title ?? QuietToolPage.title(of: page), line: face?.line) {
             MobileFaceRows(page: page) { pushed = $0 }
         }
         .navigationDestination(item: $pushed) { $0.view }

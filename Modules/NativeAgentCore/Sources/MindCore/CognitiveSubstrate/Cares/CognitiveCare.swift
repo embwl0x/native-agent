@@ -1,8 +1,9 @@
 import Foundation
+import NativeAgentShared
 import SenseCore
 import PersistenceCore
 
-// Blueprint: | `CognitiveCare.swift` | Care stance, relationships, depth and bounded story; open questions with when each was asked, durable merge links |
+// Blueprint: | `CognitiveCare.swift` | Care stance, relationships, depth and bounded story, material seen in a thought, dated questions and durable merge links |
 public struct CognitiveCare: Sendable, Equatable, Identifiable, Codable {
     public enum Depth: String, Sendable, Equatable, Codable, CaseIterable {
         case now, lately, season, life
@@ -51,7 +52,7 @@ public struct CognitiveCare: Sendable, Equatable, Identifiable, Codable {
         public var note: String
         public var source: String
         public var depthChange: DepthChange?
-        public var stancePressure: Stance?
+        fileprivate var stancePressure: Stance?
         public var stanceChange: Stance?
         var relinquishedStance: Bool?
         public var closedGap: Bool?
@@ -59,6 +60,7 @@ public struct CognitiveCare: Sendable, Equatable, Identifiable, Codable {
         public var question: UUID?
         public var answered: Bool?
         public var understood: String?
+        package var gist: String? { understood.map { TextClipping.ellipsized($0, CognitiveCare.gistCharacters) } }
         public var pressure: Pressure?
         var sharedAt: Date?
         var move: UUID?
@@ -79,7 +81,7 @@ public struct CognitiveCare: Sendable, Equatable, Identifiable, Codable {
         public var isTouch: Bool { felt == CognitiveSubstrate.careTouchFelt && by == .world }
 
         public init(at: Date, moved: Double, by: Mover, who: String? = nil, felt: String, note: String,
-                    source: String, depthChange: DepthChange? = nil, stancePressure: Stance? = nil,
+                    source: String, depthChange: DepthChange? = nil,
                     closedGap: Bool? = nil, stanceChange: Stance? = nil, answered: Bool? = nil) {
             self.at = at
             self.moved = moved.isFinite ? min(1, max(-1, moved)) : 0
@@ -89,7 +91,6 @@ public struct CognitiveCare: Sendable, Equatable, Identifiable, Codable {
             self.note = String(note.prefix(CognitiveCare.noteCharacters))
             self.source = source
             self.depthChange = depthChange
-            self.stancePressure = stancePressure
             self.stanceChange = stanceChange
             self.closedGap = closedGap
             self.answered = answered
@@ -111,11 +112,19 @@ public struct CognitiveCare: Sendable, Equatable, Identifiable, Codable {
     public var origin: Origin
     public var createdAt: Date
     public var updatedAt: Date
-    public var fadedAt: Date?
+    public var fadedAt: Date? {
+        didSet { if fadedAt != nil { again = nil } }
+    }
     public var mergedInto: UUID?
     private var unresolvedLegacyMerge: Bool?
     public var lived: UInt64?
     private var takenUpAt: Date?
+    package struct NextTry: Codable, Sendable, Equatable {
+        package let question: UUID
+        package let move: UUID
+    }
+    package internal(set) var again: NextTry?
+    var lastLook: Look?
     var foldReceipts: Set<UInt64>? = nil
     public var birthIDs: [UUID]?
 
@@ -167,11 +176,10 @@ public struct CognitiveCare: Sendable, Equatable, Identifiable, Codable {
     public static let stanceCharacters = 200
     public static let openCharacters = 200
     public static let noteCharacters = 120
-    public static let understoodCharacters = 240
+    static let gistCharacters = 240
     public static let feltCharacters = 40
     public static let storyMovements = 24
     public static let storyNotes = storyMovements
-    public static let stancePressureDays = 24
     public static let ownerKey = "owner"
 
     public init(id: UUID, about: String, with: [String] = [], depth: Depth, stance: Stance? = nil,
@@ -193,6 +201,7 @@ public struct CognitiveCare: Sendable, Equatable, Identifiable, Codable {
     public internal(set) var questions: [Question] {
         get { asked ?? open.map { [question($0, askedAt: nil)] } ?? [] }
         set {
+            if let again, !newValue.contains(where: { $0.id == again.question }) { self.again = nil }
             open = newValue.first?.text
             asked = newValue.isEmpty ? nil : newValue
         }
@@ -241,9 +250,53 @@ public struct CognitiveCare: Sendable, Equatable, Identifiable, Codable {
         return story.filter { $0.project != nil || !openings.contains($0.source) }
     }
 
+    package struct Look: Codable, Sendable, Equatable {
+        let care: UUID
+        let evidence: Set<UUID>
+        let interests: Set<UUID>
+        var again: NextTry?
+    }
+
+    private var evidenceForHour: [(id: UUID, at: Date)] {
+        let notes: [Moment] = recentNotes.filter { $0.by.current != .agent || $0.project != nil }
+        let touches = open == nil ? [] : Array(touchesSinceTakenUp.suffix(3))
+        return (notes + touches).map { moment in
+            let key = [moment.source, moment.question?.uuidString ?? "", moment.project?.handle ?? "",
+                       moment.project?.pointer ?? "", moment.understood ?? moment.note]
+            return (StableHash.sha256UUID(utf8: key.joined(separator: "\u{1F}")), moment.at)
+        }
+    }
+
+    private var interests: Set<UUID> {
+        var ids = Set(questions.map(\.id))
+        if let stance { ids.insert(StableHash.sha256UUID(utf8: stance.text)) }
+        return ids
+    }
+
+    package func forThought(trying move: String?) -> Self {
+        var copy = self
+        guard let again, again.move.uuidString == move, let first = questions.first(where: { $0.id == again.question }) else {
+            copy.again = nil
+            return copy
+        }
+        copy.questions = [first] + questions.filter { $0.id != first.id }
+        return copy
+    }
+
+    package var look: Look {
+        Look(care: id, evidence: Set(evidenceForHour.map(\.id)), interests: interests, again: again)
+    }
+
+    package var hourChanges: (freshAt: Date?, changed: Bool) {
+        let fresh = evidenceForHour.filter { lastLook?.evidence.contains($0.id) != true }
+        return (fresh.map(\.at).max(), !interests.isSubset(of: lastLook?.interests ?? []))
+    }
+
+    private var recentNotes: ArraySlice<Moment> { recalledStory.filter { !$0.isTouch && !$0.note.isEmpty }.suffix(3) }
+
     public var lately: String? {
-        let lived = recalledStory.filter { !$0.isTouch && !$0.note.isEmpty }.suffix(3)
-        return lived.isEmpty ? nil : lived.map { $0.felt.isEmpty ? $0.note : $0.felt + ": " + ($0.understood ?? $0.note) }.joined(separator: " | ")
+        let lived = recentNotes
+        return lived.isEmpty ? nil : lived.map { $0.felt.isEmpty ? $0.note : $0.felt + ": " + ($0.gist ?? $0.note) }.joined(separator: " | ")
     }
 
     public var touchesSinceTakenUp: [Moment] {
@@ -296,26 +349,18 @@ public struct CognitiveCare: Sendable, Equatable, Identifiable, Codable {
             }
         }
         for gone in older.reversed() { fold(gone, at: moment.at) }
-        let calendar = Calendar.current
-        var daily: [Date: [Stance]] = [:]
-        for index in story.indices.reversed() {
-            guard let stance = story[index].stancePressure else { continue }
-            let day = calendar.startOfDay(for: story[index].at)
-            if daily[day]?.contains(stance) == true {
-                story.remove(at: index)
-            } else { daily[day, default: []].append(stance) }
-        }
-        let days = daily.keys.sorted()
-        if days.count > Self.stancePressureDays {
-            let oldest = days[days.count - Self.stancePressureDays]
-            story.removeAll { $0.stancePressure != nil && calendar.startOfDay(for: $0.at) < oldest }
-        }
     }
 
     mutating func absorbHistory(of other: Self) {
         story = (story + other.story.map { var moment = $0; moment.pressure = nil; return moment }).sorted { $0.at < $1.at }
         absorbFolded(of: other)
-        questions = Self.joined(questions, other.questions)
+        let joined = Self.joined(questions, other.questions)
+        if let chosen = again ?? other.again {
+            let asked = other.questions.first { $0.id == chosen.question }
+            let kept = joined.first { $0.id == chosen.question } ?? asked.flatMap { asked in joined.first { $0.sameWords(as: asked.text) } }
+            again = kept.map { .init(question: $0.id, move: chosen.move) }
+        }
+        questions = joined
         takenUpAt = [lastTakenUp, other.lastTakenUp].compactMap { $0 }.max()
         updatedAt = max(updatedAt, other.updatedAt)
         lived = [lived, other.lived].compactMap { $0 }.max()

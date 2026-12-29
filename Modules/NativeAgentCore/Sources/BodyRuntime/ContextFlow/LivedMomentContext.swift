@@ -12,7 +12,6 @@ struct LivedMomentContext: ContextCompiledProjectionProvider, Sendable {
     static let embedderNamespace = "embedder"
     static let surfaces = KnowledgeGraphContext.surfaces
     private static let schemaVersion = "lived-moment-context-v2"
-    private static let exchangeKind = "lived_exchange"
     private static let reflectionKind = "lived_reflection"
     private static let vectorBatch = 64
 
@@ -217,20 +216,20 @@ struct LivedMomentContext: ContextCompiledProjectionProvider, Sendable {
         }.map(\.draft.id)))
     }
 
-    static func reminders(in context: TurnContext, among cares: [CognitiveCare]) async -> CognitiveReminderRead.Result {
-        guard let prepared = context.fluidContextTurn, let epoch = prepared.need.queryEmbeddingModelFingerprint else { return ([], []) }
+    static func reminders(in context: TurnContext, among cares: [CognitiveCare]) async -> CognitiveHistoryRead.Result {
+        guard !cares.isEmpty, let prepared = context.fluidContextTurn, let epoch = prepared.need.queryEmbeddingModelFingerprint else { return ([], []) }
         let packet = prepared.packet, generation = prepared.generation
         let held = Set(packet.selectedItems.compactMap { item in
             generation.atoms(id: item.pointer.atomID).first.flatMap { origin(of: $0.draft)?.source }
         })
         let ranks = Dictionary(packet.receipt.memoryRecall.compactMap { score -> (ContextAtomID, Double)? in
-            guard !score.passed, score.associationSeed == nil, score.reading != nil,
+            guard !score.passed, score.associationSeed == nil, score.relevance != nil,
                   let rank = score.rank, rank.isFinite else { return nil }
             return (score.atomID, rank)
         }, uniquingKeysWith: max)
         guard !ranks.isEmpty else { return ([], []) }
         let unavailable = Set(packet.degradedSources.map(\.sourceID))
-        var candidates: [(atom: ContextStoredAtom, match: CognitiveReminderRead.Match)] = []
+        var candidates: [(atom: ContextStoredAtom, match: CognitiveHistoryRead.Match)] = []
         for care in cares {
             let source = sourceID(care.id)
             guard prepared.need.authorization.allowedSourceIDs.contains(source), !unavailable.contains(source) else { continue }
@@ -243,19 +242,17 @@ struct LivedMomentContext: ContextCompiledProjectionProvider, Sendable {
                       let place = HistoryPlace(reference: "history:" + exchange, session: message.session),
                       place.message == message.id, !place.isHeld(in: context.historyIdentities),
                       context.historyReplaySpec?.currentUser.map({ place.answers($0.place) }) != true else { continue }
-                let match: CognitiveReminderRead.Match = (
+                let match: CognitiveHistoryRead.Match = (
                     care: care.id, source: moment.source, pointer: place.locator, atom: moment.id,
                     at: moment.at, positive: moment.moved > 0, detail: moment.detail, rank: rank)
                 candidates.append((atom, match))
             }
         }
         guard !candidates.isEmpty else { return ([], []) }
-        let leads = context.historyReplaySpec?.historyLeads?.select(excluding: context.historyIdentities)
         let check = await prepared.verify(candidates.map(\.atom))
         let failed = Set(check.unverified.map(\.sourceID))
         let matches = candidates.filter { atom, match in
             !failed.contains(atom.draft.sourceID) && !check.atomIDs.contains(match.atom)
-                && leads?.passages.contains(where: { $0.place.locator == match.pointer }) != true
         }.map(\.match)
         return (matches, check.unverified.map(\.reason))
     }
@@ -273,7 +270,7 @@ struct LivedMomentContext: ContextCompiledProjectionProvider, Sendable {
     }
 
     private static func exchange(of draft: ContextAtomDraft) -> String? {
-        draft.entities.first { $0.kind == exchangeKind }?.id
+        draft.entities.first { $0.kind == ContextEntity.exchangeKind }?.id
     }
 
     static func moments(_ care: CognitiveCare) -> [Moment] {
@@ -293,7 +290,7 @@ struct LivedMomentContext: ContextCompiledProjectionProvider, Sendable {
             } else if moment.source.hasPrefix("reflection:"), moment.source.count > "reflection:".count {
                 exchange = nil
             } else { continue }
-            let said = NativeContextProjectionText.clean(moment.understood ?? moment.note)
+            let said = NativeContextProjectionText.clean(moment.gist ?? moment.note)
             let felt = NativeContextProjectionText.clean(moment.felt)
             guard !about.isEmpty, !said.isEmpty else { continue }
             let pointer = moment.project.map { " · " + $0.pointer } ?? ""
@@ -320,7 +317,7 @@ struct LivedMomentContext: ContextCompiledProjectionProvider, Sendable {
             authority: .inferred, privacy: .localPrivate, permittedSurfaces: surfaces, injectionPolicy: .adaptive)
         let atoms = moments.map { moment in
             let body = moment.words
-            let origin = moment.exchange.map { ContextEntity(kind: exchangeKind, id: $0, label: "") }
+            let origin = moment.exchange.map { ContextEntity(kind: ContextEntity.exchangeKind, id: $0, label: "") }
                 ?? ContextEntity(kind: reflectionKind, id: String(moment.source.dropFirst("reflection:".count)), label: "")
             return ContextAtomDraft(
                 id: moment.id, sourceID: sourceID, kind: .memory, headingPath: [],

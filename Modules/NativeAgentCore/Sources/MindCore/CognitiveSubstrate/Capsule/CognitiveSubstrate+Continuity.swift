@@ -104,8 +104,8 @@ extension CognitiveSubstrate {
 
     static func sinceGapPhrase(_ elapsed: TimeInterval) -> String {
         let hours = (elapsed / 3_600).rounded() + 0
-        guard hours >= 36 else { return String(format: "%.0f hours", hours) }
+        guard hours >= 36 else { return unsafe String(format: "%.0f hours", hours) }
         let days = (elapsed / 86_400).rounded() + 0
-        return days == 1 ? "a day" : String(format: "%.0f days", days)
+        return unsafe days == 1 ? "a day" : String(format: "%.0f days", days)
     }
 }

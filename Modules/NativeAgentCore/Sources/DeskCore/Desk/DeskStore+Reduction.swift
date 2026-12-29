@@ -136,6 +136,12 @@ extension DeskStore {
                 byHandle[op.handle] = item
             case let .addRef(ref):
                 guard var item = byHandle[op.handle] else { return }
+                if case .step(let step) = ref.kind, let previous = item.step, previous.room != step.room,
+                   previous.sameFiling(as: step), let index = item.refs.lastIndex(where: { $0.kind.token == "step" }) {
+                    item.refs[index].kind = ref.kind
+                    byHandle[op.handle] = item
+                    return
+                }
                 DeskStore.appendRefCapped(&item, ref)
                 if case .step(let step) = ref.kind, step.causalWait != nil { item.pursuit?.ending = nil }
                 item.updatedAt = op.ts

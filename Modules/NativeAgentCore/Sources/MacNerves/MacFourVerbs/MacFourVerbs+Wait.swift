@@ -3,7 +3,7 @@ import Foundation
 import NativeAgentCore
 import PersistenceCore
 import SenseCore
-// Blueprint: | `MacFourVerbs+Wait.swift` | One cancellable window wait for mac.wait, step until and plain after. Subscribe before reading, reconcile a new process and report the read that answered within the caller's deadline. |
+// Blueprint: | `MacFourVerbs+Wait.swift` | One cancellable window wait for mac.wait, step until and plain after. Subscribe before reading, reconcile a new process and report the last read started within the caller's deadline. |
 
 extension MacFourVerbs {
 
@@ -86,14 +86,16 @@ extension MacFourVerbs {
         case first, change, rebound, recheck, deadline, quiet
     }
 
-    private func watchWindow(until: String?, delay: Bool, app: String?, pid: Int32?, window: MacAXNativeElementIdentity?,
-                             holdsWindow: Bool, typed: [String], opening: MacWaitSignals?, startedAt: Double,
-                             turn: Turn, reading: MacOperationContext) async -> WaitResult {
-        let needle = until?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let waitingForText = needle?.isEmpty == false
+    private struct WaitAnswer {
+        let reading: MacOperationContext
+        let delay: Bool
+        let waitingForText: Bool
+        let shown: String
+        let clock: SystemMacFourVerbsClock
+        let startedAt: Double
+
         func timeLeft() -> Double { reading.wallDate?.timeIntervalSinceNow ?? 0 }
         func halted() -> Bool { Task.isCancelled || reading.driver?.waitInterrupted == true }
-        let shown = Self.quoted(until ?? "", typed: typed)
         func elapsedNow() -> Double { clock.monotonicSeconds() - startedAt }
 
         func observationUnavailable(_ detail: String) -> MacFourVerbsReply {
@@ -108,9 +110,9 @@ extension MacFourVerbs {
             if !waitingForText, delay {
                 let left = timeLeft()
                 if left > 0 { try? await Task.sleep(nanoseconds: UInt64(left * 1_000_000_000)) }
-                guard !halted() else { return Self.cancelledWait.reply }
+                guard !halted() else { return MacFourVerbs.cancelledWait.reply }
                 return MacFourVerbsReply(ok: true,
-                    text: "Waited \(Self.seconds(elapsedNow())) (NativeAgent is in front, so there was no other screen to watch).",
+                    text: "Waited \(MacFourVerbs.seconds(elapsedNow())) (NativeAgent is in front, so there was no other screen to watch).",
                     detail: ["outcome": .string("waited"), "seconds": .double(elapsedNow())])
             }
             return MacFourVerbsReply(
@@ -127,7 +129,6 @@ extension MacFourVerbs {
                 ]) { _, new in new }
             )
         }
-        guard !halted() else { return Self.cancelledWait }
 
         func read(_ hit: Sighting, _ fields: [String: JSONValue]) -> [String: JSONValue] {
             fields.merging(hit.detail.filter { ["frame_id", "partial", "coverage"].contains($0.key) }) { current, _ in current }
@@ -162,17 +163,26 @@ extension MacFourVerbs {
                 ? "I didn't see \(shown)" + (partial(last) ? " in the part I could read." : ".")
                 : "I couldn't confirm the view held still."
             let fields: [String: JSONValue] = ["outcome": .string("timeout"), "seconds": .double(elapsed)]
-            return MacFourVerbsReply(ok: false, text: "Timed out after \(Self.seconds(elapsed)). \(ending)\n" + last.render,
+            return MacFourVerbsReply(ok: false, text: "Timed out after \(MacFourVerbs.seconds(elapsed)). \(ending)\n" + last.render,
                 detail: read(last, fields))
         }
 
         func unread() -> MacFourVerbsReply {
             let elapsed = elapsedNow()
-            return MacFourVerbsReply(ok: false, text: "Timed out after \(Self.seconds(elapsed)) — the window could not be read in that time.",
+            return MacFourVerbsReply(ok: false, text: "Timed out after \(MacFourVerbs.seconds(elapsed)) — the window could not be read in that time.",
                 detail: ["outcome": .string("unread"), "error": .string("window_unread"), "seconds": .double(elapsed)])
         }
+    }
 
-        guard !reading.expired else { return (unread(), nil) }
+    private func watchWindow(until: String?, delay: Bool, app: String?, pid: Int32?, window: MacAXNativeElementIdentity?,
+                             holdsWindow: Bool, typed: [String], opening: MacWaitSignals?, startedAt: Double,
+                             turn: Turn, reading: MacOperationContext) async -> WaitResult {
+        let needle = until?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let waitingForText = needle?.isEmpty == false
+        let answer = WaitAnswer(reading: reading, delay: delay, waitingForText: waitingForText,
+            shown: Self.quoted(until ?? "", typed: typed), clock: clock, startedAt: startedAt)
+        guard !answer.halted() else { return Self.cancelledWait }
+        guard !reading.expired else { return (answer.unread(), nil) }
         var observedPID = pid ?? reading.seat?.pid
         if observedPID == nil, app == nil, let front = MacKeyFront.app()?.pid, front > 0, !PersonOnlyWindows.isOwnProcess(front) {
             observedPID = front
@@ -180,7 +190,7 @@ extension MacFourVerbs {
         func subscribe(_ process: Int32) -> MacWaitSignals {
             MacWaitSignals(effects: effectObserverSource, activation: appActivationSource, pid: process)
         }
-        guard !reading.expired, !halted() else { return (unread(), nil) }
+        guard !reading.expired, !answer.halted() else { return (answer.unread(), nil) }
         var signals = opening ?? observedPID.map(subscribe)
         defer { signals?.stop() }
         var held = window
@@ -189,39 +199,39 @@ extension MacFourVerbs {
         var finalCheck = false
         var passes = 0
         var end = "unread"
-        defer { macSettled(.init(what: "window_wait", endedBy: halted() ? "stopped" : end, passes: passes)) }
+        defer { macSettled(.init(what: "window_wait", endedBy: answer.halted() ? "stopped" : end, passes: passes)) }
         while !reading.expired {
-            guard !halted() else { return Self.cancelledWait }
+            guard !answer.halted() else { return Self.cancelledWait }
             if let failure = signals?.installationFailure {
                 end = "unavailable"
-                return (observationUnavailable(failure), nil)
+                return (answer.observationUnavailable(failure), nil)
             }
             let began = clock.monotonicSeconds()
             if opening != nil, held == nil, let pid { held = MacWindowSurface.listed(pid, reading)?.first }
             if opening == nil || held != nil {
-                guard !reading.expired, !halted() else { return (unread(), nil) }
+                guard !reading.expired, !answer.halted() else { return (answer.unread(), nil) }
                 passes += 1
                 let result = await sight(part: nil, app: app, pid: pid, turn: turn, context: reading)
-                guard !halted() else { return Self.cancelledWait }
-                if reading.expired, case .blind = result { return (unread(), nil) }
+                guard !answer.halted() else { return Self.cancelledWait }
+                if reading.expired, case .blind = result { return (answer.unread(), nil) }
                 let seen: Sighting
                 switch result {
                 case .blind(let reply):
-                    let answer = await refusal(reply)
-                    end = Self.string(answer.detail["outcome"]) ?? "blind"
-                    return (answer, nil)
+                    let refused = await answer.refusal(reply)
+                    end = Self.string(refused.detail["outcome"]) ?? "blind"
+                    return (refused, nil)
                 case .seen(let hit): seen = hit
                 }
                 if holdsWindow {
                     held = held ?? seen.window?.nativeWindow
                     guard held != nil, seen.window?.nativeWindow == held, pid == nil || pid == seen.pid else {
                         end = "elsewhere"
-                        return (elsewhere(), nil)
+                        return (answer.elsewhere(), nil)
                     }
                 }
                 guard let process = seen.pid, process > 0 else {
                     end = "unavailable"
-                    return (observationUnavailable("I couldn't identify the app to watch."), nil)
+                    return (answer.observationUnavailable("I couldn't identify the app to watch."), nil)
                 }
                 if process != observedPID {
                     signals?.stop()
@@ -234,7 +244,7 @@ extension MacFourVerbs {
                 }
                 if let needle, !needle.isEmpty, seen.observedText.lowercased().contains(needle) {
                     end = source.rawValue
-                    return (matched(seen, elapsedNow(), source: source, first: passes == 1), seen)
+                    return (answer.matched(seen, answer.elapsedNow(), source: source, first: passes == 1), seen)
                 }
                 let previous = last
                 last = seen
@@ -244,11 +254,11 @@ extension MacFourVerbs {
                 }
                 if !waitingForText, source == .quiet, Self.saw(before: previous, after: seen) == .unchanged {
                     end = source.rawValue
-                    return (settled(seen, elapsedNow()), seen)
+                    return (answer.settled(seen, answer.elapsedNow()), seen)
                 }
             }
-            guard let signals else { return (unread(), nil) }
-            let remaining = timeLeft()
+            guard let signals else { return (answer.unread(), nil) }
+            let remaining = answer.timeLeft()
             guard remaining > 0 else { break }
             let pause: Double
             if finalCheck {
@@ -270,10 +280,10 @@ extension MacFourVerbs {
                 finalCheck = true
             }
         }
-        guard !halted() else { return Self.cancelledWait }
-        guard let last else { return (unread(), nil) }
+        guard !answer.halted() else { return Self.cancelledWait }
+        guard let last else { return (answer.unread(), nil) }
         end = "timeout"
-        return (timedOut(last), last)
+        return (answer.timedOut(last), last)
     }
 
     static func observedText(_ percept: MacLookPercept, supplement: MacFourVerbsSupplement?) -> String {

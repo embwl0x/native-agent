@@ -230,7 +230,7 @@ public final class NativeOAuthLoopbackCallbackServer: Sendable {
         }
         if wake {
             let poke = Darwin.socket(AF_INET, SOCK_STREAM, 0)
-            let addr = sockaddr_in(sin_len: UInt8(MemoryLayout<sockaddr_in>.size), sin_family: sa_family_t(AF_INET),
+            let addr = unsafe sockaddr_in(sin_len: UInt8(MemoryLayout<sockaddr_in>.size), sin_family: sa_family_t(AF_INET),
                 sin_port: in_port_t(port).bigEndian, sin_addr: in_addr(s_addr: inet_addr("127.0.0.1")), sin_zero: (0, 0, 0, 0, 0, 0, 0, 0))
             _ = withUnsafePointer(to: addr) {
                 unsafe $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { unsafe Darwin.connect(poke, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) }
@@ -282,7 +282,7 @@ public final class NativeOAuthLoopbackCallbackServer: Sendable {
         addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
         addr.sin_family = sa_family_t(AF_INET)
         addr.sin_port = in_port_t(port).bigEndian
-        addr.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
+        addr.sin_addr = unsafe in_addr(s_addr: inet_addr("127.0.0.1"))
         let result = withUnsafePointer(to: &addr) { ptr in
             unsafe ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
                 unsafe Darwin.bind(fd, sockPtr, socklen_t(MemoryLayout<sockaddr_in>.size))

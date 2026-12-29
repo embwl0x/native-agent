@@ -7,6 +7,6 @@ extension MaintenanceBackgroundWork {
     public func makeOffDiskBackupLoop(
         dataRoot: URL = PersistenceCore.defaultDataRoot()
     ) -> some LoopRunner {
-        OffDiskBackupRunner(port: port, period: 24 * 60 * 60, dataRoot: dataRoot)
+        OffDiskBackupRunner(port: port, dataRoot: dataRoot)
     }
 }

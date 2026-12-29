@@ -6,19 +6,23 @@ import NativeAgentCore
 import Synchronization
 // Blueprint: | `DeskStore+ArchiveQueries.swift` | Work seen from this life and with no wait that only words hold, hierarchy checks and archive reads; carried settlement can update an existing archive receipt. |
 extension DeskStore {
-    private func replaceArchiveRecord(_ record: ArchiveRecord) async throws {
-        let replacement = record.toJSON()
-        let saved = try await DurableFiles.readJSONL(archivePath)
+    @concurrent private func replaceArchiveRecord(_ record: ArchiveRecord) async throws {
+        let bytes = try Data(contentsOf: archivePath)
+        let lines = DurableFiles.physicalJSONLLines(bytes)
+        let replacement = try DurableFiles.serializeJSONL([record.toJSON()])
         var replaced = false
-        var records = saved.compactMap { row -> JSONValue? in
-            guard ArchiveRecord.fromJSON(row)?.handle == record.handle else { return row }
-            guard !replaced else { return nil }
-            replaced = true
-            return replacement
+        var data = Data()
+        for (offset, line) in lines.enumerated() {
+            if Self.archiveRecord(line)?.handle == record.handle {
+                if !replaced { data.append(replacement) }
+                replaced = true
+            } else {
+                data.append(line)
+                if offset + 1 < lines.count || bytes.last == 0x0A { data.append(0x0A) }
+            }
         }
-        if !replaced { records.append(replacement) }
-        try DurableFiles.writeDataAtomicDurable(
-            try DurableFiles.serializeJSONL(records), to: archivePath)
+        guard replaced else { throw DeskError.unknownHandle(record.handle) }
+        try DurableFiles.writeDataAtomicDurable(data, to: archivePath)
     }
 
     func recordCarriedNotes(_ notes: [String], for item: DeskItem, once: String) async throws {
@@ -33,7 +37,9 @@ extension DeskStore {
             }
             return
         }
-        guard var archived = try await archivedRecords().last(where: { $0.handle == item.handle }) else {
+        let archive = try await readArchive()
+        guard var archived = archive.records.last(where: { $0.handle == item.handle }) else {
+            if let issue = archive.issue { throw PersistenceCoreError.ioFailure(issue) }
             throw DeskError.unknownHandle(item.handle)
         }
         let before = archived.carriedNotes
@@ -79,21 +85,34 @@ extension DeskStore {
         }
         return state
     }
-    @concurrent package func archiveReading() async -> (records: [ArchiveRecord], issue: String?) {
-        let rows: [JSONValue], report: JSONLReadReport
-        do { (rows, report) = try await DurableFiles.readJSONLReporting(archivePath) }
-        catch { return ([], "I couldn't read desk/desk_archive.jsonl. \(error.localizedDescription)") }
-        let records = rows.compactMap(ArchiveRecord.fromJSON)
-        let unread = report.physicalLineCount - records.count
-        guard unread > 0 else { return (records, nil) }
-        let count = unread == 1 ? "one row" : "\(unread) rows"
-        return (records, "I couldn't read \(count) in desk/desk_archive.jsonl. Totals cover readable rows only.")
+    private func archiveLines() throws -> [Data] {
+        do { return DurableFiles.physicalJSONLLines(try Data(contentsOf: archivePath)) }
+        catch CocoaError.fileReadNoSuchFile { return [] }
     }
 
-    public func archivedRecords() async throws -> [ArchiveRecord] {
-        let reading = await archiveReading()
-        if let issue = reading.issue { throw PersistenceCoreError.ioFailure(issue) }
-        return reading.records
+    private static func archiveRecord(_ line: Data) -> ArchiveRecord? {
+        guard let _ = try? UTF8Span(validating: line.span) else { return nil }
+        return (try? JSONValue.parse(line)).flatMap(ArchiveRecord.fromJSON)
+    }
+
+    package struct ArchiveReading: Sendable {
+        package let rows: [ArchiveRecord?]
+        package let issue: String?
+        package let unread: [Data]
+        package var records: [ArchiveRecord] { rows.compactMap { $0 } }
+    }
+
+    @concurrent package func readArchive() async throws -> ArchiveReading {
+        let lines = try archiveLines(), rows = lines.map(Self.archiveRecord)
+        let missing = rows.indices.filter { rows[$0] == nil }
+        guard let first = missing.first else { return ArchiveReading(rows: rows, issue: nil, unread: []) }
+        let count = missing.count == 1 ? "row \(first + 1)" : "\(missing.count) rows starting at row \(first + 1)"
+        return ArchiveReading(rows: rows, issue: "I couldn't read \(count) in desk/desk_archive.jsonl.", unread: missing.map { lines[$0] })
+    }
+
+    package func archiveReading() async -> ArchiveReading {
+        do { return try await readArchive() }
+        catch { return ArchiveReading(rows: [], issue: "I couldn't read desk/desk_archive.jsonl. \(error.localizedDescription)", unread: []) }
     }
 
     package func archivedRecord(_ handle: String) async throws -> ArchiveRecord? {
@@ -208,14 +227,17 @@ extension DeskStore {
             }
             if status.isTerminal {
                 try rejectTerminalParentWithOpenDescendant(op.handle, in: state)
-            } else if let item = state.items.first(where: { $0.handle == op.handle }),
-                      let parent = item.parent,
-                      let terminal = terminalAncestor(startingAt: parent, in: state) {
-                throw DeskError.nonTerminalStatusRefusedTerminalAncestor(
-                    handle: op.handle,
-                    ancestorHandle: terminal.handle
-                )
+            } else if var item = state.items.first(where: { $0.handle == op.handle }) {
+                if let parent = item.parent, let terminal = terminalAncestor(startingAt: parent, in: state) {
+                    throw DeskError.nonTerminalStatusRefusedTerminalAncestor(handle: op.handle, ancestorHandle: terminal.handle)
+                }
+                if item.status.isTerminal {
+                    item.status = status
+                    try DeskSequencing.validateDependencies(of: item, in: state)
+                }
             }
+        case let .setBlockedOn(handles):
+            try validateBlockedOn(handle: op.handle, proposed: handles, in: state)
         case .vetoPursuit:
             try rejectTerminalParentWithOpenDescendant(op.handle, in: state)
         case .closeItem:

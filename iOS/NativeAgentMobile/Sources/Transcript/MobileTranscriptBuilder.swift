@@ -58,7 +58,7 @@ struct MobileTranscriptRow: TranscriptRow, Hashable {
         else { return TranscriptRowFace(seat: .left, words: content, quiet: true) }
         guard drawn.seat == .right else { return drawn }
         if phoneOnly, drawn.tag == MobileTranscriptPreparation.phoneTag { drawn.tag = nil }
-        if !phoneOnly, isLocal { drawn.tag = MobileTranscriptPreparation.phoneTag }
+        if !phoneOnly, isLocal { drawn.tag = MobileTranscriptPreparation.localTag }
         return drawn
     }
 
@@ -167,6 +167,7 @@ enum MobileTranscriptPreparation {
     private static let picturesDecodedAhead = 12
     private struct Picture { let base64: String?; let image: UIImage; let isDecoded: Bool }
     static let phoneTag = TranscriptRowFace.Tag(symbol: "iphone", label: "iPhone", automated: false)
+    static let localTag = TranscriptRowFace.Tag(symbol: PhoneDevice.symbol, label: PhoneDevice.name, automated: false)
     struct Prepared: Sendable {
         var input: TranscriptPressInput<MobileTranscriptRow>
         var attachments: TranscriptAttachmentData
@@ -220,6 +221,9 @@ enum MobileTranscriptPreparation {
                                                       link: input.isLoadingHistory ? nil : .olderHistory)] : []
         let came = MobileTranscriptSince.came(input.since, rows: rows, messages: messages, doings: input.doings,
                                                 live: input.liveMessageID?.uuidString)
+        for row in rows where row.role == "user" {
+            if let under = row.face?.under { after[row.id, default: []] += under.flatMap(\.blocks) }
+        }
         for (row, lines) in came.blocks { after[row, default: []] += lines }
         var data = TranscriptAttachmentData(messages: messages,
             rowContent: Dictionary(rows.map { ($0.id, $0.content) }, uniquingKeysWith: { _, latest in latest }),
@@ -349,6 +353,27 @@ final class MobileTranscriptPress {
     static let shared = MobileTranscriptPress()
     let press = TranscriptPress<MobileTranscriptRow>()
     let frames = MobileTranscriptFrames()
+    private var recent: [String] = []
+
+    private init() {
+        Task {
+            for await level in MemoryPressureSense.changes where level != .normal {
+                recent.removeAll()
+                await press.forgetSessions(except: [])
+            }
+        }
+    }
+
+    func opened(_ session: String) {
+        recent.removeAll { $0 == session }
+        recent.append(session)
+        if recent.count > 2 { recent.removeFirst() }
+    }
+
+    func close(_ reader: UUID) async {
+        await press.remove(reader: reader)
+        await press.forgetSessions(except: MemoryPressureSense.isShort ? [] : Set(recent))
+    }
 }
 
 @MainActor

@@ -133,11 +133,12 @@ struct FaceRowControl: View {
     var body: some View {
         if let text = control.text {
             FaceFieldInput.line(plan.label, placeholder: control.placeholder ?? "", text: Binding(
-                get: { act.session.drafts.value(act.key, seed: text) }, set: { act.session.drafts.set($0, for: act.key, baseline: text) }))
+                get: { act.session.drafts.value(act.key, seed: text) }, set: { act.session.drafts.set($0, for: act.key, baseline: text,
+                    origin: .init(revision: nil, showing: control.call?.paneShowing)) }))
                 .frame(maxWidth: .infinity).focused(act.focus, equals: .control(act.item))
                 .onSubmit {
                     let value = act.session.drafts.value(act.key, seed: text)
-                    act.submit("set", value, control.settingCall(value))
+                    act.set(value, control)
                     act.focus.wrappedValue = nil
                 }
         } else if let number = control.number {

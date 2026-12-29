@@ -22,6 +22,7 @@ final class PhoneSenses: NSObject, @preconcurrency CLLocationManagerDelegate {
         didSet { SharedChatInbox.sharesPicturePlace = enabled.contains(.location) }
     }
     var errorMessage: String?
+    private(set) var setups: [PhoneSenseEvent.Source: PhoneSenseEvent.Setup] = [:]
     @ObservationIgnored private var state = State()
     @ObservationIgnored private var underway = 0
     @ObservationIgnored var told: [PhoneSenseEvent]?
@@ -35,13 +36,19 @@ final class PhoneSenses: NSObject, @preconcurrency CLLocationManagerDelegate {
     @ObservationIgnored private var setupReadAt: Date?
     @ObservationIgnored private var focusAuthorization: Task<Void, Never>?
     @ObservationIgnored private lazy var bodyReadings = PhoneBodyReadings(owner: self)
-    @ObservationIgnored private(set) var restorationTask: Task<Void, Never>?
+    @ObservationIgnored private var restoring: Task<Void, Never>?
 
     private override init() {
         super.init()
         location.delegate = self
+    }
+
+    var restorationTask: Task<Void, Never>? {
+        guard !available else { return nil }
+        if let restoring { return restoring }
         let file = file
-        restorationTask = Task {
+        let task = Task {
+            defer { restoring = nil }
             do {
                 state = try await Task.detached(priority: .utility) {
                     let data: Data
@@ -49,20 +56,25 @@ final class PhoneSenses: NSObject, @preconcurrency CLLocationManagerDelegate {
                     catch CocoaError.fileReadNoSuchFile { return State() }
                     return try JSONDecoder().decode(State.self, from: data)
                 }.value
-                enabled = state.enabled; available = true
+                enabled = state.enabled
+                available = true
+                errorMessage = nil
+                if underway == 0 { wake() }
             } catch {
-                enabled = []
-                errorMessage = "Phone senses could not be read: \(error.localizedDescription)"
+                errorMessage = "I couldn’t read your phone senses. Unlock this \(PhoneDevice.name) and try again."
             }
         }
+        restoring = task
+        return task
     }
 
     private func enqueue(_ body: @escaping @MainActor () async throws -> Void) -> Task<Void, Never> {
+        let restoration = restorationTask
         let previous = work
         underway += 1
         let next = Task {
             await previous?.value
-            await restorationTask?.value
+            await restoration?.value
             if available {
                 do { try await body() }
                 catch { errorMessage = "Phone senses are waiting: \(error.localizedDescription)" }
@@ -91,7 +103,7 @@ final class PhoneSenses: NSObject, @preconcurrency CLLocationManagerDelegate {
             try authority.check(raising: value && !self.state.enabled.contains(source))
             if value {
                 guard self.pairing != nil && iCloudBridge.shared.usesCloudKitDeviceTransport else {
-                    self.errorMessage = "Pair this phone with the Mac over CloudKit before sharing a phone sense."; return
+                    self.errorMessage = "Pair this \(PhoneDevice.name) with the Mac over CloudKit before sharing a phone sense."; return
                 }
                 try await self.reconcilePairing()
             }
@@ -126,7 +138,7 @@ final class PhoneSenses: NSObject, @preconcurrency CLLocationManagerDelegate {
             catch { errorMessage = error.localizedDescription; return }
             let status = await INFocusStatusCenter.default.requestAuthorization()
             if enabled.contains(.focus), status != .authorized {
-                errorMessage = "Focus is unknown. Allow Focus Status in iPhone Settings to share it."
+                errorMessage = "Focus is unknown. Allow Focus Status in \(PhoneDevice.name) Settings to share it."
             }
             wake()
         }
@@ -134,7 +146,7 @@ final class PhoneSenses: NSObject, @preconcurrency CLLocationManagerDelegate {
 
     var settingControls: [PhoneLocalSetting] {
         PhoneSenseEvent.Source.allCases.filter { $0 != .places }.map { source in
-            PhoneLocalSetting(id: "phone.senses.\(source.rawValue)", label: "iPhone \(source.title)", type: "boolean",
+            PhoneLocalSetting(id: "phone.senses.\(source.rawValue)", label: "\(PhoneDevice.name) \(source.title)", type: "boolean",
                 read: { try self.settingEnabled(source) ? "true" : "false" }, write: { value, authority in
                     let wanted = try PhoneLocalSetting.boolean(value)
                     if try self.settingEnabled(source) == wanted { return }
@@ -147,13 +159,12 @@ final class PhoneSenses: NSObject, @preconcurrency CLLocationManagerDelegate {
     }
     private func settingEnabled(_ source: PhoneSenseEvent.Source) throws -> Bool {
         guard available else {
-            throw PhoneLocalSetting.failure((errorMessage ?? "Phone senses storage is not ready.")
-                + " Repair phone-senses.json in the iPhone app data, then reopen NativeAgent Settings → Phone senses.")
+            throw PhoneLocalSetting.failure(errorMessage ?? "I can’t read your phone senses yet. Unlock this \(PhoneDevice.name) and try again.")
         }
         return enabled.contains(source)
     }
 
-    func wake() { enqueue { try await self.sample() } }
+    func wake() { _ = enqueue { try await self.sample() } }
 
     private func reconcilePairing() async throws {
         guard let store = iCloudBridge.shared.pairingStore else {
@@ -177,10 +188,12 @@ final class PhoneSenses: NSObject, @preconcurrency CLLocationManagerDelegate {
            CLLocationManager.significantLocationChangeMonitoringAvailable() {
             location.startMonitoringSignificantLocationChanges()
         } else { location.stopMonitoringSignificantLocationChanges() }
-        for source in PhoneSenseEvent.Source.allCases {
-            let setup = source == .places ? PhonePlaces.shared.senseSetup : setup(for: source)
-            try await record(source, value: "setup", setup: setup)
+        let sampled = PhoneSenseEvent.Source.allCases.map { source in
+            (source, source == .places ? PhonePlaces.shared.senseSetup : setup(for: source))
         }
+        let current = Dictionary(uniqueKeysWithValues: sampled)
+        if current != setups { setups = current }
+        for (source, setup) in sampled { try await record(source, value: "setup", setup: setup) }
         setupReadAt = Date()
         if state.enabled.contains(.focus) {
             let center = INFocusStatusCenter.default
@@ -211,7 +224,7 @@ final class PhoneSenses: NSObject, @preconcurrency CLLocationManagerDelegate {
             let permission = Self.motionPermission(status)
             return .init(enabled: on, required: "Motion & Fitness", permission: permission,
                 missing: (on ? [] : ["turn on Motion in NativeAgent Settings → Phone senses"])
-                    + (status == .authorized ? [] : ["allow Motion & Fitness in iPhone Settings"])
+                    + (status == .authorized ? [] : ["allow Motion & Fitness in \(PhoneDevice.name) Settings"])
                     + (CMMotionActivityManager.isActivityAvailable() ? [] : ["motion activity unavailable on this device"]))
         }
         if source == .focus {
@@ -225,14 +238,14 @@ final class PhoneSenses: NSObject, @preconcurrency CLLocationManagerDelegate {
             }
             return .init(enabled: on, required: "Focus Status", permission: permission,
                 missing: (on ? [] : ["turn on Focus in NativeAgent Settings → Phone senses"])
-                    + (status == .authorized ? [] : ["allow Focus Status in iPhone Settings"]))
+                    + (status == .authorized ? [] : ["allow Focus Status in \(PhoneDevice.name) Settings"]))
         }
         if source == .location {
             let authorization = locationAuthorization
             return .init(enabled: on, locationAuthorization: authorization,
                 missing: (on ? [] : ["turn on Location in NativeAgent Settings → Phone senses"])
-                    + (authorization == .always ? [] : ["allow Location Always in iPhone Settings → Apps → NativeAgent"]),
-                detail: "Last known position when iOS wakes the app or the phone moves about 500 m, and where a photo the user chooses to send was taken; no live tracking.")
+                    + (authorization == .always ? [] : ["allow Location Always in \(PhoneDevice.name) Settings → Apps → NativeAgent"]),
+                detail: "Last known position when iOS wakes the app or the \(PhoneDevice.name) moves about 500 m, and where a photo the user chooses to send was taken; no live tracking.")
         }
         return bodyReadings.setup(for: source, enabled: on)
     }
@@ -266,7 +279,7 @@ final class PhoneSenses: NSObject, @preconcurrency CLLocationManagerDelegate {
     }
 
     func observed(_ source: PhoneSenseEvent.Source, value: String, summary: String? = nil, pairing key: String?, at: Date) {
-        enqueue {
+        _ = enqueue {
             guard key == self.pairing, self.state.enabled.contains(source) else { return }
             try await self.record(source, value: value, at: at, summary: summary)
         }
@@ -277,7 +290,7 @@ final class PhoneSenses: NSObject, @preconcurrency CLLocationManagerDelegate {
         guard CMMotionActivityManager.isActivityAvailable(),
               CMMotionActivityManager.authorizationStatus() == .authorized
                 || (allowPrompt && CMMotionActivityManager.authorizationStatus() == .notDetermined) else {
-            enqueue {
+            _ = enqueue {
                 guard self.state.enabled.contains(.motion) else { return }
                 try await self.record(.motion, value: "unknown")
             }
@@ -314,12 +327,14 @@ final class PhoneSenses: NSObject, @preconcurrency CLLocationManagerDelegate {
             Task { @MainActor in
                 guard self.motionQuery == query else { return }
                 self.motionQuery = nil
-                self.enqueue {
+                _ = self.enqueue {
                     guard self.state.enabled.contains(.motion), self.pairing == key else { return }
                     if let failure { self.errorMessage = "Phone motion unavailable: \(failure)" }
                     try await self.record(.motion, value: value, at: end, confidence: reportedConfidence,
                                           activityStartedAt: startedAt, activityUnderwayAt: underwayAt)
-                    try await self.record(.motion, value: "setup", setup: self.setup(for: .motion))
+                    let setup = self.setup(for: .motion)
+                    if self.setups[.motion] != setup { self.setups[.motion] = setup }
+                    try await self.record(.motion, value: "setup", setup: setup)
                 }
             }
         }
@@ -341,7 +356,9 @@ final class PhoneSenses: NSObject, @preconcurrency CLLocationManagerDelegate {
             activityUnderwayAt: activityUnderwayAt, summary: summary, locationFix: locationFix)
         guard event.isValid else { throw DeviceSyncError.underlying(message: "Invalid \(source.title) evidence was not kept.") }
         try await save { state in
-            if event.isMovement, previous.map({ !$0.isMovement || !Calendar.current.isDate($0.timestamp, inSameDayAs: at) }) ?? true { state.moved = Self.beginnings(state.moved ?? [], then: event) }
+            if let began = event.movementBeganAt, previous?.movementBeganAt != began {
+                state.moved = Self.beginnings(state.moved ?? [], then: event)
+            }
             state.latest[slot] = event
         }
     }
@@ -351,7 +368,10 @@ final class PhoneSenses: NSObject, @preconcurrency CLLocationManagerDelegate {
     }
 
     private static func beginnings(_ moved: [PhoneSenseEvent], then event: PhoneSenseEvent) -> [PhoneSenseEvent] {
-        let today = moved.filter { Calendar.current.isDate($0.timestamp, inSameDayAs: event.timestamp) } + [event]
+        guard let began = event.movementBeganAt else { return moved }
+        let today = moved.filter { item in
+            item.movementBeganAt.map { Calendar.current.isDate($0, inSameDayAs: began) } == true
+        } + [event]
         return today.count > 16 ? [today[0]] + today.suffix(15) : today
     }
 
@@ -382,10 +402,24 @@ struct PhoneSensesSettings: View {
         FaceView(face: face, door: door, session: session).task { senses.wake() }
     }
     private var face: PartFace {
+        var needsAccess = false
         var rows = senses.settingControls.map { control -> PartFace.Row in
             let row = control.row()
-            return .init(id: control.id, title: control.label, detail: row.unavailableReason ?? description(control.id),
+            var detail = row.unavailableReason ?? description(control.id)
+            if let source = PhoneSenseEvent.Source(rawValue: String(control.id.dropFirst("phone.senses.".count))),
+               [PhoneSenseEvent.Source.motion, .focus, .location, .music, .photos].contains(source), let setup = senses.setups[source] {
+                detail += "\n\(setup.required) — \(setup.permission)."
+                if setup.enabled == true, !setup.missing.isEmpty {
+                    detail += " " + setup.missing.joined(separator: ", ") + "."
+                    needsAccess = true
+                }
+            }
+            return .init(id: control.id, title: control.label, detail: detail,
                 control: row.value.map { .init(on: $0 == "true", call: .init("phone.sense.set", ["id": .string(control.id)])) })
+        }
+        if needsAccess {
+            rows.append(.init(id: "access", title: "Check access for enabled senses.",
+                actions: [.init(id: "open", label: "Open \(PhoneDevice.name) Settings", call: .init("phone.settings.open"))]))
         }
         if let error = senses.errorMessage { rows.append(.init(id: "error", title: error, tone: .failed)) }
         return .init(sections: [.init(id: "senses", title: "Phone senses", footer: """
@@ -397,8 +431,12 @@ struct PhoneSensesSettings: View {
             """, rows: rows)])
     }
     private var door: ClosureFaceDoor {
-        ClosureFaceDoor(open: { _ in }, waitingOn: "this iPhone's sense preferences") { submission in
+        ClosureFaceDoor(open: { _ in }, waitingOn: "this \(PhoneDevice.name)'s sense preferences") { submission in
             do {
+                if submission.expectedCall.action == "phone.settings.open" {
+                    if !submission.checking { try await PhoneLocalSetting.openSettings() }
+                    return .init(effects: .none, accepted: true)
+                }
                 guard let id = submission.expectedCall.args["id"]?.stringValue,
                       let control = senses.settingControls.first(where: { $0.id == id }), let write = control.write else {
                     throw PhoneLocalSetting.refusal("Read the phone sense before changing it.")
@@ -417,7 +455,7 @@ struct PhoneSensesSettings: View {
     }
     private func description(_ id: String) -> String {
         switch id {
-        case "phone.senses.motion": "Reads whether you're still, walking, running, cycling or driving, and how sure it is. Requires Motion & Fitness access."
+        case "phone.senses.motion": "Reads whether you're still, walking, running, cycling or in a vehicle, and how sure it is. Requires Motion & Fitness access."
         case "phone.senses.focus": "Reads Focus on, off or unknown, without its name. Requires Focus Status access."
         case "phone.senses.charging": "Reads charging and whether it is night. Sleep is only an inference, never a fact."
         case "phone.senses.battery": "Reads the battery percentage. Earlier percentages can stay on your Mac."
@@ -427,7 +465,7 @@ struct PhoneSensesSettings: View {
             "Reads whether Music is playing, with song title and artist, never audio. Earlier songs can stay on your Mac. Requires Media & Apple Music access."
         case "phone.senses.location":
             """
-            Reads where this phone last was, coordinates included. That reaches the AI provider only when your agent looks it up. While this is on, \
+            Reads where this \(PhoneDevice.name) last was, coordinates included. That reaches the AI provider only when your agent looks it up. While this is on, \
             a photo you choose also says where it was taken, and that goes to the AI provider with the photo. No live tracking.
             """
         case "phone.senses.photos": "Reads only today's visible photo count; Limited Access counts your selection, never images."

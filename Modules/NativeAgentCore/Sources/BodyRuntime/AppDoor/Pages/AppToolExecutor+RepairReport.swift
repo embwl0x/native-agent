@@ -1,4 +1,3 @@
-import CryptoKit
 import Foundation
 import MindCore
 import NativeAgentCore
@@ -29,7 +28,7 @@ extension AppToolExecutor {
         }
         try Task.checkCancellation()
         let words = NativeAppSecretRedactor.redactText(problem)
-        let fingerprint = SHA256Hex.encode(SHA256.hash(data: Data(words.utf8)).prefix(16))
+        let fingerprint = SHA256Hex.of(utf8: words, prefixBytes: 16)
         do {
             try await Attention.postChecked(Happening(.body, subject: "run-blocked:" + owner, door: "stem", who: "self",
                 words: owner + " says it cannot go on: " + words, once: "run-blocked:" + turn.id + ":" + fingerprint,

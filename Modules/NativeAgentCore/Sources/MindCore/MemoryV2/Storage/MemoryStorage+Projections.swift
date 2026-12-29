@@ -128,14 +128,6 @@ extension MemoryStorage {
         }
     }
 
-    func pokeSpotlight(_ stored: StoredMemory) {
-        guard let hook = spotlightHook else { return }
-        _ = enqueueSpotlightProjection {
-            guard let (current, removed) = await self.currentProjection(stored) else { return }
-            await hook(current, removed)
-        }
-    }
-
     func enqueueSpotlightProjection<Result: Sendable>(
         _ operation: @escaping @Sendable () async throws -> Result
     ) -> Task<Result, Error> {
@@ -203,7 +195,14 @@ extension MemoryStorage {
     func pokeProjectionHooks(_ rows: [StoredMemory], deleted: Bool = false) async {
         guard !rows.isEmpty else { return }
         invalidateRecallCache()
-        for row in rows { pokeSpotlight(row) }
+        if let hook = spotlightHook {
+            _ = enqueueSpotlightProjection {
+                for row in rows {
+                    guard let (current, removed) = await self.currentProjection(row) else { continue }
+                    await hook(current, removed)
+                }
+            }
+        }
         if !projectionsClosed {
             knowledgeGraphChanged = true
             scheduleKnowledgeGraph()

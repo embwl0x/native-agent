@@ -187,7 +187,7 @@ extension CognitiveSubstrate {
     private static func namedWord(_ name: CognitiveAffectState.NamedFeeling.Name, contradicts: Set<String>) -> FeltWord {
         FeltWord(
             name: name.rawValue,
-            minIntensity: defaultDynamics.feltIntensityFloor,
+            minIntensity: PersonalityDynamicsConfiguration.default.feltIntensityFloor,
             pick: { signals in
                 guard let feeling = signals.namedFeeling,
                       feeling.name == name, feeling.strength >= Self.namedFeelingFloor else { return 0 }
@@ -436,25 +436,6 @@ extension CognitiveSubstrate {
             frameAxis: .nightliness
         ),
     ]
-
-    public enum FeltMode: String, Sendable {
-        case seeking, care, play, repair, bracing, grief, frustration
-    }
-
-    public static func feltMode(
-        _ s: FeltSignals,
-        intensityFloor: Double = defaultDynamics.feltIntensityFloor
-    ) -> FeltMode? {
-        guard feltIntensity(s) >= intensityFloor else { return nil }
-        if s.valence <= -0.5, s.arousal <= 0.30 { return .grief }
-        if s.valence < -0.15, s.arousal >= 0.45, s.read(.pressure) >= 0.4 { return .frustration }
-        if s.tension >= 0.5, s.valence <= 0.05 { return .bracing }
-        if s.read(.pressure) >= 0.5, s.valence < 0 { return .repair }
-        if s.valence >= 0.2, s.arousal >= 0.5, s.read(.warmth) >= 0.5 { return .play }
-        if s.read(.warmth) >= 0.65, s.arousal <= 0.40 { return .care }
-        if s.read(.curiosity) >= 0.55, s.valence >= 0 { return .seeking }
-        return nil
-    }
 
     public static func feltFamilySign(_ family: String) -> Int {
         if family.hasPrefix("pos_") { return 1 }

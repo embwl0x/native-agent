@@ -105,7 +105,6 @@ extension NativeAgentEngine {
             ModuleLog.app("[quit] dependencies retained: admitted-turn observation unavailable")
             return false
         }
-        async let chrome: Void = quitDrained("Chrome") { await NativeAgentEngine.live.chrome.stop() }
         async let chromeNews: Void = quitDrained("Chrome news") { await NativeChromeNews.shared.shutdown() }
         async let senses: Void = quitDrained("senses") { await shutdownSenses() }
         async let programs: Void = quitDrained("resident programs") { await OwnedProgramRunner.endResidents() }
@@ -115,7 +114,9 @@ extension NativeAgentEngine {
         async let promoter: Void = quitDrained("memory promoter shutdown") { await AdaptiveMemoryPromoter.shared.shutdown() }
         async let projections: Void = quitDrained("memory projections") { await MemoryStore.shared.shutdownProjections() }
         async let trace: Void = quitDrained("trace") { await NativeAgentEngine.live.trace.stop() }
-        _ = await (chrome, chromeNews, senses, programs, acp, context, embeddings, promoter, projections, trace)
+        _ = await (chromeNews, senses)
+        await quitDrained("Chrome") { await NativeAgentEngine.live.chrome.stop() }
+        _ = await (programs, acp, context, embeddings, promoter, projections, trace)
         await quitDrained("organ beats") { await BackgroundLoopLifetimes.shared.joinPendingOrganPulses() }
         await quitDrained("post-retirement sense news handoffs") { await SenseNewsBoard.shared.closeAttentionDrain() }
         await quitDrained("post-retirement attention posts") { await Attention.joinPendingPosts() }

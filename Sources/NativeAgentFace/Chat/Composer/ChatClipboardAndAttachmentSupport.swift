@@ -101,7 +101,6 @@ extension NativeAgentShared.ChatAttachmentTypeResolver {
     static func attachPicture(_ picture: FaceAttachment, to appModel: AppModel, sessionId: String) -> String {
         if picture.local != nil {
             appModel.chatPendingAttachments[sessionId, default: []].append(picture)
-            appModel.picture.keepWords(in: sessionId)
             return picture.id
         }
         var held = picture
@@ -127,12 +126,14 @@ extension NativeAgentShared.ChatAttachmentTypeResolver {
     }
 
     @MainActor
+    @discardableResult
     static func attachLocalFile(
         _ url: URL, to appModel: AppModel, sessionId: String
-    ) {
+    ) -> String {
         let kind = anyTypeAndMime(forExtension: url.pathExtension)
         let held = appModel.holdChatAttachment(name: url.lastPathComponent, mimeType: kind.mime, in: sessionId)
         prepareLocalFile(url, held: held, appModel: appModel, sessionId: sessionId)
+        return held
     }
 
     @MainActor

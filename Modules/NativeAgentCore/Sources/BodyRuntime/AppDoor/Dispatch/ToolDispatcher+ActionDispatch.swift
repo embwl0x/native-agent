@@ -6,7 +6,16 @@ import NativeAgentShared
 import PersistenceCore
 import DeskCore
 import MindCore
-// Blueprint: | `ToolDispatcher+ActionDispatch.swift` | Normalized execution, results and part-write receipts |
+// Blueprint: | `ToolDispatcher+ActionDispatch.swift` | Consume exact admission before running the bound handler or scoped courier |
+
+extension SecurityToolAdmission {
+    func requireAllowed(_ normalized: [String: JSONValue]) throws {
+        let envelope = try decision(for: normalized)
+        guard envelope.decision == .allow, envelope.allowed, !envelope.requiresApproval else {
+            throw ToolFailureError(envelope.primaryReason, effects: .none, owner: "tool admission", status: .refused)
+        }
+    }
+}
 
 extension ToolDispatcher {
     static func withWebScheme(_ raw: String) -> String {
@@ -32,17 +41,35 @@ extension ToolDispatcher {
         if let appEnvironment {
             return try await appEnvironment.executeAdmitted(consume admission, client: self, invocation: invocation)
         }
+        return try await dispatchAdmitted(consume admission, invocation: invocation, app: nil)
+    }
+
+    func dispatchAdmitted(_ admission: consuming SecurityToolAdmission, invocation: ChatToolInvocation,
+        app: (environment: AppActionEnvironment, execution: AppActionExecution)?) async throws -> JSONValue {
         let (tool, input, surface, turn) = (admission.tool, admission.input, admission.surface, admission.turn)
         return try await withToolArguments(turn: turn, invocation: invocation, tool: tool, input: input, surface: surface) { input, invocation in
-            _ = try admission.decision(for: input)
+            try admission.requireAllowed(input)
+            if let app {
+                var execution = app.execution
+                execution.invocation = invocation
+                return try await app.environment.runWithProgramHost(client: self, tool: tool, input: input, surface: surface, turn: turn,
+                    execution: execution) { callTurn, invocation in
+                    try await self.runHandler(turn: callTurn, invocation: invocation, tool: tool, input: input, surface: surface)
+                }
+            }
             return try await MacAppActGate.withAdmission(origin: .currentTurn(turn: turn, surface: surface), dataRoot: dataRoot, turn: turn,
                 context: invocation.macContext(dataRoot: dataRoot)) { turn, context in
-                ChatToolOutcome.normalizedFailure(try await dispatchAdmitted(turn: turn, invocation: invocation.serving(mac: context),
+                ChatToolOutcome.normalizedFailure(try await runHandler(turn: turn, invocation: invocation.serving(mac: context),
                     tool: tool, input: input, surface: surface), tool: tool, throughAppDoor: invocation.appDoor != nil)
             }
         }
     }
-    func dispatchAdmitted(turn: Turn, invocation: ChatToolInvocation, tool requestedTool: String, input rawInput: [String: JSONValue],
+
+    func dispatchCourier(_ call: consuming DesktopConversationTools.ScopedCall, turn: Turn, invocation: ChatToolInvocation) async throws -> JSONValue {
+        try await runHandler(turn: turn, invocation: invocation, tool: call.tool, input: call.input, surface: call.surface)
+    }
+
+    private func runHandler(turn: Turn, invocation: ChatToolInvocation, tool requestedTool: String, input rawInput: [String: JSONValue],
         surface: String) async throws -> JSONValue {
         let tool = CanonicalToolNameDispatcher.canonical(requestedTool)
         var input = rawInput
@@ -72,7 +99,6 @@ extension ToolDispatcher {
             deskState = state
             let handle = try resolveDeskHandle(input, in: state)
             input["handle"] = .string(handle)
-            if let refusal = try await deskHeld(handle) { return refusal }
         }
         if let appTools, executorDescriptors[tool] != nil {
             return try await dispatchContributedTool(appTools, turn: turn, invocation: invocation, tool: tool, input: input, surface: surface)
@@ -81,8 +107,10 @@ extension ToolDispatcher {
             return builderFullMacRequired(invocation: invocation, tool: tool, input: input)
         }
         if let descriptor = ActionCatalog.current.tools[tool] {
-            return try await descriptor.bound(input, invocation: invocation).run(ActionContext(client: self, turn: turn, invocation: invocation, tool: tool,
-                surface: surface, deskState: deskState, transportMetadata: input.filter { $0.key.hasPrefix("__") }))
+            do {
+                return try await descriptor.bound(input, invocation: invocation).run(ActionContext(client: self, turn: turn, invocation: invocation, tool: tool,
+                    surface: surface, deskState: deskState, transportMetadata: input.filter { $0.key.hasPrefix("__") }))
+            } catch let conflict as DeskHoldConflict { return conflict.refusal() }
         }
         return try await dispatchAuthoredPart(turn: turn, invocation: invocation, tool: tool, input: input, surface: surface)
     }
@@ -292,10 +320,10 @@ extension ToolDispatcher {
         if !missing.isEmpty { fields["not_covered"] = .string(missing.joined(separator: " ")) }
     }
 
-    func dispatchUserLocation(invocation: ChatToolInvocation) async throws -> JSONValue {
+    func dispatchUserLocation(invocation: ChatToolInvocation, device: String?) async throws -> JSONValue {
         let phoneWhy: String
         do {
-            if let fix = try PhoneSenseHistory.freshLocation(dataRoot) { return fix }
+            if let fix = try PhoneSenseHistory.freshLocation(dataRoot, device: device) { return fix }
             phoneWhy = "No fresh location from the enabled phone sense was held."
         } catch {
             phoneWhy = "Phone location could not be read: \(error.localizedDescription)."

@@ -1,3 +1,4 @@
+import NativeAgentShared
 import Foundation
 // Blueprint: | `PushReceiptLedger.swift` | On-device APNs delivery receipt recording |
 
@@ -52,7 +53,7 @@ enum PushReceiptLedger {
     static func load() -> Reading {
         do { return Reading(entries: try MobileLocalStorage.restore([PushReceiptEntry].self, key: key, defaults: .standard) ?? []) }
         catch { return Reading(entries: [], failure: """
-            Push receipt history could not be read: \(error.localizedDescription). Its saved bytes are retained; repair this iPhone's receipt storage before \
+            Push receipt history could not be read: \(error.localizedDescription). Its saved bytes are retained; repair this \(PhoneDevice.name)'s receipt storage before \
             recording further receipts.
             """) }
     }

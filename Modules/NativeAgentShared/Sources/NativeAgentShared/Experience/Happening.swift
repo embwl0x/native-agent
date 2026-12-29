@@ -206,6 +206,7 @@ public struct Thought: Codable, Sendable, Equatable {
     public var happenings: [String]
     public var through: [String]
     public var contributingDoors: [String]?
+    public var quietEvidence: String?
     public var kind: String
     public var session: String
     public var run: String?

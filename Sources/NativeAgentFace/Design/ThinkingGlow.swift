@@ -1,7 +1,7 @@
 import NativeAgentShared
 import SwiftUI
 
-// Blueprint: | `ThinkingGlow.swift` | `ThinkingGlow`: leaf-layer working shimmer and composer rim lit while the agent's activity thinks or acts (and, for the whole turn, writes), giving way when reply text begins, when it needs the user, stops or turns still |
+// Blueprint: | `ThinkingGlow.swift` | `ThinkingGlow`: visible leaf-layer working shimmer and composer rim lit while the agent's activity thinks or acts (and, for the whole turn, writes), giving way when reply text begins, when it needs the user, stops or turns still |
 
 struct ThinkingGlow: View {
     enum Kind { case shimmer, rim, workingRim }
@@ -10,14 +10,18 @@ struct ThinkingGlow: View {
     var sessionId: String? = nil
     var wholeTurn = false
     @Environment(AppModel.self) private var appModel: AppModel?
+    @Environment(\.faceDrawing) private var drawing
+    @Environment(\.chatStage) private var chatStage
 
     var body: some View {
+        if drawing.shown, chatStage.shown { glow }
+    }
+
+    private var glow: some View {
         let activity = appModel.flatMap { model in
             model.turnPart("agentActivity", for: sessionId ?? model.activeChatSessionId, AgentActivity.turn)
         } ?? AgentActivity(.rest)
-        TimelineView(activity.schedule) { context in
-            ThinkingGlowLayer(kind: kind, cornerRadius: cornerRadius, thinking: lit(activity.kind(at: context.date)))
-        }
+        return ThinkingGlowLayer(kind: kind, cornerRadius: cornerRadius, thinking: lit(activity.kind))
     }
 
     private func lit(_ activity: AgentActivity.Kind) -> Bool {
@@ -36,32 +40,12 @@ private struct ThinkingGlowLayer: View {
 
     @FacePreference(HazeColor.storageKey) private var hazeRaw = HazeColor.defaultValue.rawValue
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Environment(\.chatStage) private var chatStage
-    private var chatPageIsVisible: Bool { chatStage.shown }
-    @State private var shown = false
-    @State private var running = false
 
     var body: some View {
-        let active = thinking && chatPageIsVisible
-        Group {
-            if running { effect }
+        ZStack {
+            if thinking { effect.transition(.opacity) }
         }
-        .opacity(shown ? 1 : 0)
-        .onChange(of: active, initial: true) { _, now in
-            if now {
-                running = true
-                withAnimation(NativeAgentMotion.glowFadeCurve) { shown = true }
-            } else if !chatPageIsVisible {
-                shown = false
-                running = false
-            } else {
-                withAnimation(NativeAgentMotion.glowFadeCurve) {
-                    shown = false
-                } completion: {
-                    if !shown { running = false }
-                }
-            }
-        }
+        .animation(NativeAgentMotion.glowFadeCurve, value: thinking)
         .allowsHitTesting(false)
         .accessibilityHidden(true)
     }
@@ -279,6 +263,7 @@ struct HazeBottomGlow: View {
 }
 
 struct WorkingRim: View {
+    @Environment(\.faceDrawing) private var drawing
     fileprivate static let bleed: CGFloat = 6
     let cornerRadius: CGFloat
     @FacePreference(HazeColor.storageKey) private var hazeRaw = HazeColor.defaultValue.rawValue
@@ -287,7 +272,9 @@ struct WorkingRim: View {
     var body: some View {
         let haze = HazeColor(stored: hazeRaw)
         Group {
-            if reduceMotion {
+            if !drawing.shown {
+                Color.clear
+            } else if reduceMotion {
                 RoundedRectangle(cornerRadius: cornerRadius + 2, style: .continuous)
                     .strokeBorder(haze.edgeLight.opacity(0.42), lineWidth: 1.5)
                     .padding(-2)

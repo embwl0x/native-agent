@@ -31,7 +31,7 @@ struct AgentPage: View {
 
     private static var setup: [Place] {
         [page("providers", "Providers", "The models I think with"),
-         Place(id: "settings", title: "Settings", detail: "This iPhone, its link to your Mac, and the Mac's own settings",
+         Place(id: "settings", title: "Settings", detail: "This \(PhoneDevice.name), its link to your Mac, and the Mac's own settings",
                thing: PhoneThing(.settings(connection: false)))]
     }
 
@@ -40,11 +40,15 @@ struct AgentPage: View {
     }
 
     private static func own(_ placed: Set<String>) -> [Place] {
-        let sync = iCloudSyncEngine.shared
-        return sync.faces.keys.sorted().compactMap { id in
-            guard !placed.contains(id), AppDoorNames.ownPageRefusal(id) == nil, let face = sync.faces[id]?.face else { return nil }
-            return page(id, face.title.trimmedNonEmpty ?? id, face.line)
+        iCloudSyncEngine.shared.faces.keys.sorted().compactMap { id in
+            guard !placed.contains(id), AppDoorNames.ownPageRefusal(id) == nil else { return nil }
+            return ownPage(id)
         }
+    }
+
+    private static func ownPage(_ id: String) -> Place? {
+        guard let face = iCloudSyncEngine.shared.faces[id]?.face else { return nil }
+        return page(id, face.title.trimmedNonEmpty ?? id, face.line)
     }
 
     var body: some View {
@@ -101,7 +105,7 @@ struct AgentPage: View {
             case "power": sections.append(.init(id: block, title: "How I work",
                                                 footer: "These read from your Mac, so it has to be within reach.", rows: rows(Self.power)))
             default:
-                guard let page = SurfaceLayout.ownPage("more", block), let own = Self.own([]).first(where: { $0.id == page }) else { continue }
+                guard let page = SurfaceLayout.ownPage("more", block), let own = Self.ownPage(page) else { continue }
                 placed.insert(page)
                 sections.append(.init(id: block, rows: rows([own])))
             }

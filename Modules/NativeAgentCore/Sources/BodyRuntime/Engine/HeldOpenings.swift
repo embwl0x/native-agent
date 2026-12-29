@@ -56,8 +56,8 @@ public actor HeldOpenings {
             var found: String?
             while let words = self.words(session, id), words != found {
                 found = words
-                let laid = try? await LaidHistories.stand(session, reader: runner.history)
-                if atUsersDoor, !words.isEmpty, self.words(session, id) == words { await runner.engine.findAhead(words, after: laid, in: session) }
+                _ = try? await LaidHistories.stand(session, reader: runner.history)
+                if atUsersDoor, !words.isEmpty, self.words(session, id) == words { await runner.engine.findAhead(words, in: session) }
                 await moment
             }
             if held[session]?.id == id { held[session]?.reading = nil }

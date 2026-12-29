@@ -116,36 +116,37 @@ extension CognitiveSubstrate {
         try requireMindEpoch(epoch)
         guard configuration.enabled, tone != 0, weight > 0 else { return true }
         let previousDisposition = disposition
+        beginMaintenanceTransition()
+        defer { endMaintenanceTransition() }
+        let previousUndo = dispositionUndo
         let previousDreamNights = dreamDispositionNights
         let previousTransitions = dispositionTransitions
-        integrateDispositionInMemory(tone: tone, at: now, dreamNight: dreamNight, weight: weight, source: source)
+        nudgeDisposition(tone: tone, at: now, dreamNight: dreamNight, weight: weight, source: source)
         dirtyRevision &+= 1
         let written = disposition
         do {
-            try await persistArtifactChecked(
-                epoch: epoch,
-                kind: "disposition",
-                id: stableArtifactID("disposition"),
-                status: "current",
-                score: (written.valence + 1) / 2,
-                payload: dispositionArtifactPayload()
-            )
-            try await recordDispositionUndo(what: "undertone nudge: \(source)",
-                previous: .object([
-                    "valence": .double(previousDisposition.valence),
-                    "updatedAt": .double(previousDisposition.updatedAt.timeIntervalSince1970),
-                ]),
-                stamp: Self.undoStamp(written), epoch: epoch)
+            let at = dependencies.now()
+            try await persistArtifactTransition(epoch: epoch, artifacts: dispositionArtifacts(at: at), at: at)
+            try requireMindEpoch(epoch)
             return true
         } catch {
             try requireMindEpoch(epoch)
             guard disposition == written else { return false }
             disposition = previousDisposition
+            dispositionUndo = previousUndo
             dreamDispositionNights = previousDreamNights
             dispositionTransitions = previousTransitions
             if error is CognitiveWriteDiscarded { throw error }
             return false
         }
+    }
+
+    func nudgeDisposition(tone: Double, at now: Date, dreamNight: String? = nil, weight: Double, source: String) {
+        let previous = disposition
+        integrateDispositionInMemory(tone: tone, at: now, dreamNight: dreamNight, weight: weight, source: source)
+        dispositionUndo = .init(key: "disposition", what: TextClipping.prefixOrWhole("undertone nudge: \(source)", maxCharacters: 160),
+            previous: .object(["valence": .double(previous.valence), "updatedAt": .double(previous.updatedAt.timeIntervalSince1970)]),
+            stamp: Self.undoStamp(disposition), at: dependencies.now())
     }
 
     func integrateDispositionInMemory(
@@ -178,7 +179,7 @@ extension CognitiveSubstrate {
     }
 
     static func resolutionPatternDayKey(at now: Date) -> String {
-        String(format: "%.0f", (now.timeIntervalSince1970 / 86_400).rounded(.towardZero) + 0)
+        unsafe String(format: "%.0f", (now.timeIntervalSince1970 / 86_400).rounded(.towardZero) + 0)
     }
 
     func resolutionPatternHit(at now: Date, newerThan previousTick: Date?) -> ResolutionPatternHit? {

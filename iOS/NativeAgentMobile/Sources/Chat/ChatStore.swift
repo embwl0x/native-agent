@@ -16,19 +16,23 @@ final class ChatStore {
         errorBanner = nil
     }
     @ObservationIgnored var sharedInboxRequested = false
+    @ObservationIgnored var sharedPlacesWaiting: Set<String> = []
     @ObservationIgnored var sharedInboxImportTask: Task<Void, Never>?
     var outgoing: [OutgoingSend] = [] {
         didSet {
             heldChanged()
-            if sharedInboxRequested, outgoing.count < oldValue.count { importSharedItems() }
             scheduleQueuedSendDrain()
         }
     }
     var unsentSpeech: [UnsentSpeech] = [] {
         didSet { heldChanged() }
     }
+    var draftMembership = 0
     @ObservationIgnored var drafts: [ChatDraft] = [] {
-        didSet { heldChanged() }
+        didSet {
+            if drafts.count != oldValue.count { draftMembership += 1 }
+            heldChanged()
+        }
     }
     @ObservationIgnored var speakingDrafts: [(id: UUID, draft: ChatDraft)] = [] {
         didSet { heldChanged() }
@@ -41,6 +45,7 @@ final class ChatStore {
         didSet { heldChanged() }
     }
     @ObservationIgnored let heldFile: ChatHeldFile
+    @ObservationIgnored var installingHeld = false
     @ObservationIgnored var heldSaveScheduled = false
     var isRestored = false
     var restorationFailure: String?
@@ -68,19 +73,24 @@ final class ChatStore {
         }
     }
 
-    func stoppedReading(_ cut: HeardTo, at position: SpokenPosition, in place: ReadingPlace) {
+    func stoppedReading(_ cut: HeardTo, in place: ReadingPlace, pending: Bool = true) {
+        guard let position = cut.position else { return }
         finishedReading(cut.answer, in: place)
-        if let index = readingMarks.firstIndex(where: { $0.place == place && $0.pending }) { readingMarks[index].pending = false }
-        readingMarks.append(ReadingMark(place: place, cut: cut, position: position))
+        if pending, let index = readingMarks.firstIndex(where: { $0.place == place && $0.pending }) { readingMarks[index].pending = false }
+        readingMarks.append(ReadingMark(place: place, cut: cut.at(nil), position: position, pending: pending))
     }
 
     var sendProgress: [UUID: Int] = [:]
     var inFlightSends: [UUID: Task<Void, Never>] = [:]
     @ObservationIgnored var cloudRest: (until: Date, wake: Task<Void, Never>)?
     @ObservationIgnored var drainScheduled = false
+    @ObservationIgnored var waitingForRepairRead: String?
+    @ObservationIgnored var requestingStop: Set<String> = []
     var isLoadingHistory = false
     static weak var visibleStore: ChatStore?
-    static var inFront: String? { UIApplication.shared.applicationState == .active ? cleanSessionID(visibleStore?.selectedSessionID) : nil }
+    static var inFront: String? {
+        didSet { if oldValue != inFront { PhoneHand.shared.visibilityChanged() } }
+    }
 
     nonisolated static let nilQueueSessionKey = "__nativeagent_main_session__"
 
@@ -108,6 +118,7 @@ final class ChatStore {
         guard selectedSessionID != next else { return }
         ConversationShelf.shared.latest()
         selectedSessionID = next
+        if let next, sharedPlacesWaiting.contains(next) { importSharedItems() }
     }
 
     func markLocallyCreatedSession(_ value: String) {

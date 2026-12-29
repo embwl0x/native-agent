@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# Blueprint: | `script/release_github.sh` | GitHub release preflight and public update configuration |
 # One-command public NativeAgent release to GitHub Releases:
 # clean public source -> Developer ID/notarized app -> signed Sparkle feed ->
 # draft asset verification -> published release -> unauthenticated live fetch.
@@ -9,8 +10,7 @@ MODE="release"
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --preflight) MODE="preflight" ;;
-    --artifact-only) ;;
-    *) echo "usage: $0 [--preflight] [--artifact-only]" >&2; exit 2 ;;
+    *) echo "usage: $0 [--preflight]" >&2; exit 2 ;;
   esac
   shift
 done
@@ -53,15 +53,8 @@ if [[ "$PUBLIC_DEVICE_SYNC" == "cloudkit" ]]; then
     || note_failure "set NATIVEAGENT_RELEASE_ENTITLEMENTS to the maintainer CloudKit-only production entitlements."
   [[ -r "$PROVISIONING_PROFILE" ]] \
     || note_failure "set NATIVEAGENT_PROVISIONING_PROFILE to the matching Developer ID CloudKit profile."
-  if [[ ! -r "$PRODUCTION_CLOUDKIT_SCHEMA" ]]; then
-    note_failure "set NATIVEAGENT_PRODUCTION_CLOUDKIT_SCHEMA to a fresh production cktool export."
-  else
-    for required_type in NAChatMessage NANotification NAPairingDevice NAStatus; do
-      grep -Eq "^[[:space:]]*RECORD TYPE $required_type[[:space:]]*\\(" \
-        "$PRODUCTION_CLOUDKIT_SCHEMA" \
-        || note_failure "production CloudKit schema is missing $required_type."
-    done
-  fi
+  python3 "$ROOT/script/lib/cloudkit_schema.py" "$PRODUCTION_CLOUDKIT_SCHEMA" ||
+    note_failure "check NATIVEAGENT_PRODUCTION_CLOUDKIT_SCHEMA against a fresh production export."
 fi
 
 command -v gh >/dev/null 2>&1 || note_failure "GitHub CLI (gh) is required."

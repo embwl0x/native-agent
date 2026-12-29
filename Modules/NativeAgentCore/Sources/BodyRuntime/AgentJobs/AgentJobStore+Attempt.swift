@@ -6,7 +6,8 @@ struct JobHalted: Error, LocalizedError {
 }
 
 extension AgentJobStore {
-    func claim(_ id: String, _ next: AgentJob.Attempt, after: String?, session: String?, interrupted: Bool) throws {
+    @discardableResult
+    func claim(_ id: String, _ next: AgentJob.Attempt, after: String?, session: String?, interrupted: Bool) throws -> AgentJob {
         try update(id) { job in
             guard !job.state.isTerminal, let held = job.attempt, held.stop == nil else { throw JobHalted() }
             if held.id == next.id {
@@ -53,7 +54,12 @@ extension AgentJobStore {
             }
             if transcript, $0.attempt?.relay != nil {
                 $0.observeTranscript(outcome, report: report)
-                if $0.attempt?.relay?.reported != nil { return }
+                if $0.attempt?.relay?.reported != nil, !$0.state.isTerminal, $0.attempt?.stop == nil {
+                    if $0.ending == nil { $0.attempt?.ending = .init(outcome: .finished, theirs: false, at: Date()) }
+                    $0.attempt?.sight = nil
+                    $0.attempt?.background?.over()
+                    return
+                }
                 if $0.awaitingRelayReport {
                     switch outcome {
                     case .finished, .unknown: return
@@ -62,13 +68,26 @@ extension AgentJobStore {
                 }
             }
             guard !$0.state.isTerminal, let held = $0.attempt, held.ending == nil || held.interrupted else { return }
+            if held.stop != nil, held.ending == nil, held.background?.told != nil {
+                $0.attempt?.ending = .init(outcome: .finished, theirs: false, at: Date())
+                $0.attempt?.sight = nil
+                $0.attempt?.background?.over()
+                $0.report?.partial = nil
+                return
+            }
+            if outcome == .finished, held.background?.pending.isEmpty == false, held.stop == nil {
+                throw Failure(message: "The attempt still has background work.")
+            }
+            if outcome == .finished, !$0.isOwn, held.relay?.pending == nil, held.arrivedAt == nil { $0.received(at: Date()) }
             if unkept { $0.attempt?.unkept = true }
             if case .stopped = outcome, held.stopBy != nil { $0.attempt?.stop = held.stop ?? Date() }
-            if let report { $0.report = report }
+            if let report, held.relay?.reported == nil { $0.report = report }
             else if outcome == .finished, $0.report?.partial == true { $0.report = nil }
             switch outcome {
             case .unknown(_, let lost):
-                if let lost { $0.attempt?.sight = .init(why: lost, seen: seen ?? ($0.send == nil ? $0.updatedAt : nil)) }
+                if held.sight == nil {
+                    $0.attempt?.sight = .init(why: lost ?? .unreadable, seen: seen ?? $0.updatedAt)
+                }
                 return
             case .interrupted where held.stop != nil, .notSent where held.stop != nil:
                 let how = $0.stopAsker + (held.sent == nil ? " asked before anything was sent" : " asked, and its work ended")

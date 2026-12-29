@@ -2,7 +2,7 @@ import Foundation
 import SenseCore
 import NativeAgentCore
 import PersistenceCore
-// Blueprint: | `EngineBackgroundWorkPort+MaintenanceParts.swift` | Effect-free authored maintenance words, deadlines and trigger choices |
+// Blueprint: | `EngineBackgroundWorkPort+MaintenanceParts.swift` | Effect-free authored maintenance words, and whether the next copy is due |
 
 extension EngineBackgroundWorkPort {
     func assistanceCard(dataRoot: URL, input: JSONValue) async throws -> AssistanceCardContent {
@@ -10,14 +10,9 @@ extension EngineBackgroundWorkPort {
             origin: "maintenance:assistance-card", as: AssistanceCardContent.self)
     }
 
-    func backupDeadline(dataRoot: URL, input: JSONValue) async throws -> Double? {
+    func copyIsDue(dataRoot: URL, input: JSONValue) async throws -> Bool {
         try await maintenancePart(dataRoot: dataRoot, id: "backup-cadence", input: input,
-            origin: "maintenance:backup-cadence", as: Double?.self)
-    }
-
-    func backupTrigger(dataRoot: URL, input: JSONValue) async throws -> BackupTrigger {
-        try await maintenancePart(dataRoot: dataRoot, id: "backup-cadence", input: input,
-            origin: "maintenance:backup-cadence", as: BackupTrigger.self)
+            origin: "maintenance:backup-cadence", as: Bool.self)
     }
 
     private func maintenancePart<Value: Codable & Sendable>(dataRoot: URL, id: String, input: JSONValue,

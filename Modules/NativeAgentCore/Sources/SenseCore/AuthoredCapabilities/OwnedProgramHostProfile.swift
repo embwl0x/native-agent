@@ -26,7 +26,7 @@ public protocol OwnedProgramHostProfile: Sendable {
     func checkNotebook(_ value: Data?, keyedWrite: Bool) async throws
     func evidence(_ receipt: JSONValue) -> OwnedProgramReceiptEvidence
     func receiptField(_ key: String, in receipt: JSONValue) -> JSONValue?
-    func answer(_ receipt: JSONValue) -> JSONValue
+    func answer(_ receipt: JSONValue, read: Bool) -> JSONValue
     func answerForm(_ value: JSONValue, input: [String: JSONValue], read: Bool, flatContinuation: JSONValue?) -> OwnedProgramAnswerForm?
     func perform(_ input: [String: JSONValue], execution: OwnedProgramExecution) async -> JSONValue
     func validationPerform(_ input: [String: JSONValue], fixture: OwnedProgramFixtures, execution: OwnedProgramExecution) async -> JSONValue
@@ -75,7 +75,7 @@ extension OwnedProgramHostProfile {
 
     public var allowsNotebook: Bool { true }
     public func checkNotebook(_ value: Data?, keyedWrite: Bool) async throws {}
-    public func answer(_ receipt: JSONValue) -> JSONValue { receipt }
+    public func answer(_ receipt: JSONValue, read: Bool) -> JSONValue { receipt }
     public func answerForm(_ value: JSONValue, input: [String: JSONValue], read: Bool, flatContinuation: JSONValue?) -> OwnedProgramAnswerForm? { nil }
     public func validationPerform(_ input: [String: JSONValue], fixture: OwnedProgramFixtures, execution: OwnedProgramExecution) async -> JSONValue {
         await fixture.reply(input, execution: execution)

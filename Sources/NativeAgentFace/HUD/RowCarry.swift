@@ -59,7 +59,7 @@ final class RowCarry {
         let session = appModel.activeChatSessionId
         Task {
             do {
-                guard case .string(let id) = try FaceWindowReply.value(await appModel.client.act(.takeOut(session: session, address: address, title: title)))
+                guard case .string(let id) = try await appModel.client.act(.takeOut(session: session, address: address, title: title)).checkedValue()
                 else { throw PartCallError(code: "unexpected_face_reply", message: "The body did not name the view it took out.") }
                 var ask = ViewTakeOut.ask((session, id))
                 if let point {

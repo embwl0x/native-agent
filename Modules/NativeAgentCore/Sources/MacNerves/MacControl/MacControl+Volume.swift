@@ -7,7 +7,7 @@ extension MacControl {
     func handleVolume(_ body: [String: JSONValue]) async throws -> MacControlResult {
         let level = body["level"]?.integerValue.flatMap(Int.init(exactly:)), adjust = body["adjust"]?.integerValue.flatMap(Int.init(exactly:))
         let range = MacVolumeRequest.percentRange
-        guard !(level != nil && adjust != nil),
+        guard MacVolumeRequest.accepts(level: level != nil, adjust: adjust != nil),
               level.map({ range.contains($0) }) ?? true,
               adjust.map({ (-100...100).contains($0) }) ?? true else {
             throw MacControlError.missingField("level \(MacVolumeRequest.boundsText) or adjust −100–100, not both")

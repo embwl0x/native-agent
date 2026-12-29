@@ -58,7 +58,7 @@ enum MacSyncSnapshotIntegrity {
                     unreadable.append(filename)
                     continue
                 }
-                let actualDigest = digest(try VolumeIO.contents(of: url))
+                let actualDigest = SHA256Hex.of(try VolumeIO.contents(of: url))
                 guard actualDigest == expectedDigest.wire else {
                     mismatched.append(filename)
                     continue
@@ -74,9 +74,5 @@ enum MacSyncSnapshotIntegrity {
             mismatchedManagedFiles: mismatched.sorted(),
             unreadableManagedFiles: unreadable.sorted()
         )
-    }
-
-    static func digest(_ data: Data) -> String {
-        SHA256Hex.of(data)
     }
 }

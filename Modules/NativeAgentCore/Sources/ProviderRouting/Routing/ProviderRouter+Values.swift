@@ -34,29 +34,6 @@ extension ProviderRouter {
         }
         return (.object(models), .object(efforts), .object(tiers))
     }
-    nonisolated static func surfacesWithRetiredPicks(
-        _ models: JSONValue,
-        accountModels: [String: Set<String>] = [:],
-        dataRoot: URL = PersistenceCore.defaultDataRoot(),
-        routeForSurface: (String, String) -> String?
-    ) -> Set<String> {
-        guard case .object(let obj) = models else { return [] }
-        var retired: Set<String> = []
-        for (surface, value) in obj {
-            guard case .string(let model) = value,
-                  !model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { continue }
-            let route = routeForSurface(surface, model)
-            let carried = route.flatMap {
-                accountModels[$0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()]
-            }.map {
-                $0.contains(model.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
-            } ?? FirstPartyModelCatalog.routeCarries(model, providerID: route, dataRoot: dataRoot)
-            if !carried {
-                retired.insert(surface)
-            }
-        }
-        return retired
-    }
     nonisolated static func dropping(_ surfaces: Set<String>, from value: JSONValue) -> JSONValue {
         guard case .object(let obj) = value, !surfaces.isEmpty else { return value }
         return .object(obj.filter { !surfaces.contains($0.key) })
@@ -71,14 +48,12 @@ extension ProviderRouter {
         _ raw: String,
         model: String?,
         providerID: String? = nil,
-        supportedReasoningEfforts: [String]? = nil
+        supportedReasoningEfforts: [String]?
     ) throws -> String {
         let word = TextNormalization.trimmedLowercased(raw)
         let normalized = providerID == "deepseek" ? DeepSeekTransport.mappedEffort(word) : word
         guard let model, !model.isEmpty else { return normalized }
-        let supported = supportedReasoningEfforts
-            ?? FirstPartyModelCatalog.routeSupportedEfforts(model, providerID: providerID ?? "")
-        guard let supported else {
+        guard let supported = supportedReasoningEfforts else {
             throw ProviderRoutingError.configurationFailed(
                 "The Think controls for \(model) on \(providerID ?? "the selected account") are unknown. Refresh its catalog in Providers.")
         }

@@ -308,7 +308,7 @@ extension MacFourVerbs {
         switch code {
         case "no_frontmost_window": return "There's no window up to look at."
         case "accessibility_not_trusted":
-            return "Accessibility isn't granted to NativeAgent. System Settings > Privacy & Security > Accessibility > NativeAgent switch on."
+            return "System Settings > Privacy & Security > \(MacFourVerbsReply.accessibilityGrantName) > NativeAgent switch on."
         default: return "The read came back \(code)."
         }
     }
@@ -328,7 +328,7 @@ extension MacFourVerbs {
     }
 
     static func seconds(_ value: Double) -> String {
-        String(format: "%.1fs", max(0, value))
+        unsafe String(format: "%.1fs", max(0, value))
     }
 
     static func operationDetail(_ result: MacControlResult, app: String? = nil) -> [String: JSONValue] {

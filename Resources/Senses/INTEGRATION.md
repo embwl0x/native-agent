@@ -1,11 +1,11 @@
 # Bundled authoring kit
 
 `project.yml` copies this folder intact to `Contents/Resources/Senses/`.
-`builtin.json` is a package manifest, not a serialized SenseRecord: parse
-`corner` with SenseCorner(key:), then construct a JavaScript, built_in record
-using its declared mode, version and verbs. All ten entries are live:
-iWork v9, OOXML/EPUB/RTFD v8, RTF v7 and Figma v5. Source comes from the matching
+[The package manifest](builtin.json) lists the shipped JavaScript readers.
+Parse each `corner` with SenseCorner(key:) and construct a built_in SenseRecord
+using the declared mode, version and verbs. Source comes from the matching
 ability file or the bundled built-in source. Preserve existing grown senses.
+[The site example](builtin/site.js) is outside the manifest.
 The helper installs the shared libraries once per sense realm before evaluating the manifest entry.
 The SDK's local `sense.redactText(text)` uses the shared Swift policy before
 source fragments are composed into news. It sends no plug messages and grants
@@ -14,6 +14,7 @@ no progress credit. The SDK lives in sense.js.
 The program helper creates callable app and host members on first access through
 JavaScriptCore class callbacks. Reflecting on an app namespace asks its host
 for admitted names. The part kit supplies JavaScript request and batch semantics.
+Only parts load [the drawing kit](face-kit.js).
 The helper uses Acorn's exact-source line when a call has one proven location.
 For an indirect or ambiguous call it reads the active authored frame from JSC.
 
@@ -85,7 +86,7 @@ owner; filesystem access is deliberately absent in the kit.
 ## Bounded check after integration and install
 
 1. Confirm the installed bundle contains Senses/builtin.json, frame.js,
-   AUTHORING.md and each of the ten manifest entry paths. Confirm the
+   AUTHORING.md and each [manifest entry](builtin.json) path. Confirm the
    registry has those corners and provenance matches the declared modes/versions.
 2. Through `files.read`, read one existing small
    document of each supported kind, using its real path. Confirm a known

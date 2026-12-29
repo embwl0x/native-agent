@@ -39,18 +39,6 @@ public enum OAuthRefreshBinding {
         }
     }
 
-    static func savedAccount(_ provider: String, dataRoot: URL) throws -> String? {
-        let path: URL
-        switch provider {
-        case "openai_oauth_direct", "codex":
-            return try ChatGPTTransport.storedAccountID(at: ChatGPTTransport.preferredAuthPath(dataRoot: dataRoot))
-        case "anthropic_oauth_direct": path = dataRoot.appendingPathComponent("providers/anthropic_oauth_direct.json")
-        case "xai_oauth_direct": path = XAIOAuthTransport.tokenPath(dataRoot: dataRoot)
-        default: return nil
-        }
-        return string(tokenSet(try ProviderStateValidation.credentialMetadata(at: path), provider: provider)["oauth_account_identity"])
-    }
-
     static func bindSignIn(_ tokens: inout [String: Any], provider: String) {
         let identity = identity(tokens, provider: provider) ?? "sign-in:\(UUID().uuidString)"
         tokens["oauth_account_identity"] = identity
@@ -94,6 +82,8 @@ public enum OAuthRefreshBinding {
 
 final class OAuthRequestAccount: Sendable {
     private let binding = Mutex<(account: String?, access: String?)?>(nil)
+
+    var owner: String? { binding.withLock { $0?.account } }
 
     func check(_ object: [String: Any], provider: String, rejectedToken: String? = nil,
                allowUnboundIdentity: Bool = false) throws {

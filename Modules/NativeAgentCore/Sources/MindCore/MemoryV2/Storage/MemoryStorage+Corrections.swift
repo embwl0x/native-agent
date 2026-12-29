@@ -11,15 +11,6 @@ public struct CorrectionMoment: Sendable, Equatable {
 }
 
 extension MemoryStorage {
-    struct CorrectionOccurrence: Sendable {
-        let memory: StoredMemory
-        let originID: String
-        let at: String
-        let date: Date
-        let sessionID: String?
-        let history: String?
-    }
-
     @discardableResult
     static func recordCorrectionOccurrence(metadata: JSONValue?, rowID: String, createdAt: String, on id: String,
                                            proposal: Bool = false, review: CorrectionReview? = nil, in db: Database) throws -> Bool {
@@ -55,8 +46,9 @@ extension MemoryStorage {
         let origin = identity.map { "\($0.utf8.count):\($0)" }.joined()
         let table = proposal ? "correction_proposal_occurrences" : "correction_occurrences"
         let owner = proposal ? "proposal_id" : "memory_id"
+        let details = try review.map { String(decoding: try JSONEncoder().encode($0), as: UTF8.self) }
         if let prior = try Row.fetchOne(db, sql: """
-            SELECT occurred_at, session_id, history FROM \(table)
+            SELECT occurred_at, session_id, history, review FROM \(table)
             WHERE \(owner) = ? AND origin_id = ?
             """, arguments: [id, origin]) {
             let priorDate: Double = try prior.decode(forColumn: "occurred_at")
@@ -65,9 +57,12 @@ extension MemoryStorage {
             guard priorDate == date.timeIntervalSince1970, priorSession == session, priorHistory == history else {
                 throw MemoryStorageError.invalidTemporalEvidence("correction origin already has different occurrence evidence")
             }
-            return false
+            let saved: String? = try prior.decode(forColumn: "review")
+            guard saved == nil, let details else { return false }
+            try db.execute(sql: "UPDATE \(table) SET review = ? WHERE \(owner) = ? AND origin_id = ?",
+                           arguments: [details, id, origin])
+            return true
         }
-        let details = try review.map { String(decoding: try JSONEncoder().encode($0), as: UTF8.self) }
         try db.execute(sql: """
             INSERT INTO \(table) (\(owner), origin_id, at, occurred_at, session_id, history, review)
             VALUES (?, ?, ?, ?, ?, ?, ?)
@@ -91,6 +86,11 @@ extension MemoryStorage {
                   let raw = metadata.objectValue?["turn_at"]?.stringValue, let at = MemoryRecallScoring.parseTimestamp(raw),
                   let created = MemoryRecallScoring.parseTimestamp(row.createdAt), created <= at,
                   MemoryRecallScoring.hasStarted(validFrom: row.validFrom, at: at) else { return false }
+            if var fields = metadata.objectValue, fields[MemoryLimit.key] != nil {
+                let held = row.metadata?.objectValue ?? [:]
+                MemoryLimit.carry(from: held, into: &fields)
+                guard fields[MemoryLimit.key] == (held[MemoryLimit.key] ?? .null) else { return false }
+            }
             return try Self.recordCorrectionOccurrence(metadata: metadata, rowID: row.id, createdAt: row.createdAt,
                                                        on: row.id, review: review, in: db)
         }
@@ -171,40 +171,59 @@ extension MemoryStorage {
                 let record = try MemoryRecord(stored: Self.decodeMemoryProjection(row))
                 let speaker = record.evidence?.objectValue?["speaker"]?.stringValue
                 let count: Int = try row.decode(forColumn: "occurrences")
-                guard MemoryLifecycle.isRecallEligible(record.lifecycle),
-                      !Self.metadataFlag(record.extras, Self.pendingAdmissionKey),
-                      speaker == CognitiveCare.ownerKey || speaker == "user",
+                guard speaker == CognitiveCare.ownerKey || speaker == "user",
                       count > 0 || MemoryRecallScoring.isCorrection(record, tags: record.tags ?? [])
                         || record.extras?.objectValue?[MemoryManagerLane.supersedesKey] != nil else { return nil }
                 return (record, count)
             }
         }
         let trust = MemoryDataProvenance.reading(dataRoot: dataRoot, candidates.map { $0.record.extras })
-        let eligible = candidates.filter { MemoryDataProvenance.sources(in: $0.record.extras, trust: trust).isEmpty }
-        return (eligible.count, eligible.reduce(0) { $0 + $1.occurrences }, eligible.prefix(3).map { ($0.record.text, $0.occurrences) })
+        let eligible = candidates.filter { $0.record.mayDream(trust: trust) }
+        return (eligible.count, eligible.reduce(0) { $0 + $1.occurrences }, eligible.prefix(3).map { ($0.record.wording, $0.occurrences) })
     }
 
-    func correctionOccurrences(from start: Date, to end: Date) async throws -> [CorrectionOccurrence] {
+    func correctionLessons(from start: Date, to end: Date, weeks: Set<String>, surface: String?) async throws -> [MemoryMissLesson] {
         try await dbPool.read { db in
             try Self.requireCorrectionCoverage(from: start, in: db)
-            return try Row.fetchAll(db, sql: """
-                SELECT memories.*, c.origin_id AS correction_origin, c.at AS correction_at,
+            let rows = try Row.fetchCursor(db, sql: """
+                SELECT \(Self.memoryProjectionColumns), c.origin_id AS correction_origin, c.at AS correction_at,
                        c.occurred_at AS correction_date, c.session_id AS correction_session,
                        c.history AS correction_history
                 FROM correction_occurrences c JOIN memories ON memories.id = c.memory_id
                 WHERE c.occurred_at >= ? AND c.occurred_at < ? AND memories.status != 'deleted'
                 ORDER BY c.occurred_at DESC, c.memory_id, c.origin_id
-                """, arguments: [start.timeIntervalSince1970, end.timeIntervalSince1970]).map { row in
-                    let instant: Double = try row.decode(forColumn: "correction_date")
-                    let at: String = try row.decode(forColumn: "correction_at")
-                    guard instant.isFinite, NativeTimestampFormat.parseOptionalISO8601FractionalFirst(at)?.timeIntervalSince1970 == instant else {
-                        throw MemoryStorageError.invalidTemporalEvidence("correction occurrence time disagrees with its timestamp")
-                    }
-                    return try CorrectionOccurrence(memory: Self.decodeMemory(row),
-                        originID: row.decode(forColumn: "correction_origin"),
-                        at: at, date: Date(timeIntervalSince1970: instant),
-                        sessionID: row.decode(forColumn: "correction_session"), history: row.decode(forColumn: "correction_history"))
+                """, arguments: [start.timeIntervalSince1970, end.timeIntervalSince1970])
+            var lessons: [MemoryMissLesson] = [], indices: [String: Int] = [:]
+            while let row = try rows.next() {
+                let instant: Double = try row.decode(forColumn: "correction_date")
+                let at: String = try row.decode(forColumn: "correction_at")
+                guard instant.isFinite, NativeTimestampFormat.parseOptionalISO8601FractionalFirst(at)?.timeIntervalSince1970 == instant else {
+                    throw MemoryStorageError.invalidTemporalEvidence("correction occurrence time disagrees with its timestamp")
                 }
+                let memory = try Self.decodeMemoryProjection(row)
+                let origin: String = try row.decode(forColumn: "correction_origin")
+                let session: String? = try row.decode(forColumn: "correction_session")
+                let history: String? = try row.decode(forColumn: "correction_history")
+                let week = MemoryRecoveryReadout.isoWeek(Date(timeIntervalSince1970: instant))
+                guard weeks.contains(week) else { continue }
+                let record = MemoryRecord(stored: memory)
+                let shown = surface == nil || MemoryRecordDisclosurePolicy.classify(
+                    personaID: record.personaId, status: "active", lifecycle: nil, tags: record.tags, metadata: record.extras
+                )?.permits(surface: surface, personaID: nil) == true
+                let name = !shown ? "not shown on this surface" : memory.metadata?.objectValue?["lesson"]?.stringValue
+                    ?? MemoryRecoveryReadout.lesson(metadata: memory.metadata, text: memory.content)
+                let index = indices[name] ?? lessons.count
+                if index == lessons.count {
+                    indices[name] = index
+                    lessons.append(MemoryMissLesson(lesson: name, countsByWeek: [:], misses: []))
+                }
+                lessons[index].countsByWeek[week, default: 0] += 1
+                if lessons[index].misses.count < 10 {
+                    lessons[index].misses.append(MemoryMiss(originId: origin, memoryId: memory.id, text: shown ? memory.wording : "",
+                        at: at, week: week, sessionId: session, history: history))
+                }
+            }
+            return lessons
         }
     }
 }

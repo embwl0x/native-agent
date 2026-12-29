@@ -174,6 +174,7 @@ enum BoardFile {
 }
 
 struct MakeBoardView: View {
+    @State private var activityTarget: WorkDetailTarget?
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     let reference: String
     let arrival: BoardArrival
@@ -340,6 +341,7 @@ struct MakeBoardView: View {
             textScale = BoardGeometry.macTextScale
         }
         .onChange(of: dynamicTypeSize, initial: true) { _, _ in textScale = BoardGeometry.macTextScale }
+        .workDetail($activityTarget)
         .onDisappear { if reference == BoardDocument.tableRef { NSCursor.arrow.set() } else { state.pointed = nil } }
     }
 
@@ -479,13 +481,13 @@ struct MakeBoardView: View {
     }
 
     private func savedWords(_ id: String) async throws -> String? {
-        try FaceWindowReply.value(await appModel.client.act(.deskCommand(.init(command: "table.words", handle: id, arguments: [:])))).stringValue
+        try await appModel.client.act(.deskCommand(.init(command: "table.words", handle: id, arguments: [:]))).checkedValue().stringValue
     }
 
     @discardableResult private func tableCall(_ action: String, _ arguments: [String: PartFace.Value]) async throws -> Int? {
-        let value = try FaceWindowReply.value(await appModel.client.act(.deskCommand(.init(
+        let value = try await appModel.client.act(.deskCommand(.init(
             command: action, handle: action == "open_piece" ? arguments["ref"]?.stringValue : reference,
-            arguments: action == "open_piece" ? [:] : arguments))))
+            arguments: action == "open_piece" ? [:] : arguments))).checkedCommit().value
         let outcome = try FaceActOutcome.reply(.result(value))
         if let failure = outcome.failure { throw failure }
         guard !outcome.unresolved else {
@@ -605,7 +607,7 @@ struct MakeBoardView: View {
     private func open(_ element: BoardDocument.Element) {
         if reference == BoardDocument.tableRef, let item = element.string("item") {
             Task {
-                do { _ = try await MacFaceLinks.follow("page:desk/" + item, appModel: appModel, card: { _ in }) }
+                do { _ = try await MacFaceLinks.follow("page:desk/" + item, appModel: appModel) { activityTarget = WorkDetailTarget(reference: $0) } }
                 catch { MakePieceWords.shared.said[reference] = error.localizedDescription }
             }
         } else if reference == BoardDocument.tableRef, let piece = element.string("piece"), piece.hasPrefix("make:") {

@@ -21,6 +21,7 @@ struct ChatRuntimeControls: Equatable, Sendable, Codable {
     var unsureWords: String? = nil
     var heardTo: HeardTo? = nil
     var isShare: Bool? = nil
+    var retryQuestion: UUID? = nil
 
     static let defaults = ChatRuntimeControls(model: "", reasoningEffort: "high", serviceTier: "default", fileAccess: "auto")
 
@@ -34,7 +35,7 @@ struct ChatRuntimeControls: Equatable, Sendable, Codable {
             answerHeard: answerHeard,
             unsureWords: unsureWords,
             heardTo: heardTo,
-            isShare: isShare
+            isShare: isShare, retryQuestion: retryQuestion
         )
     }
 
@@ -52,6 +53,7 @@ struct ChatRuntimeControls: Equatable, Sendable, Codable {
         if !clean.serviceTier.isEmpty { out["serviceTier"] = clean.serviceTier }
         out["fileAccess"] = clean.fileAccess
         if !clean.providerId.isEmpty { out["providerId"] = clean.providerId }
+        if let retryQuestion { out["replacementUserMessageId"] = retryQuestion.uuidString }
         if clean.answerHeard == true { out["answerHeard"] = "true" }
         if let unsure = clean.unsureWords { out["unsureWords"] = unsure }
         try clean.heardTo?.send(in: &out)
@@ -159,7 +161,9 @@ struct ChatMessage: Identifiable, Equatable, Sendable {
     var inHand: InHand?
     var pendingHand: InHand? { handed.map(InHand.handedFromPhone) ?? inHand }
     var savedID: String?
+    var retryQuestion: UUID?
     private(set) var isWhole = false
+    private(set) var readOn: HeardTo.Return?
 
     static func pending(id: UUID, run: String, text: String, handed: String?, held: InHand?,
                         attachments: [ChatAttachmentSummary], at: Date) -> ChatMessage {
@@ -209,7 +213,9 @@ struct ChatMessage: Identifiable, Equatable, Sendable {
                 && rec.metadata?.partial != true && rec.metadata?.terminalState != "waiting"
             message.at = NativeTimestampFormat.parseISO8601FractionalFirst(rec.createdAt)
             if roleStr == "assistant" {
+                message.retryQuestion = rec.retryQuestion.flatMap(UUID.init(uuidString:))
                 let meta = rec.metadata
+                message.readOn = meta?.readOn
                 message.terminalState = meta?.terminalState
                 message.failureDetail = meta?.error
                 switch message.terminalState {
@@ -241,15 +247,9 @@ extension ChatMessageRecord {
     private struct CardIdentity: Decodable { let id: String }
 }
 
-struct PendingPhotoAttachment: Identifiable, Equatable {
-    let id: String
-    var attachment: MultimodalAttachment
-    var thumbnail: UIImage
+struct ChatPhotoPreview {
+    let thumbnail: UIImage
     var pickerItem: PhotosPickerItem? = nil
-
-    static func == (lhs: PendingPhotoAttachment, rhs: PendingPhotoAttachment) -> Bool {
-        lhs.id == rhs.id
-    }
 }
 
 @MainActor

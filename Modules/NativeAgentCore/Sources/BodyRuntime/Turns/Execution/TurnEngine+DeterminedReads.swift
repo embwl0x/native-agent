@@ -5,7 +5,7 @@ import DeskCore
 import SenseCore
 import MindCore
 import MacNerves
-// Blueprint: | `TurnEngine+DeterminedReads.swift` | Follow exact determined reads and record repeated receipts |
+// Blueprint: | `TurnEngine+DeterminedReads.swift` | Follow exact determined reads |
 
 extension TurnEngine {
     nonisolated static func followingRead(_ prepared: PreparedToolCall, result: JSONValue, isError: Bool,
@@ -93,47 +93,5 @@ extension TurnEngine {
         }
         return try await follow(result, isError: isError, original: true,
             called: tool == "app" ? .object(asked) : .object(["tool": .string(tool), "input": .object(asked)]))
-    }
-
-    nonisolated static func repeatedReceipt(_ result: JSONValue, name: String, input: [String: JSONValue],
-        priorDispatches: [TurnEngineResult.ToolDispatchRecord], appDoor: Bool) -> JSONValue {
-        let script = name == "app" && input["script"]?.stringValue != nil
-        if script, ScriptObservations.reused(in: result) { return result }
-        guard ActDid.inOrder(result).allSatisfy({ $0 == .looked }) else { return result }
-        let answer = receiptAnswer(result, script: script)
-        let repeats = priorDispatches.reversed().lazy.filter { $0.name == name && $0.input == input }.prefix {
-            receiptAnswer(appDoor ? ToolNameAliases.appCallPointers($0.result) : $0.result, script: script) == answer
-        }.count
-        guard repeats > 0 else { return result }
-        var fields = result.objectValue ?? ["result": result, "repeat_wrapped_value": .bool(true),
-            "status": .string(ToolResult(result).outcome.receipt.status)]
-        fields["repeat"] = .int(Int64(repeats))
-        fields["repeat_note"] = .string("Same answer as the last \(repeats == 1 ? "time" : "\(repeats) times") you made this call this turn.")
-        return .object(fields)
-    }
-
-    nonisolated static func traceRepeatedReceipt(_ receipt: JSONValue, original: JSONValue, tool: String, turn: Turn) {
-        guard let count = receipt.objectValue?["repeat"], receipt != original else { return }
-        TurnTraceBus.fireFromContext(kind: "tool.receipt.repeat", payload: .object([
-            "tool": .string(ChatSecretRedactor.redactText(tool)), "repeat": count]), turn: turn)
-    }
-
-    nonisolated private static func receiptAnswer(_ result: JSONValue, script: Bool) -> JSONValue {
-        guard case .object(var fields) = result else { return result }
-        if script { fields["observations"] = nil }
-        fields[Hand.offered] = nil
-        if fields["dispatch_receipt_source"] == .string("detail") {
-            fields["dispatch_receipt_id"] = nil
-            fields["dispatch_receipt_source"] = nil
-        }
-        if fields["ability_run"]?.objectValue != nil { fields["ability_run"] = nil }
-        if fields["action"] != nil, case .object(var returned)? = fields["result"], returned["ability_run"]?.objectValue != nil {
-            returned["ability_run"] = nil
-            if returned["dispatch_receipt_source"] == .string("detail") {
-                returned["dispatch_receipt_id"] = nil; returned["dispatch_receipt_source"] = nil
-            }
-            fields["result"] = .object(returned)
-        }
-        return .object(fields)
     }
 }

@@ -38,23 +38,26 @@ extension AgentContactRoutes {
             BridgeCore.writeJSON(conn, status: 400, obj: ["error": "invalid_caller_header", "detail": error.localizedDescription])
             return
         }
-        let session = principal.peerID.map { peer in caller?.conversation(peer: peer) ?? AgentConversationStore.heldThread(peerID: peer) } ?? ""
-        func heldResponse(_ door: String) -> AgentContactHeldResponse? {
+        var selected = principal.peerID.map { peer in caller?.conversation(peer: peer) ?? AgentConversationStore.heldThread(peerID: peer) } ?? ""
+        let initialized = headers[ContactCaller.sessionHeader].flatMap { BridgeCore.validMCPArtifact($0) ? $0 : nil }
+        let action = NativeAgentMCPWire.parse(body, session: &selected, initialized: initialized)
+        let session = selected
+        func heldResponse(_ door: String, reading request: String? = nil) -> AgentContactHeldResponse? {
             do {
-                return try AgentContactHeldResponse(principal: principal, dataRoot: dataRoot, via: door, conversation: session)
+                return try AgentContactHeldResponse(principal: principal, dataRoot: dataRoot, via: door, conversation: session, reading: request)
             } catch {
                 BridgeCore.writeJSON(conn, status: 503, obj: AgentContactHeldResponse.failure(error, dataRoot: dataRoot))
                 return nil
             }
         }
-        let action = NativeAgentMCPWire.parse(body, defaultSession: session)
         if let peer = principal.peerID, let caller {
             let client: String? = if case .opened(let name, _) = action { name } else { nil }
-            Task { await Presences.at(dataRoot).arrived(peer: peer, caller: caller, client: client) }
+            Task { await Presences.at(dataRoot).arrived(peer: peer, caller: caller, session: session, client: client) }
         }
         switch action {
         case .message(let message, let replayBody, let callerName, let reportedThread, let wait, let project):
-            guard let held = heldResponse("agent_message") else { return }
+            let held = callerName == nil ? heldResponse("agent_message", reading: message["request_id"] as? String) : nil
+            guard callerName != nil || held != nil else { return }
             let mcpWait = (seconds: wait.seconds,
                            progressToken: headers["x-nativeagent-relay-sse"] == "1" ? wait.progressToken : nil)
             handleContactMessage(conn: conn, json: message, tasks: self.tasks(),
@@ -65,24 +68,32 @@ extension AgentContactRoutes {
             Task {
                 let problem: String?
                 do {
-                    try await AgentJobs.receiveRelay(address, request: request, text: text, peer: principal.peerID, caller: caller, root: dataRoot)
+                    try await AgentJobs.receiveRelay(address, request: request, text: text, root: dataRoot)
+                    if let peer = principal.peerID { AgentPeerStore(dataRoot: dataRoot).recordProof(peerID: peer, inbound: true) }
                     problem = nil
-                } catch { problem = "Relay reply not recorded. Check the address and session." }
+                } catch let refusal as JobRefusal { problem = refusal.message }
+                catch { problem = "Not recorded: \(error.localizedDescription)" }
                 let response = project(problem, held.mcp)
                 let carriedHeld = response["error"] == nil
                 BridgeCore.writeJSON(conn, status: 200, obj: response, onSent: { held.settle(carriedHeld) }, onFailed: { held.settle(false) })
             }
         case .reply(let request, let session, let offset, let waitSeconds, let artifactID, let project):
-            guard let held = heldResponse("agent_reply") else { return }
+            guard let held = heldResponse("agent_reply", reading: request) else { return }
             Task {
                 let tasks = self.tasks()
                 let reply = await peerReplyReceipt(requestID: request, sessionID: session,
-                    offset: artifactID == nil ? offset : 0, waitSeconds: waitSeconds, principal: principal, tasks: tasks)
+                    offset: artifactID == nil ? offset : 0, waitSeconds: waitSeconds, door: "agent_reply", held: held, principal: principal, tasks: tasks)
+                let taskID = reply.task.flatMap { $0.state.terminal ? nil : $0.id }
                 let response = project(reply.receipt, held.mcp)
                 let fetched = NativeAgentMCPWire.replyFields(response).flatMap { Self.fetched($0, task: reply.task, tasks: tasks) }
                 let carriedHeld = response["error"] == nil
                 BridgeCore.writeJSON(conn, status: 200, obj: response, onSent: { fetched?(); held.settle(carriedHeld) },
-                                     onFailed: { held.settle(false) })
+                    onFailed: {
+                    held.settle(false)
+                    if let id = taskID {
+                        AgentReplyRead(door: "agent_reply", session: session, request: request).left(id, held: held)
+                    }
+                })
             }
         case .table(let arguments, let project):
             guard let held = heldResponse("agent_desk") else { return }

@@ -11,18 +11,22 @@ enum ClaudeSessions {
     typealias Fields = [String: JSONValue]
     private static let answering = Mutex(Set<String>())
 
-    private static func question(in session: Live, contact: String, address: String, store: AgentJobStore) throws -> AgentJob? {
-        let waiting = try store.jobs().filter {
-            $0.contact == contact && $0.send?.session == session.id && $0.state == .needsYou && $0.attempt?.relay?.asked != nil
+    private static func question(in session: Live, contact: String, store: AgentJobStore, text: String) throws -> AgentJob? {
+        let open = try store.jobs().filter {
+            $0.contact == contact && $0.send?.session == session.id && !$0.state.isTerminal
         }
+        if let sent = open.first(where: { job in
+            guard let relay = job.attempt?.relay, relay.pending != nil, case .claude(_, let boundary?)? = job.send else { return false }
+            return SHA256Hex.of(utf8: relay.line + "\n" + text) == boundary.bodyDigest
+        }) {
+            throw JobRefusal("I already sent an answer on " + sent.id + ". " + sent.messageWord + ". Nothing was resent.")
+        }
+        let waiting = open.filter { $0.state == .needsYou && $0.attempt?.relay?.asked != nil }
         guard let job = waiting.first else { return nil }
         guard waiting.count == 1 else { throw JobRefusal("Several jobs are asking there. I sent nothing.") }
-        guard job.awaitingRelayReport, case .claude(_, let boundary?)? = job.send, boundary.inbox == session.inbox,
-              boundary.addressDigest == SHA256Hex.of(utf8: address), let caller = session.process,
-              let attempt = job.attempt, attempt.sent != nil, let relay = attempt.relay,
-              relay.caller == caller.conversation(peer: contact), try caller.isLive(),
-              let request = job.request, request.id == relay.asked?.request else {
-            throw JobRefusal("I couldn't match the open question to this live session. I sent nothing.")
+        guard job.awaitingRelayReport, let attempt = job.attempt, attempt.sent != nil,
+              let request = job.request, request.id == attempt.relay?.asked?.request else {
+            throw JobRefusal("The open question there is no longer waiting. I sent nothing.")
         }
         return job
     }
@@ -31,8 +35,8 @@ enum ClaudeSessions {
                         root: URL) async -> JSONValue {
         let contact = JobDoors.SessionContact.claude
         if let refusal = contact.scopeRefusal(permission: permission, turn: turn) { return refusal }
-        var target = CodexSessions.identifier(input["session"])
-        let prefix = action == "claude.read" ? CodexSessions.shortID(input["session"]) : nil
+        var target = SessionStory.identifier(input["session"])
+        let prefix = action == "claude.read" ? SessionStory.shortID(input["session"]) : nil
         if action != "claude.sessions", target == nil, prefix == nil {
             return AgentJobs.refused("invalid_session", "Use the full session ID from claude.sessions.", path: "session")
         }
@@ -43,6 +47,9 @@ enum ClaudeSessions {
         let peer: AgentPeerContact
         do {
             peer = try contact.select(nil, root: root)
+            if let ask = turn[SessionStory.Ask.self], ask.agent != "peer:" + peer.id || ask.session != target {
+                throw JobRefusal("The earlier read belongs to a different Claude Code contact or session.")
+            }
             if action == "claude.send" {
                 try contact.requireWrite(permission: permission, turn: turn, contact: peer)
                 if let target { try JobDoors.requireNoActiveSessionJob(target, root: root) }
@@ -58,135 +65,19 @@ enum ClaudeSessions {
             case "claude.sessions":
                 let listed = try await sources.list(input, local: local)
                 let whole = listed.skippedLiveRows == nil && listed.unavailableIndexFolders == nil
-                result = try CodexSessions.told(listed, whole ? "ok" : "partial", effects: "none")
+                result = try SessionStory.told(listed, whole ? "ok" : "partial", effects: "none")
             case "claude.read":
                 if let prefix { target = try local.resolve(prefix) }
                 guard let target else { throw JobRefusal("Choose a session from claude.sessions.") }
-                let (read, whole) = try await sources.read(target, input: input, local: local)
-                result = try CodexSessions.told(read, whole ? "ok" : "partial", effects: "none")
+                let reading = SessionStory.Reading(turn, action: action, input: input, session: target, agent: "peer:" + peer.id)
+                let (read, whole) = try await sources.read(target, input: input, local: local, reading: reading)
+                result = try SessionStory.told(read, whole ? "ok" : "partial", effects: "none")
             case "claude.send":
                 guard let target, let text, let session = try local.session(target) else {
                     throw JobRefusal("That session is not loaded. See claude.sessions for live sessions.")
                 }
-                let terms = try await AgentJobs.SendTerms(input, root: root)
-                let store = AgentJobStore(dataRoot: root)
-                let inbox = session.inbox
-                let address = try await sources.address(inbox)
-                let pending = try question(in: session, contact: peer.id, address: address, store: store)
-                let prior: AgentJob?
-                if let pending {
-                    guard input["continue"] == nil || input["continue"] == .null || input["continue"]?.nonblankString == pending.id,
-                          input["attempt"] == nil || input["attempt"] == .null || input["attempt"]?.nonblankString == pending.attempt?.id else {
-                        throw JobRefusal("A different job or attempt is asking there. I sent nothing.")
-                    }
-                    guard terms.desk == nil || terms.desk == pending.desk, terms.done == nil || terms.done == pending.done,
-                          terms.destination == nil || terms.destination == pending.destination else {
-                        throw JobRefusal("An answer keeps the open job’s Desk item, check and destination. I sent nothing.")
-                    }
-                    guard answering.withLock({ $0.insert(pending.id).inserted }) else {
-                        throw JobRefusal("I’m already answering this question.")
-                    }
-                    prior = nil
-                } else {
-                    prior = try store.continuing(input["continue"], attempt: input["attempt"], contact: peer.id, session: target, desk: terms.desk, turn: turn)
-                }
-                defer { if let pending { _ = answering.withLock { $0.remove(pending.id) } } }
-                @Sendable func requireCurrentContact() throws -> AgentPeerContact {
-                    let current = try contact.select(nil, root: root)
-                    guard current.id == peer.id, current.endpoint == peer.endpoint,
-                          try JobDoors.approved(current, row: JobDoors.recipe(current).row, dataRoot: root)
-                            == JobDoors.approved(peer, row: JobDoors.recipe(peer).row, dataRoot: root) else {
-                        throw JobRefusal("The Claude Code contact changed during the send. Nothing was sent.")
-                    }
-                    try contact.requireWrite(permission: permission, turn: turn, contact: current)
-                    try JobDoors.requireNoActiveSessionJob(target, root: root)
-                    return current
-                }
-                let sender = try CLI(requireCurrentContact(), root: root)
-                let relayID = UUID().uuidString.lowercased()
-                let reply: AgentJob.RelayReturn?
-                if let pending { reply = pending.attempt?.relay }
-                else {
-                    reply = session.process.flatMap { caller in
-                        (try? caller.relayIsLive()) == true ? AgentJob.RelayReturn(caller: caller.conversation(peer: peer.id)) : nil
-                    }
-                }
-                let relay = Relay(session: target, address: address, body: (reply?.line ?? "From NativeAgent") + "\n" + text)
-                let boundary = try await sources.lastRow(inbox, relay: relay)
-                let watch = try sources.watchReturn(inbox)
-                let job: AgentJob
-                if let pending { job = pending }
-                else {
-                    do {
-                        job = try await AgentJobs.beginSend(.claude(session: target, boundary: boundary), id: relayID, peer: peer, text: text,
-                            turn: turn, prior: prior, terms: terms, commission: commission, root: root, relay: reply)
-                    } catch {
-                        watch.cancel()
-                        throw error
-                    }
-                }
-                var relayed = await sender.send(relay, relay: relayID, after: boundary.marker) {
-                    guard try await sources.address(inbox) == address else {
-                        throw JobRefusal("The Claude Code inbox changed during the send. Nothing was sent.")
-                    }
-                    _ = try requireCurrentContact()
-                    let current = try question(in: session, contact: peer.id, address: address, store: store)
-                    if let pending {
-                        guard current?.stillAsking(pending) == true else { throw JobRefusal("The question changed. I sent nothing.") }
-                    } else {
-                        guard current == nil else { throw JobRefusal("A question arrived there. I sent nothing.") }
-                        try AgentJobs.claimSend(job, after: boundary.marker, root: root)
-                    }
-                }
-                let message = relayed.msgID
-                @Sendable func observe() async throws -> AgentJobs.SendEnding {
-                    try await sources.finishedReply(job: job.id, watch: watch, from: boundary, message: message, relay: relayID)
-                }
-                if let pending {
-                    relayed.job = pending.id
-                    if relayed.delivery == "delivered", let message {
-                        let issue = await NativeAgentCore.settle {
-                            await AgentJobs.watchSend(pending, root: root, replacing: {
-                                try store.update(pending.id) {
-                                    try $0.answeredRelay(pending, from: boundary, relayID: relayID, message: message)
-                                }
-                            }, close: { watch.cancel() }, observe: observe)
-                        }
-                        if let issue { relayed.detail = "Delivered. I couldn't update the watch. " + issue }
-                        else if WorkConversation.gave(pending, in: turn.verifiedSessionID) { turn.openedJob(pending.id) }
-                    } else {
-                        watch.cancel()
-                        if (try? store.job(pending.id).stillAsking(pending)) == true {
-                            switch relayed.delivery {
-                            case "held": relayed.detail = "The question stays open. Permission modes differ. My answer expires unless accepted."
-                            case "refused": relayed.detail = "Refused. The question stays open."
-                            default: relayed.detail = "Question open. " + (relayed.detail ?? "Delivery unconfirmed.")
-                            }
-                        }
-                    }
-                    result = try CodexSessions.told(relayed, relayed.delivery, effects: relayed.effects)
-                    break
-                }
-                guard let delivery = AgentJob.RelayDelivery(rawValue: relayed.delivery) else {
-                    watch.cancel()
-                    let refused = relayed.effects == "none"
-                    await AgentJobs.unstartedSend(job, root: root, refused: refused)
-                    if !refused { relayed.job = job.id }
-                    result = try CodexSessions.told(relayed, relayed.delivery, effects: relayed.effects)
-                    break
-                }
-                do {
-                    try store.update(job.id) {
-                        guard $0.attempt?.id == relayID else { return }
-                        if $0.send == job.send { $0.attempt?.called = message }
-                        $0.relayDelivery = delivery
-                    }
-                } catch { AgentJobs.unkept(job.id, "keep relay delivery", error) }
-                await AgentJobs.watchSend(job, root: root, close: { watch.cancel() }, observe: observe)
-                var entry = AgentJobs.sent(job, prior: prior, accepted: delivery == .delivered, turn: turn, root: root)
-                (entry.delivery, entry.msgID, entry.after) = (relayed.delivery, message, relayed.after)
-                (entry.detail, entry.readWith, entry.cleanupIssue) = (relayed.detail, relayed.readWith, relayed.cleanupIssue)
-                result = try CodexSessions.told(entry, relayed.delivery, effects: relayed.effects)
+                result = try await send(text, to: session, target: target, input: input, peer: peer, permission: permission,
+                                        turn: turn, commission: commission, sources: sources, root: root)
             default:
                 throw JobRefusal("Unknown Claude session action.")
             }
@@ -206,15 +97,163 @@ enum ClaudeSessions {
         return .object(result)
     }
 
+    private static func send(_ text: String, to session: Live, target: String, input: Fields, peer: AgentPeerContact,
+                             permission: DrivenAgentLaunchPermission, turn: Turn, commission: AgentJob.Commission,
+                             sources: Sources, root: URL) async throws -> Fields {
+        let contact = JobDoors.SessionContact.claude
+        let terms = try await AgentJobs.SendTerms(input, root: root)
+        let store = AgentJobStore(dataRoot: root)
+        let inbox = session.inbox
+        let address = try await sources.address(inbox)
+        let pending = try question(in: session, contact: peer.id, store: store, text: text)
+        let prior: AgentJob?
+        if let pending {
+            guard input["continue"] == nil || input["continue"] == .null || input["continue"]?.nonblankString == pending.id,
+                  input["attempt"] == nil || input["attempt"] == .null || input["attempt"]?.nonblankString == pending.attempt?.id else {
+                throw JobRefusal("A different job or attempt is asking there. I sent nothing.")
+            }
+            guard terms.desk == nil || terms.desk == pending.desk, terms.done == nil || terms.done == pending.done,
+                  terms.destination == nil || terms.destination == pending.destination else {
+                throw JobRefusal("An answer keeps the open job’s Desk item, check and destination. I sent nothing.")
+            }
+            guard answering.withLock({ $0.insert(pending.id).inserted }) else {
+                throw JobRefusal("I’m already answering this question.")
+            }
+            prior = nil
+        } else {
+            prior = try store.continuing(input["continue"], attempt: input["attempt"], contact: peer.id, session: target, desk: terms.desk, turn: turn)
+        }
+        defer { if let pending { _ = answering.withLock { $0.remove(pending.id) } } }
+        @Sendable func requireCurrentContact() throws -> AgentPeerContact {
+            let current = try contact.select(nil, root: root)
+            guard current.id == peer.id, current.endpoint == peer.endpoint,
+                  try JobDoors.approved(current, row: JobDoors.recipe(current).row, dataRoot: root)
+                    == JobDoors.approved(peer, row: JobDoors.recipe(peer).row, dataRoot: root) else {
+                throw JobRefusal("The Claude Code contact changed during the send. Nothing was sent.")
+            }
+            try contact.requireWrite(permission: permission, turn: turn, contact: current)
+            try JobDoors.requireNoActiveSessionJob(target, root: root)
+            return current
+        }
+        let sender = try CLI(requireCurrentContact(), root: root)
+        let relayID = UUID().uuidString.lowercased()
+        let reply = pending?.attempt?.relay ?? AgentJob.RelayReturn()
+        let relay = Relay(session: target, address: address, body: reply.line + "\n" + text)
+        let boundary = try await sources.lastRow(inbox, relay: relay)
+        let watch = try sources.watchReturn(inbox)
+        let job: AgentJob
+        if let pending { job = pending }
+        else {
+            do {
+                job = try await AgentJobs.beginSend(.claude(session: target, boundary: boundary), id: relayID, peer: peer, text: text,
+                    turn: turn, prior: prior, terms: terms, commission: commission, root: root, relay: reply)
+            } catch {
+                watch.cancel()
+                throw error
+            }
+        }
+        let relayed = await sender.send(relay, relay: relayID, after: boundary.marker) {
+            guard try await sources.address(inbox) == address else {
+                throw JobRefusal("The Claude Code inbox changed during the send. Nothing was sent.")
+            }
+            _ = try requireCurrentContact()
+            let current = try question(in: session, contact: peer.id, store: store, text: text)
+            if let pending {
+                guard current?.stillAsking(pending) == true else { throw JobRefusal("The question changed. I sent nothing.") }
+                try store.update(pending.id) { try $0.sendAnswer(pending, from: boundary, relayID: relayID, text: text, session: turn.verifiedSessionID) }
+            } else {
+                guard current == nil else { throw JobRefusal("A question arrived there. I sent nothing.") }
+                try AgentJobs.claimSend(job, after: boundary.marker, root: root)
+            }
+        }
+        let receipt = relayed
+        return try await NativeAgentCore.settle {
+            var result = receipt
+            if result.effects == "none" {
+                watch.cancel()
+                if pending != nil {
+                    try store.update(job.id) {
+                        guard $0.transcriptRelay == relayID, !$0.state.isTerminal, let request = $0.attempt?.relay?.pending else { return }
+                        $0.request = request
+                        $0.attempt?.relay?.pending = nil
+                        $0.relayDelivery = .refused
+                        $0.state = .needsYou
+                    }
+                } else { await AgentJobs.unstartedSend(job, root: root, refused: true) }
+                if pending != nil || (try? store.job(job.id)) != nil {
+                    result.job = job.id
+                    result.readWith = job.readWith
+                }
+                result.delivery = "refused"
+                let refusal = MessageFacts.evidence("relay_refusal", relayID, state: "failed")
+                var facts = JSONValue.objectOrEmpty(MessageFacts.project(id: relayID, accepted: nil, reached: refusal))
+                facts["standing"] = .string("Relay refused")
+                result.messageFacts = .object(facts)
+                return try SessionStory.told(result, "refused", effects: "none")
+            }
+            var at = Date()
+            if result.delivery != "delivered" {
+                do {
+                    if let found = try await sources.arrival(from: boundary, message: result.msgID, relay: relayID) {
+                        result.delivery = "delivered"
+                        result.effects = "occurred"
+                        result.msgID = found.message ?? result.msgID
+                        result.detail = "The matching message is in the Claude session."
+                        at = found.at
+                    }
+                } catch { result.detail = "I couldn’t check the Claude transcript. " + error.localizedDescription }
+            }
+            let message = result.msgID
+            let delivery = AgentJob.RelayDelivery(rawValue: result.delivery)
+            let current: AgentJob
+            do {
+                current = try store.update(job.id) {
+                    guard $0.transcriptRelay == relayID, $0.awaitsRelayReceipt else { return }
+                    if delivery == .delivered { $0.relayReceived(relayID, message: message, at: at) }
+                    else if $0.attempt?.arrivedAt == nil {
+                        $0.attempt?.called = message
+                        $0.relayDelivery = delivery
+                    }
+                }
+            } catch {
+                AgentJobs.unkept(job.id, "keep relay delivery", error)
+                current = job
+                result.detail = "I couldn’t keep the receipt. " + error.localizedDescription
+            }
+            let replacing: (@Sendable () throws -> Void)?
+            if pending != nil {
+                replacing = {
+                    guard try store.job(job.id).transcriptRelay == relayID else { throw LostSight(why: .unmatched) }
+                }
+            } else { replacing = nil }
+            let issue = await AgentJobs.watchSend(current, root: root, replacing: replacing, close: { watch.cancel() }) {
+                try await sources.finishedReply(job: job.id, watch: watch, from: boundary, message: message, relay: relayID)
+            }
+            let latest = (try? store.job(job.id)) ?? current
+            let saved = latest.transcriptRelay == relayID ? latest : current
+            let accepted = saved.messageStanding?.heard == true
+            if accepted && result.delivery != "delivered" {
+                result.delivery = "delivered"
+                result.effects = "occurred"
+                result.detail = saved.messageWord
+            }
+            var entry = AgentJobs.sent(saved, prior: prior, accepted: accepted, turn: turn, root: root)
+            (entry.delivery, entry.msgID, entry.after) = (result.delivery, saved.attempt?.called ?? message, result.after)
+            (entry.detail, entry.readWith, entry.cleanupIssue) = (result.detail, job.readWith, result.cleanupIssue)
+            entry.returnWatch = issue
+            return try SessionStory.told(entry, result.delivery, effects: result.effects)
+        }
+    }
+
     static func reading(_ job: AgentJob, boundary: Sources.TranscriptBoundary, watching: Bool, root: URL) async throws -> AgentJobs.SendEnding {
         let inbox = boundary.inbox
-        guard CodexSessions.identifier(.string(inbox.id)) == inbox.id, inbox.pid > 0, inbox.cwd.hasPrefix("/"),
+        guard SessionStory.identifier(.string(inbox.id)) == inbox.id, inbox.pid > 0, inbox.cwd.hasPrefix("/"),
               let access = job.fileAccess, let relay = job.transcriptRelay else { throw LostSight(why: .unreadable) }
         let peer = try JobDoors.SessionContact.claude.select(job.agent, root: root)
         guard peer.id == job.contact else { throw LostSight(why: .unreadable) }
         let turn = Turn(root: root, session: job.commission.session).with(\.fileAccessCeiling, access)
         let sources = Sources(home: InstallPaths.current.home, root: root, turn: turn)
-        let watch = watching ? try? sources.watchReturn(inbox) : nil
+        let watch = watching ? try sources.watchReturn(inbox, recovering: true) : nil
         defer { watch?.cancel() }
         return try await sources.finishedReply(job: job.id, watch: watch, from: boundary, message: job.attempt?.called, relay: relay)
     }
@@ -281,31 +320,27 @@ enum ClaudeSessions {
         }
 
         static func delivery(_ result: Fields) -> (state: String, id: String?)? {
-            let id = CodexSessions.identifier(result["msg_id"])
+            let id = SessionStory.identifier(result["msg_id"])
             let state = result["delivery"]?.stringValue ?? result["status"]?.stringValue
             if state == "held" || result["held"] == .bool(true) { return ("held", id) }
             if state == "refused" || result["refused"] == .bool(true) { return ("refused", id) }
-            if result["success"] == .bool(true) {
+            if state == "delivered" || state == nil && result["success"] == .bool(true) {
                 guard let id else { return nil }
                 return ("delivered", id)
             }
-            let notice = (result["display"]?.stringValue ?? result["message"]?.stringValue ?? "").lowercased()
-            if notice.range(of: #"\b(?:held (?:for (?:approval|review)|(?:the|your|this) message)|(?:cross-session )?message (?:was |is )?held|sendmessage held|held cross-session message)\b"#,
-                            options: .regularExpression) != nil { return ("held", id) }
-            if notice.range(of: #"\b(?:refused (?:the|your|this) message|message (?:was |is )?refused|not (?:sent|delivered)|could not be sent)\b"#,
-                            options: .regularExpression) != nil { return ("refused", id) }
             return nil
         }
     }
 
     struct Relayed: DoorAnswer {
+        var messageFacts: JSONValue?
         var delivery = "unconfirmed"
         var effects = "unknown"
         var job: String? = nil
         var msgID: String? = nil
         let after: String
         var detail: String? = nil
-        let readWith: ActionCall
+        var readWith: ActionCall?
         var cleanupIssue: String? = nil
     }
 
@@ -333,8 +368,7 @@ enum ClaudeSessions {
                              "--permission-prompt-tool", "stdio", "--tools", "SendMessage", "--disallowedTools", "mcp__*",
                              "--settings", #"{"permissions":{"ask":["SendMessage"]}}"#, "--max-turns", "2",
                              "--name", Self.relayNamePrefix + relay, "--session-id", relay, "--system-prompt", instructions]
-            var receipt = Relayed(after: after, readWith: ActionCall(action: "claude.read",
-                                                                     args: ["session": .string(message.session), "after": .string(after)]))
+            var receipt = Relayed(after: after)
             do {
                 try Task.checkCancellation()
                 let process = try await AgentLineProcess(executable: approved.path, arguments: arguments, directory: Self.directory,
@@ -357,8 +391,8 @@ enum ClaudeSessions {
                                request["requires_user_interaction"] != .bool(true), let id = request["tool_use_id"]?.nonblankString,
                                message.matches(request["input"]?.objectValue) {
                                 do {
-                                    try await check()
                                     try Task.checkCancellation()
+                                    try await check()
                                     toolID = id
                                     decision = ["behavior": .string("allow"), "updatedInput": .object([
                                         "to": .string(message.address), "message": .string(message.body)])]
@@ -370,16 +404,21 @@ enum ClaudeSessions {
                             try await process.send(.object(["type": .string("control_response"), "response": .object([
                                 "subtype": .string("success"), "request_id": .string(requestID), "response": .object(decision)])]))
                             if receipt.effects == "none" { break }
-                        } else if CodexSessions.identifier(row["session_id"]) == relay, let toolID,
+                        } else if SessionStory.identifier(row["session_id"]) == relay, let toolID,
                                   let result = Relay.toolResult(row, id: toolID), let evidence = Relay.delivery(result) {
                             checkedResult = evidence
                         }
                     }
                 } catch {
-                    receipt.detail = "The relay did not confirm delivery: " + error.localizedDescription
+                    receipt.detail = "I haven’t seen a relay receipt. " + error.localizedDescription
                 }
                 let cleanup = await settle { await process.stop() }
                 receipt.cleanupIssue = cleanup
+                if toolID == nil {
+                    receipt.effects = "none"
+                    receipt.delivery = "refused"
+                    if receipt.detail == nil { receipt.detail = "The relay never requested the exact send. Nothing was sent." }
+                }
                 if let checkedResult {
                     receipt.delivery = checkedResult.state
                     receipt.effects = checkedResult.state == "refused" ? "none" : "occurred"
@@ -390,9 +429,11 @@ enum ClaudeSessions {
                         """ : checkedResult.state == "delivered" ? "Delivered. The job returns automatically." : "Claude Code reported " + checkedResult.state + "."
                 }
             } catch {
-                receipt.detail = "The relay did not confirm delivery: " + error.localizedDescription
+                receipt.effects = "none"
+                receipt.delivery = "refused"
+                receipt.detail = "The relay could not start. " + error.localizedDescription
             }
-            if receipt.detail == nil { receipt.detail = "The relay did not confirm delivery. Check the session before sending again." }
+            if receipt.detail == nil { receipt.detail = "I haven’t seen a matching message in the Claude session yet." }
             return receipt
         }
     }

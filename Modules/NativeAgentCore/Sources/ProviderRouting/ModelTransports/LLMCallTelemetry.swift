@@ -179,24 +179,9 @@ public final class LLMCallTraceRecorder: Sendable {
             else { decoderStatus ?? "ok" }
         let requestShapeUnmeasured = call.requestShapeUnmeasured || (terminalError != nil && decoderStatus == nil)
         let terminalDetail = terminalError.map(ProviderFailure.diagnosticDescription)
-        let accountingOverflow: Bool
         let measuredInput = usage?.logicalInputTokens()
-        let measuredOutput = usage?.outputTokens
-        let usageComplete = measuredInput != nil && measuredOutput != nil
-        if let spent = call.spent {
-            accountingOverflow = spent.withLock { total in
-                guard let input = measuredInput, let output = measuredOutput, output >= 0 else {
-                    total.complete = false
-                    return false
-                }
-                let (tokens, callOverflow) = input.addingReportingOverflow(output)
-                let (sum, aggregateOverflow) = total.knownTokens.addingReportingOverflow(tokens)
-                let overflow = callOverflow || aggregateOverflow
-                if overflow { total.complete = false }
-                else { total.knownTokens = sum }
-                return overflow
-            }
-        } else { accountingOverflow = false }
+        let usageComplete = measuredInput != nil && usage?.outputTokens != nil
+        let accountingOverflow = Self.account(call, measuredInput: measuredInput, measuredOutput: usage?.outputTokens)
         let purpose = call.purpose
         let routedSurface = call.surface
         let surface: String = {
@@ -224,26 +209,8 @@ public final class LLMCallTraceRecorder: Sendable {
         if let ttftMs { payload["ttftMs"] = .int(Int64(ttftMs)) }
         if accountingOverflow { payload["tokenAccountingOverflow"] = .bool(true) }
         payload["tokenAccounting"] = .string(usageComplete && !accountingOverflow ? "complete" : "unavailable")
-        if provider == "openrouter", let cost = Self.requestRecorded?.withLock({ $0.charge["cost"]?.stringValue }) {
-            var reading = PlanUse.Reading(request: Self.requestRecorded?.withLock { $0.requestID })
-            reading.put("charge", .detail("Call cost · \(cost) credits"))
-            _ = PlanUse.heard(reading.fields, root: diagnosticDataRoot(call: call))
-        }
-        let request = Self.requestRecorded?.withLock { $0 }
-        if let id = request?.requestID { payload["request"] = .string(id) }
-        if let charge = request?.charge, !charge.isEmpty { payload["openRouterCredits"] = .object(charge) }
-        if let wire = request?.wire { payload["requestBytes"] = .int(Int64(wire.bytes)) }
-        Self.compare(request?.wire, call: call, provider: provider, model: model, payload: &payload)
-        let requestCharacters = (request?.sentCharacters).map { $0 + replayCharacters }
-        if let requestCharacters { payload["requestCharacters"] = .int(Int64(requestCharacters)) }
-        if let pictures = request?.pictureTokens, pictures > 0 { payload["pictureTokens"] = .int(Int64(pictures)) }
-        if let request, request.reasoningHeld.count > 0 {
-            payload["reasoningItemsSent"] = .int(Int64(request.reasoningSent.count))
-            payload["reasoningItemsLeftOut"] = .int(Int64(request.reasoningHeld.count - request.reasoningSent.count))
-        }
-        if let streamKind = LLMMessagesStreamKind.current {
-            payload["streamKind"] = .string(streamKind.rawValue)
-        }
+        let (request, requestCharacters) = describeRequest(call: call, provider: provider, model: model,
+            replayCharacters: replayCharacters, payload: &payload)
         let prefix = requestShapeUnmeasured ? nil : await call.prefixMeasurement?.resolved()
         if let prefix {
             for (key, value) in prefix.payload { payload[key] = value }
@@ -265,92 +232,147 @@ public final class LLMCallTraceRecorder: Sendable {
         }
         if let wire = request?.wire, let prefix { payload.merge(wire.payload(prefix: prefix)) { _, actual in actual } }
         if let stopReason { payload["stopReason"] = .string(stopReason) }
-        if let errorDetail = cancelled ? terminalDetail : errorDetail ?? terminalDetail {
+        let detail = cancelled ? terminalDetail : errorDetail.trimmedNonEmpty ?? terminalDetail
+        if let errorDetail = detail.trimmedNonEmpty {
             payload["error"] = .string(String(ContextSecretContentPolicy.redactedFragment(errorDetail).prefix(4096)))
+        } else if status == "failed" {
+            let reason = stopReason.trimmedNonEmpty.map { "stopped with " + $0 } ?? "failed without reporting a reason"
+            payload["error"] = .string(String(ContextSecretContentPolicy.redactedFragment("\(provider) \(model) \(reason).").prefix(4096)))
         }
         if let tally = call[CachedPrefix.self], status == "ok", !requestShapeUnmeasured, !accountingOverflow,
            call.turn?[HeldNote.self]?.current == nil, let request, request.wire != nil,
-           let usage, let input = measuredInput, let read = usage.cacheReadInputTokens, read > 0, read <= input,
+           let usage, let input = measuredInput, let read = usage.cacheReadInputTokens, read <= input,
            let requestCharacters, requestCharacters > 0, let pictures = request.pictureTokens, pictures >= 0, pictures < input,
            request.reasoningHeld.count == request.reasoningSent.count, replayCharacters == 0 {
             let shortWrite = usage.additiveInputCounters && cacheMarkers?.contains {
                 $0.ttl == "5m" && $0.position.hasPrefix("messages[")
             } == true
             let created = shortWrite ? usage.cacheCreationInputTokens ?? 0 : 0
-            let prefix = CachedPrefix(provider: provider, model: model, uncached: input - read - created,
-                charactersPerToken: Double(requestCharacters) / Double(input - pictures), shortWrite: shortWrite, startedAt: request.startedAt)
-            tally.withLock { $0 = prefix }
-        }
-        if let usage {
-            payload["additiveInputCounters"] = .bool(usage.additiveInputCounters)
-            if let v = usage.inputTokens { payload["inputTokens"] = .int(Int64(v)) }
-            if let v = usage.outputTokens { payload["outputTokens"] = .int(Int64(v)) }
-            if let v = usage.reasoningOutputTokens { payload["reasoningOutputTokens"] = .int(Int64(v)) }
-            if let v = usage.cacheReadInputTokens {
-                payload["cacheReadInputTokens"] = .int(Int64(v))
+            if read + created > 0 {
+                let prefix = CachedPrefix(provider: provider, model: model, uncached: input - read - created,
+                    charactersPerToken: Double(requestCharacters) / Double(input - pictures), shortWrite: shortWrite, startedAt: request.startedAt)
+                tally.withLock { $0 = prefix }
             }
-            if let v = usage.cacheCreationInputTokens {
-                payload["cacheCreationInputTokens"] = .int(Int64(v))
-            }
-            if let v = usage.cacheWriteInputTokens { payload["cacheWriteInputTokens"] = .int(Int64(v)) }
-            if let v = usage.cacheWrite30mInputTokens { payload["cacheWrite30mInputTokens"] = .int(Int64(v)) }
-            if let v = usage.cacheWrite12hInputTokens { payload["cacheWrite12hInputTokens"] = .int(Int64(v)) }
-            if let v = usage.cacheWrite5mInputTokens { payload["cacheWrite5mInputTokens"] = .int(Int64(v)) }
-            if let v = usage.cacheWrite1hInputTokens { payload["cacheWrite1hInputTokens"] = .int(Int64(v)) }
         }
+        if let usage { Self.addUsage(usage, to: &payload) }
         let id = UUID().uuidString.lowercased()
         var row = TurnTraceEvent(
             kind: "llm.call", title: model, status: status, payload: .object(payload), id: id, createdAt: recordedAtISO,
             turnId: call.turn?.id, sessionId: call.session, surface: surface, turn: call.turn
         )
         row.planReading = request?.plan?.detail(answered: status == "ok")
-        let usageReceipt: SessionUsageReceiptWrite? = {
-            guard status == "ok",
-                  !call.requestShapeUnmeasured,
-                  request?.recordsSessionUsage == true,
-                  let requestCharacters,
-                  let usage,
-                  let logicalInputTokens = usage.logicalInputTokens(),
-                  let rawSessionID = call.session,
-                  let sessionID = NativeAgentChatSessionID.normalizedPathComponent(rawSessionID) else {
-                return nil
-            }
-            let root = diagnosticDataRoot(call: call)
-            let path = Self.sessionUsagePath(sessionId: sessionID, dataRoot: root)
-            var value: [String: JSONValue] = [
-                "schema": .string(Self.sessionUsageSchema),
-                "sessionId": .string(sessionID),
-                "turnId": .string(turnId),
-                "surface": .string(surface),
-                "provider": .string(provider),
-                "model": .string(model),
-                "additiveInputCounters": .bool(usage.additiveInputCounters),
-                "lastRequestInputTokens": .int(Int64(logicalInputTokens)),
-                "requestCharacters": .int(Int64(requestCharacters)),
-                "pictureTokens": .int(Int64(request?.pictureTokens ?? 0)),
-                "recordedAt": .string(recordedAtISO),
-                "recordedAtEpochMicros": .int(receiptOrder),
-            ]
-            if let prefix { value["historyContextWindow"] = .string(prefix.historyContextWindow) }
-            if let count = usage.inputTokens {
-                value["reportedInputTokens"] = .int(Int64(max(0, count)))
-            }
-            if let count = usage.cacheReadInputTokens {
-                value["cacheReadInputTokens"] = .int(Int64(max(0, count)))
-            }
-            if let count = usage.cacheCreationInputTokens {
-                value["cacheCreationInputTokens"] = .int(Int64(max(0, count)))
-            }
-            if let count = usage.cacheWriteInputTokens { value["cacheWriteInputTokens"] = .int(Int64(max(0, count))) }
-            if let count = usage.cacheWrite30mInputTokens { value["cacheWrite30mInputTokens"] = .int(Int64(max(0, count))) }
-            if let count = usage.cacheWrite12hInputTokens { value["cacheWrite12hInputTokens"] = .int(Int64(max(0, count))) }
-            return SessionUsageReceiptWrite(
-                path: path,
-                sessionId: sessionID,
-                value: value
-            )
-        }()
+        let usageReceipt = sessionReceipt(call: call, status: status, request: request, requestCharacters: requestCharacters,
+            usage: usage, turnId: turnId, surface: surface, provider: provider, model: model, recordedAtISO: recordedAtISO,
+            receiptOrder: receiptOrder, prefix: prefix)
         await write(row, id: id, usageReceipt: usageReceipt, call: call)
+    }
+
+    private static func account(_ call: LLMCall, measuredInput: Int?, measuredOutput: Int?) -> Bool {
+        guard let spent = call.spent else { return false }
+        return spent.withLock { total in
+            guard let input = measuredInput, let output = measuredOutput, output >= 0 else {
+                total.complete = false
+                return false
+            }
+            let (tokens, callOverflow) = input.addingReportingOverflow(output)
+            let (sum, aggregateOverflow) = total.knownTokens.addingReportingOverflow(tokens)
+            let overflow = callOverflow || aggregateOverflow
+            if overflow { total.complete = false }
+            else { total.knownTokens = sum }
+            return overflow
+        }
+    }
+
+    private func describeRequest(call: LLMCall, provider: String, model: String, replayCharacters: Int,
+                                 payload: inout [String: JSONValue]) -> (Receipt?, Int?) {
+        if provider == "openrouter", let cost = Self.requestRecorded?.withLock({ $0.charge["cost"]?.stringValue }) {
+            var reading = PlanUse.Reading(request: Self.requestRecorded?.withLock { $0.requestID })
+            reading.put("charge", .detail("Call cost · \(cost) credits"))
+            _ = PlanUse.heard(reading.fields, root: diagnosticDataRoot(call: call))
+        }
+        let request = Self.requestRecorded?.withLock { $0 }
+        if let id = request?.requestID { payload["request"] = .string(id) }
+        if let charge = request?.charge, !charge.isEmpty { payload["openRouterCredits"] = .object(charge) }
+        if let wire = request?.wire { payload["requestBytes"] = .int(Int64(wire.bytes)) }
+        Self.compare(request?.wire, call: call, provider: provider, model: model, payload: &payload)
+        let requestCharacters = (request?.sentCharacters).map { $0 + replayCharacters }
+        if let requestCharacters { payload["requestCharacters"] = .int(Int64(requestCharacters)) }
+        if let pictures = request?.pictureTokens, pictures > 0 { payload["pictureTokens"] = .int(Int64(pictures)) }
+        if let request, request.reasoningHeld.count > 0 {
+            payload["reasoningItemsSent"] = .int(Int64(request.reasoningSent.count))
+            payload["reasoningItemsLeftOut"] = .int(Int64(request.reasoningHeld.count - request.reasoningSent.count))
+        }
+        if let streamKind = LLMMessagesStreamKind.current {
+            payload["streamKind"] = .string(streamKind.rawValue)
+        }
+        return (request, requestCharacters)
+    }
+
+    private static func addUsage(_ usage: LLMUsage, to payload: inout [String: JSONValue]) {
+        payload["additiveInputCounters"] = .bool(usage.additiveInputCounters)
+        if let v = usage.inputTokens { payload["inputTokens"] = .int(Int64(v)) }
+        if let v = usage.outputTokens { payload["outputTokens"] = .int(Int64(v)) }
+        if let v = usage.reasoningOutputTokens { payload["reasoningOutputTokens"] = .int(Int64(v)) }
+        if let v = usage.cacheReadInputTokens {
+            payload["cacheReadInputTokens"] = .int(Int64(v))
+        }
+        if let v = usage.cacheCreationInputTokens {
+            payload["cacheCreationInputTokens"] = .int(Int64(v))
+        }
+        if let v = usage.cacheWriteInputTokens { payload["cacheWriteInputTokens"] = .int(Int64(v)) }
+        if let v = usage.cacheWrite30mInputTokens { payload["cacheWrite30mInputTokens"] = .int(Int64(v)) }
+        if let v = usage.cacheWrite12hInputTokens { payload["cacheWrite12hInputTokens"] = .int(Int64(v)) }
+        if let v = usage.cacheWrite5mInputTokens { payload["cacheWrite5mInputTokens"] = .int(Int64(v)) }
+        if let v = usage.cacheWrite1hInputTokens { payload["cacheWrite1hInputTokens"] = .int(Int64(v)) }
+    }
+
+    private func sessionReceipt(call: LLMCall, status: String, request: Receipt?, requestCharacters: Int?,
+                                usage: LLMUsage?, turnId: String, surface: String, provider: String, model: String,
+                                recordedAtISO: String, receiptOrder: Int64, prefix: ConversationPrefixTelemetrySnapshot?) -> SessionUsageReceiptWrite? {
+        guard status == "ok",
+              !call.requestShapeUnmeasured,
+              request?.recordsSessionUsage == true,
+              let requestCharacters,
+              let usage,
+              let logicalInputTokens = usage.logicalInputTokens(),
+              let rawSessionID = call.session,
+              let sessionID = NativeAgentChatSessionID.normalizedPathComponent(rawSessionID) else {
+            return nil
+        }
+        let root = diagnosticDataRoot(call: call)
+        let path = Self.sessionUsagePath(sessionId: sessionID, dataRoot: root)
+        var value: [String: JSONValue] = [
+            "schema": .string(Self.sessionUsageSchema),
+            "sessionId": .string(sessionID),
+            "turnId": .string(turnId),
+            "surface": .string(surface),
+            "provider": .string(provider),
+            "model": .string(model),
+            "additiveInputCounters": .bool(usage.additiveInputCounters),
+            "lastRequestInputTokens": .int(Int64(logicalInputTokens)),
+            "requestCharacters": .int(Int64(requestCharacters)),
+            "pictureTokens": .int(Int64(request?.pictureTokens ?? 0)),
+            "recordedAt": .string(recordedAtISO),
+            "recordedAtEpochMicros": .int(receiptOrder),
+        ]
+        if let prefix { value["historyContextWindow"] = .string(prefix.historyContextWindow) }
+        if let count = usage.inputTokens {
+            value["reportedInputTokens"] = .int(Int64(max(0, count)))
+        }
+        if let count = usage.cacheReadInputTokens {
+            value["cacheReadInputTokens"] = .int(Int64(max(0, count)))
+        }
+        if let count = usage.cacheCreationInputTokens {
+            value["cacheCreationInputTokens"] = .int(Int64(max(0, count)))
+        }
+        if let count = usage.cacheWriteInputTokens { value["cacheWriteInputTokens"] = .int(Int64(max(0, count))) }
+        if let count = usage.cacheWrite30mInputTokens { value["cacheWrite30mInputTokens"] = .int(Int64(max(0, count))) }
+        if let count = usage.cacheWrite12hInputTokens { value["cacheWrite12hInputTokens"] = .int(Int64(max(0, count))) }
+        return SessionUsageReceiptWrite(
+            path: path,
+            sessionId: sessionID,
+            value: value
+        )
     }
 
     func recordPartialReply(output: String, error: Error, call: LLMCall) async {

@@ -30,7 +30,7 @@ struct AgentWorkSession {
 
     private static func bridgeSender(sessionID: String, dataRoot: URL) throws -> (sender: String, topic: String)? {
         guard WorkConversation.handle(sessionID) == nil, NativeAgentChatSessionID.normalizedPathComponent(sessionID) != nil else { return nil }
-        let url = dataRoot.appendingPathComponent("chat/messages/\(sessionID).jsonl")
+        let url = DataRootPaths.liveTranscript(sessionID, in: dataRoot)
         let handle: FileHandle
         do { handle = try FileHandle(forReadingFrom: url) }
         catch let error as CocoaError where error.isFileAbsent { return nil }

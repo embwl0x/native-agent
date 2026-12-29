@@ -10,12 +10,9 @@ import ProviderRouting
 // Blueprint: | `TurnContinuationRuntime.swift` | Resume interrupted turns, return Desk waits and settle replies |
 
 public struct TurnContinuationRuntime: Sendable {
-    struct ApprovalFollowUpOutcomeUnknown: LocalizedError {
-        let errorDescription: String?
-    }
-
     struct CardFollowUpUnfinished: LocalizedError {
         let errorDescription: String?
+        var stopped = false
     }
 
     private let dataRoot: URL
@@ -78,7 +75,7 @@ public struct TurnContinuationRuntime: Sendable {
               let response = try await TurnRunner.savedTranscriptReply(dataRoot: dataRoot,
                   sessionId: sessionId, runId: runId),
               !response.output.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
-        let path = dataRoot.appendingPathComponent("chat/messages/\(sessionId).jsonl")
+        let path = DataRootPaths.liveTranscript(sessionId, in: dataRoot)
         let read = try await DurableFiles.withFileLock(path) { try await StandingTranscripts.saved(at: path) }
         guard let reply = read.rows.last(where: { $0.role == "assistant" && $0.savedRunID == runId }), let rowId = reply.row.id,
             let ask = read.rows.last(where: { $0.role == "user" && $0.savedRunID == runId }), ask.facts["origin"] == nil,
@@ -281,7 +278,7 @@ public struct TurnContinuationRuntime: Sendable {
         let request = followUpRequest(message: checkpoint.userMessage, sessionID: checkpoint.sessionId,
             fileAccess: checkpoint.fileAccess, surface: checkpoint.surface, envelope: envelope,
             replyRoute: unrouted ? nil : route.chatToolReplyRoute, pinnedRunID: checkpoint.runId)
-        _ = try await TrustCenter(dataRoot: dataRoot).loadAuthorizationSnapshotChecked()
+        _ = try TrustCenter(dataRoot: dataRoot).loadAuthorizationSnapshotChecked()
         let client = engine.chatClient(profile: profile, approvalFiler: profile == .telegram ? telegramApprovalFiler() : nil)
         let store = DeskStore(dataRoot: dataRoot)
         let item = try await store.liveState().items.first { $0.continuation?.runID == checkpoint.runId }
@@ -325,7 +322,7 @@ public struct TurnContinuationRuntime: Sendable {
             }
             if kind == .callerResult {
                 StoreChangeBus.shared.emit(StoreChange(store: .replyDelivery,
-                    path: dataRoot.appendingPathComponent("chat/messages/\(checkpoint.sessionId).jsonl")))
+                    path: DataRootPaths.liveTranscript(checkpoint.sessionId, in: dataRoot)))
             }
         }
         if response.terminalState == .completed {
@@ -385,12 +382,16 @@ public struct TurnContinuationRuntime: Sendable {
             do {
                 let response = try await runApprovalFollowUp(sessionID: sessionID, envelope: envelope, prompt: prompt,
                     fileAccess: fileAccess, turn: turn)
-                guard let route = redeliveryRoute(envelope, sessionID: sessionID) else { return }
-                _ = try await settleReply(response: response, route: route, envelope: envelope, turn: turn, settlement: .approvalClaim)
-            } catch is CancellationError {
-                throw CancellationError()
-            } catch {
-                throw ApprovalFollowUpOutcomeUnknown(errorDescription: error.localizedDescription)
+                if let route = redeliveryRoute(envelope, sessionID: sessionID) {
+                    _ = try await settleReply(response: response, route: route, envelope: envelope, turn: turn, settlement: .approvalClaim)
+                }
+                guard response.terminalState == .completed, !response.isSilentCompletion else {
+                    throw CardFollowUpUnfinished(errorDescription: "The approval report did not finish with an answer.",
+                                                  stopped: response.terminalState == .stopped)
+                }
+            } catch let unfinished as CardFollowUpUnfinished { throw unfinished }
+            catch {
+                throw CardFollowUpUnfinished(errorDescription: error.localizedDescription)
             }
         }
     }
@@ -491,9 +492,22 @@ public struct TurnContinuationRuntime: Sendable {
 
     private func runAdmittedContinuation(turn: Turn, prompt: String, surface: String,
         operation: @escaping @Sendable (Turn) async throws -> Void) async throws {
-        _ = try await TurnAdmission.shared.run(dataRoot: dataRoot, sessionID: turn.session,
+        let result = try await TurnAdmission.shared.run(dataRoot: dataRoot, sessionID: turn.session,
             arrival: TurnArrival(words: prompt, surface: surface, row: .hidden, cardAnswer: true),
             runID: turn.run, turn: turn, operation: operation)
+        guard case .steered(let reader) = result else { return }
+        do {
+            try await ChatTurnSteering.shared.waitForEnd(reader)
+            let evidence = try await TurnTracePersistLane(dataRootOverride: dataRoot)
+                .terminalEvidence(forTurn: reader.turnID, acceptedAt: nil)
+            guard evidence.state == .completed, try await MessageDelivery.savedAnswer(reader, root: dataRoot).completedWords else {
+                throw CardFollowUpUnfinished(errorDescription: "The turn that took the card report has no confirmed answer (\(evidence.state?.rawValue ?? "unknown")).",
+                                              stopped: evidence.state == .stopped)
+            }
+        } catch let unfinished as CardFollowUpUnfinished { throw unfinished }
+        catch {
+            throw CardFollowUpUnfinished(errorDescription: "I couldn’t confirm the answer to the card report. " + error.localizedDescription)
+        }
     }
 
     private func runApprovalAdmission(envelope: TurnEnvelope, prompt: String, turn: Turn,
@@ -545,11 +559,13 @@ public struct TurnContinuationRuntime: Sendable {
         switch settlement {
         case .durable(let deliveryID, let digest):
             let lifecycle = ReplyCompletionLedger.humanReplies(dataRoot: dataRoot, ownerInstanceId: ReplyCompletionLedger.processOwnerInstanceId)
-            _ = try await TrustCenter(dataRoot: dataRoot).loadAuthorizationSnapshotChecked()
+            _ = try TrustCenter(dataRoot: dataRoot).loadAuthorizationSnapshotChecked()
             if response.terminalState == .stopped || response.terminalState == .failed {
                 return try await sender.deliverReply(response, deliveryId: deliveryID, route: route,
                     priorVerdict: nil, notifyRequestedResult: false).status
             }
+            guard let release = lifecycle.carry(deliveryID) else { return "owed" }
+            defer { release() }
             let cached: String? = try await settle {
                 switch try await lifecycle.claim(deliveryId: deliveryID, requestDigest: digest,
                     sessionId: response.sessionId, responseRunId: response.runId, route: route) {

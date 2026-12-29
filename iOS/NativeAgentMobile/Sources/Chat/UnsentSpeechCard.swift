@@ -7,7 +7,7 @@ struct UnsentSpeechCard: View {
     let spoken: UnsentSpeech
     let isReady: Bool
     var isElsewhere = false
-    let edit: (String) -> Void
+    let edit: @MainActor @Sendable (String) -> Void
     let send: () -> Void
     let discard: () -> Void
 

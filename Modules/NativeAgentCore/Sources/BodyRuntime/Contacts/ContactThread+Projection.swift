@@ -23,7 +23,8 @@ extension ContactThread {
 
     public static func mergedLines(dataRoot: URL, owner: String, tailBytes: Int? = nil, identity: AgentContactIdentity,
                                    transcripts: [(String, URL)]? = nil) throws -> [Line] {
-        try mergedTranscript(dataRoot: dataRoot, owner: owner, tailBytes: tailBytes, identity: identity, transcripts: transcripts).lines
+        try mergedTranscript(read: ContactTranscriptRead(dataRoot, doors: identity.doors), owners: identity.owners(owner),
+                             tailBytes: tailBytes, transcripts: transcripts).lines
     }
 
     struct Transcript: Sendable {
@@ -34,16 +35,21 @@ extension ContactThread {
 
     static func mergedTranscript(dataRoot: URL, owner: String, tailBytes: Int? = nil, identity: AgentContactIdentity,
                                  transcripts: [(String, URL)]? = nil) throws -> Transcript {
-        let owners = identity.owners(owner)
+        try mergedTranscript(read: ContactTranscriptRead(dataRoot, doors: identity.doors), owners: identity.transcriptOwners(owner),
+                             tailBytes: tailBytes, transcripts: transcripts)
+    }
+
+    static func mergedTranscript(read: ContactTranscriptRead, owners: [String], tailBytes: Int? = nil,
+                                 transcripts: [(String, URL)]?) throws -> Transcript {
         var seen: Set<String> = []
         var result = Transcript(lines: [])
         for door in owners {
-            let snapshot = try transcript(dataRoot: dataRoot, owner: door, tailBytes: tailBytes, transcripts: transcripts)
+            let snapshot = try transcript(read: read, owner: door, tailBytes: tailBytes, transcripts: transcripts)
             result.withheldSends.formUnion(snapshot.withheldSends)
             result.withheldAnswers.formUnion(snapshot.withheldAnswers)
             result.lines += snapshot.lines.map { line in
                 var line = line
-                if owners.count > 1 { line.door = line.source.flatMap { identity.doors[$0] } }
+                if owners.count > 1 { line.door = line.source.flatMap { read.doors[$0] } }
                 return line
             }
         }
@@ -51,27 +57,27 @@ extension ContactThread {
         return result
     }
 
-    static func newestLines(dataRoot: URL, owner: String, reaching sends: Set<String>, identity: AgentContactIdentity,
+    static func newestLines(read: ContactTranscriptRead, owners: [String], reaching sends: Set<String>,
                             transcripts: [(String, URL)]) throws -> [Line] {
-        let prefixes = identity.owners(owner).map(prefix(owner:))
-        let longest = transcripts.filter { file in prefixes.contains { file.0.hasPrefix($0) } }.compactMap { file -> Int64? in
+        let longest = transcripts.compactMap { file -> Int64? in
             guard case .present(_, _, let size, _, _, _, _) = SnapshotTailOpLog.fileStamp(file.1) else { return nil }
             return size
         }.max() ?? 0
         var newest = 64 * 1024
         while true {
-            let lines = try mergedLines(dataRoot: dataRoot, owner: owner, tailBytes: newest, identity: identity, transcripts: transcripts)
+            let lines = try mergedTranscript(read: read, owners: owners, tailBytes: newest, transcripts: transcripts).lines
             if !lines.isEmpty, sends.isSubset(of: Set(lines.compactMap { $0.mine ? $0.sendID : nil })) { return lines }
-            guard newest < longest else { return try mergedLines(dataRoot: dataRoot, owner: owner, identity: identity) }
+            guard newest < longest else {
+                let all = try read.entries(owners, archives: true).map(\.file)
+                return try mergedTranscript(read: read, owners: owners, transcripts: all).lines
+            }
             newest *= 8
         }
     }
 
-    static func newestPage(of count: Int, dataRoot: URL, owner: String, reaching sends: Set<String>, identity: AgentContactIdentity,
+    static func newestPage(of count: Int, read: ContactTranscriptRead, owners: [String], reaching sends: Set<String>,
                            transcripts: [(String, URL)], counting: (Line) -> Bool = { _ in true }) throws -> (lines: [Line], isWhole: Bool) {
-        let prefixes = identity.owners(owner).map(prefix(owner:))
         let files = try transcripts.compactMap { file -> (file: (String, URL), size: Int, at: Date)? in
-            guard prefixes.contains(where: { file.0.hasPrefix($0) }) else { return nil }
             switch SnapshotTailOpLog.fileStamp(file.1) {
             case .present(_, _, let size, let seconds, _, _, _):
                 return (file, Int(size), Date(timeIntervalSince1970: TimeInterval(seconds + 1)))
@@ -79,8 +85,8 @@ extension ContactThread {
             case nil: throw CocoaError(.fileReadUnknown, userInfo: [NSFilePathErrorKey: file.1.path])
             }
         }.sorted { $0.at > $1.at }
-        func read(_ some: [(String, URL)], _ newest: Int) throws -> [Line] {
-            try mergedLines(dataRoot: dataRoot, owner: owner, tailBytes: newest, identity: identity, transcripts: some)
+        func projectPage(_ some: [(String, URL)], _ newest: Int) throws -> [Line] {
+            try mergedTranscript(read: read, owners: owners, tailBytes: newest, transcripts: some).lines
         }
         var newest = 64 * 1024, wanted = count
         while true {
@@ -93,7 +99,7 @@ extension ContactThread {
                     break
                 }
                 opened.append(file)
-                let lines = try read([file], newest)
+                let lines = try projectPage([file], newest)
                 if opened.count == 1 { first = lines }
                 said += lines.compactMap { counting($0) ? $0.at : nil }
                 for line in lines where line.mine {
@@ -101,7 +107,7 @@ extension ContactThread {
                 }
                 if size > newest { (floor, isWhole) = (max(floor, lines.first?.at ?? .distantFuture), false) }
             }
-            let merged = if opened.count == 1 { first } else { try read(opened, newest) }
+            let merged = if opened.count == 1 { first } else { try projectPage(opened, newest) }
             let page = isWhole ? merged : merged.filter { $0.at >= floor }
             if isWhole || page.count(where: counting) >= count && sends.isSubset(of: page.compactMap { $0.mine ? $0.sendID : nil }) { return (page, isWhole) }
             (newest, wanted) = (newest * 8, wanted * 8)
@@ -109,12 +115,13 @@ extension ContactThread {
     }
 
     static func lines(dataRoot: URL, owner: String, reaching sends: Set<String>) throws -> [Line] {
-        try newestLines(dataRoot: dataRoot, owner: owner, reaching: sends, identity: AgentContactIdentity(peers: []),
-            transcripts: ChatSessionRetention.transcriptFiles(dataRoot: dataRoot, prefix: prefix(owner: owner), archived: [:]))
+        let read = ContactTranscriptRead(dataRoot, prefix: prefix(owner: owner))
+        return try newestLines(read: read, owners: [owner], reaching: sends, transcripts: read.entries([owner], archives: false).map(\.file))
     }
 
     public static func lines(dataRoot: URL, owner: String, tailBytes: Int? = nil, transcripts: [(String, URL)]? = nil) throws -> [Line] {
-        try transcript(dataRoot: dataRoot, owner: owner, tailBytes: tailBytes, transcripts: transcripts).lines
+        let read = ContactTranscriptRead(dataRoot)
+        return try transcript(read: read, owner: owner, tailBytes: tailBytes, transcripts: transcripts).lines
     }
 
     static func inOrder(_ lines: [Line]) -> [Line] {
@@ -153,15 +160,15 @@ extension ContactThread {
         }
     }
 
-    private static func transcript(dataRoot: URL, owner: String, tailBytes: Int?, transcripts: [(String, URL)]?) throws -> Transcript {
+    private static func transcript(read: ContactTranscriptRead, owner: String, tailBytes: Int?, transcripts: [(String, URL)]?) throws -> Transcript {
         guard tailBytes.map({ $0 > 0 }) ?? true else { throw CocoaError(.fileReadInvalidFileName) }
         let ownerPrefix = prefix(owner: owner)
         let plan = try transcripts?.filter { $0.0.hasPrefix(ownerPrefix) }
-            ?? ChatSessionRetention.transcriptFiles(dataRoot: dataRoot, prefix: ownerPrefix,
-                archived: tailBytes == nil ? ChatSessionRetention.archivedTranscripts(dataRoot: dataRoot) : [:])
-        let finalRuns = try ContactReplyReads.finalRuns(dataRoot, sessions: Set(plan.map { String(decoding: $0.0.utf8, as: UTF8.self) }))
-        let read = try plan.map { name, file -> (lines: [Line], shown: [Shown]) in
-            let session = String(decoding: name.utf8, as: UTF8.self), runs = finalRuns[session] ?? []
+            ?? ChatSessionRetention.transcriptFiles(dataRoot: read.root, prefix: ownerPrefix,
+                archived: tailBytes == nil ? ChatSessionRetention.archivedTranscripts(dataRoot: read.root) : [:])
+        try read.cover(plan)
+        let projected = try plan.map { name, file -> (lines: [Line], shown: [Shown]) in
+            let session = String(decoding: name.utf8, as: UTF8.self), runs = read.runs[session] ?? []
             var lines: [Line] = [], shown: [Shown] = []
             for saved in try StandingTranscripts.lines(session, at: file, newest: tailBytes) where saved.closed {
                 switch saved.fault?.kind {
@@ -181,9 +188,9 @@ extension ContactThread {
             placed(&lines)
             return (lines, shown)
         }
-        let rows = read.flatMap { $0.lines }
+        let rows = projected.flatMap { $0.lines }
         var lines = inOrder(project(rows, thread: owner))
-        place(read.flatMap { $0.shown }, in: &lines)
+        place(projected.flatMap { $0.shown }, in: &lines)
         let sends = Set(lines.compactMap(\.sendID)), answers = Set(lines.compactMap(\.answers))
         var withheldSends: Set<String?> = [], withheldAnswers: Set<String?> = []
         for row in rows {

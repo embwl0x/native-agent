@@ -36,9 +36,8 @@ struct KnowledgeGraphMemoryFact {
         id = try row.decode(forColumn: "id")
         validFrom = try row.decode(forColumn: "valid_from")
         validTo = try row.decode(forColumn: "valid_to")
-        try MemoryStorage.validateTemporalEvidence(id: id, validFrom: validFrom, validTo: validTo, observedAt: nil)
-        guard MemoryRecallScoring.hasStarted(validFrom: validFrom, at: now),
-              MemoryRecordDisclosurePolicy.isTemporallyEligible(validTo: validTo, at: now) else { return nil }
+        let bounds = try MemoryStorage.validateTemporalEvidence(id: id, validFrom: validFrom, validTo: validTo, observedAt: nil)
+        guard bounds.contains(now) else { return nil }
         content = try row.decode(String.self, forColumn: "content").trimmingCharacters(in: .whitespacesAndNewlines)
         source = try row.decode(forColumn: "source")
         createdAt = try row.decode(String?.self, forColumn: "created_at") ?? ""

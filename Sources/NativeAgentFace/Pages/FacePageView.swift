@@ -3,7 +3,7 @@ import Foundation
 import NativeAgentShared
 import Observation
 import SwiftUI
-// Blueprint: | `FacePageView.swift` | Page slots, answering doors and document demands, a leaf or view block handed to what draws it, a `made` leaf to the strip of what the agent made, its pieces and wall opening over the page (`MadePageRoom`); a page `FaceFence.keepsMain` does not keep (not Trust, the Inbox, a single item's sheet or the approvals list) drawn in the house look (`facePageKit`), its summary on its sections' heading edge and its scrolling rows dissolving under it, a fenced page as before; one body for a page's whole life (its heading above one `FaceSelectionView`, or the top of what scrolls in it where the page is given little space, `pageHeadScrolls`), waiting, reading, failed or drawn, what it last held (`HeldPicture`) drawn as that same face until its first reading, which then arrives as a difference in it, a link pressed before that answered as it arrives if a row still offers it, an item opened beside or over its list (`FaceBeside`), and a link that will not open said on the row touched; Memories' own search (`MemorySearch`) under its heading, what it found over the list and a memory opened in place (`MemoryReading`); the Desk's open item, the sections its face leads with up to its tools, drawn there with its own session, shown waiting the moment a row is clicked until that item is published or could not be, and gone the moment it is closed, the engine told one act after another; `FaceObservation` holds its body reader only while its page is shown or reached for (`facePageStage`), one reader told when the page comes into sight or folds away, and its view's own search slot only until that search is replaced or the view closes, and a page's waiting spinner is still while it is hidden; MacFaceLinks owns destinations, a Desk item's Reply being none of them: it is taken in hand where it was pressed (`AppModel+DeskReply`); what is pointed at on a page is held by the ask bar of the window it is in, else by the conversation |
+// Blueprint: | `FacePageView.swift` | Page slots, item and document doors, held pages and Desk selection in the Mac window |
 
 struct FacePageView: View {
     static let standaloneInset = NativeAgentSpacing.pageInset
@@ -22,7 +22,7 @@ struct FacePageView: View {
     @Environment(\.pageHeadScrolls) private var headScrolls
     @State private var ownReadIssue: String?
     private var readIssue: String? { ownReadIssue }
-    @State private var activityTarget: ActivityTarget?
+    @State private var activityTarget: WorkDetailTarget?
     @State private var document: PageDocument?
     @State private var opening: String?
     @State private var closing: Set<String> = []
@@ -35,11 +35,6 @@ struct FacePageView: View {
         return appModel.pageSessions
     }
     private var session: FacePageSession { sessions.page(page) }
-
-    private struct ActivityTarget: Identifiable {
-        let reference: WorkOverviewReference
-        var id: String { reference.kind.rawValue + ":" + reference.id }
-    }
 
     private struct PageDocument: Identifiable {
         let id: UUID
@@ -88,9 +83,7 @@ struct FacePageView: View {
             .onDisappear { if capture == nil { appModel.picture.leftPage(page) } }
             .onChange(of: snapshot == nil) { answerEarly() }
             .onChange(of: session.strays(from: snapshot), initial: true) { _, strays in if strays { session.endSeek() } }
-            .pageSheet(item: $activityTarget) { target in
-                MacWorkOverviewDetail(reference: target.reference) { activityTarget = nil }
-            }
+            .workDetail($activityTarget)
             .pageSheet(item: $document) { document in
                 FaceDocumentSheet(request: DocumentRequest(id: document.id, subject: document.subject)) { self.document = nil }
             }
@@ -339,7 +332,7 @@ struct FacePageView: View {
                         else { document = PageDocument(id: UUID(), subject: .opened(page: page, item: item)) }
                     }
                     return true
-                }) { activityTarget = ActivityTarget(reference: $0) }
+                }) { activityTarget = WorkDetailTarget(reference: $0) }
             } catch { owner.refuse(touched, error) }
         }
     }
@@ -383,7 +376,7 @@ struct FacePageView: View {
         deskActs = Task {
             await before?.value
             do {
-                try FaceWindowReply.check(await appModel.client.act(.deskCommand(.init(command: command, handle: handle, arguments: [:]))))
+                try await appModel.client.act(.deskCommand(.init(command: command, handle: handle, arguments: [:]))).checkedCommit()
                 settled(nil)
             } catch { settled(error) }
         }
@@ -394,8 +387,7 @@ extension AppModel {
     func documentPresentation(_ subject: DocumentSubject) async throws -> FaceDocumentPresentation {
         let reply = try await client.act(.requestDocument(.init(id: UUID(), subject: subject, presentation: true)))
         guard case .documentPresentation(let presentation) = reply else {
-            try FaceWindowReply.check(reply)
-            throw PartCallError(code: "document_unconfirmed", message: "The document owner did not return its presentation.")
+            throw reply.unexpected("the document presentation")
         }
         return presentation
     }
@@ -404,8 +396,9 @@ extension AppModel {
                   canAct: @escaping @MainActor () -> Bool = { true }, acted: @escaping @MainActor () -> Void = {}) -> ClosureFaceDoor {
         let client = client, whole = whole ?? page
         return ClosureFaceDoor(open: open, read: { request in
-            let reply = try FaceWindowReply.value(await client.act(.requestDocument(.init(id: request.id,
-                subject: .pageItem(page: page, item: request.key), expectedCall: request.expectedCall, textOnly: true))))
+            let reply = try await client.act(.requestDocument(.init(id: request.id,
+                subject: .pageItem(page: page, item: request.key), expectedCall: request.expectedCall, revision: request.revision,
+                textOnly: true, presentation: false))).checkedValue()
             guard case .string(let text) = reply else {
                 throw PartCallError(code: "document_unconfirmed", message: "The document owner did not return its text.")
             }
@@ -414,14 +407,14 @@ extension AppModel {
             let reply = try await client.act(.requestDocument(.init(id: request.id,
                 subject: .pageItem(page: page, item: request.key), pageRead: request)))
             guard case .pageRead(let face) = reply else {
-                try FaceWindowReply.check(reply)
-                throw PartCallError(code: "document_unconfirmed", message: "The page owner did not return its presentation.")
+                throw reply.unexpected("the page presentation")
             }
             return face
         }, releaseFace: { request in
             do {
-                try FaceWindowReply.check(await client.act(.requestDocument(.init(id: request.id, subject: .pageItem(page: page, item: request.key),
-                                                                                 pageRead: request, release: true))))
+                let release = DocumentRequest(id: request.id, subject: .pageItem(page: page, item: request.key), pageRead: request, release: true)
+                let reply = try await client.act(.requestDocument(release))
+                guard case .null = try reply.checkedValue() else { throw reply.unexpected("the page release") }
             } catch { self.setFailureStatus(error, action: "release the page") }
         }, scope: { item in self.pageDoor(page: page + "/" + item, within: whole, open: open, canAct: canAct, acted: acted) }, hand: { [weak self] in
             guard let self else { return nil }
@@ -447,147 +440,6 @@ extension AppModel {
             if outcome.accepted { acted() }
             return outcome
         })
-    }
-}
-
-enum MacFaceLinks {
-    @MainActor static func follow(_ destination: FaceDestination) async throws {
-        _ = try await ApplicationLifetime.shared.navigate(.init(destination: destination, policy: .foreground), byPerson: true)
-    }
-
-    @MainActor static func goTo(_ held: InHand) -> Bool {
-        guard held.kind == .item, let place = held.page, case .page(let page, let item)? = FaceLink(place) else { return false }
-        show(.init(page: page, item: item, session: nil, message: nil))
-        return true
-    }
-
-    @MainActor static func show(_ destination: FaceDestination) {
-        Task {
-            do { try await follow(destination) }
-            catch { SystemToastCenter.shared.push(error: error.localizedDescription) }
-        }
-    }
-
-    @MainActor static func open(_ own: String, _ appModel: AppModel) {
-        Task {
-            do { try await followOwn(own, appModel) }
-            catch { SystemToastCenter.shared.push(error: error.localizedDescription) }
-        }
-    }
-
-    @MainActor static func followOwn(_ own: String, _ appModel: AppModel) async throws {
-        if own.hasPrefix("file:") { try MacOpening.open(path: String(own.dropFirst("file:".count))) }
-        else { _ = try await follow(own, appModel: appModel, card: { _ in }) }
-    }
-
-    @MainActor static func follow(_ link: String, appModel: AppModel, activity: ((ActivitySection) -> Void)? = nil,
-                                  here: (String, String?) throws -> Bool = { _, _ in false },
-                                  card: (WorkOverviewReference) -> Void) async throws -> String? {
-        guard let link = try appModel.takingReply(link) else { return nil }
-        guard let target = FaceLink(link) else { throw PartCallError(code: "bad_link", message: "This row has no supported destination.") }
-        switch target {
-        case .chat(let id):
-            _ = try await ApplicationLifetime.shared.navigate(
-                .init(destination: .init(page: "chat", item: nil, session: id, message: nil), policy: .foreground), byPerson: true)
-        case .message(let id, let session):
-            _ = try await ApplicationLifetime.shared.navigate(
-                .init(destination: .init(page: "chat", item: nil, session: session, message: id), policy: .foreground), byPerson: true)
-        case .dream(let date):
-            ApplicationLifetime.shared.request(.savedThing(.dream(date)))
-        case .page(let page, let item):
-            if page == "work-file", let item {
-                let reply = try await appModel.client.act(.deskCommand(.init(command: "work.file", handle: item, arguments: [:])))
-                guard case .string(let path) = try FaceWindowReply.value(reply) else {
-                    throw PartCallError(code: "output_unavailable", message: "I couldn't find this file.")
-                }
-                try MacOpening.open(path: path)
-                return nil
-            }
-            if page == "desk", let made = item.flatMap(PageFaceKey.madeRef) {
-                MadeHand.show(made, version: item.flatMap(PageFaceKey.madeVersion).map(String.init), appModel)
-                return nil
-            }
-            if page == "today", let item, let section = ActivitySection(rawValue: item) {
-                if let activity, section != .memoryProposals { activity(section) }
-                else { ApplicationLifetime.shared.request(.activity(section)) }
-                return nil
-            }
-            if let thread = ShellPane(page: page, item: item) {
-                ApplicationLifetime.shared.request(.thread(thread))
-                return nil
-            }
-            if try here(page, item) { return nil }
-            let reply = try await ApplicationLifetime.shared.navigate(
-                .init(destination: .init(page: page, item: item, session: nil, message: nil), policy: .foreground), byPerson: true)
-            if case .navigation(let receipt) = reply { return receipt.destination?.page }
-            return nil
-        case .approval(let id):
-            let session = appModel.waitingList.matter(id)?.session
-            if session == nil { card(.init(kind: .approval, id: id)) }
-            else if try await !standsInConversation(id, appModel) { card(.init(kind: .approval, id: id)) }
-        case .card(let id):
-            let matter = appModel.waitingList.matter(id)
-            if let matter, matter.session == nil { card(.init(kind: .inbox, id: matter.card ?? id)) }
-            else if try await !standsInConversation(id, appModel) { card(.init(kind: .inbox, id: matter?.card ?? id)) }
-        case .url(let url), .letter(let url):
-            try MacOpening.open(url)
-        case .internetAccounts:
-            guard let pane = URL(string: FaceLink.internetAccountsPane) else { return nil }
-            try MacOpening.open(pane)
-        }
-        return nil
-    }
-
-    @MainActor private static func standsInConversation(_ id: String, _ appModel: AppModel) async throws -> Bool {
-        do {
-            try FaceWindowReply.check(await appModel.client.act(.openCard(id: id)))
-            return true
-        } catch let failure as WireFailure where failure.code == "card_conversation_unavailable" { return false }
-    }
-}
-
-enum FaceWindowReply {
-    static func check(_ reply: FaceActReply) throws {
-        switch reply {
-        case .refused(let failure), .failed(let failure): throw failure
-        case .committed(let result):
-            if let failure = result.publicationFailure { throw failure }
-        case .acknowledged, .accepted, .result, .observation: break
-        default:
-            throw PartCallError(code: "unexpected_face_reply", message: "The body returned a different command's reply.")
-        }
-    }
-
-    static func committed(_ reply: FaceActReply) throws -> CommittedResult {
-        try check(reply)
-        switch reply {
-        case .committed(let result): return result
-        default:
-            throw WireFailure(code: "effect_unconfirmed", message: "The body has not confirmed this change.",
-                              cause: nil, effects: .unknown)
-        }
-    }
-
-    static func value(_ reply: FaceActReply) throws -> PartFace.Value {
-        try check(reply)
-        switch reply {
-        case .result(let value): return value
-        case .committed(let result): return result.value
-        default: throw PartCallError(code: "unexpected_face_reply", message: "The body did not return the requested value.")
-        }
-    }
-
-    static func message(_ reply: FaceActReply) throws -> String? {
-        try check(reply)
-        switch reply {
-        case .acknowledged, .accepted: return nil
-        case .result(.string(let text)): return text
-        case .committed(let result):
-            if case .string(let text) = result.value { return text }
-            return nil
-        case .result(.null): return nil
-        default: throw PartCallError(code: "unexpected_face_reply", message: "The body did not return this command's outcome.")
-        }
     }
 }
 
@@ -620,131 +472,6 @@ struct FaceReadStatus: View {
             }
             .accessibilityElement(children: .combine)
         }
-    }
-}
-
-extension EnvironmentValues {
-    @Entry var faceObservationIssue: String? = nil
-}
-
-struct FaceObservation: ViewModifier {
-    @Environment(AppModel.self) private var appModel
-    @Environment(\.quietOffscreenRead) private var quietOffscreenRead
-    @Environment(\.facePageStage) private var pageStage
-    @State private var subscription = FaceObservationSubscription()
-    @State private var held: String? = nil
-    @Environment(\.faceObservationIssue) private var enclosingIssue
-    let demand: FaceDemand?
-    let reported: Binding<String?>?
-
-    init(demand: FaceDemand?, reported: Binding<String?>? = nil) {
-        self.demand = demand
-        self.reported = reported
-    }
-
-    private var active: FaceDemand? {
-        guard !quietOffscreenRead, let demand else { return nil }
-        if case .key(.page) = demand { return pageStage.left && !pageStage.reached ? nil : demand }
-        return pageStage.left || pageStage.folded && demand.isLook ? nil : demand
-    }
-
-    func body(content: Content) -> some View {
-        let live = active
-        content.environment(\.faceObservationIssue, reported?.wrappedValue ?? held ?? enclosingIssue).safeAreaInset(edge: .bottom) {
-            if reported == nil, let held { FaceObservationIssue(text: held) }
-        }
-        .task(id: live) {
-            guard let live else { return }
-            report(nil)
-            do { try await subscription.observe(live, client: appModel.client, stage: pageStage) }
-            catch is CancellationError {
-            } catch {
-                guard !Task.isCancelled else { return }
-                report(FaceActionFeedback.message(error, action: "observe this presentation"))
-            }
-        }
-        .onChange(of: demand?.viewKey, initial: true) { _, key in subscription.read(key, in: appModel.face) }
-    }
-
-    private func report(_ issue: String?) {
-        if let reported { reported.wrappedValue = issue } else { held = issue }
-    }
-}
-
-struct FaceObservationIssue: View {
-    let text: String
-
-    var body: some View {
-        Text(text).font(ShellType.label).foregroundStyle(NativeAgentShell.trouble).textSelection(.enabled).padding(NativeAgentSpacing.md)
-    }
-}
-
-@MainActor final class FaceObservationSubscription {
-    private var held: Task<Void, Error>?
-    private var releaseFailure: WireFailure?
-    private var reading: (key: FaceKey, feed: FaceFeed)?
-
-    isolated deinit { if let reading { reading.feed.release(reading.key) } }
-
-    func read(_ key: FaceKey?, in feed: FaceFeed) {
-        guard key != reading?.key else { return }
-        if let reading { reading.feed.release(reading.key) }
-        reading = key.map { ($0, feed) }
-        if let key { feed.hold(key) }
-    }
-
-    func observe(_ demand: FaceDemand, client: any FaceClient, stage: FaceStage? = nil) async throws {
-        let previous = held
-        previous?.cancel()
-        let next = Task {
-            _ = await previous?.result
-            if let releaseFailure { throw releaseFailure }
-            try Task.checkCancellation()
-            let id = UUID()
-            var issue: (any Error)?
-            do {
-                let watching: FaceStage?
-                let initial: FaceDemand
-                if case .key(.page(let page)) = demand, let stage {
-                    watching = stage
-                    initial = stage.shown ? demand : .pageAhead(page)
-                } else {
-                    watching = nil
-                    initial = demand
-                }
-                let reply = try await client.act(.observe(id: id, demand: initial))
-                try FaceWindowReply.check(reply)
-                guard case .observation(let confirmed) = reply, confirmed == id else {
-                    throw PartCallError(code: "observation_unconfirmed", message: "The body did not confirm the requested observation.")
-                }
-                if let watching {
-                    var seen = initial == demand
-                    for await shown in Observations({ watching.shown }) {
-                        guard !Task.isCancelled else { break }
-                        if shown == seen { continue }
-                        try await client.act(.pageSight(id: id, seen: shown)).checkedAcknowledgement()
-                        seen = shown
-                    }
-                } else {
-                    let (lifetime, end) = AsyncStream<Void>.makeStream()
-                    defer { end.finish() }
-                    for await _ in lifetime { }
-                }
-            } catch is CancellationError {
-            } catch { if !Task.isCancelled { issue = error } }
-            let release = Task { try await client.act(.unobserve(id: id)).checkedAcknowledgement() }
-            do { try await release.value }
-            catch {
-                let failure = WireFailure(code: "observation_release_failed", message: "The presentation could not release its body reader.",
-                    cause: error.localizedDescription, effects: .unknown)
-                releaseFailure = failure
-                throw failure
-            }
-            if let issue { throw issue }
-        }
-        held = next
-        defer { if held == next { held = nil } }
-        try await withTaskCancellationHandler { try await next.value } onCancel: { next.cancel() }
     }
 }
 

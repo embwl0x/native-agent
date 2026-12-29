@@ -58,9 +58,8 @@ extension AgentCommsActions {
                 run: { context, args in
                     try await context.client.impl_agent_read(context: context, args: args)
                 }, toolClass: .read, capabilities: [.networkRead, .toolCall], description: """
-                Read a contact’s exchanges, newest first. Use conversation for one thread, exchange alone for one uniquely saved send, \
-                details:true for the latest receipt. Omit protocol IDs. wait_seconds waits for an in-flight reply. Use job with wait_seconds \
-                or await_jobs for work given out here. A read sends nothing and never proves completion.
+                Read exchanges newest first. Use conversation for one thread, exchange alone for a message or return, details:true for the last receipt. \
+                wait_seconds waits before filtering. Use job with wait_seconds or await_jobs for work given out here. Reads send nothing.
                 """),
             ActionDescriptor(AgentCancelArgs.self, name: "agent_cancel", answers: Either<AgentStopped, JobEntry>.self,
                 run: { context, args in

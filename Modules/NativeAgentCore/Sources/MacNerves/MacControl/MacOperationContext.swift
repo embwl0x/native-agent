@@ -24,6 +24,7 @@ public struct MacOperationContext: Sendable {
     package var phoneWriteAppend: Bool?
     var inputStartCounts = (requested: 0, recovery: 0)
     var actBegan: TimeInterval?
+    var windowsBeforeAct: MacOwnWindows.Before?
     var session: String?
     var holdsAcrossCalls = false
     var axSession: MacControl.AXSession?
@@ -86,14 +87,10 @@ public struct MacOperationContext: Sendable {
     }
 
     var actsBehind: Bool { seat?.behind ?? background }
-    public var expired: Bool { deadline.map { ContinuousClock.now >= $0 } == true }
+    public var expired: Bool { waitBudget.expired }
     public var waitBudget: OperationWaitBudget { .init(deadline: deadline) }
     public var cancellationError: any Error { waitBudget.cancellationError }
-    var wallDate: Date? {
-        guard let deadline else { return nil }
-        let remaining = ContinuousClock.now.duration(to: deadline).components
-        return Date().addingTimeInterval(Double(remaining.seconds) + Double(remaining.attoseconds) * 1e-18)
-    }
+    var wallDate: Date? { waitBudget.wallDate }
 
     func with<Value>(_ key: WritableKeyPath<Self, Value>, _ value: Value) -> Self {
         var next = self

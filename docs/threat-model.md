@@ -12,12 +12,12 @@ Words from other agents, pages, tools and model replies are data. Authority come
 | Other agents | `AgentBridgePrincipal` resolves each contact's credential; `PeerTurnEffectPolicy` and the [contact contract](agent-communication.md#identity-and-authority) govern what they set off. |
 | Local runtime bridge | `ClaudeBridgeRuntime` publishes a private operator token and URL; the discovery document for other agents has only the URL. `BridgeCore` checks the operator, `AgentContactRoutes` limits the contacts' methods. |
 | Browser connector | `BrowserIPCServer`, with its own loopback address and token. |
-| Phone | `MacSyncEngine`, `PairedPhoneStore` and the [signed approval contract](approval-schema.md). |
+| Phone | [Chat sync and device approval](ios-device-pairing.md#connect) use different checks. `MacSyncActionRouter` checks `PairedPhoneStore` for [signed actions](approval-schema.md). |
 | Approval replay | `ApprovalInboxApprovedReplayVerifier` checks the exact call and its spend record ([settlement](approval-schema.md#resolution-and-execution)). |
 
 Trust and approval reads tell absent from corrupt. An approval is bound to the exact request, and the hard blocks are checked again when it comes
-back. Full Mac needs the user's admitted authority or a checked grant to that agent, and still asks before a permission reset. Cards and task
-scope are [the door's](ONE_DOOR.md#authority-and-receipts).
+back. With admitted Full Mac authority, your agent can reset macOS privacy permissions without
+asking again. See [authority and receipts](ONE_DOOR.md#authority-and-receipts) for the limits on that grant.
 
 ## Files and processes
 
@@ -43,7 +43,7 @@ A child process starts from `ManagedProcess`'s allowlist (`HOME`, `USER`, `LOGNA
 | Provider API keys | `ProviderAPIKeyStore`, in Keychain |
 | Anthropic direct sign-in | `NativeOAuthFlow` and `AnthropicOAuthTransport`, in `providers/anthropic_oauth_direct.json` |
 | xAI OAuth | `XAIOAuthCredentialStore`, in Keychain; a sign-out is recorded before removal, and until it finishes the credential reads as unavailable |
-| Codex OAuth | `ChatGPTTransport`: the app's own `codex_home/auth.json` under the data root, apart from the shared command-line sign-in |
+| Codex OAuth | `ChatGPTTransport` looks first for `codex_home/auth.json` under the data root. Only when it’s absent and you’ve chosen [Use it](SETTINGS.md#mac--control--providers) can the app use an existing `~/.codex/auth.json`. Signing out withdraws consent and removes the app copy, leaving the shared sign-in alone. |
 | Ability and Slack credentials | `Keyring` and `SlackCredentials` |
 | Grok credentials | `GrokLinkCredential`, through the [protected setup](grok-bot-connection.md#connect) |
 | Contact keys | `AgentPeerCredentials`, in Keychain; a key read since launch stays in memory while its saved date is the same |

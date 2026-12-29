@@ -68,7 +68,7 @@ public enum RunLedger {
     }
 
     private static func readLedger(at path: URL, forInspection: Bool = false) throws -> (rows: [JSONValue], records: [RunRecord])? {
-        let descriptor = open(path.path, O_RDONLY | O_CLOEXEC | O_NONBLOCK)
+        let descriptor = unsafe open(path.path, O_RDONLY | O_CLOEXEC | O_NONBLOCK)
         guard descriptor >= 0 else {
             var code = errno
             if code == ENOENT {

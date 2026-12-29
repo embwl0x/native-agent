@@ -16,8 +16,7 @@ extension PhoneRow {
             metadata.attachments = (metadata.attachments ?? []) + [whole]
             row.metadata = metadata
         }
-        if try !fits(row) { row.omitAttachmentPreviews() }
-        guard try !fits(row) else { return row }
+        guard try !fitPreviews(&row), try !fits(row) else { return row }
         var plain = ChatMessageRecord(id: row.id, sessionId: row.sessionId, role: row.role, content: row.content,
                                       createdAt: row.createdAt, runId: row.runId, source: row.source, metadata: nil)
         plain.textExtent = row.textExtent
@@ -49,9 +48,15 @@ extension PhoneRow {
         if row.content.utf8.count > ZoneThing.contentLimit / 2 {
             row.content = ZoneThing.start(of: row.content, ZoneThing.contentLimit / 2) + "\n\nThe rest comes when I'm done."
         }
-        if try !fits(row) { row.omitAttachmentPreviews() }
-        if try !fits(row) { row.metadata = nil }
+        if try !fitPreviews(&row), try !fits(row) { row.metadata = nil }
         return row
+    }
+
+    @discardableResult
+    static func fitPreviews(_ row: inout ChatMessageRecord) throws -> Bool {
+        if try fits(row) { return true }
+        row.omitAttachmentPreviews()
+        return false
     }
 
     private static func fits(_ row: ChatMessageRecord) throws -> Bool { try ZoneThing.text(row).utf8.count <= ZoneThing.contentLimit }

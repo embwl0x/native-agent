@@ -64,6 +64,11 @@ public enum AgentConversationView {
             var item: [String: JSONValue] = ["exchange": .string(record.id),
                 "read_with": MessageFacts.locator("agent.read", ["agent": .string(row.agent), "exchange": .string(record.id)])]
             item["sent_at"] = record.sent.map { JSONValue.string(NativeTimestampFormat.fractionalZulu($0.at)) }
+            if let exchange = row.exchanges?.first(where: { $0.id == record.id }) {
+                let current = AgentMessageStanding.of(exchange, in: row, contact: row.name, answered: false)
+                item["standing"] = .string(current.word)
+            } else if row.acceptedHeldSend(record.id) { item["standing"] = .string("Heard") }
+            item["delivered_at"] = row.reachedAt(record.id).map { .string(NativeTimestampFormat.fractionalZulu($0)) }
             item["you_asked"] = sends.asked(record).map { JSONValue.string(String($0.prefix(80))) }
             return .object(item)
         })
@@ -343,7 +348,7 @@ public enum AgentConversationView {
         if !headline { told.answer = (reply(row) ?? reply(evidence)).map { Told($0) } }
         told.why = row["execution_error"]?.nonblankString.map { Told($0) }
         told.seconds = SessionStory.since(told.at, row["completed_at"]?.nonblankString)
-        told.ended = ended(state?.nonblankString ?? "", waits: row["needs_input"] == .bool(true) || row["needs_authentication"] == .bool(true),
+        told.ended = ended(state?.nonblankString ?? "", in: row,
                            answered: told.answer != nil)
         func said(_ value: JSONValue?) -> JSONValue? { value == .null ? nil : value }
         var facts = SessionExchange()
@@ -382,8 +387,13 @@ public enum AgentConversationView {
         return told
     }
 
-    private static func ended(_ state: String, waits: Bool, answered: Bool) -> SessionStory.Ending {
-        if waits || ["input-required", "auth-required", "waiting_on_you", "waiting_on_person", "waiting_approval", "waiting_for_approval"].contains(state) { return .waiting }
+    static func needsDecision(_ state: String, in row: [String: JSONValue]) -> Bool {
+        row["needs_input"] == .bool(true) || row["needs_authentication"] == .bool(true)
+            || ["input-required", "auth-required", "waiting_on_you", "waiting_on_person", "waiting_approval", "waiting_for_approval"].contains(state)
+    }
+
+    private static func ended(_ state: String, in row: [String: JSONValue], answered: Bool) -> SessionStory.Ending {
+        if needsDecision(state, in: row) { return .waiting }
         if ["failed", "error", "refused", "rejected", "interrupted"].contains(state) { return .failed }
         if ["cancelled", "canceled", "stopped"].contains(state) { return .stopped }
         if ["running", "working", "submitted", "queued", "pending", "accepted", "enqueued", "waiting", "sent", "delivered"].contains(state) { return .going }

@@ -69,8 +69,8 @@ package struct ClockReply {
 
         let y = comps.year ?? 0, mo = comps.month ?? 0, d = comps.day ?? 0
         let h = comps.hour ?? 0, mi = comps.minute ?? 0, s = comps.second ?? 0
-        let dateStr = String(format: "%04d-%02d-%02d", y, mo, d)
-        let timeStr = String(format: "%02d:%02d:%02d", h, mi, s)
+        let dateStr = unsafe String(format: "%04d-%02d-%02d", y, mo, d)
+        let timeStr = unsafe String(format: "%02d:%02d:%02d", h, mi, s)
         let dayOfWeek = weekdayName(comps.weekday ?? 1)
 
         return .object([
@@ -95,10 +95,10 @@ private func isoFormat(_ date: Date, tz: TimeZone) -> String {
     let c = cal.dateComponents(
         [.year, .month, .day, .hour, .minute, .second, .nanosecond], from: date)
     let micros = (c.nanosecond ?? 0) / 1000
-    let base = String(format: "%04d-%02d-%02dT%02d:%02d:%02d",
+    let base = unsafe String(format: "%04d-%02d-%02dT%02d:%02d:%02d",
                       c.year ?? 0, c.month ?? 0, c.day ?? 0,
                       c.hour ?? 0, c.minute ?? 0, c.second ?? 0)
-    let frac = micros == 0 ? "" : String(format: ".%06d", micros)
+    let frac = unsafe micros == 0 ? "" : String(format: ".%06d", micros)
     let offset = isoOffset(tz.secondsFromGMT(for: date))
     return base + frac + offset
 }
@@ -106,7 +106,7 @@ private func isoFormat(_ date: Date, tz: TimeZone) -> String {
 private func isoOffset(_ seconds: Int, separator: String = ":") -> String {
     let sign = seconds < 0 ? "-" : "+"
     let magnitude = abs(seconds)
-    return String(format: "%@%02d%@%02d", sign, magnitude / 3600, separator, magnitude % 3600 / 60)
+    return unsafe String(format: "%@%02d%@%02d", sign, magnitude / 3600, separator, magnitude % 3600 / 60)
 }
 
 private func weekdayName(_ weekday: Int) -> String {

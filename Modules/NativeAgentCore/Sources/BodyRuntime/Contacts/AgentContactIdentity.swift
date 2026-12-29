@@ -1,10 +1,11 @@
 import Foundation
-// Blueprint: | `AgentContactIdentity.swift` | Read checked peer identities and exact display names |
+// Blueprint: | `AgentContactIdentity.swift` | Checked peer identities, exact display names and earlier transcript owners kept apart from live aliases |
 
 public struct AgentContactIdentity: Sendable {
     public let aliases: [String: String]
     public let doors: [String: String]
     let peers: [[String: String]]
+    private let earlier: [String: [String]]
 
     package var peerNames: [String: String] {
         Dictionary(uniqueKeysWithValues: peers.compactMap { peer in
@@ -13,8 +14,9 @@ public struct AgentContactIdentity: Sendable {
         })
     }
 
-    package init(peers: [[String: String]], handles: [String: [String]] = [:]) {
+    package init(peers: [[String: String]], handles: [String: [String]] = [:], earlier: [String: [String]] = [:]) {
         self.peers = peers
+        self.earlier = earlier
         let byID = Dictionary(uniqueKeysWithValues: peers.compactMap { peer in peer["id"].map { ($0, peer) } })
         func who(_ id: String) -> String { byID[id]?["who"].flatMap { byID[$0] == nil ? nil : $0 } ?? id }
         func key(_ who: String) -> String { handles[who]?.first?.lowercased() ?? "peer:" + who }
@@ -34,6 +36,20 @@ public struct AgentContactIdentity: Sendable {
         let brain = canonical(agent)
         return Array(Set([agent, brain] + aliases.keys.filter { aliases[$0] == brain })).sorted()
     }
+    var earlierTranscripts: [String: String] {
+        var found: [String: String] = [:]
+        for (id, previous) in earlier {
+            for old in previous { found["peer:" + old] = "peer:" + id }
+        }
+        return found
+    }
+
+    func transcriptOwners(_ owner: String) -> [String] {
+        let current = owners(owner)
+        guard !earlier.isEmpty else { return current }
+        return Set(current + current.flatMap { earlier[$0] ?? [] }).sorted()
+    }
+
     public func owners(_ owner: String) -> [String] {
         members(peers.contains { $0["id"] == owner } ? "peer:" + owner : owner).map {
             $0.hasPrefix("peer:") ? String($0.dropFirst(5)) : $0

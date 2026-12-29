@@ -9,11 +9,6 @@ struct MadeView: View {
         let issue: String?
     }
 
-    private struct ActivityTarget: Identifiable {
-        let reference: WorkOverviewReference
-        var id: String { reference.kind.rawValue + ":" + reference.id }
-    }
-
     let version: String
     let page: String?
     var report: @MainActor (String?) -> Void = { _ in }
@@ -22,7 +17,7 @@ struct MadeView: View {
     @State private var stood: String?
     @State private var issue: String?
     @State private var followed: String?
-    @State private var activityTarget: ActivityTarget?
+    @State private var activityTarget: WorkDetailTarget?
 
     var body: some View {
         let on = page ?? stood
@@ -42,9 +37,7 @@ struct MadeView: View {
             if let followed { FaceObservationIssue(text: followed) }
             else if face != nil, let issue { FaceObservationIssue(text: issue) }
         }
-        .pageSheet(item: $activityTarget) { target in
-            MacWorkOverviewDetail(reference: target.reference) { activityTarget = nil }
-        }
+        .workDetail($activityTarget)
         .onChange(of: page, initial: true) { _, now in
             guard let now else { return }
             stood = now
@@ -65,7 +58,7 @@ struct MadeView: View {
     private func open(_ link: String) {
         followed = nil
         Task {
-            do { _ = try await MacFaceLinks.follow(link, appModel: appModel) { activityTarget = ActivityTarget(reference: $0) } }
+            do { _ = try await MacFaceLinks.follow(link, appModel: appModel) { activityTarget = WorkDetailTarget(reference: $0) } }
             catch { followed = error.localizedDescription }
         }
     }

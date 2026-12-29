@@ -1,4 +1,4 @@
-// Blueprint: | `MacOwnWindows.swift` | `MacOwnWindows`: what the agent's own acts brought into being, each with the conversation it was made in: a window, held by window number through tab merges and title changes, is the agent's only when it appears in a process the act's input was delivered to, and when that process was launched during the act it came up with the app the agent opened, new or restored, unless it is the one new window of a `mac.go` whose requested document arrived; an app is the agent's when it was launched during an act that reached it; both are held until they are gone. `whose` says whose a window is, `standing` what of a conversation's is still there, with unsaved work marked; a window list that cannot be read never means gone |
+// Blueprint: | `MacOwnWindows.swift` | `MacOwnWindows`: what the agent's own acts brought into being, each with the conversation it was made in: a window, held by window number through tab merges and title changes, is the agent's only when it appears in a process the act's input was delivered to, and windows shown at launch may be restored, except a sole confirmed document arrival. A window that first appears after input to the newly opened app belongs to the act; an app is the agent's when it was launched during an act that reached it; both are held until they are gone. `whose` says whose a window is, `standing` what of a conversation's is still there, with unsaved work marked; a window list that cannot be read never means gone |
 import AppKit
 import ApplicationServices
 import CoreGraphics
@@ -54,18 +54,31 @@ final class MacOwnWindows: Sendable {
         return shown
     }
 
-    struct Before: Sendable {
-        let windows: [Int: Shown]?
+    final class Before: Sendable {
+        let windows = MacOwnWindows.present()
         let delivered: [Int32: Int]
-        let began: Date
-    }
+        let began = Date()
+        private let landing = Mutex<(pid: Int32, windows: Set<Int>, deliveries: Int)?>(nil)
 
-    static func before(context: MacOperationContext) -> Before {
-        Before(windows: present(), delivered: context.driver?.deliveries ?? [:], began: Date())
+        init(context: MacOperationContext) { delivered = context.driver?.deliveries ?? [:] }
+
+        func landed(_ pid: Int32, context: MacOperationContext) {
+            guard let shown = MacOwnWindows.present(), let count = context.driver?.deliveries[pid] else { return }
+            let numbers = Set(shown.keys)
+            landing.withLock { $0 = (pid, numbers, count) }
+        }
+
+        func afterInput(_ number: Int, pid: Int32, deliveries: Int) -> Bool {
+            landing.withLock { held in
+                guard let held, held.pid == pid, deliveries > held.deliveries else { return false }
+                return !held.windows.contains(number)
+            }
+        }
     }
 
     func settle(since start: Before, arrived: Int32?, session: String, context: MacOperationContext) {
-        let delivered = Set((context.driver?.deliveries ?? [:]).filter { $0.value > start.delivered[$0.key, default: 0] }.keys)
+        let counts = context.driver?.deliveries ?? [:]
+        let delivered = Set(counts.filter { $0.value > start.delivered[$0.key, default: 0] }.keys)
         let launches = delivered.reduce(into: [Int32: Date]()) { $0[$1] = NSRunningApplication(processIdentifier: $1)?.launchDate }
         let after = start.windows == nil ? nil : Self.present()
         let opened = after?.filter { start.windows?[$0.key] == nil && delivered.contains($0.value.pid) } ?? [:]
@@ -75,7 +88,9 @@ final class MacOwnWindows: Sendable {
             for (pid, launched) in launches where launched >= start.began { made.apps[pid] = App(launched: launched, session: session) }
             for (number, shown) in opened {
                 guard let launched = launches[shown.pid] ?? (number == arrivedWindow ? start.began : nil) else { continue }
-                made.windows[number] = Window(origin: number != arrivedWindow && launched >= start.began ? .launched : .agent, session: session)
+                let atLaunch = launched >= start.began && number != arrivedWindow
+                    && !start.afterInput(number, pid: shown.pid, deliveries: counts[shown.pid, default: 0])
+                made.windows[number] = Window(origin: atLaunch ? .launched : .agent, session: session)
             }
             if let after { made.windows = made.windows.filter { after[$0.key] != nil } }
         }

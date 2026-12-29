@@ -75,12 +75,12 @@ public enum NativeTimestampFormat {
         let c = cal.dateComponents(
             [.year, .month, .day, .hour, .minute, .second], from: secondsDate
         )
-        let base = String(
+        let base = unsafe String(
             format: "%04d-%02d-%02dT%02d:%02d:%02d",
             c.year ?? 0, c.month ?? 0, c.day ?? 0,
             c.hour ?? 0, c.minute ?? 0, c.second ?? 0
         )
-        let fraction = micros == 0 ? "" : String(format: ".%06d", micros)
+        let fraction = unsafe micros == 0 ? "" : String(format: ".%06d", micros)
         return base + fraction + "+00:00"
     }
 
@@ -96,7 +96,7 @@ public enum NativeTimestampFormat {
 
     public static func calendarDay(_ date: Date, calendar: Calendar) -> String {
         let parts = calendar.dateComponents([.year, .month, .day], from: date)
-        return String(format: "%04d-%02d-%02d", parts.year ?? 0, parts.month ?? 0, parts.day ?? 0)
+        return unsafe String(format: "%04d-%02d-%02d", parts.year ?? 0, parts.month ?? 0, parts.day ?? 0)
     }
 
     public enum DateWord: String, CaseIterable, Sendable {
@@ -157,6 +157,8 @@ public enum NativeTimestampFormat {
         return nil
     }
 
+    public static func local(_ date: Date) -> String { zoned(date, in: .current) }
+
     public static func zoned(_ date: Date, in timeZone: TimeZone) -> String {
         let formatter = formats.zonedISO
         if formatter.timeZone != timeZone { formatter.timeZone = timeZone }
@@ -183,17 +185,17 @@ public enum NativeTimestampFormat {
             func number(_ at: Int, _ count: Int) -> Int? {
                 var value = 0
                 for index in at..<(at + count) {
-                    let digit = Int(bytes[index]) &- 48
+                    let digit = unsafe Int(bytes[index]) &- 48
                     guard digit >= 0, digit <= 9 else { return nil }
                     value = value * 10 + digit
                 }
                 return value
             }
-            guard (20...35).contains(bytes.count), bytes[4] == 45, bytes[7] == 45, bytes[10] == 84, bytes[13] == 58, bytes[16] == 58,
+            guard (20...35).contains(bytes.count), unsafe bytes[4] == 45, unsafe bytes[7] == 45, unsafe bytes[10] == 84, unsafe bytes[13] == 58, unsafe bytes[16] == 58,
                   let year = number(0, 4), let month = number(5, 2), let day = number(8, 2),
                   let hour = number(11, 2), let minute = number(14, 2), let second = number(17, 2) else { return nil }
             var zone = 19, milliseconds = 0
-            if bytes[zone] == 46 {
+            if unsafe bytes[zone] == 46 {
                 zone += 1
                 var scale = 100
                 while zone < bytes.count, let digit = number(zone, 1) {
@@ -204,11 +206,11 @@ public enum NativeTimestampFormat {
                 guard (21...29).contains(zone) else { return nil }
             }
             var offset = 0
-            if bytes.count == zone + 6, bytes[zone] == 43 || bytes[zone] == 45, bytes[zone + 3] == 58 {
+            if bytes.count == zone + 6, unsafe bytes[zone] == 43 || bytes[zone] == 45, unsafe bytes[zone + 3] == 58 {
                 guard let hours = number(zone + 1, 2), let minutes = number(zone + 4, 2), hours <= 14, minutes <= 59 else { return nil }
-                offset = (hours * 3_600 + minutes * 60) * (bytes[zone] == 43 ? 1 : -1)
+                offset = unsafe (hours * 3_600 + minutes * 60) * (bytes[zone] == 43 ? 1 : -1)
             } else {
-                guard bytes.count == zone + 1, bytes[zone] == 90 else { return nil }
+                guard bytes.count == zone + 1, unsafe bytes[zone] == 90 else { return nil }
             }
             guard year >= 1971, year <= 2199, month >= 1, month <= 12, hour <= 23, minute <= 59, second <= 59 else { return nil }
             let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0

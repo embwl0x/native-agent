@@ -1,19 +1,24 @@
 import ActivityKit
 import AppIntents
 import Foundation
-// Blueprint: | `PhoneVoiceAttributes.swift` | The voice line's Live Activity carries the current take, its microphone start and the operation offered for that take, never the spoken words |
+// Blueprint: | `PhoneVoiceAttributes.swift` | The voice line's Live Activity carries the take and question, microphone start and operation offered there, never the spoken words |
 
 struct PhoneVoiceAttributes: ActivityAttributes, Sendable {
-    enum Operation: String, Codable, Sendable { case finish, stopVoice }
+    enum Operation: String, Codable, Sendable {
+        case finish, stopVoice
+
+        var label: String { self == .finish ? "Finish talking" : "Turn voice off" }
+    }
 
     struct ContentState: Codable, Hashable, Sendable {
         let take: String?
         let operation: Operation?
         let liveSince: Date?
         let status: String
+        var paused: Bool?
 
         static func opening(_ take: String) -> Self {
-            Self(take: take, operation: .finish, liveSince: nil, status: "Opening")
+            Self(take: take, operation: .finish, liveSince: nil, status: "Opening the microphone")
         }
     }
     let line: String

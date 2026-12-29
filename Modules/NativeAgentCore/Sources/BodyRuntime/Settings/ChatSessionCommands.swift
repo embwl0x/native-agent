@@ -7,8 +7,13 @@ import PersistenceCore
 import SenseCore
 // Blueprint: | `ChatSessionCommands.swift` | Resolve and execute mounted chat-session commands |
 
+extension ChatSession {
+    var commandTitle: String { SessionConversation.commandTitle(title) }
+}
+
 public enum ChatSessionCommands {
 
+    static let archivedDetail = "That conversation is archived. Choose an open one from chat.list."
     public static let agentOrigin = ChatMessageOrigin(surface: "chat", agent: "self", authored: .agent)
 
     @MainActor
@@ -100,19 +105,17 @@ public enum ChatSessionCommands {
             return .success(nil)
         }
         let session: ChatSessionRef
-        let requested = JSONValue.trimmedStringOrEmpty(input["session_id"])
+        var requested = JSONValue.trimmedStringOrEmpty(input["session_id"])
         if verb == "archive", requested.isEmpty {
-            guard let id = turn.verifiedSessionID, !id.isEmpty,
-                  let row = appModel.chatCommandTranscripts.sessions.first(where: { $0.id == id }) else {
+            guard let id = turn.verifiedSessionID, !id.isEmpty else {
                 return .failure(Refusal(json: AppToolExecutor.failure("unknown_session",
                     "The calling conversation could not be verified. Pass session_id from chat.list.")))
             }
-            session = ChatSessionRef(row: row)
-        } else {
-            switch resolve(requested, appModel: appModel, turn: turn, scope: scope) {
-            case .success(let found): session = found
-            case .failure(let refusal): return .failure(refusal)
-            }
+            requested = id
+        }
+        switch resolve(requested, appModel: appModel, turn: turn, scope: scope, archived: verb == "export") {
+        case .success(let found): session = found
+        case .failure(let refusal): return .failure(Refusal(json: refusal.json))
         }
         if !reachesUser, ["stop", "archive", "regenerate", "clear"].contains(verb) {
             guard let scope else {
@@ -148,8 +151,8 @@ public enum ChatSessionCommands {
         }
         let query = input["query"]?.scalarText?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         rows = rows.filter { ($0.archived == true) == archived && (pinnedOnly == nil || pinned.contains($0.id) == pinnedOnly)
-            && (query.isEmpty || BridgeRoutingPrefix.stripping($0.title).localizedCaseInsensitiveContains(query)) }
-            .sorted { ($0.updatedAt ?? $0.createdAt) > ($1.updatedAt ?? $1.createdAt) }
+            && (query.isEmpty || $0.commandTitle.localizedCaseInsensitiveContains(query)) }
+            .recentFirst()
         let offset = min(rows.count, max(0, input["offset"]?.scalarText.flatMap { Int($0) } ?? 0))
         let page = rows.dropFirst(offset).prefix(reach.rows(nil, usual: 20, most: 20))
         let next = offset + page.count
@@ -169,7 +172,7 @@ public enum ChatSessionCommands {
         let row: ChatSession
         do {
             row = try await appModel.chatSessionTransactions.create(store: appModel.chatCommandTranscripts,
-                                                                  title: title.isEmpty ? "New Chat" : title)
+                                                                  title: title.isEmpty ? nil : title)
             appModel.chatCommandTranscripts.setMessages([], for: row.id)
         } catch {
             return AppToolExecutor.failure("new_failed", "New chat failed: \(error.localizedDescription)", extra: ["effects": .string("unknown")])
@@ -248,38 +251,54 @@ public enum ChatSessionCommands {
     public struct ChatSessionRef {
         public let row: ChatSession
         public var id: String { row.id }
-        public var title: String { BridgeRoutingPrefix.stripping(row.title) }
+        public var title: String { row.commandTitle }
     }
 
     public struct Refusal: Error {
         public let json: JSONValue
     }
 
+    public struct LookupFailure: Error {
+        let reason: String
+        let detail: String
+        var requested: String?
+
+        public var json: JSONValue {
+            AppToolExecutor.failure(reason, detail, extra: requested.map { ["requested": JSONValue.string($0)] } ?? [:])
+        }
+    }
+
     @MainActor
     public static func resolve<Host: QuietChatSessionCommandPort>(
-        _ raw: String, appModel: Host, turn: Turn?, scope: QuietChatSessionScope? = nil
-    ) -> Result<ChatSessionRef, Refusal> {
+        _ raw: String, appModel: Host, turn: Turn?, scope: QuietChatSessionScope? = nil, archived: Bool = false
+    ) -> Result<ChatSessionRef, LookupFailure> {
         let sessions = appModel.chatCommandTranscripts.sessions
         let asking = turn?.verifiedSessionID.flatMap { id in sessions.contains { $0.id == id } ? id : nil }
         let selected = scope.map(\.selectedSessionID) ?? appModel.activeChatSessionId
         let wanted = raw.isEmpty ? (asking ?? selected) : raw
         guard !wanted.isEmpty else {
-            return .failure(Refusal(json: AppToolExecutor.failure(
-                "no_conversation", "No conversation is on screen. Pass session_id; chat.list lists them."
-            )))
+            return .failure(LookupFailure(reason: "no_conversation", detail: "No conversation is on screen. Pass session_id; chat.list lists them."))
         }
-        if let row = sessions.first(where: { $0.id == wanted }) { return .success(ChatSessionRef(row: row)) }
-        let titled = sessions.filter {
-            $0.archived != true && $0.title.compare(wanted, options: .caseInsensitive) == .orderedSame
+        var row = sessions.first { $0.id == wanted }
+        if row == nil {
+            do {
+                let root = appModel.dataRootOverride ?? PersistenceCore.defaultDataRoot()
+                row = try ArchivedConversations.now(dataRoot: root).latest[wanted].map(ChatSession.init(row:))
+                row?.archived = true
+            } catch {
+                return .failure(LookupFailure(reason: "archive_unreadable",
+                    detail: "The archived conversations could not be read: \(error.localizedDescription)", requested: raw))
+            }
         }
-        if titled.count == 1 { return .success(ChatSessionRef(row: titled[0])) }
-        return .failure(Refusal(json: AppToolExecutor.failure(
-            titled.isEmpty ? "unknown_session" : "ambiguous_title",
-            titled.isEmpty
-                ? "No open conversation has that id or title. chat.list lists them with their ids."
-                : "\(titled.count) conversations share that title; pass the session_id instead (chat.list lists them).",
-            extra: ["requested": .string(raw)]
-        )))
+        guard let row else {
+            return .failure(LookupFailure(reason: "unknown_session",
+                detail: "No conversation has that id. chat.list lists them with their ids.", requested: raw))
+        }
+        guard archived || row.archived != true else {
+            return .failure(LookupFailure(reason: "archived_session",
+                detail: archivedDetail, requested: raw))
+        }
+        return .success(ChatSessionRef(row: row))
     }
 
     private static func ok(_ session: ChatSessionRef, changed: Bool, _ detail: String) throws -> JSONValue {

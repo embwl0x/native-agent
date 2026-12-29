@@ -160,6 +160,25 @@ extension ToolDispatcher {
         done.wait()
         return true
     }
+    private static func installerDiagnostic(_ log: URL) -> String? {
+        do {
+            let text = String(decoding: try Data(contentsOf: log, options: .mappedIfSafe), as: UTF8.self)
+            let location = #/(?:\/[^:=]+|[^\s:=]+)\.[a-zA-Z0-9]+:\d+:\d+: (error|warning|note): .+/#
+            var first: Substring?
+            for line in text.split(whereSeparator: \.isNewline) {
+                guard let diagnostic = line.wholeMatch(of: location) else { continue }
+                if let first {
+                    if line == first { continue }
+                    if diagnostic.1 == "note" { return InvokeOutputCapture.safe("\(first)\n\(line)") }
+                    break
+                }
+                if diagnostic.1 == "error" { first = line }
+            }
+            return first.map { InvokeOutputCapture.safe(String($0)) }
+        } catch {
+            return "Installer log could not be read. " + InvokeOutputCapture.safe(error.localizedDescription)
+        }
+    }
     static func runScheduledInstallerHelperIfRequested() async -> Bool {
         let args = CommandLine.arguments
         guard args.dropFirst().first == "--nativeagent-install-helper" else { return false }
@@ -226,9 +245,12 @@ extension ToolDispatcher {
             process.standardError = output
             await work.run(reapDescendantsOnExit: false) { exit in
                 try? output.close()
-                let detail = exit.terminationError ?? exit.launchError ?? (exit.stopped
+                var detail = exit.terminationError ?? exit.launchError ?? (exit.stopped
                     ? "Installation stopped. Installer output is saved in log_path; any completed installation steps remain."
                     : "Installer exited; its output is saved in log_path.")
+                if exit.launched, !exit.stopped, exit.code != 0, let diagnostic = installerDiagnostic(log) {
+                    detail += "\n" + diagnostic
+                }
                 finish(exit.stopped ? "stopped" : exit.code == 0 ? "completed" : "failed", code: exit.code,
                     detail: detail)
                 if !exit.launched || exit.code == exitedBeforeLaunchRequest {

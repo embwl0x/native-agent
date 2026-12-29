@@ -162,7 +162,7 @@ final class ShotgunController: NSObject, NSWindowDelegate {
         }
         Task { @MainActor in
             do {
-                try FaceWindowReply.check(await appModel.client.act(.handBackMacControl(expectedGeneration: generation)))
+                try await appModel.client.act(.handBackMacControl(expectedGeneration: generation)).checkedAcknowledgement()
                 if case .rejected(let message) = await appModel.startChatTurnForSession(
                     "Mac control has returned; continue from the recorded results.", sessionId: session
                 ) { appModel.statusText = message }
@@ -337,7 +337,7 @@ final class ShotgunController: NSObject, NSWindowDelegate {
 
     nonisolated static func animationCompletion(
         _ completion: @escaping @MainActor @Sendable () -> Void
-    ) -> () -> Void {
+    ) -> @Sendable () -> Void {
         { Task { @MainActor in completion() } }
     }
 

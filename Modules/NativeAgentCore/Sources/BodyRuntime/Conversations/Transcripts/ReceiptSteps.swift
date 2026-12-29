@@ -15,6 +15,16 @@ struct ReceiptSteps {
         return actions[n - 1].objectValue
     }
 
+    private static func sameStep(_ left: JSONValue, _ right: JSONValue) -> Bool {
+        guard let a = left.objectValue, let b = right.objectValue else { return false }
+        let first = ToolNameAliases.normalizedBatchStep(a), second = ToolNameAliases.normalizedBatchStep(b)
+        guard let name = first["action"]?.nonblankString, second["action"] == .string(name) else { return false }
+        if first == second { return true }
+        guard name == "mail.send", let to = first["args"]?.objectValue?["to"],
+              let other = second["args"]?.objectValue?["to"] else { return false }
+        return (to.arrayValue ?? [to]) == (other.arrayValue ?? [other])
+    }
+
     static func labels(_ changed: JSONValue?) -> [Int: String] {
         var names: [Int: String] = [:]
         for label in changed?.arrayValue?.compactMap(\.stringValue) ?? [] {
@@ -65,11 +75,14 @@ struct ReceiptSteps {
             let looking = did == .looked || fields["read_only"] == .bool(true)
             let held = !looking && hasMessage && (AgentMessageStanding.savedWord(message) == AgentMessageStanding.pending || fields["execution"] == .string("held"))
             let proved = took || held || !looking && effect == nil && done && !still && fields["execution"] != .string("not_run")
+            let disputed = skipped && (proved || effect == .unknown || fields["execution"] == .string("executed")
+                || fields["changed"] == .bool(true) || message["accepted"] == .bool(true))
             let changed = !preview && !skipped && proved
             let read = !preview && !skipped && !changed && did == .looked && came?.to == .done && effect != .unknown
             let why = fields["reason"]?.nonblankString ?? reply.failure ?? came?.words ?? fields["detail"]?.nonblankString
             let status: String?
-            if preview || skipped { status = nil }
+            if disputed { status = "unknown" }
+            else if preview || skipped { status = nil }
             else if held { status = "held" }
             else if came?.to == .notDone || reply.outcome.isFailure || effect == .partial {
                 let word = reply.said("ok") ? "incomplete" : (reply.status ?? "incomplete")
@@ -78,7 +91,7 @@ struct ReceiptSteps {
             else if changed || read || came?.to == .done && (still || did == .ran || fields[ActCame.key] != nil
                 || effect == ToolFailureError.Effects.none && reply.status != nil) { status = nil }
             else { status = "unknown" }
-            self.skipped = skipped
+            self.skipped = skipped && !disputed
             self.read = read
             self.changed = changed
             uncertain = status == "unknown" || effect == .unknown
@@ -86,6 +99,25 @@ struct ReceiptSteps {
                 guard let why, why != word else { return word }
                 return word + " (" + ChatTranscriptEvidenceRendering.Work.line(why, 160) + ")"
             }
+        }
+
+        enum Landing: Equatable {
+            case landed(String?), unsure(String?), failed(String?), skipped(Int?)
+        }
+
+        var landing: Landing? {
+            guard !read, fields["read_only"] != .bool(true) || changed else { return nil }
+            let issue = self.issue.map { (n.map { "Step \($0) " } ?? "") + $0 }
+            if skipped {
+                return .skipped(n)
+            } else if changed {
+                return .landed(issue)
+            } else if let issue {
+                let reply = ToolResult(.object(fields))
+                if case .waitingOnPermission = reply.recordedActivityVerdict { return nil }
+                guard !reply.isWaitingInteraction, reply.outcome != .cancelled else { return nil }
+                return uncertain ? .unsure(issue) : .failed(issue)
+            } else { return nil }
         }
 
         var ids: Fields {
@@ -179,13 +211,17 @@ struct ReceiptSteps {
                     add(.object(fields))
                 }
             }
-            let unrun = (result["unrun"]?.arrayValue?.count ?? 0) - skipped.count
+            let unrun = result["unrun"]?.arrayValue
+            let tailCount = (unrun?.count ?? 0) - skipped.count
             let start = result["next_step"]?.exactIntegerValue
             let all = raw == nil && result["execution"] == .string("not_run")
+                && (result["effects"] == nil || result["effects"] == .string("none"))
             for index in actions.indices where numbered[index + 1] == nil {
-                let tail = unrun > 0 && unrun <= actions.count && index >= actions.count - unrun
+                let tail = tailCount > 0 && tailCount <= actions.count && index >= actions.count - tailCount
                 let after = start.map { $0 > 0 && index + 1 >= $0 } ?? false
-                numbered[index + 1] = all || after || tail ? ["status": .string("skipped")] : [:]
+                let listed = tail && unrun.map { Self.sameStep($0[$0.count - actions.count + index], actions[index]) } == true
+                let skippedHere = listed && (start == nil || after && start == actions.count - tailCount + 1)
+                numbered[index + 1] = all || skippedHere ? ["status": .string("skipped")] : [:]
             }
         }
         for n in numbered.keys.sorted() {
@@ -194,7 +230,12 @@ struct ReceiptSteps {
             let request = sent.map(ToolNameAliases.normalizedBatchStep) ?? [:]
             let name = fields[script || compact ? "call" : "action"]?.nonblankString ?? request["action"]?.nonblankString ?? "call"
             let matches = request["action"]?.nonblankString.map { ToolNameAliases.actionKey($0) == ToolNameAliases.actionKey(name) } ?? true
-            let args = matches ? (request["args"]?.objectValue ?? [:]) : [:]
+            var args = request["args"]?.objectValue ?? [:]
+            if request["preview"] == .bool(true) { args["preview"] = .bool(true) }
+            if !matches, let requested = request["action"]?.nonblankString {
+                rows.append(Step(requested, n: n, args: args, fields: [:]))
+                continue
+            }
             let answer = script && !compact ? CallLedger.published(.object(fields)).objectValue ?? [:] : fields
             rows.append(Step(name, n: n, args: args, fields: answer, labelled: names[n] == name))
         }

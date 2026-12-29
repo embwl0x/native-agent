@@ -90,10 +90,10 @@ public enum StandingBotSchedule {
         case .manual: return "manual"
         case .interval(let seconds):
             if seconds.truncatingRemainder(dividingBy: 3600) == 0 {
-                return "every " + String(format: "%.0f", seconds / 3600) + (seconds == 3600 ? " hour" : " hours")
+                return unsafe "every " + String(format: "%.0f", seconds / 3600) + (seconds == 3600 ? " hour" : " hours")
             }
             if seconds.truncatingRemainder(dividingBy: 60) == 0 {
-                return "every " + String(format: "%.0f", seconds / 60) + (seconds == 60 ? " minute" : " minutes")
+                return unsafe "every " + String(format: "%.0f", seconds / 60) + (seconds == 60 ? " minute" : " minutes")
             }
             return "every \(seconds) seconds"
         case .cron(let expression):
@@ -102,7 +102,7 @@ public enum StandingBotSchedule {
                (0...59).contains(minute), (0...23).contains(hour),
                parts[2] == "*", parts[3] == "*" {
                 let time = locale.map { UserLocale.clock(hour: hour, minute: minute, locale: $0) }
-                let at = " at " + (time ?? String(format: "%02d:%02d", hour, minute))
+                let at = unsafe " at " + (time ?? String(format: "%02d:%02d", hour, minute))
                 if parts[4] == "*" { return "daily" + at }
                 if parts[4] == "1-5" { return "weekdays" + at }
                 if let day = Int(parts[4]), weekdays.indices.contains(day) {

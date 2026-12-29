@@ -23,16 +23,11 @@ public enum NativeOAuthFlow {
             return "That isn't a setup token. Setup tokens start with sk-ant-oat."
         }
         do {
-            let providersDir = dataRoot.appendingPathComponent("providers", isDirectory: true)
-            let path = providersDir.appendingPathComponent("anthropic_oauth_direct.json")
-            try FileManager.default.createDirectory(at: providersDir, withIntermediateDirectories: true)
-            let now = NativeTimestampFormat.plainZulu(Date())
-            let payload: [String: Any] = [
-                "access_token": t,
-                "auth_mode": "oauth",
-                "saved_at": now,
-            ]
-            try OAuthGrantOperations.writeJSONObject(payload, to: path)
+            try OAuthGrantOperations.updateProviderCredential(at: anthropicTokenPath(dataRoot: dataRoot)) { existing in
+                let model = existing["default_model"]
+                existing = ["access_token": t, "auth_mode": "oauth", "saved_at": NativeTimestampFormat.plainZulu(Date())]
+                existing["default_model"] = model
+            }
             return nil
         } catch {
             return "Failed to save setup-token: \(error.localizedDescription)"

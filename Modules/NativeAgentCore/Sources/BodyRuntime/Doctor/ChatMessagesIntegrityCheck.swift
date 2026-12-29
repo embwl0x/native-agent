@@ -23,7 +23,7 @@ public struct ChatMessagesIntegrityCheck: DoctorCheck {
         let dir = DataRootPaths.chatDirectory(in: root)
             .appendingPathComponent("messages", isDirectory: true)
         var isDir: ObjCBool = false
-        guard FileManager.default.fileExists(atPath: dir.path, isDirectory: &isDir), isDir.boolValue else {
+        guard unsafe FileManager.default.fileExists(atPath: dir.path, isDirectory: &isDir), isDir.boolValue else {
             return CheckResult(source: "chat/messages/",
                 id: id,
                 title: title,

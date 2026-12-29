@@ -57,7 +57,7 @@ extension SlackSocketModeLoop {
         let inbound = hydration.inbound
         let notice = hydration.notice
         if inbound.text.isEmpty && inbound.attachments.isEmpty && inbound.shares.isEmpty {
-            if let notice { return SlackSocketModeReply(text: notice) }
+            if let notice { return .prepared(.make(text: notice, uploads: [])) }
             throw SlackSocketModeError.api("No readable message was received. Send text or a supported attachment.")
         }
         let preview = replyPreview(for: original, sessionId: sessionId)

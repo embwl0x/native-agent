@@ -23,7 +23,7 @@ public enum SlackRuntimeStateFeed {
         let path = SlackRuntimeStateStore.path(dataRoot: dataRoot)
         var stateDirectoryIsDirectory = ObjCBool(false)
         let stateDirectory = path.deletingLastPathComponent()
-        if FileManager.default.fileExists(
+        if unsafe FileManager.default.fileExists(
             atPath: stateDirectory.path,
             isDirectory: &stateDirectoryIsDirectory
         ), !stateDirectoryIsDirectory.boolValue {

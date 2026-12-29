@@ -47,11 +47,16 @@ public enum AgentContactSSE {
 
     public static func write(_ connection: NWConnection, id: Any, events: AsyncStream<AgentContactEvent>, version: String = "0.3", rest: Bool = false,
                              metadata: JSONValue, onSent: @escaping @Sendable (AgentContactEvent) async -> Void,
-                             settle: @escaping @Sendable (Bool) -> Void) {
+                             unfinished: @escaping @Sendable () -> Void, settle: @escaping @Sendable (Bool) -> Void) {
         let rpcID: JSONValue = (id as? String).map(JSONValue.string) ?? .int((id as? NSNumber)?.int64Value ?? 0)
         let worker = Task {
             var written = false
-            defer { if !written { settle(false) }; connection.cancel() }
+            var delivered = false
+            defer {
+                if !written { settle(false) }
+                if !delivered { unfinished() }
+                connection.cancel()
+            }
             do {
                 try await send(Data("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n".utf8),
                     on: connection)
@@ -59,14 +64,14 @@ public enum AgentContactSSE {
                     try Task.checkCancellation()
                     try await send(frame(event, id: rpcID.foundationObject, version: version, rest: rest,
                         metadata: written ? .object([:]) : metadata), on: connection)
-                    if !written { written = true; settle(true) }
                     await onSent(event)
-                    if version == "1.0" {
-                        switch event {
-                        case .snapshot(let task), .status(let task, _):
-                            if task.state.terminal || task.state == .inputRequired { return }
-                        case .artifact: break
-                        }
+                    if !written { written = true; settle(true) }
+                    switch event {
+                    case .snapshot(let task), .status(let task, _):
+                        if task.state.terminal { delivered = true; return }
+                        if version == "1.0", task.state == .inputRequired { return }
+                    case .artifact(let task, let artifactID, _, _, let last):
+                        if task.state == .completed && last && artifactID == task.id + "-reply" { delivered = true }
                     }
                 }
             } catch {  }

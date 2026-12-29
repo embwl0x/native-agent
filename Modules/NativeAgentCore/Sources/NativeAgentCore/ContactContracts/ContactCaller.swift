@@ -5,6 +5,33 @@ import Darwin
 // Blueprint: | `ContactCaller.swift` | `ContactCaller`: who calls through a contact's door, its own conversation id, its name and whether it still runs |
 
 public struct ContactCaller: Sendable, Hashable {
+    public static let sessionHeader = "x-nativeagent-session"
+
+    public static func sessionHint(_ params: [String: Any]) -> String? {
+        let client = params["clientInfo"] as? [String: Any]
+        let fields: [[String: Any]?] = [params, params["_meta"] as? [String: Any], client, client?["_meta"] as? [String: Any]]
+        var hints: [String] = []
+        for case let field? in fields {
+            for key in field.keys.sorted() {
+                let leaf = key.split(separator: "/").last.map(String.init) ?? key
+                let kind = leaf.lowercased().replacingOccurrences(of: "_", with: "").replacingOccurrences(of: "-", with: "")
+                    .replacingOccurrences(of: "uuid", with: "id")
+                guard ["sessionid", "conversationid", "threadid", "chatsessionid", "claudesessionid"].contains(kind),
+                      let text = field[key] as? String, !text.isEmpty, text.utf8.count <= 512,
+                      text.rangeOfCharacter(from: .whitespacesAndNewlines.union(.controlCharacters)) == nil else { continue }
+                hints.append("\(kind):\(text.utf8.count):\(text)")
+            }
+        }
+        guard !hints.isEmpty else { return nil }
+        return SHA256Hex.of(utf8: Set(hints).sorted().joined(separator: "\n"))
+    }
+
+    public static func scoped(_ base: String, hint: String?, name: String?) -> String {
+        guard hint != nil || name != nil else { return base }
+        let key = base + "\n" + (hint ?? "") + "\n" + (name?.lowercased() ?? "")
+        return base + "-" + SHA256Hex.of(utf8: key, prefixBytes: 12)
+    }
+
     public static let header = "x-nativeagent-caller"
     public let pid: Int32
     public let seconds: Int64
@@ -52,30 +79,30 @@ public struct ContactCaller: Sendable, Hashable {
         guard unsafe sysctl(&name, u_int(name.count), nil, &size, nil, 0) == 0 else {
             throw Unreadable(message: "The process table's size could not be read (errno \(errno)).")
         }
-        let stride = MemoryLayout<kinfo_proc>.stride
+        let stride = unsafe MemoryLayout<kinfo_proc>.stride
         size += size / 8 + 32 * stride
-        var table = [kinfo_proc](repeating: kinfo_proc(), count: size / stride)
+        var table = unsafe [kinfo_proc](repeating: kinfo_proc(), count: size / stride)
         guard unsafe sysctl(&name, u_int(name.count), &table, &size, nil, 0) == 0 else {
             throw Unreadable(message: "The process table could not be read (errno \(errno)).")
         }
-        return table.prefix(size / stride).contains { info in
-            info.kp_eproc.e_ppid == pid && withUnsafeBytes(of: info.kp_proc.p_comm) { raw in
+        return unsafe table.prefix(size / stride).contains { info in
+            unsafe info.kp_eproc.e_ppid == pid && withUnsafeBytes(of: info.kp_proc.p_comm) { raw in
                 unsafe String(decoding: raw.prefix { $0 != 0 }, as: UTF8.self) == command
             }
         }
     }
 
     public static func running(_ pid: Int32) throws -> ContactCaller? {
-        var info = kinfo_proc()
-        var size = MemoryLayout<kinfo_proc>.stride
+        var info = unsafe kinfo_proc()
+        var size = unsafe MemoryLayout<kinfo_proc>.stride
         var name: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_PID, pid]
         guard unsafe sysctl(&name, u_int(name.count), &info, &size, nil, 0) == 0 else {
             let failure = errno
             if failure == ESRCH { return nil }
             throw Unreadable(message: "The process table entry of process \(pid) could not be read (errno \(failure)).")
         }
-        guard size != 0, Int32(info.kp_proc.p_stat) != SZOMB, info.kp_proc.p_flag & P_WEXIT == 0 else { return nil }
-        let start = info.kp_proc.p_un.__p_starttime
+        guard size != 0, unsafe Int32(info.kp_proc.p_stat) != SZOMB, unsafe info.kp_proc.p_flag & P_WEXIT == 0 else { return nil }
+        let start = unsafe info.kp_proc.p_un.__p_starttime
         return ContactCaller(pid: pid, seconds: Int64(start.tv_sec), microseconds: start.tv_usec)
     }
 
@@ -89,8 +116,8 @@ public struct ContactCaller: Sendable, Hashable {
     }
 
     public init?(conversation: String, peer: String) {
-        guard conversation != Self.shared(peer: peer), conversation.hasPrefix("mcp-"),
-              let uuid = UUID(uuidString: String(conversation.dropFirst(4))) else { return nil }
+        guard BridgeCore.validMCPSession(conversation), conversation != Self.shared(peer: peer),
+              let uuid = UUID(uuidString: String(conversation.dropFirst(4).prefix(36))) else { return nil }
         let bytes = withUnsafeBytes(of: uuid.uuid) { unsafe Array($0) }
         let body = Array(bytes[0..<12])
         guard Array(bytes[12..<16]) == Self.check(body, peer: peer) else { return nil }
@@ -102,8 +129,8 @@ public struct ContactCaller: Sendable, Hashable {
 
     public static func held(_ conversation: String?, peer: String) -> String? {
         guard let conversation else { return nil }
-        if conversation == shared(peer: peer) { return conversation }
-        return ContactCaller(conversation: conversation, peer: peer)?.conversation(peer: peer)
+        guard BridgeCore.validMCPSession(conversation) else { return nil }
+        return conversation.lowercased()
     }
 
     public func name(contact: String) -> String {

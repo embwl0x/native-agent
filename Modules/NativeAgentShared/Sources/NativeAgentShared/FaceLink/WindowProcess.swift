@@ -16,7 +16,7 @@ public struct WindowProcess: Sendable, Hashable {
 
     public static func standing(from executable: URL, under body: Int32) -> [WindowProcess] {
         var pids = [pid_t](repeating: 0, count: Int(max(0, proc_listallpids(nil, 0))) + 64)
-        let count = Int(proc_listallpids(&pids, Int32(pids.count * MemoryLayout<pid_t>.stride)))
+        let count = unsafe Int(proc_listallpids(&pids, Int32(pids.count * MemoryLayout<pid_t>.stride)))
         let own = getpid(), user = getuid(), path = executable.standardizedFileURL.path
         return pids.prefix(max(0, count)).filter { pid in
             guard pid > 1, pid != own else { return false }

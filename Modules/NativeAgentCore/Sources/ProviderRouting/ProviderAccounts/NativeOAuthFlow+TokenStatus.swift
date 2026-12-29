@@ -9,22 +9,6 @@ extension NativeOAuthFlow {
         try XAIOAuthCredentialStore.resumeSignOut(at: XAIOAuthTransport.tokenPath(dataRoot: dataRoot))
     }
 
-    private static func removeCredentialFile(at path: URL) -> Bool {
-        do {
-            return try CredentialFileLock.withLock(path) {
-                guard FileManager.default.fileExists(atPath: path.path) else { return true }
-                do {
-                    try FileManager.default.removeItem(at: path)
-                    return true
-                } catch {
-                    return false
-                }
-            }
-        } catch {
-            return false
-        }
-    }
-
     @concurrent public nonisolated static func clearTokens(providerId: String, dataRoot: URL? = nil) async -> Bool {
         guard let authority = OAuthSignInAttempts.Authority(providerId: providerId) else { return false }
         let root = dataRoot ?? PersistenceCore.defaultDataRoot()
@@ -34,24 +18,24 @@ extension NativeOAuthFlow {
     }
 
     private static func clearTokensAfterRetiringSignIn(authority: OAuthSignInAttempts.Authority, dataRoot root: URL) -> Bool {
-        switch authority {
-        case .chatGPT:
-            if ChatGPTTransport.cliAdoptionConsent(dataRoot: root) == .allowed,
-               !persistCodexCLISessionDecision(allow: false, source: "sign_out", dataRoot: root) {
-                return false
-            }
-            let path = openAIAppOwnedAuthPath(dataRoot: root)
-            guard !ChatGPTTransport.isUserCodexPath(path) else { return true }
-            do { try ChatGPTTransport.removeCodexChildCopy(of: path) } catch { return false }
-            return removeCredentialFile(at: path)
-        case .anthropic:
-            return removeCredentialFile(at: anthropicTokenPath(dataRoot: root))
-        case .xAI:
-            do {
+        do {
+            switch authority {
+            case .chatGPT:
+                if ChatGPTTransport.cliAdoptionConsent(dataRoot: root) == .allowed,
+                   !persistCodexCLISessionDecision(allow: false, source: "sign_out", dataRoot: root) {
+                    return false
+                }
+                try ChatGPTTransport.removeAppCredentials(at: openAIAppOwnedAuthPath(dataRoot: root))
+            case .anthropic:
+                let path = anthropicTokenPath(dataRoot: root)
+                try CredentialFileLock.withLock(path) {
+                    if FileManager.default.fileExists(atPath: path.path) { try FileManager.default.removeItem(at: path) }
+                }
+            case .xAI:
                 try XAIOAuthCredentialStore.remove(at: XAIOAuthTransport.tokenPath(dataRoot: root))
-                return true
-            } catch { return false }
-        }
+            }
+            return true
+        } catch { return false }
     }
 
     fileprivate static func credentialHealth(providerId: String, dataRoot: URL?) throws -> OAuthCredentialHealth? {

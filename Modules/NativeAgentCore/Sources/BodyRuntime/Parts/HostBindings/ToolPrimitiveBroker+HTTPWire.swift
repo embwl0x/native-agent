@@ -92,7 +92,7 @@ extension ToolPrimitiveBroker {
             guard let upgrade else { framer.markFailed(error: .posix(.EPROTO)); return 0 }
             var next = 1, accepted = false, failed = false
             _ = unsafe framer.parseInput(minimumIncompleteLength: 1, maximumLength: ToolPrimitiveBroker.headLimit) { buffer, complete in
-                guard let buffer else { failed = complete; return 0 }
+                guard let buffer = unsafe buffer else { failed = complete; return 0 }
                 let data = unsafe Data(buffer)
                 if let end = data.range(of: ToolPrimitiveBroker.headerEnd) {
                     let length = end.upperBound - data.startIndex

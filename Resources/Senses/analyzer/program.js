@@ -1,3 +1,4 @@
+// Blueprint: | `program.js` | Acorn scope, entry and call analysis for authored programs |
 function programIndex(source) {
     const comments = [];
     const tree = acorn.parse(source, {ecmaVersion: "latest", locations: true, onComment: comments});

@@ -4,7 +4,7 @@ import PersistenceCore
 import SenseCore
 import NativeAgentCore
 import NativeAgentShared
-// Blueprint: | `NativeChromeNews.swift` | Chrome watch lifecycle and sense news, heard by every line that changed |
+// Blueprint: | `NativeChromeNews.swift` | Chrome watch lifecycle, dispatched arrivals and exact readbacks, and news from later changes |
 
 actor NativeChromeNews {
     static let shared = NativeChromeNews()
@@ -15,6 +15,7 @@ actor NativeChromeNews {
         var url: String
         var view: String
         var snapshot: [String: JSONValue]
+        var interest: Interest?
         var pendingNews: (news: SenseNews, content: String, snapshot: [String: JSONValue], version: String)?
         let chrome: ChromeControlRuntime
         let senseVersion: Int
@@ -77,50 +78,95 @@ actor NativeChromeNews {
         NotificationCenter.default.removeObserver(observer)
     }
 
-    func opened(_ receipt: JSONValue, chrome: ChromeControlRuntime, context: MacOperationContext) async {
-        guard !stopped, case .object(let fields) = receipt, case .int(let tab)? = fields["tabId"], watches[tab] == nil else { return }
+    private static func change(_ fields: [String: JSONValue], content: String? = nil) -> ActConsequences.Change? {
+        guard case .int(let tab)? = fields["tabId"], tab >= 0, case .int(let sequence)? = fields["userSequence"], sequence >= 0,
+              let document = fields["documentId"]?.nonemptyString, let url = fields["url"]?.nonemptyString else { return nil }
+        return .init(content == nil ? "navigation" : "page", object: "\(tab):\(sequence):" + document, version: content ?? url)
+    }
+
+    func opened(_ receipt: JSONValue, navigating: Bool, origin: ActConsequences?, chrome: ChromeControlRuntime, context: MacOperationContext) async {
+        guard !stopped, case .object(let fields) = receipt, case .int(let tab)? = fields["tabId"],
+              fields["outcome"] == .string("succeeded") else { return }
+        let arrival: ChromePageWatches.Receipt? = Self.change(fields).flatMap { change in
+            guard let document = fields["documentId"]?.nonemptyString, let origin else { return nil }
+            return (document, origin.mark(change))
+        }
+        if let arrival { chrome.pages.marked(tab: tab, arrival: arrival) }
+        guard navigating, watches[tab] == nil else { return }
         do {
             guard let record = try await SenseDoor.selectedRecord(for: .site(host: "*")), record.id == "builtin-chrome", record.status == .on else { return }
-            await begin(tab: tab, fields: [:], chrome: chrome, context: context)
+            await begin(tab: tab, fields: [:], chrome: chrome, context: context, arrival: arrival)
         } catch { await chrome.recordCaptureError(error.localizedDescription, tabID: tab) }
     }
 
-    func read(_ snapshot: JSONValue, chrome: ChromeControlRuntime, context: MacOperationContext, opensWatch: Bool) async {
+    static func readBack(_ snapshot: JSONValue?, after action: [String: JSONValue], page: ChromePageMirror.Page?,
+                         hold: String? = nil, turn: Turn, chrome: ChromeControlRuntime) {
+        guard let origin = turn[ActConsequences.self], let snapshot, let fields = snapshot.objectValue,
+              action["outcome"] == .string("succeeded"), action["verification"] == .string("verified"),
+              action["consequence"] != .string("tab_opened"), let receipt = action["receipt"]?.objectValue,
+              case .int(let tab)? = receipt["tabId"], fields["tabId"] == .int(tab), fields["userSequence"] == receipt["userSequence"],
+              let document = fields["documentId"]?.nonemptyString, ChromePageView.isWhole(fields) else { return }
+        if let hold, receipt["snapshotId"] != .string(hold) { return }
+        if let arrived = action["documentId"]?.nonemptyString {
+            guard document == arrived, fields["url"] == action["url"] else { return }
+        } else {
+            guard let page, page.tab == tab, page.document == document,
+                  hold != nil || receipt["snapshotId"] == .string(page.snapshotID) else { return }
+        }
+        guard let version = Self.version(snapshot), let change = Self.change(fields, content: version) else { return }
+        chrome.pages.marked(tab: tab, readback: (document, origin.mark(change)))
+    }
+
+    static func consequence(_ fields: [String: JSONValue], version: String? = nil, id: UUID, chrome: ChromeControlRuntime) -> Bool {
+        func readback() -> ActConsequences.Change? {
+            guard let content = version ?? Self.version(.object(fields)) else { return nil }
+            return change(fields, content: content)
+        }
+        return chrome.pages.consequence(id: id, arrival: change(fields), readback: readback())
+    }
+
+    func read(_ snapshot: JSONValue, digest: String, input: [String: JSONValue], target: ChromePageMirror.Row?,
+              chrome: ChromeControlRuntime, context: MacOperationContext, opensWatch: Bool) async {
         guard !stopped, case .object(let fields) = snapshot, case .int(let tab)? = fields["tabId"],
               case .string(let url)? = fields["url"], let host = URL(string: url)?.host else { return }
         do {
             guard let record = try await SenseDoor.selectedRecord(for: .site(host: host)), record.id == "builtin-chrome", record.status == .on,
-                  let version = Self.version(snapshot) else { return }
-            if watches[tab] != nil {
-                let unread = watches[tab]?.url.isEmpty ?? false
-                if ChromePageView.isWhole(fields),
-                   unread || (watches[tab]?.url == url && !Self.newDocument(watches[tab]?.snapshot ?? [:], fields)) {
-                    watches[tab]?.url = url
-                    watches[tab]?.version = version
-                    watches[tab]?.view = Self.view(fields)
-                    watches[tab]?.snapshot = fields
-                }
+                  let version = Self.version(snapshot, digest: digest) else { return }
+            let interest = Interest(fields, input: input, target: target)
+            if let watch = watches[tab] {
+                if opensWatch { watches[tab]?.interest = interest }
+                guard ChromePageView.isWhole(fields), watch.pendingNews == nil else { return }
+                let moved = watch.url != url || Self.newDocument(watch.snapshot, fields)
+                guard watch.chrome.pages.read(id: watch.id, snapshot: snapshot, moved: moved,
+                    arrival: Self.change(fields), readback: Self.change(fields, content: version)) else { return }
+                watches[tab]?.url = url
+                watches[tab]?.version = version
+                watches[tab]?.view = Self.view(fields)
+                watches[tab]?.snapshot = fields
                 return
             }
             guard opensWatch else { return }
-            await begin(tab: tab, fields: ChromePageView.isWhole(fields) ? fields : fields.filter { ["url", "documentId"].contains($0.key) },
-                chrome: chrome, context: context)
+            let whole = ChromePageView.isWhole(fields)
+            await begin(tab: tab, fields: whole ? fields : fields.filter { ["url", "documentId"].contains($0.key) },
+                chrome: chrome, context: context, version: whole ? version : "", interest: interest)
         } catch { await chrome.recordCaptureError(error.localizedDescription, tabID: tab) }
     }
 
-    private func begin(tab: Int64, fields: [String: JSONValue], chrome: ChromeControlRuntime, context: MacOperationContext) async {
+    private func begin(tab: Int64, fields: [String: JSONValue], chrome: ChromeControlRuntime, context: MacOperationContext,
+                       version: String = "", arrival: ChromePageWatches.Receipt? = nil, interest: Interest? = nil) async {
         guard !stopped, watches[tab] == nil, starting.insert(tab).inserted else { return }
         observeCatalog()
         defer { starting.remove(tab); retireObserverIfIdle() }
         let id = UUID()
         do {
-            let changes = try await chrome.pageChanges(host: "*", tabID: tab, context: context)
+            let changes = try await chrome.pageChanges(host: "*", tabID: tab, context: context, id: id)
             let host = URL(string: fields["url"]?.nonemptyString ?? "")?.host ?? "*"
             let record = try await SenseDoor.selectedRecord(for: .site(host: host))
             guard !stopped, let record,
                   record.id == "builtin-chrome", record.status == .on, !Task.isCancelled else {
                 return
             }
+            if let arrival { chrome.pages.marked(tab: tab, arrival: arrival, only: id) }
             let task = Task { [weak self] in
                 do {
                     for try await changed in changes {
@@ -132,16 +178,16 @@ actor NativeChromeNews {
                 }
                 await self?.ended(tab, id: id)
             }
-            watches[tab] = Watch(id: id, task: task, version: Self.version(.object(fields)) ?? "",
-                url: fields["url"]?.nonemptyString ?? "", view: Self.view(fields), snapshot: fields, chrome: chrome, senseVersion: record
+            watches[tab] = Watch(id: id, task: task, version: version,
+                url: fields["url"]?.nonemptyString ?? "", view: Self.view(fields), snapshot: fields, interest: interest, chrome: chrome, senseVersion: record
                     .version)
             NotificationCenter.default.post(SenseNewsBoard.PresentationDidChange())
         } catch { await chrome.recordCaptureError(error.localizedDescription, tabID: tab) }
     }
 
-    private static func version(_ snapshot: JSONValue) -> String? {
+    private static func version(_ snapshot: JSONValue, digest: String? = nil) -> String? {
         guard case .object(let fields) = snapshot, case .string? = fields["snapshotId"],
-              case .array? = fields["nodes"], let version = try? ChromePageText.contentVersion(fields) else { return nil }
+              case .array? = fields["nodes"], let version = digest ?? (try? ChromePageText.contentVersion(fields)) else { return nil }
         let document = fields["documentId"]?.nonemptyString ?? ""
         return document + ":" + version
     }
@@ -171,21 +217,32 @@ actor NativeChromeNews {
                 NotificationCenter.default.post(SenseNewsBoard.PresentationDidChange())
                 return
             }
+            await watches[tab]?.chrome.pages.awaitReceipt(id: id)
+            guard watches[tab]?.id == id, !Task.isCancelled else { return }
             if let pending = watches[tab]?.pendingNews {
                 guard await accept(pending.news, content: pending.content, snapshot: pending.snapshot, version: pending.version, tab: tab, id: id) else { return }
             }
-            guard let version = Self.version(snapshot) else { return }
-            let moved = watches[tab]?.url != url || Self.newDocument(watches[tab]?.snapshot ?? [:], fields)
-            let sameView = watches[tab]?.view == Self.view(fields)
-            let changed = watches[tab]?.version != version
-            let previousVersion = watches[tab]?.version ?? ""
-            let previous = watches[tab]?.snapshot ?? [:]
-            let difference = try moved || (sameView && changed) ? Self.delta(previous, fields) : nil
+            guard let watch = watches[tab], watch.id == id, ChromePageView.isWhole(fields),
+                  watch.chrome.pages.isLatest(id: id, snapshot: snapshot), let version = Self.version(snapshot) else { return }
+            let previous = watch.snapshot, previousVersion = watch.version
+            let moved = watch.url != url || Self.newDocument(previous, fields)
+            let sameView = watch.view == Self.view(fields)
+            let changed = previousVersion != version
+            let own = Self.consequence(fields, version: version, id: watch.id, chrome: watch.chrome)
+            let settled = Self.arrived(fields)
+            let expected = watch.interest?.navigation == true && !Self.arrived(previous) && settled
+            let difference = try !own && (moved || expected || changed && (sameView || watch.interest?.waiting != nil))
+                ? Self.delta(previous, fields, interest: watch.interest) : nil
+            if moved, watch.interest?.matches(fields) != true, settled || watch.interest?.navigation != true { watches[tab]?.interest = nil }
+            if difference != nil, watch.interest?.waiting != nil || expected { watches[tab]?.interest = nil }
             guard let (summary, content) = difference else {
-                watches[tab]?.version = version
-                watches[tab]?.url = url
-                watches[tab]?.view = Self.view(fields)
-                watches[tab]?.snapshot = fields
+                if own || settled || watches[tab]?.interest == nil {
+                    watches[tab]?.version = version
+                    watches[tab]?.url = url
+                    watches[tab]?.view = Self.view(fields)
+                    watches[tab]?.snapshot = fields
+                }
+                watch.chrome.pages.received(id: id, snapshot: snapshot)
                 return
             }
             let address = SenseNativePages.chromeAddress(host: ContextSecretContentPolicy.redactedFragment(host),
@@ -211,6 +268,7 @@ actor NativeChromeNews {
         watches[tab]?.view = Self.view(snapshot)
         watches[tab]?.snapshot = snapshot
         watches[tab]?.pendingNews = nil
+        watches[tab]?.chrome.pages.received(id: id, snapshot: .object(snapshot))
         return true
     }
 

@@ -130,6 +130,7 @@ struct DeskEntry: DoorThing {
     var heardIn: HeardIn?
     var storedStatus: String?
     var blockedOn: [String]?
+    var messageStanding: String?
 
     init(_ item: DeskItem, state: DeskState, plans: DeskSequencing.Plan, dataRoot: URL, peerName: (String) -> String?,
          listed: Bool, showingNotes: Bool = false) {
@@ -150,6 +151,7 @@ struct DeskEntry: DoorThing {
         place = item.project == MyQueue.project && item.step != nil ? "MY QUEUE" : "board"
         blockedReason = item.blockedReason.map(Self.bounded)
         waitingOn = item.waitingOn.map(Self.bounded)
+        if !listed { messageStanding = DeskWaitReading.waitingForReply(item, dataRoot: dataRoot).map(Self.bounded) }
         deferUntil = item.deferUntil
         let handoff = DeskWaitReading.handoff(dataRoot)
         let reason = item.waitsOnParty ? nil : item.step?.causalWait?.sourceTime?.reason()
@@ -238,13 +240,19 @@ struct DeskLink: DoorAnswer {
             var saved = ref.toJSON().objectValue ?? [:]
             saved["kind"] = nil
             saved["refId"] = nil
+            saved["room"] = nil
+            saved["needSources"] = nil
+            saved["needSourceIssue"] = nil
             saved["ownWork"] = nil
             saved["actionRequested"] = nil
             saved["sayRequested"] = nil
             if !whole {
+                saved["needs"] = nil
                 saved["sourceTime"] = nil
                 if var cause = saved["causalWait"]?.objectValue {
                     cause["sourceTime"] = nil
+                    cause["sources"] = nil
+                    cause["baselines"] = nil
                     saved["causalWait"] = .object(cause)
                 }
             }
@@ -352,6 +360,7 @@ struct DeskReading: DoorAnswer {
 }
 
 struct QueueList: DoorAnswer {
+    var room: String?
     let items: [QueueEntry]
     let total: Int
     let count: Int
@@ -381,6 +390,7 @@ struct QueueReceipt: DoorAnswer {
 
     var id: String?
     var confirmation: String?
+    var room: String?
     let queue: String
     var nextMove: String?
     var when: String?
@@ -396,6 +406,7 @@ struct QueueReceipt: DoorAnswer {
     var handle: String?
     var pursuit: Pursuit?
     var cardFollowUp: String?
+    var makeMarkFailure: String?
     var outcomeSummary: String?
     var completedAt: String?
     var linkedReturnsUnjudged: String?

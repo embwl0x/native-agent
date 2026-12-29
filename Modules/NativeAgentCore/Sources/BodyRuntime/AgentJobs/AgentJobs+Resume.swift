@@ -3,7 +3,7 @@ import NativeAgentCore
 import NativeAgentShared
 import PersistenceCore
 import SenseCore
-// Blueprint: | `AgentJobs+Resume.swift` | Start an attempt in its own flight, end what runs when the app closes, and at launch bring each owed return and settle, follow or name unknown each open attempt by its own identity. |
+// Blueprint: | `AgentJobs+Resume.swift` | Start an attempt in its own flight, end what runs when the app closes, and at launch bring each owed return and follow each open attempt by its own identity. |
 
 extension AgentJobs {
     static func begin(_ id: String, dataRoot: URL, fresh: Bool, register: @escaping AgentJobRegistrar,

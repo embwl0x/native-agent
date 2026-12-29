@@ -63,7 +63,7 @@ enum QueueSourceTime {
         return binding
     }
 
-    private static func allowed(_ edge: Source.Edge, root: URL) -> Bool {
+    static func allowed(_ edge: Source.Edge, root: URL) -> Bool {
         GrantedSenses.gate(.init(source: edge == .due ? .reminders : .calendar), dataRoot: root) == .open
     }
 
@@ -71,7 +71,7 @@ enum QueueSourceTime {
         day ? DeskClock.dayStamp(date) : DeskClock.nowISO(date)
     }
 
-    private enum Reading {
+    enum Reading {
         case known(Binding)
         case lost(String)
         case unknown
@@ -113,7 +113,7 @@ enum QueueSourceTime {
         return store.events(matching: predicate)
     }
 
-    private static func lookup(_ source: Source, previous: Date, store: EKEventStore) -> Reading {
+    static func lookup(_ source: Source, previous: Date, store: EKEventStore) -> Reading {
         let reminder = source.edge == .due
         let calendars = store.calendars(for: reminder ? .reminder : .event)
         guard let calendar = calendars.first(where: { $0.calendarIdentifier == source.calendar }) else { return .unknown }
@@ -158,32 +158,36 @@ enum QueueSourceTime {
     }
 
     @concurrent static func reconcile(_ items: [DeskItem], releasing: Bool = false, dataRoot: URL) async throws -> Bool {
-        let pending = items.filter { MyQueue.carries($0) && $0.step?.following?.released == false && $0.step?.following?.lost == nil }
+        let pending = items.filter { MyQueue.carries($0) && $0.step?.pendingSources.isEmpty == false }
         guard !pending.isEmpty else { return false }
         let store = EKEventStore()
         var changes: [(DeskItem, DeskStep)] = []
         for item in pending {
             try Task.checkCancellation()
-            guard var step = item.step, var source = step.following, let previous = step.followedTime else { continue }
-            var date = previous
-            let result = allowed(source.edge, root: dataRoot) ? lookup(source, previous: previous, store: store) : .unknown
-            let now = Date()
-            switch allowed(source.edge, root: dataRoot) ? result : .unknown {
-            case .known(let binding):
-                if binding.source != source || binding.date != previous {
-                    (source, date) = binding
-                    source.saved = now
+            guard var step = item.step else { continue }
+            for (index, held) in step.pendingSources {
+                var source = held
+                guard let previous = step.causalWait?.trigger.choices[index].time ?? step.followedTime else { continue }
+                var date = previous
+                let result = allowed(source.edge, root: dataRoot) ? lookup(source, previous: previous, store: store) : .unknown
+                let now = Date()
+                switch allowed(source.edge, root: dataRoot) ? result : .unknown {
+                case .known(let binding):
+                    if binding.source != source || binding.date != previous {
+                        (source, date) = binding
+                        source.saved = now
+                    }
+                case .unknown:
+                    source.stale = true
+                    if let day = source.day, let midnight = DeskClock.parseDay(day), let local = source.time(from: midnight) { date = local }
+                case .lost(let reason):
+                    source.stale = false
+                    source.lost = reason
+                    date = Date(timeIntervalSince1970: now.timeIntervalSince1970.rounded(.down))
                 }
-            case .unknown:
-                source.stale = true
-                if let day = source.day, let midnight = DeskClock.parseDay(day), let local = source.time(from: midnight) { date = local }
-            case .lost(let reason):
-                source.stale = false
-                source.lost = reason
-                date = Date(timeIntervalSince1970: now.timeIntervalSince1970.rounded(.down))
+                source.released = source.lost != nil || releasing && date == previous && date == item.step?.followedTime && date <= now
+                step.resolve(source, at: date, index: index)
             }
-            source.released = source.lost != nil || releasing && date == previous && date <= now
-            step.resolve(source, at: date)
             if step != item.step { changes.append((item, step)) }
         }
         try await MyQueue.reviseTimes(changes, store: DeskStore(dataRoot: dataRoot))

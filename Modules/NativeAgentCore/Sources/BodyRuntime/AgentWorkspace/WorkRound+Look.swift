@@ -16,7 +16,7 @@ extension WorkRound {
 
     static func opensLook(_ happening: Happening, of item: DeskItem) -> Bool {
         guard item.opensLook, happening.kind == .moment, happening.subject == "queue:" + item.handle,
-              !MyQueue.isPursuitReturn(happening) else { return false }
+              !MyQueue.isRoomLoss(happening), !MyQueue.isPursuitReturn(happening) else { return false }
         guard MyQueue.isCausalMoment(happening) else { return true }
         if case .at(_)? = item.step?.causalWait?.trigger { return true }
         return false

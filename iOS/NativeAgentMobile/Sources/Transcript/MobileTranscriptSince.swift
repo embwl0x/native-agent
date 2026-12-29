@@ -32,7 +32,7 @@ enum TranscriptStands: Equatable, Sendable {
     case nowhere
     case missing(TranscriptSince)
     case nothingCame(TranscriptSince)
-    case line(TranscriptSince, id: String)
+    case line(TranscriptSince, id: String, host: String)
 }
 
 struct AgentDoing: Equatable, Sendable, Identifiable {
@@ -65,14 +65,14 @@ enum MobileTranscriptSince {
         var out: [String: [TranscriptBlock]] = [:]
         var stands = TranscriptStands.nothingCame(since)
         if let first = since.first, let position = said.firstIndex(where: { $0.id == first }) {
-            if position == 0 { stands = .line(since, id: first) }
+            if position == 0 { stands = .line(since, id: first, host: first) }
             else {
                 let host = said[position - 1].id
                 let words = passed(from: read, to: said[position].at), id = "since-" + first
                 out[host] = [TranscriptBlock(id: id, messageID: id, role: "system",
                                              kind: .reply(runs: [TranscriptRun(text: words)], ink: .quiet), source: words,
                                              lead: .message, foldGroup: nil)]
-                stands = .line(since, id: id)
+                stands = .line(since, id: id, host: host)
             }
         }
         for doing in did {

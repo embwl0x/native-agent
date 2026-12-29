@@ -33,13 +33,13 @@ extension AgentJobs {
             throw ToolFailureError("await_jobs needs job ids.", argumentPath: path, accepted: accepted, effects: .none)
         }
         let jobs = try AgentJobStore(dataRoot: dataRoot).jobs()
-        var named: [AgentJob] = []
+        var named: [AgentJob] = [], ids = Set<String>()
         for item in items {
             guard let id = item.trimmedString, !id.isEmpty else {
                 throw ToolFailureError("Use a job-<uuid> from the receipt.", argumentPath: path, accepted: accepted, effects: .none)
             }
             let job = try namedJob(id, agent: input["agent"]?.stringValue, in: jobs, tool: "agent_read", audience: audience, dataRoot: dataRoot)
-            if named.contains(where: { $0.id == job.id }) { continue }
+            guard ids.insert(job.id).inserted else { continue }
             guard job.id != session, job.session != session else {
                 throw ToolFailureError("A line cannot wait on itself.", argumentPath: path, effects: .none)
             }
@@ -85,6 +85,8 @@ extension AgentJobs {
     private static func listen(_ named: [AgentJob], seconds: Int?, session: String, dataRoot: URL) async throws -> Reading {
         let flights = AgentJobFlights.shared, wait = UUID()
         let (changes, signal) = AsyncStream.makeStream(of: AgentJobFlights.Change.self)
+        ChatTurnSteering.Speech.waiting(session, on: Set(named.map(\.id)), id: wait, root: dataRoot)
+        defer { ChatTurnSteering.Speech.finishedWaiting(wait, root: dataRoot) }
         await flights.listen(wait, to: named.map(\.id), dataRoot: dataRoot, landed: signal)
         let arrivals = await ChatTurnSteering.shared.arrivals(sessionId: session)
         let user = Task {
@@ -100,9 +102,11 @@ extension AgentJobs {
                 try Task.checkCancellation()
                 var flying = await flights.flying(wait)
                 let jobs = try AgentJobStore(dataRoot: dataRoot).jobs()
+                let indices = named.count > 1 ? Dictionary(uniqueKeysWithValues: jobs.indices.map { (jobs[$0].id, $0) }) : nil
                 var changed = Set<String>()
                 let selected = try named.map { original in
-                    guard let job = jobs.first(where: { $0.id == original.id }), job.contact == original.contact,
+                    let index = if let indices { indices[original.id] } else { jobs.firstIndex { $0.id == original.id } }
+                    guard let job = index.map({ jobs[$0] }), job.contact == original.contact,
                           WorkConversation.gave(job, in: session), job.session != session else {
                         throw ToolFailureError("Job \(original.id) or its attempt changed or disappeared. Read it again.", effects: .none)
                     }
@@ -112,16 +116,24 @@ extension AgentJobs {
                     if job.isContinuing { flying.insert(job.id) }
                     return job
                 }
+                let pairs = zip(selected, named)
                 let reason: String
                 if !changed.isEmpty { reason = "Attempt changed." }
-                else if selected.contains(where: { $0.endingUnknown || $0.state.isTerminal && $0.attempt?.sight != nil }) {
-                    reason = "Ending unknown."
-                } else if selected.contains(where: { $0.state.isTerminal }) { reason = "Job ended." }
-                else if selected.contains(where: { $0.state == .needsYou && !$0.isContinuing }) { reason = "Answer needed." }
-                else if selected.contains(where: { !flying.contains($0.id) }) { reason = "No runner in this app. Ending unknown." }
-                else {
+                else if let ended = selected.first(where: { $0.state.isTerminal }) {
+                    reason = ended.endingUnknown ? ended.label : "Job ended."
+                } else if selected.contains(where: { $0.state == .needsYou && !$0.isContinuing }) { reason = "Answer needed." }
+                else if let (gap, _) = pairs.first(where: { job, original in
+                    job.attempt?.sight != nil && job.attempt?.sight != original.attempt?.sight
+                }) { reason = gap.label }
+                else if let (said, _) = pairs.first(where: { job, original in
+                    job.turnSaid && original.returnOnce != job.returnOnce
+                }) { reason = "Its turn ended. " + said.label + "." }
+                else if let missing = selected.first(where: { !flying.contains($0.id) }) {
+                    reason = missing.following ?? "No active watch here."
+                } else {
                     switch change {
                     case .job: continue
+                    case .gap(let id): reason = selected.first { $0.id == id }?.following ?? "Confirmation was interrupted."
                     case .user: reason = "The user spoke."
                     case .elapsed: reason = "Wait elapsed."
                     }
@@ -159,7 +171,7 @@ extension AgentJobs {
                 moving.append(row)
                 working.append(job.id)
             } else {
-                row.why = "Nothing here is running it. Ending unknown."
+                row.why = job.following ?? "No active watch here."
                 unavailable.append(row)
             }
         }

@@ -45,7 +45,7 @@ public enum PhoneSensesGuide {
 
     Motion: NativeAgent → Settings → Phone senses → Motion → on; allow Motion & Fitness when asked. To repair denial: iPhone Settings → Privacy & \
     Security → Motion & Fitness → Fitness Tracking on and NativeAgent on (also exposed under Settings → Apps → NativeAgent → Motion & Fitness). \
-    Unsupported hardware, including the simulator, cannot produce activity; permission alone does not fix that. Running, walking, cycling, driving and \
+    Unsupported hardware, including the simulator, cannot produce activity; permission alone does not fix that. Running, walking, cycling, being in a vehicle and \
     stationary flags can overlap. Report them with confidence and activity time; low confidence is an estimate, never enough to establish absence or sleep.
 
     Focus: NativeAgent → Settings → Phone senses → Focus → on; allow Focus Status. In iPhone Settings → Focus → Focus Status, turn Share Focus \

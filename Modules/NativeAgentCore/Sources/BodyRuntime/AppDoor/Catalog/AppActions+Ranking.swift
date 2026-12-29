@@ -75,10 +75,12 @@ extension AppActions {
         return (result, whole && !result.isEmpty, spoken)
     }
 
-    enum RankingPurpose { case find, advice }
+    enum RankingPurpose: Sendable {
+        case suggestions, advice, find(MacIntegrationPermissionStore.Snapshot?)
+    }
 
     static func ranked(_ query: String, pages: [String: QuietToolPage], dataRoot: URL, memory: MemoryStore,
-                       inventory snapshot: Inventory? = nil, purpose: RankingPurpose = .find, turn: Turn?)
+                       inventory snapshot: Inventory? = nil, purpose: RankingPurpose = .suggestions, reading: ContextQueryEmbeddingValue? = nil, turn: Turn?)
         async throws -> (actions: [AppAction], pages: [QuietToolPage], items: [String: AppAction], apart: Set<String>, nearest: Bool) {
         let checked: Inventory
         if let snapshot { checked = snapshot } else { checked = try await inventory(dataRoot: dataRoot, turn: turn) }
@@ -94,7 +96,8 @@ extension AppActions {
         let terms = query.split(whereSeparator: \.isWhitespace).filter {
             !$0.hasPrefix("-") || !excluded.contains($0.dropFirst().lowercased())
         }
-        let introducing = purpose == .find && terms.first?.lowercased() == "find" && terms.count > 1
+        let advice = if case .advice = purpose { true } else { false }
+        let introducing = !advice && terms.first?.lowercased() == "find" && terms.count > 1
         if introducing { excluded.insert("find") }
         let positive = terms.dropFirst(introducing ? 1 : 0).joined(separator: " ")
         let (pagesNamed, onlyPages, pageWords) = namedPages(positive, actions: actions, pages: pages)
@@ -126,7 +129,7 @@ extension AppActions {
             timings["index_read"] = .int(Int64((DispatchTime.now().uptimeNanoseconds - indexStart) / 1_000_000))
             let missing = indexed.vectors.indices.filter { indexed.vectors[$0] == nil }
             let embeddingStart = DispatchTime.now().uptimeNanoseconds
-            let search = try await memory.search([positive])
+            let search = try await memory.search([positive], reading: reading)
             guard search.epoch == indexed.epoch.rawValue, let ask = search.questions.first else {
                 if turn?.doorPreview == nil { await memory.requestActionIndexUpdate() }
                 throw rankingFailure("The action index and this query were embedded by different models.")
@@ -182,7 +185,7 @@ extension AppActions {
             consider(offset, score)
             let supported = hits > 0 && hits == question.terms.count && !names.isDisjoint(with: question.terms)
             guard priority > 0 || match.fits || supported || onPage && direct
-                    || purpose == .advice && (hits > 0 || standsOut(offset)) else { continue }
+                    || advice && (hits > 0 || standsOut(offset)) else { continue }
             ranked.append((offset, priority, score, hits))
         }
         var rooms: [(page: QuietToolPage, named: Bool, score: Double)] = []
@@ -210,19 +213,71 @@ extension AppActions {
             return $0.offset < $1.offset
         }
         var seen = Set<String>()
-        let ordered = ranked.map { actions[$0.offset] }.filter { seen.insert($0.id).inserted }
+        var ordered = ranked.map { actions[$0.offset] }.filter { seen.insert($0.id).inserted }
+        if case .find(let permissions) = purpose {
+            ordered = findOrder(ordered, query: query, named: tokens, actions: actions, pages: pages, permissions: permissions)
+        }
         return (ordered, rooms.map(\.page), bestItems.mapValues { $0.action }, apart, false)
     }
 
-    static let accountReads: [AppAction] = PlanUse.readable.map { id in
-        let name = ProviderInfo.shownName(id, runtime: id)
-        return AppAction("providers/" + id, "providers", "\(name) usage, what’s left, credits and reset dates when available",
-                         answers: OpenAnswer.self, tool: "app_page_read",
-                         input: ["page": .string("providers"), "item": .string(id)], read: true)
+    private static func findOrder(_ ranked: [AppAction], query: String, named: Set<String>, actions: [AppAction],
+                                  pages: [String: QuietToolPage], permissions: MacIntegrationPermissionStore.Snapshot?) -> [AppAction] {
+        let words = Self.words(query.replacingOccurrences(of: "[\"“][^\"”]*[\"”]", with: " ", options: .regularExpression))
+        let noteRequest = ["make", "create", "write"].contains { words.starts(with: [$0, "a", "note"]) }
+        if noteRequest || words == ["note"] {
+            let tail = words.dropFirst(3)
+            let hasText = tail.first.map { ["called", "named", "titled", "about", "saying", "with", "that"].contains($0) } == true
+            let markers: Set<String> = ["in", "into", "inside", "on", "to", "under", "at", "for"]
+            let destination = hasText ? tail.drop(while: { !markers.contains($0) }) : tail
+            let preferred: [AppAction]
+            if destination.isEmpty {
+                preferred = ranked.filter { action in
+                    guard action.id == "notes.create", let gate = action.schema?.macIntegration else { return false }
+                    return permissions?.allows(gate.integration, mode: gate.mode) == true
+                }
+            } else {
+                let destinations = Self.namedPages(destination.joined(separator: " "), actions: actions,
+                                                  pages: pages).pages
+                preferred = ranked.filter { !$0.isItemRead && destinations.contains($0.page) }
+            }
+            let first = ranked.prefix { named.contains($0.id.lowercased()) }
+            let promoted = preferred.filter { !named.contains($0.id.lowercased()) }
+            let promotedIDs = Set(promoted.map(\.id))
+            return Array(first) + promoted + ranked.dropFirst(first.count).filter { !promotedIDs.contains($0.id) }
+        }
+        return ranked
+    }
+
+    static func canOpenBare(page: String, item: String) -> Bool {
+        page != "cognition" || item != "capsule"
+    }
+
+    private static let discoveryItems: (bare: [AppAction], qualified: [AppAction]) = {
+        func read(_ page: String, _ item: String, _ title: String) -> AppAction {
+            AppAction(page + "/" + item, page, title, answers: OpenAnswer.self,
+                tool: "app_page_read", input: ["page": .string(page), "item": .string(item)], read: true)
+        }
+        var bare: [AppAction] = [], qualified: [AppAction] = []
+        for (page, names) in AppDoorNames.items.sorted(by: { $0.key < $1.key }) {
+            for (item, title) in names.sorted(by: { $0.key < $1.key }) where !item.contains("<") {
+                let row = read(page, item, title)
+                if canOpenBare(page: page, item: item) { bare.append(row) }
+                else { qualified.append(row) }
+            }
+        }
+        for id in PlanUse.readable {
+            let name = ProviderInfo.shownName(id, runtime: id)
+            qualified.append(read("providers", id, "\(name) usage, what’s left, credits and reset dates when available"))
+        }
+        return (bare, qualified)
+    }()
+
+    static func discoveryItem(_ key: String) -> AppAction? {
+        discoveryActions([]).first { $0.id.lowercased() == key }
     }
 
     static func discoveryActions(_ actions: [AppAction]) -> [AppAction] {
-        actions + [cognitionCapsuleRead].compactMap { $0 } + accountReads
+        discoveryItems.bare + actions + discoveryItems.qualified
     }
 
     static func pageText(_ page: QuietToolPage) -> String {
@@ -242,7 +297,7 @@ extension AppActions {
                 var ids: Set<String> = ["agent.read", "agent.message", "agent.jobs"]
                 ids.formUnion(sessions.filter { $0 != "message" })
                 if peer.worklog(host: host) != nil { ids.insert("claude.worklog") }
-                known[peer.name, default: []].formUnion(ids)
+                for name in [peer.name] + (peer.alsoCalled ?? []) { known[name, default: []].formUnion(ids) }
                 for label in labels["peer:" + peer.id] ?? [] { known[label, default: []].formUnion(ids) }
             }
         }

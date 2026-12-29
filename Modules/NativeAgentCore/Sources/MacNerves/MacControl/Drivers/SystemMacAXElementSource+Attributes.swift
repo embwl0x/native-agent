@@ -14,7 +14,7 @@ extension SystemMacAXElementSource {
             guard MacAXAttributeRead.prepare(element, context: context) else { return false }
             defer { if context.readDeadline != nil { _ = AXUIElementSetMessagingTimeout(element, 0) } }
             var settable = DarwinBoolean(false)
-            return AXUIElementIsAttributeSettable(element, attribute as CFString, &settable) == .success
+            return unsafe AXUIElementIsAttributeSettable(element, attribute as CFString, &settable) == .success
                 && settable.boolValue
         }
     }
@@ -92,7 +92,7 @@ extension SystemMacAXElementSource {
     private static func checkQueryElement(_ element: AXUIElement, pid: Int32, retainSecureField: Bool = false,
                                          context: MacOperationContext) throws {
         var owner: pid_t = 0
-        guard AXUIElementGetPid(element, &owner) == .success, owner == pid else {
+        guard unsafe AXUIElementGetPid(element, &owner) == .success, owner == pid else {
             throw MacAccessibilityReader.StrictReadCut.protectionUnknown
         }
         let keys = [kAXRoleAttribute, kAXSubroleAttribute, kAXTitleAttribute] + queryProtectionKeys

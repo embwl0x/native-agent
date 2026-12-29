@@ -44,7 +44,7 @@ public enum ChatSessionIndexFile {
         dataRoot: URL,
         commitBinding: @Sendable () async throws -> Void = {}
     ) async throws {
-        let path = dataRoot.appendingPathComponent("chat/sessions.json")
+        let path = DataRootPaths.chatSessionIndex(in: dataRoot)
         try await DurableFiles.withFileLock(path) {
             var rows = try loadObjectRowsForMutation(at: path)
             if rows.contains(where: { $0["id"] == .string(id) }) {
@@ -88,7 +88,7 @@ public enum ChatSessionIndexFile {
             try DurableFiles.writeDataAtomicDurable(
                 JSONValue.array(rows.map(JSONValue.object)).serializedData(pretty: true), to: path)
             let key = path.standardizedFileURL.path
-            snapshotCache.withLock { $0.removeValue(forKey: key) }
+            _ = snapshotCache.withLock { $0.removeValue(forKey: key) }
         }
         NotificationCenter.default.post(DidChange())
     }
@@ -209,17 +209,6 @@ public enum ChatSessionIndexFile {
         try snapshot(at: path).rows
     }
 
-    package static func readSessionsReportingInvalidRows(at path: URL) throws -> (sessions: [ChatSession], hasInvalidRows: Bool) {
-        guard let values = try readArray(at: path) else {
-            throw ChatSessionIndexFileError.unreadable(path: path.path, reason: "The session index does not exist.")
-        }
-        let sessions = values.compactMap { value -> ChatSession? in
-            guard case .object(let row) = value else { return nil }
-            return try? ChatSession(row: row)
-        }
-        return (sessions, sessions.count != values.count)
-    }
-
     private static func readObjectRows(at path: URL) throws -> [[String: JSONValue]]? {
         try readArray(at: path).map { values in
             try values.enumerated().map { index, value in
@@ -268,11 +257,11 @@ public enum ChatSessionIndexFile {
     package static func recordMessage(
         sessionId: String, role normalizedRole: String, source: String, sourceKey: String?, kind: ChatThreadKind?, ownedSessionID: String?,
         timestamp: String, syncedAt: String,
-        title: String?, continuityParticipant: String?, continuityScope: String?,
+        title: String?, titleNamed: Bool, continuityParticipant: String?, continuityScope: String?,
         dataRoot: URL, messagesPath: URL,
         readMessages: @Sendable (URL) async throws -> (count: Int, preview: String, stamp: TranscriptRowStamp?)
     ) async throws {
-        let sessionsPath = dataRoot.appendingPathComponent("chat/sessions.json")
+        let sessionsPath = DataRootPaths.chatSessionIndex(in: dataRoot)
         try await DurableFiles.withFileLock(sessionsPath) {
             let rows = try ChatSessionIndexFile.loadObjectRowsForMutation(at: sessionsPath)
             let needsOpeningProof = !rows.contains {
@@ -310,8 +299,7 @@ public enum ChatSessionIndexFile {
                 row["updatedAt"] = .string(syncedAt)
                 ChatSessionIndexFile.bumpTranscriptGeneration(in: &row)
                 row["messageCount"] = .int(Int64(messageCount))
-                if let title,
-                   shouldReplaceSessionTitle(row["title"]) {
+                if let title, row[ChatSession.titleFollowsKey] != .bool(false), titleNamed || shouldReplaceSessionTitle(row["title"]) {
                     row["title"] = .string(title)
                 }
                 if row["source"] == nil {
@@ -334,7 +322,7 @@ public enum ChatSessionIndexFile {
             if updated == nil {
                 var row: [String: JSONValue] = [
                     "id": .string(sessionId),
-                    "title": .string(title ?? "New Chat"),
+                    "title": .string(title ?? ChatSession.placeholderTitle),
                     "source": .string(source),
                     "threadKind": .string((kind ?? ChatThreadKind.inferred(fromSource: source)).rawValue),
                     "createdAt": .string(timestamp),
@@ -377,7 +365,7 @@ public enum ChatSessionIndexFile {
     package static func recordTranscriptRewrite(
         sessionID: String, mirrorID: String? = nil, dataRoot: URL, countMessages: @escaping @Sendable (URL) throws -> Int
     ) async throws {
-        let sessionsPath = dataRoot.appendingPathComponent("chat/sessions.json")
+        let sessionsPath = DataRootPaths.chatSessionIndex(in: dataRoot)
         try await DurableFiles.withFileLock(sessionsPath) {
             var rows = try loadObjectRowsForMutation(at: sessionsPath)
             var changed = false
@@ -389,7 +377,7 @@ public enum ChatSessionIndexFile {
                 return
             }
             bumpTranscriptGeneration(in: &rows[index])
-            let messagesPath = dataRoot.appendingPathComponent("chat/messages/\(sessionID).jsonl")
+            let messagesPath = DataRootPaths.liveTranscript(sessionID, in: dataRoot)
             let snapshot = try await DurableFiles.withFileLock(messagesPath) {
                 (count: try countMessages(messagesPath), version: transcriptVersion(at: messagesPath))
             }
@@ -412,7 +400,7 @@ public enum ChatSessionIndexFile {
     private static func shouldReplaceSessionTitle(_ value: JSONValue?) -> Bool {
         guard case .string(let raw)? = value else { return true }
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        return trimmed.isEmpty || trimmed == "New Chat"
+        return trimmed.isEmpty || trimmed == ChatSession.placeholderTitle
     }
 
     public static let transcriptGenerationKey = "transcriptGeneration"
@@ -473,6 +461,7 @@ public extension ChatSession {
                 modelId: try row.optionalString("modelId"),
                 transcriptGeneration: try row.optionalInt(ChatSessionIndexFile.transcriptGenerationKey)
             )
+            titleFollows = try row.optionalBool(ChatSession.titleFollowsKey)
             firstMessageAt = try row.optionalString("firstMessageAt")
             lastMessageAt = try row.optionalString("lastMessageAt")
             threadKind = try row.optionalString("threadKind")

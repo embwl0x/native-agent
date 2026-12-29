@@ -388,7 +388,7 @@ extension AbilityStore {
         }
 
         func redactedRows() throws -> [String: JSONValue] {
-            try redacted.read {
+            redacted.read {
                 var result = carried?.redacted ?? [:]
                 for id in carried?.changed ?? Set(rows.keys) {
                     result[id] = rows[id].map { AbilityStore.publishedStatistics(AbilityStore.redactedEvidence($0)) }
@@ -453,13 +453,12 @@ extension AbilityStore {
                 _ = try roundHistogram(rounds, at: path + ".input_rounds." + input, uses: count)
             }
             for (key, value) in try accountingObject(evidence["operations"], field: path + ".operations") {
-                guard let operation = value.objectValue else { throw failure("Invalid accounting scope at \(path).operations.\(key).") }
-                let total = try outcomeCount(operation, at: path + ".operations.\(key)", names: operationOutcomes)
-                guard total <= count else { throw failure("Invalid accounting total at \(path).operations.\(key).") }
-                for name in operationOutcomes + ["last_run"] {
-                    let n = try counter(operation[name], field: path + ".operations.\(key)." + name)
-                    guard n <= count else { throw failure("Invalid accounting relationship at \(path).operations.\(key).\(name).") }
-                }
+                let scope = path + ".operations.\(key)"
+                guard let operation = value.objectValue else { throw failure("Invalid accounting scope at \(scope).") }
+                let total = try outcomeCount(operation, at: scope, names: operationOutcomes)
+                guard total <= count else { throw failure("Invalid accounting total at \(scope).") }
+                let last = scope + ".last_run"
+                guard try counter(operation["last_run"], field: last) <= count else { throw failure("Invalid accounting relationship at \(last).") }
             }
         }
     }

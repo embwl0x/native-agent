@@ -74,9 +74,9 @@ enum StatusConnectionPresentation {
         case .stale(_, let limit):
             return "Expected a newer iCloud snapshot within \(ageText(limit))."
         case .neverSynced:
-            return "No iCloud snapshot has reached this phone yet."
+            return "No iCloud snapshot has reached this \(PhoneDevice.name) yet."
         case .clockMismatch(let futureBy):
-            return "The Mac snapshot is \(ageText(futureBy)) ahead of this phone."
+            return "The Mac snapshot is \(ageText(futureBy)) ahead of this \(PhoneDevice.name)."
         }
     }
 

@@ -7,7 +7,7 @@ import PersistenceCore
 import SenseCore
 import ProviderRouting
 import DeskCore
-// Blueprint: | `TurnEngine+SessionHistory.swift` | Bring the conversation and the life around it up to now, none of it for a turn that looks fresh, beside the other reads a turn opens with (`openHistory`), then lay this turn over them: the route's boundary, the question and what may be shown, before anything reads what the replay carries, and its trace evidence |
+// Blueprint: | `TurnEngine+SessionHistory.swift` | Bring the conversation and the life around it up to now, only new words in the asking chat for a fresh return, beside the other reads a turn opens with (`openHistory`), then lay this turn over them: the route's boundary, the question and what may be shown, before anything reads what the replay carries, and its trace evidence |
 
 
 extension TurnEngine {
@@ -48,9 +48,7 @@ extension TurnEngine {
             clockReading: clockReading, historyBudget: historyBudget, turn: turn, work: work)
         let read = prompt.read, laid = prompt.laid
         try Task.checkCancellation()
-        let replay = historyReplay(build, laid: laid, historyLimit: historyLimit, historyBudget: historyBudget, queryMessage: queryMessage,
-            replacementQuestion: read.question, currentUser: prompt.currentUser, told: prompt.told, lineage: read.lineage, sessionId: sessionId,
-            dataRoot: historyReader.dataRoot, turn: turn, work: work)
+        let replay = prompt.replay
         let contextWithHistory = historyThreadedContext(build, base: base, laid: laid, world: prompt.world, stats: read.stats,
             replay: replay, historyBudget: historyBudget)
         trace = build.trace
@@ -82,7 +80,6 @@ extension TurnEngine {
     struct PromptHistory: Sendable {
         var rows: [HistoryChatMessage] = []
         var room: [HistoryChatMessage]?
-        var lastCalls: [HistoryChatMessage] = []
         var unread: [String] = []
         var stats: SessionHistoryReadStats
         var question: String?
@@ -95,28 +92,29 @@ extension TurnEngine {
         let read: PromptHistory
         let laid: LaidHistory
         let room: LaidHistory
-        var currentUser: SessionHistoryPromptRenderer.Renderable?
-        var told: String?
+        let replay: HistoryReplay
         var world: String?
-        var recentTurns: [String] = []
+
+        var inFront: Set<String> { replay.spec.historySnapshot?.exchanges(in: replay.projected) ?? [] }
     }
 
-    @concurrent nonisolated func openHistory(_ request: HistoryRequest?, turn: Turn) async throws -> (prompt: LaidPrompt, trace: ContextStageTrace) {
+    @concurrent nonisolated func openHistory(_ request: HistoryRequest?, turn: Turn, work: ChatTurnWork) async throws -> (prompt: LaidPrompt, trace: ContextStageTrace) {
         let build = HistoryContextBuild(trace: ContextStageTrace(turn: turn))
         guard let request else {
             let none = LaidHistory(names: [:])
-            return (LaidPrompt(read: PromptHistory(stats: SessionHistoryReadStats(mode: "history_disabled")), laid: none, room: none), build.trace)
+            return (LaidPrompt(read: PromptHistory(stats: SessionHistoryReadStats(mode: "history_disabled")), laid: none, room: none,
+                               replay: (SessionReplaySpec(replacementUserMessageID: nil), .empty)), build.trace)
         }
         let start = DispatchTime.now().uptimeNanoseconds
-        let strand = request.limit > 0 ? try SessionStrand.view(from: request.session, dataRoot: request.reader.dataRoot, turn: turn) : nil
+        let strand = (request.limit > 0 || turn.looksFresh) ? try SessionStrand.view(from: request.session, dataRoot: request.reader.dataRoot, turn: turn) : nil
         build.trace.record(.historyStrand, since: start, of: .historyOpening)
-        let prompt = try await layPromptHistory(build, request, strand: strand, turn: turn)
+        let prompt = try await layPromptHistory(build, request, strand: strand, turn: turn, work: work)
         build.trace.record(.historyOpening, since: start)
         return (prompt, build.trace)
     }
 
     private nonisolated func layPromptHistory(
-        _ build: HistoryContextBuild, _ request: HistoryRequest, strand: SessionStrand?, turn: Turn
+        _ build: HistoryContextBuild, _ request: HistoryRequest, strand: SessionStrand?, turn: Turn, work: ChatTurnWork
     ) async throws -> LaidPrompt {
         let sessionId = request.session, historyReader = request.reader
         let read = try await readPromptHistory(build, request, strand: strand, turn: turn)
@@ -124,21 +122,19 @@ extension TurnEngine {
         let laid = try await LaidHistories.now(read.rows, in: sessionId, dataRoot: historyReader.dataRoot)
         let currentUser = try read.current.flatMap { try SessionHistoryPromptRenderer.renderable($0, dataRoot: historyReader.dataRoot) }
         let room = try read.room.map { try LaidHistory($0, names: laid.names) } ?? laid
-        let told: [String] = try [ChatTranscriptEvidenceRendering.lastTurnWhole(read.lastCalls)].compactMap { $0 } + read.unread
         build.trace.record(.prepare, since: layingStart, of: .historyOpening)
         let worldStart = DispatchTime.now().uptimeNanoseconds
         let world = try SessionHistoryPromptRenderer.worldRecord(from: room.rows)
-        let exchangesStart = DispatchTime.now().uptimeNanoseconds
-        build.trace.record(.historyWorld, since: worldStart, until: exchangesStart, of: .historyOpening)
-        let recentTurns = Self.lastExchange(room.rows, in: sessionId)
-        build.trace.record(.historyExchanges, since: exchangesStart, of: .historyOpening)
+        build.trace.record(.historyWorld, since: worldStart, of: .historyOpening)
         if let own = read.tallies.first {
             build.trace.setCount("history.prompt.bytesRead", own.read.bytes)
             build.trace.setCount("history.rowsBrought", read.tallies.reduce(0) { $0 + $1.read.rows })
             build.trace.setCount("history.rowsStanding", read.tallies.reduce(0) { $0 + $1.stood })
         }
-        return LaidPrompt(read: read, laid: laid, room: room, currentUser: currentUser,
-                          told: told.joined(separator: "\n\n"), world: world, recentTurns: recentTurns)
+        let replay = historyReplay(build, laid: laid, historyLimit: request.limit, replacementQuestion: read.question, currentUser: currentUser,
+            told: read.unread.joined(separator: "\n\n"), lineage: read.lineage, sessionId: sessionId, dataRoot: historyReader.dataRoot,
+            turn: turn, work: work)
+        return LaidPrompt(read: read, laid: laid, room: room, replay: replay, world: world)
     }
 
     private nonisolated func readPromptHistory(
@@ -148,22 +144,36 @@ extension TurnEngine {
         let replacementAnswerID = turn.rows.replacementAssistantMessageID
         var history = PromptHistory(stats: SessionHistoryReadStats(mode: sessionId == Attention.stream ? "mind_stream" : "history_disabled"),
                                     question: turn.rows.replacementUserMessageID)
-        guard request.limit > 0 else { return history }
+        guard request.limit > 0 else {
+            history.lineage = strand?.freshOpening()
+            if strand != nil, let item = turn[WorkConversation.Wake.self]?.item, item.takesRounds,
+               let asking = turn[ChatTurnSteering.Speech.self]?.session, let step = item.step,
+               step.session == asking, let run = step.run,
+               let saved = try await SessionStrand.transcript(asking, reader: historyReader).value,
+               let asked = saved.lines.first(where: { $0.message?.role == "user" && $0.message?.savedRunID == run }),
+               let id = asked.message?.savedMessageID {
+                history.lineage?.saw[asking] = .init(stamp: nil, from: asked.end, opening: [id])
+            }
+            return history
+        }
         let mind = sessionId == Attention.stream
         var born: [HistoryChatMessage] = [], unread: [SessionStrand.Unreadable] = []
         if let birth = turn.lineBirth, birth.line == sessionId {
             let knowing = try await bornKnowing(birth.from, historyReader: historyReader, surface: surface, turn: turn)
-            born = knowing.messages
+            let member = strand?.members.first { $0.id == birth.from.session }
+            let address = member?.address ?? SessionStrand.address(birth.from.session, kind: SessionConversation.kind(birth.from.session, dataRoot: historyReader.dataRoot), user: false)
+            born = knowing.messages.map { $0.addressed(address) }
             if let missing = knowing.missing { unread.append(.init(conversation: birth.from.session, cause: missing)) }
         }
         let promptReadStart = DispatchTime.now().uptimeNanoseconds
         do {
-            var saved = born, cut: Date?, opening: ChatSession.WorkOpening?
+            var saved = born, cut: Date?, opening: ChatSession.WorkOpening?, local: SessionStrand.Seen?
             if !mind {
                 let own = try await SessionStrand.transcript(sessionId, reader: historyReader)
                 build.trace.record(.promptReadOwn, since: promptReadStart, of: .promptRead)
                 let selected = own.value?.replay ?? SessionHistoryReadResult(messages: [], stats: SessionHistoryReadStats(mode: "missing"))
                 let messages = selected.messages
+                local = .init(stamp: own.value?.stamp ?? .absent)
                 history.stats = selected.stats
                 if let missing = selected.missing { unread.append(.init(conversation: sessionId, cause: missing)) }
                 history.tallies = [own.tally]
@@ -176,7 +186,7 @@ extension TurnEngine {
                     try SessionHistoryTail.requireQuestion(id, in: messages)
                 }
                 if history.question == nil, let replacementAnswerID {
-                    history.question = SessionHistoryTail.question(before: replacementAnswerID, in: messages)?.savedMessageID
+                    history.question = selected.question(before: replacementAnswerID)?.savedMessageID
                 }
                 let question = history.question
                 saved += SessionHistoryTail.select(messages, beforeQuestionID: question, excludingRunID: excludeHistoryRunId)
@@ -194,8 +204,8 @@ extension TurnEngine {
             if let strand {
                 let causes = try await mind ? self.causes(of: turn, historyReader: historyReader) : (turns: [], unread: nil)
                 let woven = try await strand.woven(own: saved, opening: causes.turns, work: opening, current: excludeHistoryRunId, before: cut, reader: historyReader)
+                if let here = strand.here { history.current = history.current?.addressed(here) }
                 history.rows = woven.rows
-                history.lastCalls = mind ? [] : woven.lastCalls
                 history.lineage = woven.lineage
                 if !strand.atUsersDoor { history.room = woven.room }
                 unread += woven.unread
@@ -208,8 +218,10 @@ extension TurnEngine {
             } else {
                 let room = try SettledMoment.room(saved)
                 history.rows = room.rows
-                history.lastCalls = room.lastCalls
+                history.lineage = SessionStrand.Lineage(key: nil, conversations: [sessionId],
+                                                        runs: room.runs, saw: [:], localOnly: true)
             }
+            if let local { history.lineage?.saw[sessionId] = local }
             history.unread += unread.map { missing in
                 Self.unreadableHistory(missing.conversation, cause: missing.cause, words: """
                     My conversation \(missing.conversation) does not read whole, so what does not read there is missing from my life here: \
@@ -256,7 +268,7 @@ extension TurnEngine {
 
     private static func unreadableHistory(_ conversation: String, cause: any Error, words: String, dataRoot: URL, sessionId: String,
                                           surface: String, turn: Turn) -> ToolFailureError {
-        let path = dataRoot.appendingPathComponent("chat/messages/\(conversation).jsonl").path
+        let path = DataRootPaths.liveTranscript(conversation, in: dataRoot).path
         let nextCall = ToolFailureError.call("app", ["action": .string("files.read"), "args": .object(["path": .string(path)])])
         let failure = ToolFailureError(words, effects: .none, owner: path, nextCall: nextCall, code: "transcript_unavailable", recovery: .repair)
         TurnTraceBus.fireFromContext(kind: "context.history.failed", sessionId: sessionId, surface: surface,
@@ -299,33 +311,17 @@ extension TurnEngine {
         }
     }
 
-    private static func relevanceWords(_ row: HistoryChatMessage) -> String {
-        if row.role == "assistant" { return ToolCallParser.stripProtocolDebris(row.content) }
-        let origin = row.facts["origin"]?.objectValue
-        guard row.role == "user", origin?["surface"] == .string("agent-bridge"), origin?["authored"] == .string("agent"),
-              row.content.hasPrefix(PeerTurnEffectPolicy.turnHeaderOpening) else { return row.content }
-        return PeerTurnEffectPolicy.contactMessage(in: row.content) ?? row.content
-    }
-
-    static func lastExchange(_ rows: [HistoryChatMessage], in session: String) -> [String] {
-        let exchange = SessionHistoryPromptRenderer.lastExchangeIndices(rows, sessionID: session,
-            conversation: { $0.session },
-            isUsers: { SessionHistoryPromptRenderer.shape($0).role == "user" && !SessionHistoryPromptRenderer.opensOwnThought($0) },
-            isAgent: { $0.role == "assistant" && !relevanceWords($0).allSatisfy(\.isWhitespace) })
-        return [exchange?.asked, exchange?.answered].compactMap { $0.map { relevanceWords(rows[$0]) } }
-    }
-
     typealias HistoryReplay = (spec: SessionReplaySpec, projected: SessionHistoryMessages.Result)
 
-    private func historyReplay(
+    private nonisolated func historyReplay(
         _ build: HistoryContextBuild, laid: LaidHistory, historyLimit: Int,
-        historyBudget: ContextBudgetPolicy.Resolved, queryMessage: String, replacementQuestion: String?,
+        replacementQuestion: String?,
         currentUser: SessionHistoryPromptRenderer.Renderable?, told: String?,
         lineage: SessionStrand.Lineage?, sessionId: String, dataRoot: URL,
         turn: Turn, work: ChatTurnWork
     ) -> HistoryReplay {
         let admissionStart = DispatchTime.now().uptimeNanoseconds
-        defer { build.trace.record(.historyAdmission, since: admissionStart, of: .historyBuild) }
+        defer { build.trace.record(.historyAdmission, since: admissionStart, of: .historyOpening) }
         var spec = SessionReplaySpec(replacementUserMessageID: replacementQuestion)
         spec.strand = lineage
         spec.currentUser = currentUser
@@ -334,20 +330,8 @@ extension TurnEngine {
             spec.hiddenHand = HeardTo.toldAbove(turn.rows.hiddenInput?.inHand ?? turn.rows.inHand, turn.rows.heardTo, revision: revision)
         }
         spec.told = told.flatMap { $0.isEmpty ? nil : $0 }
-        spec.historyLeads = SessionReplaySpec.EarlierLeads { heldIdentities in
-            SessionHistoryPromptRenderer.renderDetailed(
-                laid,
-                picture: try? ChatHistoryIndex.shared(dataRoot: dataRoot).picture(),
-                deliveredHistoryIdentities: heldIdentities,
-                userMessage: queryMessage,
-                sessionID: sessionId,
-                conversations: lineage?.names ?? [:],
-                historyLimit: historyLimit,
-                budget: historyBudget
-            )
-        }
         guard historyLimit > 0, !laid.rendered.isEmpty else { return (spec, .empty) }
-        let tail = SessionHistoryTail(laid)
+        let tail = SessionHistoryTail(laid, destination: sessionId)
         spec.historySnapshot = tail
         var usage: LLMCallTraceRecorder.RouteUsage?
         if work.fit != nil, !(work.prefixTelemetry?.marksRequestShapeUnmeasured == true), let admitted = turn.admission {

@@ -61,7 +61,7 @@ extension NativeAgentEngine {
             step = (NAPhoneStanding.elsewhere, .attention,
                     [here, check])
         } else if let asking {
-            step = ("A phone wants to pair.", .attention, [pair(asking), remove(asking), check])
+            step = (NAPairingConfirmation.purpose + ".", .attention, [pair(asking), remove(asking), check])
         } else if confirming {
             step = (state.connection.map { Self.phoneWords($0.pairing) } ?? "Paired here. Open NativeAgent on the phone so it can confirm.", .attention, [check])
         } else if phones.isEmpty {

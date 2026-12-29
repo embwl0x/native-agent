@@ -10,13 +10,6 @@ public struct ConnectorActionRegistry: Codable, Hashable, Sendable {
     public var latestReceipt: ConnectorActionReceipt?
     public var createdAt: String?
 
-    public static func read(dataRoot: URL, platform: AppConnectorStatusPlatform) async throws -> ConnectorActionRegistry {
-        let connectors = try await ConnectorReadiness.readConnectorRecords(
-            root: dataRoot, platform: platform
-        )
-        return try await read(dataRoot: dataRoot, connectors: connectors)
-    }
-
     public static func read(dataRoot: URL, connectors: [ConnectorRecord]) async throws -> ConnectorActionRegistry {
         let actions = ConnectorActionRecord.records(connectors: connectors)
         let receiptsPath = ConnectorActionReceipt.receiptsPath(root: dataRoot)

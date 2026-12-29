@@ -127,63 +127,8 @@ enum AgentContactRuntime {
                 let execution = client.chatStreamExecution(message: text, sessionId: session, model: "", reasoningEffort: "",
                     fileAccess: request.fileAccess, attachments: attachments, persona: request.persona, surface: current.surface,
                     suppressUserAppend: true, turn: heldTurn)
-                let outcome = try await withTaskCancellationHandler {
-                    var final: TurnEngineResult?
-                    var waiting = false
-                    var failure: String?
-                    var ranPartly = false
-                    do {
-                        for try await event in execution.events {
-                            try Task.checkCancellation()
-                            switch event {
-                            case .delta(let delta):
-                                ranPartly = ranPartly || !delta.isEmpty
-                                await emit(.text(delta))
-                            case .toolResult(_, _, let output):
-                                ranPartly = ranPartly || !ChatToolOutcome.wasCancelled(output) || ChatToolOutcome.effectsUnknown(output)
-                                if ChatToolOutcome.isWaitingOnPerson(output) {
-                                    if case .object(let fields) = output,
-                                       case .string(let id) = fields["approvalId"] ?? fields["approval_id"] {
-                                        await emit(.approval(id))
-                                    }
-                                    waiting = true
-                                    await emit(.waiting)
-                                }
-                            case .final(let result): final = result
-                            case .error(let message): failure = message
-                            case .notice, .toolUse, .replyTextSettled, .proseKept, .shown, .writing, .thinking, .unstartedStep: break
-                            }
-                        }
-                    } catch {
-                        await execution.waitForProducerTermination()
-                        throw ProviderFailure.report(error, work: ranPartly ? .ranPartly : nil) ?? error
-                    }
-                    let settled = await execution.waitForProducerTermination()
-                    if let final, failure == nil, final.reply.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-                       try TurnRunner.silentTurn(
-                        dataRoot: dataRoot, sessionId: session, runId: runID, turnId: heldTurn.id) != nil {
-                        return AgentContactOutcome(state: .completed, parts: [],
-                            toolResult: .object(["status": .string("completed"), "silence": .string(heldTurn.id)]))
-                    }
-                    try Task.checkCancellation()
-                    guard let final, failure == nil else {
-                        let output = try final.map {
-                            try outputParts($0, images: settled.get().attachments ?? [], taskID: turn.taskID, dataRoot: dataRoot, job: turn.job)
-                        }
-                        return AgentContactOutcome(state: waiting ? .inputRequired : .failed,
-                            parts: output?.parts ?? [],
-                            detail: waiting ? "Waiting for the user" : (failure ?? "The reply ended without a finished result") + ". Work: " + (
-                                ranPartly ? "ran partly." : "outcome unknown."), replyRecovery: output?.recovery)
-                    }
-                    let output = try outputParts(final, images: settled.get().attachments ?? [], taskID: turn.taskID,
-                        dataRoot: dataRoot, job: turn.job)
-                    let state: AgentContactTaskState = waiting ? .inputRequired : (final.completionState == .incomplete ? .failed : .completed)
-                    return AgentContactOutcome(state: state, parts: output.parts,
-                        detail: state == .failed ? "The work did not finish" : nil, replyRecovery: output.recovery)
-                } onCancel: {
-                    let stop = Result { try ChatCancelFlag.request(on: heldTurn) }
-                    Task { try? await ChatCancelFlag.save(stop.get()) }
-                }
+                let outcome = try await streamOutcome(execution, heldTurn: heldTurn, session: session, runID: runID,
+                                                      turn: turn, dataRoot: dataRoot, emit: emit)
                 await MainActor.run {
                     ChatTurnCompleted.post(sessionID: session)
                 }
@@ -198,6 +143,69 @@ enum AgentContactRuntime {
         return outcome
     }
 
+    private static func streamOutcome(_ execution: ChatStreamExecution, heldTurn: Turn, session: String, runID: String,
+                                      turn: AgentContactTurn, dataRoot: URL,
+                                      emit: @Sendable (AgentContactProgress) async -> Void) async throws -> AgentContactOutcome {
+        try await withTaskCancellationHandler {
+            var final: TurnEngineResult?
+            var waiting = false
+            var failure: String?
+            var ranPartly = false
+            do {
+                for try await event in execution.events {
+                    try Task.checkCancellation()
+                    switch event {
+                    case .delta(let delta):
+                        ranPartly = ranPartly || !delta.isEmpty
+                        if turn.principal.localHelperID != nil { await emit(.working) }
+                    case .toolResult(_, _, let output):
+                        ranPartly = ranPartly || !ChatToolOutcome.wasCancelled(output) || ChatToolOutcome.effectsUnknown(output)
+                        if ChatToolOutcome.isWaitingOnPerson(output) {
+                            if case .object(let fields) = output,
+                               case .string(let id) = fields["approvalId"] ?? fields["approval_id"] {
+                                await emit(.approval(id))
+                            }
+                            waiting = true
+                            await emit(.waiting)
+                        }
+                    case .final(let result): final = result
+                    case .error(let message): failure = message
+                    case .notice, .toolUse, .replyTextSettled, .proseKept, .shown, .writing, .thinking, .unstartedStep: break
+                    }
+                }
+            } catch {
+                await execution.waitForProducerTermination()
+                throw ProviderFailure.report(error, work: ranPartly ? .ranPartly : nil) ?? error
+            }
+            let settled = await execution.waitForProducerTermination()
+            if let final, failure == nil, final.reply.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+               try TurnRunner.silentTurn(
+                dataRoot: dataRoot, sessionId: session, runId: runID, turnId: heldTurn.id) != nil {
+                return AgentContactOutcome(state: .completed, parts: [],
+                    toolResult: .object(["status": .string("completed"), "silence": .string(heldTurn.id)]))
+            }
+            try Task.checkCancellation()
+            guard let final, failure == nil else {
+                let output = try final.map {
+                    outputParts($0, attachments: try settled.get().attachments ?? [], taskID: turn.taskID, dataRoot: dataRoot, job: turn.job)
+                }
+                return AgentContactOutcome(state: waiting ? .inputRequired : .failed,
+                    parts: output?.parts ?? [],
+                    detail: waiting ? "Waiting for the user" : (failure ?? "The reply ended without a finished result") + ". Work: " + (
+                        ranPartly ? "ran partly." : "outcome unknown."), replyRecovery: output?.recovery)
+            }
+            let response = try settled.get()
+            let output = outputParts(final, attachments: response.attachments ?? [], taskID: turn.taskID,
+                dataRoot: dataRoot, job: turn.job)
+            let (state, detail) = AgentContactTaskState.settled(response)
+            return AgentContactOutcome(state: state, parts: output.parts,
+                detail: detail, replyRecovery: output.recovery)
+        } onCancel: {
+            let stop = Result { try ChatCancelFlag.request(on: heldTurn) }
+            Task { try? await ChatCancelFlag.save(stop.get()) }
+        }
+    }
+
     static func reportParts(_ reply: String, taskID: String) -> [AgentContactPart] {
         var parts: [AgentContactPart] = reply.isEmpty ? [] : [.text(reply)]
         if let bytes = reply.data(using: .utf8), bytes.count <= 64000,
@@ -207,18 +215,14 @@ enum AgentContactRuntime {
         return parts
     }
 
-    static func outputParts(_ result: TurnEngineResult, images: [MultimodalAttachment], taskID: String, dataRoot: URL,
-                            job: AgentContactJob? = nil) throws -> (parts: [AgentContactPart], recovery: AgentContactReplyRecovery?) {
-        var parts = reportParts(result.reply, taskID: taskID)
-        var failures: [String] = []
-        if job != nil {
-            let made = try AgentContactJob.fileParts(taskID: taskID, dataRoot: dataRoot, following: parts)
-            parts = made.parts
-            failures += made.failures
-        } else {
-            let written = ChatWrittenFileArtifacts.files(from: result.toolDispatches, maximumBytes: AgentContactPart.maximumFileBytes)
-            (parts, failures) = AgentContactPart.carrying(parts, images, taskID: taskID, here: false, written: written)
-        }
+    static func outputParts(_ result: TurnEngineResult, attachments: [MultimodalAttachment], taskID: String, dataRoot: URL,
+                            job: AgentContactJob?) -> (parts: [AgentContactPart], recovery: AgentContactReplyRecovery?) {
+        let answer = ChatResponse.answerOnly(result.reply, workingCommentaryCharacters: result.workingCommentaryCharacters)
+        let commentary = result.reply.prefix(max(0, result.workingCommentaryCharacters ?? 0))
+        let report = reportParts(answer, taskID: taskID)
+        let written = job == nil ? ChatWrittenFileArtifacts.files(from: result.toolDispatches, maximumBytes: AgentContactPart.maximumFileBytes) : []
+        let (parts, failures) = AgentContactPart.carrying(report, attachments, after: commentary, taskID: taskID, here: false, written: written,
+            jobFolder: job.map { _ in AgentContactJob.folder(taskID: taskID, dataRoot: dataRoot) })
         let recovery = failures.isEmpty ? nil : AgentContactReplyRecovery(source: AgentContactJob.folder(taskID: taskID, dataRoot: dataRoot).path,
             detail: failures.joined(separator: "; ") + ". Repair these artifacts, then read this retained task; do not repeat the work.")
         return (parts, recovery)

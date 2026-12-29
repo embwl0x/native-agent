@@ -18,6 +18,10 @@ public enum SHA256Hex {
         return String(decoding: bytes, as: UTF8.self)
     }
 
+    public static func of(utf8 text: String, prefixBytes: Int) -> String {
+        encode(SHA256.hash(data: Data(text.utf8)).prefix(prefixBytes))
+    }
+
     public static func of(utf8 text: String) -> String {
         of(Data(text.utf8))
     }

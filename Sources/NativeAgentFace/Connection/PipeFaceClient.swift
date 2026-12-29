@@ -19,7 +19,6 @@ final class PipeFaceClient: FaceClient {
     func whenConnected(_ work: @escaping () -> Void) {
         if isConnected { work() } else if !ended { afterConnect.append(work) }
     }
-    @ObservationIgnored private let displayFrame = DisplayFrame()
     @ObservationIgnored private var link: FaceLink.Connection?
     @ObservationIgnored private weak var router: FaceCallRouter?
     @ObservationIgnored private var ended = false
@@ -251,7 +250,7 @@ final class PipeFaceClient: FaceClient {
         defer { frameTask = nil }
         do {
             while !batches.isEmpty {
-                await displayFrame.next()
+                await FaceSession.displayFrame.next()
                 guard !ended, !(await link.reachedEOF) else { return }
                 try Task.checkCancellation()
                 let frame = batches

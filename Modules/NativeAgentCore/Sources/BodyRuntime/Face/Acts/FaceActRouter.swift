@@ -184,9 +184,9 @@ public actor FaceActRouter: FaceActHandler {
         case .pageAct(let request): return try await actOnPage(act, request: request)
         case .requestDocument(let request):
             return try await EngineFaceProjection.document(request, engine: engine)
-        case .remember(let text):
-            try await engine.turns.runtime.storeMacChatMemoryFact(text)
-            return .acknowledged
+        case .remember(let text, let reply):
+            let message = try await engine.turns.runtime.storeMacChatMemoryFact(text, reply: reply)
+            return .result(.string(message))
         case .commitNote(let text):
             try await engine.turns.runtime.storeMacChatNote(text)
             return .acknowledged

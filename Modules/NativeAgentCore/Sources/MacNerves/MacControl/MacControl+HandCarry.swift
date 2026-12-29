@@ -146,7 +146,7 @@ extension MacControl {
             if cleared.shown, SystemMacVisualObstructionProbe.topmost(in: windows, x: point.x, y: point.y)?.number == number {
                 let drop = MacMouseEvent(phase: .up, button: release.button, x: point.x, y: point.y)
                 refusal = MacAppActGate.refusal(pid: aim.pid, looking: context.looking, context: context)?.result(action: "hand")
-                    ?? pointerRefusal(path, event: drop, context: context).map { undropped($0, "What the drag was meant for is not at that point now (\($0))") }
+                    ?? pointerRefusal(path, event: drop, dropping: true, context: context).map { undropped($0, "What the drag was meant for is not at that point now (\($0))") }
             }
         }
         guard refusal == nil else { return (letGo(at: home), refusal) }

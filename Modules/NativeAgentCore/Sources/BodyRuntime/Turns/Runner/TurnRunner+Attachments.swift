@@ -15,7 +15,7 @@ extension TurnRunner {
         return (data, saved.pointer)
     }
 
-    @concurrent nonisolated static func attachmentPictures(_ attachments: [MultimodalAttachment], spot: PictureSpot?,
+    @concurrent nonisolated static func attachmentPictures(_ attachments: [MultimodalAttachment], spot: PictureSpot?, turn: Turn,
         limit: PictureLimit?, dataRoot: URL) async throws -> (blocks: [LLMContentBlock], notes: [AttachmentNote]) {
         guard !attachments.isEmpty || spot != nil else { return ([], []) }
         try Task.checkCancellation()
@@ -44,7 +44,7 @@ extension TurnRunner {
             notes.append(.init("Pictures unseen (\(skipped)). Tell the sender Image understanding is off in Settings → Reading and search."))
         }
 
-        let held = try await spotBlocks(spot, limit: limit, allowed: allowed)
+        let held = try await spotBlocks(spot, turn: turn, limit: limit, allowed: allowed)
         if let note = held.note { notes.append(.init(note)) }
 
         return (out + held.blocks, notes)
@@ -96,7 +96,7 @@ extension TurnRunner {
         let unseen: Set<Unicode.GeneralCategory> = [.control, .format, .lineSeparator, .paragraphSeparator]
         return text.unicodeScalars.map { scalar -> String in
             scalar == "[" || scalar == "]" || unseen.contains(scalar.properties.generalCategory)
-                ? scalar.utf16.map { String(format: "\\u%04x", Int($0)) }.joined() : String(scalar)
+                ? scalar.utf16.map { unsafe String(format: "\\u%04x", Int($0)) }.joined() : String(scalar)
         }.joined()
     }
 
@@ -112,7 +112,7 @@ extension TurnRunner {
         beside: String? = nil
     ) async throws -> TurnAttachmentInput {
         try Task.checkCancellation()
-        let pictures = try await attachmentPictures(attachments, spot: PictureSpot(inHand), limit: limit, dataRoot: dataRoot)
+        let pictures = try await attachmentPictures(attachments, spot: PictureSpot(inHand), turn: turn, limit: limit, dataRoot: dataRoot)
         let words = try await attachmentWords(turn: turn, message: message, attachments: attachments, dataRoot: dataRoot,
             queryUserMessage: queryUserMessage, runId: runId, beside: beside, pictureNotes: pictures.notes)
         return TurnAttachmentInput(imageBlocks: pictures.blocks, userMessage: words.userMessage,

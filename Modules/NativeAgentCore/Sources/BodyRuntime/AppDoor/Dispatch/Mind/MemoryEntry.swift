@@ -98,8 +98,9 @@ struct MemoryEntry: DoorThing {
         }
     }
 
-    init(_ record: MemoryRecord, trust: MemoryDataProvenance.TrustRead, includeRoots: Bool = true) {
+    init(_ record: MemoryRecord, trust: MemoryDataProvenance.TrustRead, includeRoots: Bool = true, includeText: Bool = false) {
         self.init(id: record.id, steered: record.extras, trust: trust, includeRoots: includeRoots)
+        if includeText { text = record.wording }
         person = MemoryPersonNames.read(metadata: record.extras, evidence: record.evidence, text: record.text)
         kind = record.memoryKind
         createdAt = record.createdAt

@@ -39,7 +39,7 @@ extension DurableFiles {
                                 filling: (_ fd: Int32, _ cloned: Int?) throws -> Int) throws -> SnapshotTailOpLog.FileStamp? {
         let dir = path.deletingLastPathComponent()
         let name = path.lastPathComponent
-        let directoryFD = open(dir.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+        let directoryFD = unsafe open(dir.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
         guard directoryFD >= 0 else {
             throw PersistenceCoreError.ioFailure("open(parent directory) failed: \(unsafe String(cString: strerror(errno)))")
         }
@@ -48,15 +48,15 @@ extension DurableFiles {
         let tmpPath = dir.appendingPathComponent(tmpName)
 
         let cloned = source.map { source in
-            (source.info.st_mode & (0o7777 & ~0o600)) == 0 && source.info.st_uid == geteuid()
+            unsafe (source.info.st_mode & (0o7777 & ~0o600)) == 0 && source.info.st_uid == geteuid()
                 && fclonefileat(source.file.fileDescriptor, directoryFD, tmpName, 0) == 0
         } ?? false
-        let fd = cloned
+        let fd = unsafe cloned
             ? openat(directoryFD, tmpName, O_RDWR | O_NOFOLLOW | O_CLOEXEC)
             : openat(directoryFD, tmpName, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
         if fd < 0 {
             let err = unsafe String(cString: strerror(errno))
-            if cloned { _ = unlinkat(directoryFD, tmpName, 0) }
+            if cloned { _ = unsafe unlinkat(directoryFD, tmpName, 0) }
             throw PersistenceCoreError.ioFailure("open(tmp) failed: \(err)")
         }
         var fdClosed = false
@@ -69,7 +69,7 @@ extension DurableFiles {
                 }
             }
             if !didRename {
-                _ = unlinkat(directoryFD, tmpName, 0)
+                _ = unsafe unlinkat(directoryFD, tmpName, 0)
             }
         }
         var base = stat()
@@ -98,12 +98,7 @@ extension DurableFiles {
         if cloned, Int(base.st_size) != size, ftruncate(fd, off_t(size)) != 0 {
             throw PersistenceCoreError.ioFailure("truncate(tmp) failed: \(unsafe String(cString: strerror(errno)))")
         }
-        if fullFlush {
-            try syncDescriptor(fd: fd, path: tmpPath, driveCache: true)
-        } else if fsync(fd) != 0 {
-            let err = unsafe String(cString: strerror(errno))
-            throw PersistenceCoreError.ioFailure("fsync(tmp) failed: \(err)")
-        }
+        try syncDescriptor(fd: fd, path: tmpPath, driveCache: fullFlush)
         var original = stat()
         if trackingRevision && (unsafe fstat(fd, &original)) != 0 {
             throw PersistenceCoreError.ioFailure("Cannot identify replacement for \(path.path): \(unsafe String(cString: strerror(errno)))")
@@ -114,7 +109,7 @@ extension DurableFiles {
             throw PersistenceCoreError.ioFailure("close(tmp) failed: \(err)")
         }
         fdClosed = true
-        if renameat(directoryFD, tmpName, directoryFD, name) != 0 {
+        if unsafe renameat(directoryFD, tmpName, directoryFD, name) != 0 {
             throw PersistenceCoreError.ioFailure("rename failed: \(unsafe String(cString: strerror(errno)))")
         }
         didRename = true
@@ -137,13 +132,13 @@ extension DurableFiles {
         return try unsafe data.withUnsafeBytes { (raw: UnsafeRawBufferPointer) -> Int in
             while kept < end {
                 let want = min(chunk.count, end - kept)
-                let got = unsafe chunk.withUnsafeMutableBytes { unsafe pread(fd, $0.baseAddress, want, off_t(kept)) }
+                let got = chunk.withUnsafeMutableBytes { unsafe pread(fd, $0.baseAddress, want, off_t(kept)) }
                 if got < 0 {
                     if errno == EINTR { continue }
                     throw PersistenceCoreError.ioFailure("read(tmp) failed: \(unsafe String(cString: strerror(errno)))")
                 }
                 guard got > 0 else { return kept }
-                let same = unsafe chunk.withUnsafeBytes { unsafe memcmp($0.baseAddress!, raw.baseAddress!.advanced(by: kept), got) } == 0
+                let same = chunk.withUnsafeBytes { unsafe memcmp($0.baseAddress!, raw.baseAddress!.advanced(by: kept), got) } == 0
                 if same { kept += got; continue }
                 var index = 0
                 while index < got, unsafe chunk[index] == raw[kept + index] { index += 1 }

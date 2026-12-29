@@ -41,6 +41,14 @@ extension FileSystemActions {
         }
         return FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
     }
+    static func fileVersion(_ path: URL, _ metadata: stat) -> String {
+        let fields = [path.path, String(metadata.st_dev), String(metadata.st_ino),
+                      String(metadata.st_size), String(metadata.st_mtimespec.tv_sec),
+                      String(metadata.st_mtimespec.tv_nsec), String(metadata.st_ctimespec.tv_sec),
+                      String(metadata.st_ctimespec.tv_nsec)]
+        return SHA256Hex.of(utf8: fields.joined(separator: "\0"))
+    }
+
     static func readFileWindow(
         handle: FileHandle,
         path: URL,
@@ -50,18 +58,11 @@ extension FileSystemActions {
         preserveInvalidUTF8: Bool = false,
         metadataOnly: Bool = false
     ) throws -> (data: Data, totalBytes: Int, version: String) {
-        func version(_ metadata: stat) -> String {
-            let fields = [path.path, String(metadata.st_dev), String(metadata.st_ino),
-                          String(metadata.st_size), String(metadata.st_mtimespec.tv_sec),
-                          String(metadata.st_mtimespec.tv_nsec), String(metadata.st_ctimespec.tv_sec),
-                          String(metadata.st_ctimespec.tv_nsec)]
-            return SHA256Hex.of(utf8: fields.joined(separator: "\0"))
-        }
         var metadata = stat()
         if unsafe fstat(handle.fileDescriptor, &metadata) == 0,
            metadata.st_mode & mode_t(S_IFMT) == mode_t(S_IFREG),
            let totalBytes = Int(exactly: metadata.st_size), totalBytes >= 0 {
-            let observedVersion = version(metadata)
+            let observedVersion = fileVersion(path, metadata)
             if !expectedVersion.isEmpty && expectedVersion != observedVersion {
                 throw FileReadFailure(message: "File changed since the previous window. Restart at offset 0 without version.", code: "file_changed")
             }
@@ -92,7 +93,7 @@ extension FileSystemActions {
             }
             var after = stat()
             guard unsafe fstat(handle.fileDescriptor, &after) == 0,
-                  version(after) == observedVersion else {
+                  fileVersion(path, after) == observedVersion else {
                 throw FileReadFailure(message: "File changed during the read. Restart at offset 0 without version.", code: "file_changed")
             }
             let slice = !preserveInvalidUTF8 && offset + data.count < totalBytes ? data.prefix(MacFileText.completeUTF8End(data)) : data
@@ -241,18 +242,12 @@ extension FileSystemActions {
             return errResult("Use the previous window's next arguments, including version, to continue safely.", code: "bad_input")
         }
         let rawMb = input["max_bytes"]
-        let hasExplicitMaxBytes: Bool = {
-            switch rawMb {
-            case nil, .some(.null): return false
-            default: return true
-            }
-        }()
+        let hasExplicitMaxBytes = (rawMb ?? .null) != .null
         let reach = ctx.turn?.reach ?? .mind, mostBytes = reach.isCode ? reach.room / 2 : connectorReadFileDefaultMaxBytes
-        guard var maxBytes = safeInt(rawMb, default: mostBytes) else {
+        guard let askedBytes = safeInt(rawMb, default: mostBytes) else {
             return errResult("max_bytes must be an integer, got \(jsonRepr(rawMb))", code: "bad_input")
         }
-        maxBytes = min(maxBytes, mostBytes)
-        maxBytes = max(0, maxBytes)
+        let maxBytes = max(0, min(askedBytes, mostBytes))
         if input["tail"] == .bool(true), !ctx.readOptions.watchMetadata { return await fileExcerpt(input, ctx, reader: reader) }
         if let query = input["query"], query != .null {
             guard case .string(let text) = query else { return errResult("query must be a string", code: "bad_input") }
@@ -273,22 +268,7 @@ extension FileSystemActions {
         if isSensitiveDataPath(resolved, ctx) {
             return errResult(sensitiveReadRefusal(resolved), code: "path_not_allowed")
         }
-        if ctx.readOptions.watchMetadata {
-            do {
-                guard let info = try VerifiedPath.entryMetadata(resolved) else {
-                    return errResult("File not found: \(resolved.path)", code: "file_not_found", path: resolved, pathKind: "missing")
-                }
-                let type = info.st_mode & S_IFMT
-                if type == S_IFLNK {
-                    return errResult("The watched path itself is a symbolic link: \(resolved.path).", code: "path_not_allowed")
-                }
-                guard type == S_IFDIR || type == S_IFREG else {
-                    return errResult("A file watch requires a regular file or a real folder.", code: "unsupported_file_type")
-                }
-                return .object(["ok": .bool(true), "path": .string(resolved.path), "bytes": .int(type == S_IFDIR ? 0 : info.st_size)])
-            } catch let error as VerifiedPath.Failure { return errResult(error.message, code: error.code) }
-            catch { return errResult(error.localizedDescription, code: "read_failed") }
-        }
+        if ctx.readOptions.watchMetadata { return watchMetadata(resolved) }
         let isDirectory: Bool
         do {
             guard let kind = try readPathIsDirectory(resolved) else {
@@ -313,6 +293,30 @@ extension FileSystemActions {
             let windowRequested = offset != 0 || !expectedVersion.isEmpty
             return await readMatching(in: resolved, pattern: pattern, input: input, ctx, reader: reader, retain: windowRequested ? nil : retain)
         }
+        return await readRegularFile(resolved, rawPath: rawPath, input: input, ctx, reader: reader, single: single, retain: retain,
+                                     offset: offset, expectedVersion: expectedVersion, maxBytes: maxBytes, hasExplicitMaxBytes: hasExplicitMaxBytes)
+    }
+
+    private static func watchMetadata(_ resolved: URL) -> JSONValue {
+        do {
+            guard let info = try VerifiedPath.entryMetadata(resolved) else {
+                return errResult("File not found: \(resolved.path)", code: "file_not_found", path: resolved, pathKind: "missing")
+            }
+            let type = info.st_mode & S_IFMT
+            if type == S_IFLNK {
+                return errResult("The watched path itself is a symbolic link: \(resolved.path).", code: "path_not_allowed")
+            }
+            guard type == S_IFDIR || type == S_IFREG else {
+                return errResult("A file watch requires a regular file or a real folder.", code: "unsupported_file_type")
+            }
+            return .object(["ok": .bool(true), "path": .string(resolved.path), "bytes": .int(type == S_IFDIR ? 0 : info.st_size)])
+        } catch let error as VerifiedPath.Failure { return errResult(error.message, code: error.code) }
+        catch { return errResult(error.localizedDescription, code: "read_failed") }
+    }
+
+    private static func readRegularFile(_ resolved: URL, rawPath: String, input: [String: JSONValue], _ ctx: ConnectorActionContext,
+                                        reader: VisionKitTextRecognizer, single: Bool, retain: ((String, ReadMaterial) -> Void)?,
+                                        offset: Int, expectedVersion: String, maxBytes: Int, hasExplicitMaxBytes: Bool) async -> JSONValue {
         let look: Look?
         switch Look.asked(input) {
         case .success(let asked): look = asked
@@ -357,13 +361,17 @@ extension FileSystemActions {
         }
         if let retain, look != nil || heard {
             guard let file = Admitted(resolved, handle) else { return errResult("Could not inspect opened file.", code: "read_failed", path: resolved) }
+            PictureRead.remember(file.version, in: ctx.turn)
             retain(rawPath, media ? .media(file, look) : .look(file, look))
             return FileReading(resolved, readMode: media ? nil : "look", bytes: media ? file.bytes : nil).read
         }
         if !explicitlyRaw, picture, !ctx.readOptions.metadataOnly {
             let bytes: Data
-            do { bytes = try pictureBytes(resolved, handle: handle).data }
-            catch let failure as FileReadFailure { return errResult(failure.message, code: failure.code, path: resolved) }
+            do {
+                let read = try pictureBytes(resolved, handle: handle)
+                bytes = read.data
+                PictureRead.remember(read.version, in: ctx.turn)
+            } catch let failure as FileReadFailure { return errResult(failure.message, code: failure.code, path: resolved) }
             catch { return errResult(error.localizedDescription, code: "read_failed", path: resolved) }
             return VerifiedImageRead.deliver(data: bytes, name: resolved.lastPathComponent, sink: sink,
                 sequence: retain.map { keep in
@@ -392,6 +400,7 @@ extension FileSystemActions {
                 : ["place": .string(resolved.path), "show": .string("material")])])])
         if ordinary, let retain, let kind, kind != .picture, kind != .sound, ctx.readOptions.imageSink != nil {
             guard let admitted = Admitted(resolved, handle) else { return errResult("Could not inspect opened file.", code: "read_failed", path: resolved) }
+            PictureRead.remember(admitted.version, in: ctx.turn)
             retain(rawPath, .look(admitted, nil))
             if binary {
                 var reading = FileReading(resolved, readMode: kind.rawValue)
@@ -420,18 +429,24 @@ extension FileSystemActions {
             }
             return await fileExcerpt(input, ctx, reader: reader)
         }
+        return byteWindow(handle, at: resolved, rawPath: rawPath, offset: offset, maxBytes: maxBytes, expectedVersion: expectedVersion,
+                          explicitlyRaw: explicitlyRaw, metadataOnly: ctx.readOptions.metadataOnly)
+    }
+
+    private static func byteWindow(_ handle: FileHandle, at resolved: URL, rawPath: String, offset: Int, maxBytes: Int,
+                                   expectedVersion: String, explicitlyRaw: Bool, metadataOnly: Bool) -> JSONValue {
         let window: (data: Data, totalBytes: Int, version: String)
         do {
             window = try readFileWindow(
                 handle: handle, path: resolved, maxBytes: maxBytes,
-                offset: offset, expectedVersion: expectedVersion, preserveInvalidUTF8: explicitlyRaw, metadataOnly: ctx.readOptions.metadataOnly
+                offset: offset, expectedVersion: expectedVersion, preserveInvalidUTF8: explicitlyRaw, metadataOnly: metadataOnly
             )
         } catch let error as FileReadFailure {
             return errResult(error.message, code: error.code, path: resolved)
         } catch {
             return errResult("could not read file: \(error.localizedDescription)", code: "read_failed")
         }
-        if ctx.readOptions.metadataOnly {
+        if metadataOnly {
             return .object(["ok": .bool(true), "path": .string(resolved.path), "bytes": .int(Int64(window.totalBytes))])
         }
         let content: String

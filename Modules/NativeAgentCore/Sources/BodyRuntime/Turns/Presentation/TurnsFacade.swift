@@ -32,8 +32,7 @@ public final class TurnsFacade {
     @discardableResult
     public func readAgentScreen(room: String, scope: String) async -> String {
         let invocation = ChatToolInvocation().with(\.bodyField, bodyField)
-        let execution = AppActionExecution(invocation: invocation, deadlines: invocation.deadlines,
-            turnWork: .init(toolInvocation: invocation))
+        let execution = AppActionExecution(turnWork: .init(toolInvocation: invocation))
         let host = AppToolExecutor.authoredProgramHost(dataRoot: dataRoot, jobStore: jobStore, turn: nil, execution: execution) { _, _, _, _ in
             nil
         }

@@ -29,7 +29,7 @@ and scans.
 | Timed authored parts | `NativeAgentEngine` receives `part` deliveries and wakes the named part through `PartWakeCoordinator`. The clock checks a schedule before its part is on, and one that does not reach it reads as wrong on that part. |
 | Scheduled reads and scans | `ScheduledReads` declares `watch` and `scan` records. `OneClock` delivers timed reads and Calendar window entries. `ConnectorReadiness` coalesces EventKit changes for the Calendar and Reminders watches. `NativeAgentEngine` and `ClockWork` read and compare evidence. |
 | The agent's intentions | `NativeCognitionRuntime` registers the `MyQueueReady` clock owner, which offers due work through the [intentions contract](INTENTIONS.md). |
-| Standing contacts | `BotRunnerScheduler` binds saved bot cadence to the clock and holds its delivery. |
+| Scheduled helpers | `BotRunnerScheduler` binds saved bot cadence to the clock and holds its delivery. |
 | Continued agent conversations | `AgentConversationContinuation` declares and handles its next wake. |
 
 ### Watches
@@ -67,16 +67,18 @@ readers render (`LocalPIMConnectorActions.isoFields`) is taken as its absolute
 instant when it carries a zone or offset. Change-driven reads compare the rows alone,
 so rendering the same instant in another offset is not news. Day and floating values keep
 their wall-clock form; IDs, titles and every other field compare as they are.
-The saved `seen` array holds `row:` and `id:` keys. A baseline holding a key of
+Timed and source watches check the saved action, input and `seen` keys before reading.
+Identified `row:` hashes carry their ID. Older hashes still compare by content. A baseline holding a key of
 another form is replaced by the current reading without news. When the
 change-driven Calendar or Reminders read covers everything it asked for (not
 truncated, no further page), the baseline also keeps each row's ID fields
 (`id:`, with the row's end instant when it has one). An ID from the last read
 that is gone, and whose end had not passed, is news, unless the granted sense heard
 from that source since: the item was removed,
-completed or moved out of what the watch reads. A partial read never calls
-anything gone and keeps the last complete set of IDs for the next complete
-read to compare. The creation receipt counts observations, not IDs. A
+completed or moved out of what the watch reads. A partial read keeps unseen hashes and the last complete ID set without
+reporting removals. When an ID identifies one row in both readings, its latest hash replaces the previous one,
+so changing back is news. If rows share an ID, a partial read keeps their unmatched hashes.
+The creation receipt counts observations, not IDs. A
 read cancelled before its news posts nothing and saves no baseline.
 News shows the first five changed rows and is heard by every changed row, its
 times and states included, each value shortened only as far as the bound
@@ -106,10 +108,10 @@ Reply recovery and Desk notices have no periodic tick. The first change starts
 a pass. Changes and deadlines that arrive during it share one more pass,
 then the owner sets the next date, if any. Passes start at least a quarter of a second apart, and a failure waits longer.
 Wall-clock and time-zone changes reschedule work. Only input delivered by the event stream clears a listener
-warning. A `LoopRunner` reports its own outcome.
-`LoopTickOutcome` distinguishes completed, skipped and failed work. A
-registered service can still be off, waiting, or unavailable. Doctor reports
-the replacement result and its failure reason. Telegram repair replaces a
+warning. `LoopTickOutcome` distinguishes completed, skipped and failed work.
+`doctor.run` reports the latest outcome and elapsed time measured this launch.
+A registered service can still be off, waiting or unavailable. Doctor reports
+replacement results and failure reasons. Telegram repair replaces a
 missing poll runner before observing a successful poll.
 
 The scheduler keeps the newest 32 beats per organ in memory. If a beat's
@@ -133,8 +135,10 @@ runs the registered checks and applies their repair scope. `DoctorReadout`
 projects the resulting observations. Read the named row as evidence about the
 thing it measured.
 
-Less than 1 GB free on the disk that holds the agent's data is a finding of **App Storage**. `DiskRoom` reads it at
-launch and as turns come and go, tells the agent once a day while it lasts, and names it when saving a turn failed.
+`DiskRoom` checks the data volume at launch and as turns come and go. **App Storage**
+reports a shortage when the largest available capacity reading (ordinary or important usage)
+is below 1 GiB. With neither reading it cannot infer a shortage. It tells the agent once
+a day while the shortage lasts and names it on a failed save.
 A write that reports a full disk or quota, including a database write, says where to free space
 even if the volume reading is unavailable.
 
@@ -150,8 +154,7 @@ The Doctor summary and `doctor:live.background_loop.offdisk_backup` include
 `backup_now` alongside the dated report. It reads only that loop and the standing of the
 newest usable copy off this Mac: the worst of its own archive and every pack it names, by
 their presence, size and upload state, and whether every pack's digest was read since the app
-opened ([copies](canonical_data_paths.md#a-copy-of-the-agent)). The copy's identity is compared
-with the current profile and self. A missing reading does not establish coverage. The check
+opened ([copies](canonical_data_paths.md#a-copy-of-the-agent)). The check
 never unpacks or rehashes a copy. The [Mac activity read](CAPABILITIES.md) takes just the
 automatic loop state, current check start and last completed capture from that same observation.
 A running check may skip making a copy. An iCloud result for an older folder form covers its
@@ -162,7 +165,7 @@ the running build's first launch within the retained evidence window; when
 retention has cut the window after that launch, the finding says it measures
 the evidence kept since the cutoff and still names the true launch time. The
 build identity owner checks `build_launch.json` for Doctor and at launch. A missing stamp or a verified
-different build starts a new window. An unreadable or invalid stamp stays
+different build starts a new window. A version change at launch is told once with the agent's own changes. An unreadable or invalid stamp stays
 on disk and leaves the window unmeasured. Doctor takes one fresh measurement
 of these three after the first durable turn with a chance to supply evidence.
 A completed turn with zero provider rounds leaves the refresh armed. A silent
@@ -196,9 +199,9 @@ and opens no transcript itself; damaged, missing or changed evidence stays unjud
 keeps its summaries by transcript revision.
 
 `DoctorFacade` publishes the aggregate loop check and per-loop verdicts from one reading.
-After loop repairs, Doctor refreshes them together and attaches each receipt to its check.
+Each reading replaces the whole family. Repair receipts stay with their checks even if verification fails.
 Background work shows an explicit failure when its failure history is unreadable.
-A committed Desk reopening keeps its receipt in the repair result if follow-up fails or is stopped.
+Stop preserves confirmed repair receipts. An interrupted run is incomplete and has no completion time.
 
 `DoctorAutoRunLoop` takes the automatic repair path through the
 `DoctorSafeRepairPolicy` scope. Failed checks and repairs name their cause.

@@ -1,5 +1,6 @@
 import Foundation
 import MindCore
+import DeskCore
 import NativeAgentCore
 import NativeAgentShared
 import PersistenceCore
@@ -10,17 +11,30 @@ enum MessageDelivery {
     enum Taken: TurnPart { static let unset = false }
     static let key = ExchangeLineage.Receipt.key
 
+    static func answering(_ held: InHand?) -> Experience.Ref? {
+        guard let held, !held.outside, held.through == nil else { return nil }
+        let id: String?
+        switch held.kind {
+        case .item: id = held.start?.block
+        case .message, .words: id = held.message
+        default: return nil
+        }
+        guard let id, !id.isEmpty else { return nil }
+        return .init(source: DeskWaitRow.answering, id: id)
+    }
+
     static func reader(of row: HistoryChatMessage) throws -> TurnAdmission.Steered? {
         guard row.facts[key] != nil else { return nil }
         guard let receipt = ExchangeLineage.Receipt(row.facts), let session = row.row.savedSession else {
             throw CocoaError(.fileReadCorruptFile)
         }
-        return .init(sessionID: session, turnID: receipt.turn, runID: receipt.run, requestID: receipt.request)
+        return .init(sessionID: session, turnID: receipt.turn, runID: receipt.run, requestID: receipt.request, context: receipt.context)
     }
 
-    static func receipt(turn: String, run: String, request: String? = nil, confirmed: Date? = nil) -> JSONValue {
+    static func receipt(turn: String, run: String, request: String? = nil, context: String? = nil, confirmed: Date? = nil) -> JSONValue {
         var fields: [String: JSONValue] = ["turn": .string(turn), "run": .string(run)]
         fields["request"] = request.map(JSONValue.string)
+        fields["context"] = context.map(JSONValue.string)
         fields["confirmed"] = confirmed.map { .string(NativeTimestampFormat.fractionalZulu($0)) }
         return .object(fields)
     }
@@ -31,7 +45,8 @@ enum MessageDelivery {
         for id in try TurnCheckpoint.turnIds(dataRoot: root, sessionId: session) {
             guard let held = try TurnCheckpoint.read(dataRoot: root, sessionId: session, turnId: id),
                   held.pendingMessageRuns?.contains(run) == true else { continue }
-            return .init(sessionID: session, turnID: id, runID: held.runId, requestID: held.replyRoute["correlationId"]?.stringValue)
+            return .init(sessionID: session, turnID: id, runID: held.runId, requestID: held.replyRoute["correlationId"]?.stringValue,
+                         context: held.replyRoute["threadId"]?.stringValue)
         }
         return nil
     }
@@ -44,7 +59,7 @@ enum MessageDelivery {
     }
 
     static func replay(_ id: String, words: String, in session: String, root: URL) async throws -> TurnRunner.ArrivalStands? {
-        let path = SessionHistoryReader.liveTranscript(try TurnRunner.resolveSessionId(session), in: root)
+        let path = DataRootPaths.liveTranscript(try TurnRunner.resolveSessionId(session), in: root)
         return try await DurableFiles.withFileLock(path) {
             let saved = try await StandingTranscripts.saved(at: path)
             guard let row = try unique(id, in: saved.rows) else { return nil }
@@ -73,12 +88,29 @@ enum MessageDelivery {
         return waiting ? .init(turnID: nil) : nil
     }
 
+    static func savedAnswer(_ binding: TurnAdmission.Steered, root: URL) async throws -> (id: String?, completedWords: Bool) {
+        let session = binding.sessionID, turn = binding.turnID
+        let path = DataRootPaths.liveTranscript(session, in: root)
+        return try await DurableFiles.withFileLock(path) { () async throws -> (String?, Bool) in
+            let saved = try await StandingTranscripts.saved(at: path)
+            let rows = saved.rows.filter {
+                $0.role == "assistant" && $0.savedRunID == binding.runID && $0.facts["turnTraceId"] == .string(turn)
+            }
+            guard let row = rows.first else { return (nil, false) }
+            let fields = try row.opened()
+            guard rows.count == 1, let metadata = fields["metadata"]?.objectValue else { throw CocoaError(.fileReadCorruptFile) }
+            let reply = try MacChatTurnTranscriptProofReader.terminalReply(fields, metadata: metadata, sessionId: session)
+            guard reply.proof == .completed || reply.proof == .waitingOnPerson else { return (nil, false) }
+            return (row.savedMessageID, reply.proof == .completed && reply.content?.trimmedNonEmpty != nil)
+        }
+    }
+
     @concurrent static func follow(_ message: String, in session: String, after: String?, root: URL,
                                    recovery: AbandonedTurnReconciliation) async throws -> FaceActReply {
         guard try TurnRunner.resolveSessionId(session) == session, UUID(uuidString: message) != nil else {
             throw CocoaError(.fileReadInvalidFileName)
         }
-        let path = SessionHistoryReader.liveTranscript(session, in: root)
+        let path = DataRootPaths.liveTranscript(session, in: root)
         let (signals, wake) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
         let center = NotificationCenter.default
         let flights = center.observeSynchronously(for: ChatCancelFlag.InFlightDidChange.self) { wake.yield() }
@@ -129,18 +161,7 @@ enum MessageDelivery {
             }
             guard phase == .completed || phase == .waitingOnPerson else { return .messageTurn(turn, end: phase) }
             do {
-                let answer = try await DurableFiles.withFileLock(path) { () async throws -> String? in
-                    let saved = try await StandingTranscripts.saved(at: path)
-                    let rows = saved.rows.filter {
-                        $0.role == "assistant" && $0.savedRunID == binding.runID && $0.facts["turnTraceId"] == .string(turn)
-                    }
-                    guard let row = rows.first else { return nil }
-                    let fields = try row.opened()
-                    guard rows.count == 1, let metadata = fields["metadata"]?.objectValue else { throw CocoaError(.fileReadCorruptFile) }
-                    let reply = try MacChatTurnTranscriptProofReader.terminalReply(fields, metadata: metadata, sessionId: session)
-                    guard reply.proof == .completed || reply.proof == .waitingOnPerson else { return nil }
-                    return row.savedMessageID
-                }
+                let answer = try await savedAnswer(binding, root: root).id
                 return .messageTurn(turn, end: phase, answer: answer)
             } catch {
                 return .messageTurn(turn, end: phase, issue: "I couldn’t read the saved answer. " + error.localizedDescription)
@@ -151,7 +172,8 @@ enum MessageDelivery {
 
     static func take(_ turn: Turn, in session: String) async throws {
         guard let id = turn.rows.pinnedUserMessageID else { return }
-        try await bind([turn.run: id], session: session, root: turn.dataRoot, turn: turn.id, run: turn.run, request: nil)
+        try await bind([turn.run: id], session: session, root: turn.dataRoot, turn: turn.id, run: turn.run,
+                       access: turn.fileAccessCeiling, request: nil)
     }
 
     private static func hasMacInput(_ checkpoint: TurnCheckpoint) -> Bool {
@@ -197,7 +219,7 @@ enum MessageDelivery {
             try current.write(dataRoot: root)
         }
         guard hasMacInput(checkpoint) else { return false }
-        let path = SessionHistoryReader.liveTranscript(session, in: root)
+        let path = DataRootPaths.liveTranscript(session, in: root)
         return try await DurableFiles.withFileLock(path) {
             let saved = try await StandingTranscripts.saved(at: path)
             return try unboundInput(checkpoint, among: saved.rows, unread: saved.cardMayBeUnread)?.waiting == true
@@ -221,8 +243,9 @@ enum MessageDelivery {
         }
         guard arrivals.count == pending.count else { throw CocoaError(.fileReadCorruptFile) }
         try await bind(messages, session: reader.sessionId, root: root, turn: reader.turnId, run: reader.runId,
-                       request: reader.replyRoute["correlationId"]?.stringValue, optional: old, confirmed: reader.messagesConfirmedAt,
-                       preceding: reader.keptProse)
+                       access: reader.fileAccessCeiling ?? .init(reader.fileAccess),
+                       request: reader.replyRoute["correlationId"]?.stringValue, context: reader.replyRoute["threadId"]?.stringValue,
+                       optional: old, confirmed: reader.messagesConfirmedAt, preceding: reader.keptProse)
         for (run, id) in arrivals {
             iCloudBridge.noteJoined(run, to: reader.runId, dataRoot: root)
             if let arrival = try TurnCheckpoint.read(dataRoot: root, sessionId: reader.sessionId, turnId: id) {
@@ -233,30 +256,39 @@ enum MessageDelivery {
     }
 
     private static func bind(_ messages: [String: String], session: String, root: URL, turn: String, run: String,
-                             request: String?, optional: Set<String> = [], confirmed: Date? = nil, preceding: String? = nil) async throws {
+                             access: ICloudChatFileAccessPolicy.Ceiling, request: String?, context: String? = nil,
+                             optional: Set<String> = [], confirmed: Date? = nil, preceding: String? = nil) async throws {
         guard !messages.isEmpty else { return }
-        let path = SessionHistoryReader.liveTranscript(session, in: root)
+        let path = DataRootPaths.liveTranscript(session, in: root)
         let changed = try await DurableFiles.withFileLock(path) {
             let saved = try await StandingTranscripts.saved(at: path)
             var changes: [(over: HistoryChatMessage, now: [String: JSONValue])] = []
             let unidentified = ChatOrchestrationError.underlying("I couldn’t identify the saved message that reached this turn.")
-            var inputs: [String: HistoryChatMessage] = [:]
+            var remaining = messages
+            var joinedAfter: JSONValue?
+            var joined: [ExperienceStore.Write] = []
             for row in saved.rows where row.role == "user" && row.row.savedSession == session {
                 guard let source = row.savedRunID, messages[source] != nil else { continue }
-                guard inputs.updateValue(row, forKey: source) == nil else { throw unidentified }
-            }
-            var joinedAfter: JSONValue?
-            for (source, message) in messages {
-                if inputs[source] == nil, optional.contains(source), saved.cardMayBeUnread == nil { continue }
-                guard let row = inputs[source], message.isEmpty || row.savedMessageID == message else { throw unidentified }
-                if let held = try reader(of: row) {
-                    guard held.turnID == turn, held.runID == run else { throw CocoaError(.fileReadCorruptFile) }
-                    continue
-                }
+                guard let message = remaining.removeValue(forKey: source), message.isEmpty || row.savedMessageID == message else { throw unidentified }
+                let held = try reader(of: row)
+                if let held, held.turnID != turn || held.runID != run { throw CocoaError(.fileReadCorruptFile) }
+                if held != nil, source == run { continue }
                 var fields = try row.opened()
+                if source != run, let author = MessageAttribution.recorded(in: row.facts), author.isCorrespondent,
+                   let id = row.savedMessageID, let words = row.directWords {
+                    var evidence = [TurnRunner.transcriptRef(session, id), Experience.Ref(source: "conversation", id: session),
+                                    Experience.Ref(source: "door", id: author.relay.surface)]
+                    if author.speaker == .owner, let link = answering(InHand.recorded(in: fields["metadata"]?.objectValue)) { evidence.append(link) }
+                    var heard = Experience(id: ExperienceStore.joinedMessagePrefix + source, kind: .heard, evidence: evidence,
+                        face: TurnRunner.face(words, [], from: author.heardFrom), steeredBy: row.row.line.steeredBy)
+                    heard.attribution = author
+                    heard.heardAccess = access
+                    joined.append(.begin(heard, once: true))
+                }
+                if held != nil { continue }
                 guard fields["metadata"] == nil || fields["metadata"]?.objectValue != nil else { throw CocoaError(.fileReadCorruptFile) }
                 var metadata = fields["metadata"]?.objectValue ?? [:]
-                metadata[key] = receipt(turn: turn, run: run, request: request, confirmed: confirmed)
+                metadata[key] = receipt(turn: turn, run: run, request: request, context: context, confirmed: confirmed)
                 if let preceding, row.row.savedSource == "ios" {
                     if joinedAfter == nil {
                         joinedAfter = try .fromEncodable(SpokenPosition(through: TurnSecretRedactor.redactText(preceding)))
@@ -267,7 +299,9 @@ enum MessageDelivery {
                 fields["metadata"] = .object(metadata)
                 changes.append((row, fields))
             }
+            guard remaining.isEmpty || saved.cardMayBeUnread == nil && remaining.keys.allSatisfy(optional.contains) else { throw unidentified }
             try await saved.note(changes)
+            if !joined.isEmpty { ExperienceStore.record(root, turn, joined) }
             return !changes.isEmpty
         }
         if changed { NotificationCenter.default.post(ChatTranscriptDidChange(sessionID: session), subject: session as NSString) }

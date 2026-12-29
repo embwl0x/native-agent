@@ -33,7 +33,8 @@ extension TurnRunner {
         }
         try TurnCheckpointWriter.retainAdmission(admission, sessionID: bot.sessionID, turn: turn, dataRoot: engine.remPinsDataRoot)
         _ = try await StandingBotContinuity.openSession(for: bot, dataRoot: dataRoot)
-        return try await holding(bindModelContext(engine.router.capable(admission), turn: turn).with(\.providerChoice, choice)) { turn in
+        let boundAdmission = savedAdmission ?? engine.router.capable(admission)
+        return try await holding(bindModelContext(boundAdmission, turn: turn).with(\.providerChoice, choice)) { turn in
         let run = runID ?? turn.run
         let started = DispatchTime.now().uptimeNanoseconds
         let turnID = turn.id
@@ -56,7 +57,7 @@ extension TurnRunner {
         let turn = bound
         let envelope = turn.envelope
         let taint = turn.peerSteering
-        let dispatcher = await makeTracedGatedDispatcher(fileAccess: fileAccess, verifiedSessionId: bot.sessionID, work: work)
+        let dispatcher = makeTracedGatedDispatcher(fileAccess: fileAccess, verifiedSessionId: bot.sessionID, work: work)
         let offeredTools = ToolDispatcher.alwaysOnCoreNames
         let schemas = try await dispatcher.listAvailableToolSchemas(named: offeredTools, turn: turn, surface: "bot")
         let codec = try ToolCallCodec.admitted(turn)
@@ -69,7 +70,7 @@ extension TurnRunner {
                 messageId: turn.rows.pinnedUserMessageID ?? UUID().uuidString, turn: turn)
         }
         let (context, windowTokens) = try await standingBotContext(bot, choice: choice, turn: turn,
-            run: run, replacing: replacing, input: input, schemas: schemas, codec: codec, privateMemory: work.botOptions.lastObservation)
+            run: run, input: input, schemas: schemas, codec: codec, privateMemory: work.botOptions.lastObservation)
         let request = try ConversationPrefixSeeding.request(context, codec: codec)
         let seed = request.seed
         let layout = (system: request.system ?? "", segments: request.segments)
@@ -114,31 +115,28 @@ extension TurnRunner {
     }
 
     @concurrent private static func standingBotHistory(
-        _ session: String, reader: SessionHistoryReader, dataRoot: URL, run: String, replacing: Bool, question: String?
+        _ session: String, reader: SessionHistoryReader, dataRoot: URL, run: String, answer: String?, question: String?
     ) async throws -> (laid: LaidHistory, currentUser: SessionHistoryPromptRenderer.Renderable?, question: String?, unread: String) {
         let saved = try await reader.standing(session).value?.replay, rows = saved?.messages ?? []
         let unread = saved?.missing.map { "Your own conversation does not read whole: " + $0.localizedDescription } ?? ""
-        var question = question
-        if replacing, let asked = rows.last(where: { $0.role == "user" }) {
-            guard let id = asked.savedMessageID else {
-                throw ProviderRoutingError.configurationFailed("The helper's saved question has no readable identity.")
+        if let answer {
+            guard let question, saved?.question(before: answer)?.savedMessageID == question else {
+                throw ProviderRoutingError.configurationFailed("The helper’s saved question changed before the retry.")
             }
-            question = id
         }
-        let asking = question
-        let currentUser = try rows.last { SentTurnContext.matches($0, runID: run, userMessageID: asking) }
+        let currentUser = try rows.last { SentTurnContext.matches($0, runID: run, userMessageID: question) }
             .flatMap { try SessionHistoryPromptRenderer.renderable($0, dataRoot: dataRoot) }
         let before = SessionHistoryTail.select(rows,
-            beforeQuestionID: replacing ? question : nil, excludingRunID: replacing ? nil : run)
+            beforeQuestionID: question, excludingRunID: question == nil ? run : nil)
         return (try await LaidHistories.now(before, in: session, dataRoot: dataRoot), currentUser, question, unread)
     }
 
     private func standingBotContext(
-        _ bot: BotDefinition, choice: ProviderTurnChoice, turn: Turn, run: String, replacing: Bool,
+        _ bot: BotDefinition, choice: ProviderTurnChoice, turn: Turn, run: String,
         input: TurnAttachmentInput, schemas: [LLMToolSchema], codec: ToolCallCodec, privateMemory: String
     ) async throws -> (context: TurnContext, windowTokens: Int) {
         let (laid, currentUser, replacingUserID, unread) = try await Self.standingBotHistory(bot.sessionID, reader: history, dataRoot: dataRoot,
-            run: run, replacing: replacing, question: turn.rows.replacementUserMessageID)
+            run: run, answer: turn.rows.replacementAssistantMessageID, question: turn.rows.replacementUserMessageID)
         let historyBudget = try ContextBudgetPolicy.resolve(turn: turn)
         guard let windowTokens = historyBudget.windowTokens else {
             throw ProviderRoutingError.configurationFailed("The helper model's default window is unavailable.")

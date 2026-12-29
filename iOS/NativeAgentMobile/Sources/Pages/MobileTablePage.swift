@@ -8,7 +8,7 @@ struct MobileTablePage: View {
     @State private var pushed: MobileFaceDestination?
 
     var body: some View {
-        MobileDeskBoard.drawing(MobileDeskBoard.standingTable, unavailable: "The table hasn't reached this iPhone yet.") { document, table in
+        MobileDeskBoard.drawing(MobileDeskBoard.standingTable, unavailable: MobileDeskBoard.unavailable) { document, table in
             MobileDeskBoard(document: document, table: table, focus: overview ? nil : ids) { pushed = $0 }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)

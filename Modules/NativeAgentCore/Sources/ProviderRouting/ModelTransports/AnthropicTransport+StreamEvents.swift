@@ -111,7 +111,8 @@ extension AnthropicTransport {
             durationMs: Int((DispatchTime.now().uptimeNanoseconds &- requestStartNs) / 1_000_000),
             status: status,
             substitutedFrom: substitutedFrom, cacheMarkers: cacheMarkers,
-            stopReason: stopReason)
+            stopReason: stopReason, errorDetail: terminalError.map(ProviderFailure.diagnosticDescription)
+                ?? (boundary == .refusal ? "\(provider) refused the request." : nil))
         if let terminalError { throw terminalError }
         if let boundary {
             continuation.yield(.toolBoundary(boundary))

@@ -25,7 +25,8 @@ the group in Chrome first.
 Each conversation has one current tab, kept by `ChromeConversationTabs`. A navigation or an act makes its tab current; a
 read, look, wait, scroll, media call or preview never does, and says so when its tab is another. `chrome.navigate` reuses
 the current tab; with `new_tab:true` it opens another. An explicit lost tab refuses without creating one, and a
-disconnected channel forgets no tab.
+disconnected channel forgets no tab. An unexpected disconnect prompts one immediate reconnect. An unsent request waits
+for attach and rechecks the same tab, group and user sequence. Once writing starts it never repeats.
 
 Chrome's tab strip locks while a tab drag is unfinished in any window: `tab_strip_locked`. Repeating the call does not
 clear it; finishing the drag or restarting Chrome does.
@@ -43,11 +44,11 @@ reader readiness. The reader signals again when Chrome restores the document fro
   document events and mutations wake the reader. Only passive change notices are gathered over 250 ms.
 - A route with no new prose can arrive as `same_document_route` when the document is ready and shows no loading indicator.
   The content may still be the old one.
-- Navigation follows the committed document to arrival. A read of an open tab takes what its reader sees immediately.
-  The top reader checks readiness with the rows. Pending content appears in `reading.arrival.missing` and the app's `still_arriving`. Chrome reports resource loading
-  separately in `rendering.loaded`. Neither reading nor arrival has a built-in time limit.
-- A navigation error, removal, replacement, takeover, a newer navigation, Stop, lost connection or a reader that cannot be
-  installed (`page_reader_blocked`) ends the wait at once. An ended request starts nothing more.
+- Navigation follows redirects to arrival. A read without a named document, address or cursor follows a pending navigation
+  through commit, including after a press. If it ends without committing, the standing page carries Chrome’s reason.
+  No clock decides arrival. Repeated replacement can end a read with `page_changed`.
+- `still_arriving` gives the reader’s missing content, separate from `rendering.loaded`. Removal, takeover, another
+  navigation request, Stop, disconnect or a blocked reader ends the wait.
 
 The watch is armed before the navigation is sent. `timings` in the receipt measure stages and decide nothing. Chrome
 throttles hidden tabs ([its policy](https://developer.chrome.com/blog/background_tabs)), so a site's own late rendering can
@@ -66,9 +67,8 @@ world.
   everything else is a pass over those answers. A walk takes at most 50,000 elements (`walk_limit`) in slices of 40 ms, so
   the tab stays alive. A page that moved meanwhile is said to have (`reading.pageMoved`) and is not read again.
 - **It never scrolls.** It starts at the viewport and goes outward, through open and closed shadow roots and frames.
-  Columns side by side are read one at a time, the one with the most prose first; navigation comes after content; dialogs
-  and fixed covers come last, labelled `overlay`. Order comes from layout and landmarks, never from a site's name or
-  classes.
+  Columns are read one at a time, most prose first. Navigation follows content, each bar, menu and list together.
+  Dialogs and fixed covers come last, labelled `overlay`. Layout and landmarks determine order.
 - **Limits are pages, not gaps.** `has_more` and `next` carry the exact place to go on, following an element that moved.
   Parts that could not be read are named in `summary.gaps` and make the answer `partial`. A window with nothing readable is
   `empty_window` and proves nothing about the page.
@@ -81,8 +81,8 @@ world.
 - **Protected text never leaves the page**, in text, receipts, choices or pictures: password, card and one-time code
   fields, by the rule in `page-agent+fields.js`. A field seen protected once stays so while its document stands.
 - **After a scroll** a row is left out only when that same element was already read with the same words.
-- **A watched tab** (`NativeChromeNews`) follows items by element, then by content, then by place, so one entry arriving on
-  top is one added item.
+- **A watched tab** follows [the agent’s work](../../docs/SENSES.md#live-news-and-provenance). Covers and page load
+  alone bring no news.
 
 Pictures (`chrome.look`, and what `chrome.snapshot` returns for a PDF, an image or a page that allows no reader) are the
 tab as Chrome renders it, without activating, focusing or scrolling it. Protected fields and frames that cannot be asked
@@ -96,9 +96,9 @@ The user sees the agent's tab work in **Work → Screen** through the
 
 ## Acting
 
-An act goes to the exact element the last read showed, in the same document, while the tab is still the agent's. HTML
-controls take a DOM click and SVG controls a bubbling click event. Keys use Chrome's trusted input. A fill can also use
-the field's own setter.
+Click, fill, select or press a key by row or whole name, optionally with its role and nearby words.
+The control must still match in the agent's tab and document, even after a redraw. HTML takes a DOM click,
+SVG a bubbling event. Chrome sends trusted keys. A fill can use the field’s setter.
 
 - **What a press sets off is known before it goes** where the posture asks
   ([a press on a page](../../docs/ONE_DOOR.md#a-press-on-a-page)); `onlyInside` keeps it to what the page's own structure
@@ -107,8 +107,8 @@ the field's own setter.
   changed, and everything asked is read back right before the send; a field that did not keep its value stops the rest.
 - **Text says what the field kept:** exactly, reformatted, in part, changed by the page, never sent, or a field that is
   gone. A count of sent characters is no proof of kept text.
-- When a control disappears before input, the refusal carries the current page and the choices from that read when
-  available. The agent never repeats a refused press or a press with an unknown outcome automatically, including a submit.
+- No unique match means no press. A refusal names nearby choices where available. A refused or unconfirmed
+  press, including a submit, never repeats automatically.
 - Password and one-time code fields are never typed into or pressed in, and a file input can only be cleared: the user
   chooses the file.
 - Chrome shows its debugging bar while a session is attached. Navigation, reads, waits and scrolls keep one for 60 idle
@@ -129,7 +129,7 @@ the workspace forgets its title, address and views.
 ## `web.read` through Chrome
 
 On a Mac with no Chrome a thin URL read stays partial with the HTTP evidence and `used_browser:false`.
-Without a live connection it stays partial with the HTTP evidence and Chrome's failure, whose card reconnects it.
+If Chrome stays disconnected the read stays partial with the HTTP evidence and Chrome's Reconnect card.
 With a connection a successful URL fetch that is thin or gated on JavaScript opens the page in a background tab of the read's own, through
 the same gates, and says `used_browser:true`. With several questions, the HTTP passages stay together and `browser_read`
 holds the separate rendered page or blocker. With one question, the read that holds the words supplies the text.
@@ -156,19 +156,13 @@ profile is tried.
 
 ## Source
 
-| File | Holds |
-|---|---|
-| `background.js`, `background+*.js` | Requests, frame routing, navigation, waits, the debugger session, page changes, walls, and the watch on what follows an act |
-| `browser-workspace.js` | The group, its tabs and who owns them |
-| `page-agent.js` | The reader in a page |
-| `page-agent+survey.js`, `+order.js` | What each element is; reading order and the regions a read is about |
-| `page-agent+fields.js`, `+form.js`, `+input.js`, `+access.js`, `+waits.js` | Protected text and what a field kept; a held form; presses, text and choices; pages only the user can answer; waits |
-| `page-load.js` | Arrival and reader state of the current document |
-| `page-evidence.js`, `screen-preview.js` | Bounded snapshots and receipts; pictures and what they cover |
-| `protocol.js`, `trusted-key-events.js`, `protocol-error.js` | Actions and their checks; keys; errors |
+From the repository root, `script/show readFrame` follows a capture on both sides of the message.
+The worker's `dispatch` sends a read through `readStructuredSnapshot` to the document reader.
+`publishedRows` gives the frame's structural paths their shared prefix before `ChromeControlChannel` receives
+the page on the Mac. `ChromePageText.project` supplies both the visible rows and their action references.
 
-On the Mac: `ChromeControlRuntime` and `ChromeControlChannel` hold the connection, `AppToolExecutor+Chrome*.swift` the
-actions, `ChromePageText.swift` the text the agent reads.
+`src/page-reader.json` orders the injected factories and document entry point. Both code digests cover that list,
+its files and the worker's static imports. Screen preview loads just the field protections.
 
 ## Loading and reloading
 
@@ -176,8 +170,8 @@ NativeAgent registers the native host and copies the extension to a folder the u
 extension. A change to these sources raises the manifest version, which makes Chrome take it by itself; a change under the
 same version takes effect only through `chrome.reload_extension`.
 
-A reload navigates no page. The extension keeps its id, attempts and 30-second bound in local storage, and reloads once
-more if nothing connected after 10 seconds. `chrome.status.extension_code_matches_folder` compares digests of the running
+A reload navigates no page. Listener repair keeps its deadline. The extension stores the ID, attempts and 30-second
+bound locally and reloads once more after 10 seconds without contact. `chrome.status.extension_code_matches_folder` compares digests of the running
 code and the folder: equal is true, different false, either one missing null. A reload is confirmed only by a tab-ready
 connection whose code matches the folder and whose version is the shipped one; one that was waiting when the app restarted
 settles as `unconfirmed`. Failures to listen, or to remove the native host, stay in `chrome.status` as

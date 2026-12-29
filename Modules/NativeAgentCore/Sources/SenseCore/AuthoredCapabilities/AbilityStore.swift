@@ -488,7 +488,7 @@ public struct AbilityStore: Sendable {
             }
             let selected = try path(id: id, pathExtension: current.pathExtension)
             let retained = try path(id: id, slot: .previous, pathExtension: previous.pathExtension)
-            guard renameatx_np(AT_FDCWD, selected.path, AT_FDCWD, retained.path, UInt32(RENAME_SWAP)) == 0 else {
+            guard unsafe renameatx_np(AT_FDCWD, selected.path, AT_FDCWD, retained.path, UInt32(RENAME_SWAP)) == 0 else {
                 throw Self.failure("Could not swap ability versions for \(id): \(unsafe String(cString: strerror(errno))).")
             }
             if current.pathExtension != previous.pathExtension {

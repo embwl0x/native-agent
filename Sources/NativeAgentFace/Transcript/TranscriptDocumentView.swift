@@ -28,11 +28,12 @@ struct TranscriptDocumentView: View {
         .background { TranscriptEscape(sessionID: sessionID, find: handle?.find, above: handle?.above) }
         .overlay(alignment: .topLeading) { TranscriptHoverLayer(model: model) }
         .overlay(alignment: .bottom) {
-            TranscriptToastLayer(model: model, handle: handle, bottomInset: bottomInset, floatingLift: floatingLift)
+            TranscriptToastLayer(model: model, bottomInset: bottomInset, floatingLift: floatingLift)
         }
         .overlay(alignment: .top) {
             notices.padding(.top, handle?.find.isOpen == true ? TranscriptFindStrip.room : 0)
         }
+        .workDetail($model.activityTarget)
         .pageSheet(item: $model.dataMessage) { MessageJSONSheet(message: $0) }
         .pageSheet(item: $model.revising) { revision in
             TranscriptReviseSheet(revision: revision) { text in
@@ -73,7 +74,7 @@ struct TranscriptDocumentView: View {
                 .padding(.top, NativeAgentSpacing.md)
         } else if model.waitingForScript {
             ChatWaitingLine(text: "Waiting on the transcript… Close this conversation to stop viewing it.")
-        } else if model.waitingForCompleteDocument {
+        } else if model.history.waiting {
             ChatWaitingLine(text: "Reading earlier messages… Close this conversation to cancel.")
         }
     }
@@ -90,7 +91,6 @@ struct TranscriptDocumentView: View {
 final class TranscriptDocumentHandle {
     var isAtEnd = true
     var turnLineRides = false
-    var latestShown = false
     let find = TranscriptFind()
     let above = TranscriptFromAbove()
     @ObservationIgnored weak var controller: TranscriptDocumentController? {
@@ -100,6 +100,14 @@ final class TranscriptDocumentHandle {
     @ObservationIgnored var places: [String: TranscriptPlace] = [:]
 
     init() {}
+
+    func afterSend(in session: String) -> @MainActor () -> Void {
+        { [weak self] in
+            guard let reader = self?.controller, reader.sessionID == session else { return }
+            reader.cancelSelection()
+            reader.goToLatest()
+        }
+    }
 
     func goToLatest() { controller?.goToLatest() }
     func goTo(_ held: InHand) { controller?.goTo(held) }
@@ -124,11 +132,12 @@ final class TranscriptDocumentModel {
     var conversationIssue: String?
     var pressIssue: String?
     var waitingForScript = true
-    var waitingForCompleteDocument = false
+    let history = TranscriptHistory()
     var hover: TranscriptHover?
     var codeCopy: TranscriptCodeCopy?
     var openWords: TranscriptOpenHint?
     let toasts = ChatToastQueue(displayDuration: 2.5, aloud: true)
+    var activityTarget: WorkDetailTarget?
     var dataMessage: TranscriptMessageReference?
     var revising: TranscriptRevision?
     var retryRequested = false
@@ -141,6 +150,7 @@ final class TranscriptDocumentModel {
 
     func take(_ session: String) {
         toasts.take(session)
+        activityTarget = nil
         dataMessage = nil
         revising = nil
         retryRequested = false
@@ -267,7 +277,6 @@ private struct TranscriptEscape: View {
 
 private struct TranscriptToastLayer: View {
     let model: TranscriptDocumentModel
-    let handle: TranscriptDocumentHandle?
     let bottomInset: CGFloat
     let floatingLift: CGFloat
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -287,9 +296,7 @@ private struct TranscriptToastLayer: View {
     }
 
     private var floating: CGFloat {
-        if model.ridingHeight > 0 { return floatingLift + model.ridingHeight }
-        guard handle?.latestShown == true else { return 0 }
-        return max(0, NativeAgentSpacing.lg - bottomInset) + floatingLift + NativeAgentShellLayout.controlHeight + NativeAgentSpacing.sm
+        model.ridingHeight > 0 ? floatingLift + model.ridingHeight : 0
     }
 }
 
@@ -319,11 +326,13 @@ private struct TranscriptDocumentRepresentable: NSViewRepresentable {
     }
 
     func updateNSView(_ view: TranscriptDocumentScrollView, context: Context) {
-        context.coordinator.update(
-            sessionID: sessionID, presentation: presentation, topInset: topInset, bottomInset: bottomInset,
-            floatingLift: floatingLift, pageVisible: pageVisible, pageLeft: pageLeft, environment: context.environment, appModel: appModel,
-            handle: handle, sent: sent
-        )
+        context.coordinator.together {
+            context.coordinator.update(
+                sessionID: sessionID, presentation: presentation, topInset: topInset, bottomInset: bottomInset,
+                floatingLift: floatingLift, pageVisible: pageVisible, pageLeft: pageLeft, environment: context.environment, appModel: appModel,
+                handle: handle, sent: sent
+            )
+        }
     }
 
     static func dismantleNSView(_ view: TranscriptDocumentScrollView, coordinator: TranscriptDocumentController) {
@@ -369,15 +378,19 @@ struct TranscriptReviseSheet: View {
                 Text("Change these words the way you'd have them. Your version is sent as your message, and both versions are kept.")
                     .font(ShellType.label).foregroundStyle(ShellInk.quiet)
                 TextEditor(text: $text).transcriptFont().frame(minHeight: place == nil ? 220 : nil, idealHeight: place == nil ? nil : 220)
+                    .disabled(sending)
                 HStack {
                     if let failure { Text(failure).font(ShellType.caption).foregroundStyle(NativeAgentShell.trouble).textSelection(.enabled) }
                     Spacer()
                     Button("Send revision") {
                         sending = true; failure = nil
-                        let close = dismiss
+                        let close = dismiss, submitted = text
                         Task {
                             defer { sending = false }
-                            do { try await send(text); close() } catch { failure = error.localizedDescription }
+                            do {
+                                try await send(submitted)
+                                if text == submitted { close() }
+                            } catch { failure = error.localizedDescription }
                         }
                     }
                         .buttonStyle(.nativeAgentMain)

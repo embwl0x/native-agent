@@ -59,7 +59,9 @@ extension ExperienceStore {
     }
 
     struct Held: Sendable {
-        var gap: String?
+        var gap: String? { owedGap ?? databaseGap }
+        var owedGap: String?
+        var databaseGap: String?
         var experiences: UInt64 = 0
         var llmCalls: UInt64 = 0
         var circulation: ExperienceCirculation?
@@ -105,20 +107,35 @@ extension ExperienceStore {
         }
     }
 
-    func committed() {
-        guard !owedUnreadable, held.withLock({ state in
-            defer { state.gap = nil }
-            return state.gap != nil
-        }) else { return }
-        tell([])
+    @discardableResult
+    func committed() -> Bool {
+        let (changed, owed) = held.withLock { state in
+            defer { state.databaseGap = nil }
+            return (state.databaseGap != nil && state.owedGap == nil, state.owedGap != nil)
+        }
+        if changed { tell([]) }
+        return owed
     }
 
     func failed(_ cause: String) {
         guard held.withLock({ state in
             state.empty()
-            defer { state.gap = cause }
-            return state.gap != cause
+            defer { state.databaseGap = cause }
+            return state.databaseGap != cause && state.owedGap == nil
         }) else { return }
+        tell([])
+    }
+
+    nonisolated var owedGap: String? { held.withLock { $0.owedGap } }
+
+    func reportDebt(_ cause: String?) {
+        guard held.withLock({ state in
+            guard state.owedGap != cause else { return false }
+            state.empty()
+            state.owedGap = cause
+            return true
+        }) else { return }
+        if let cause { Self.log("experience writes: %@", cause) }
         tell([])
     }
 

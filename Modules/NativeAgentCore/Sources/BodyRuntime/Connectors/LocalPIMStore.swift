@@ -7,7 +7,11 @@ import PersistenceCore
 
 @MainActor
 final class LocalPIMStore {
-    private let store = EKEventStore()
+    private let store: EKEventStore
+
+    init(_ store: EKEventStore = EKEventStore()) {
+        self.store = store
+    }
 
     func calendars(for entity: EKEntityType) -> [EKCalendar] {
         store.calendars(for: entity)
@@ -21,31 +25,25 @@ final class LocalPIMStore {
         store.defaultCalendarForNewReminders()
     }
 
-    func event(withIdentifier id: String) -> EKEvent? {
-        store.event(withIdentifier: id)
-    }
-
-    func occurrence(of event: EKEvent, expectedStart: Date?) async throws -> EKEvent? {
+    @concurrent nonisolated static func occurrence(id: String, expectedStart: Date?) async throws
+        -> sending (store: EKEventStore, event: EKEvent?)? {
+        let store = EKEventStore()
+        guard let event = store.event(withIdentifier: id) else { return nil }
         let needsOccurrenceLookup = event.hasRecurrenceRules || event.isDetached
-        guard let expectedStart else { return needsOccurrenceLookup ? nil : event }
+        guard let expectedStart else { return (store, needsOccurrenceLookup ? nil : event) }
         guard needsOccurrenceLookup else {
-            return Self.startMatches(event.startDate, expectedStart) ? event : nil
+            return (store, startMatches(event.startDate, expectedStart) ? event : nil)
         }
         try Task.checkCancellation()
         let calendar: EKCalendar = event.calendar
-        let read = Task.detached(priority: .userInitiated) { [store, id = event.eventIdentifier] () throws -> EKEvent? in
-            try Task.checkCancellation()
-            let predicate = store.predicateForEvents(withStart: expectedStart.addingTimeInterval(-1),
-                end: expectedStart.addingTimeInterval(1), calendars: [calendar])
-            return store.events(matching: predicate).first { occurrence in
-                occurrence.eventIdentifier == id && Self.startMatches(occurrence.startDate, expectedStart)
-            }
+        let identifier = event.eventIdentifier
+        let predicate = store.predicateForEvents(withStart: expectedStart.addingTimeInterval(-1),
+            end: expectedStart.addingTimeInterval(1), calendars: [calendar])
+        let occurrence = store.events(matching: predicate).first {
+            $0.eventIdentifier == identifier && startMatches($0.startDate, expectedStart)
         }
-        return try await withTaskCancellationHandler {
-            let occurrence = try await settle { try await read.value }
-            try Task.checkCancellation()
-            return occurrence
-        } onCancel: { read.cancel() }
+        try Task.checkCancellation()
+        return (store, occurrence)
     }
 
     nonisolated static func startMatches(_ start: Date?, _ expectedStart: Date) -> Bool {
@@ -68,27 +66,29 @@ final class LocalPIMStore {
         try Task.checkCancellation()
         try store.saveCalendar(calendar, commit: true)
     }
-    func save(_ event: EKEvent) throws {
+    func save(_ event: EKEvent, consequences: ActConsequences?) throws {
         try Task.checkCancellation()
         try store.save(event, span: .thisEvent, commit: true)
-        OwnPIMWrites.note(event.calendarItemIdentifier, versions: GrantedSenses.versions(event), in: .calendar)
+        for version in GrantedSenses.versions(event) {
+            consequences?.made(.init("calendar", object: GrantedSenses.identity(event), version: version))
+        }
     }
-    func save(_ reminder: EKReminder) throws {
+    func save(_ reminder: EKReminder, consequences: ActConsequences?) throws {
         try Task.checkCancellation()
         try store.save(reminder, commit: true)
-        OwnPIMWrites.note(reminder.calendarItemIdentifier, versions: [GrantedSenses.version(reminder)], in: .reminders)
+        consequences?.made(.init("reminders", object: reminder.calendarItemIdentifier, version: GrantedSenses.version(reminder)))
     }
-    func remove(_ event: EKEvent) throws {
+    func remove(_ event: EKEvent, consequences: ActConsequences?) throws {
         try Task.checkCancellation()
-        let id: String = event.calendarItemIdentifier
+        let id = GrantedSenses.identity(event)
         try store.remove(event, span: .thisEvent, commit: true)
-        OwnPIMWrites.note(id, versions: [OwnPIMWrites.gone], in: .calendar)
+        consequences?.made(.init("calendar", object: id, version: "gone"))
     }
-    func remove(_ reminder: EKReminder) throws {
+    func remove(_ reminder: EKReminder, consequences: ActConsequences?) throws {
         try Task.checkCancellation()
         let id: String = reminder.calendarItemIdentifier
         try store.remove(reminder, commit: true)
-        OwnPIMWrites.note(id, versions: [OwnPIMWrites.gone], in: .reminders)
+        consequences?.made(.init("reminders", object: id, version: "gone"))
     }
 
     func fetchReminders(in calendars: [EKCalendar]?, incompleteOnly: Bool,

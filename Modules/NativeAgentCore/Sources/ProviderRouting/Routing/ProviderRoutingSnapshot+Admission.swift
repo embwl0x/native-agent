@@ -28,6 +28,7 @@ extension ProviderRoutingSnapshot {
                 serviceTier: choice.fast ? "priority" : "default")
         }
         if let fault = unusablePickNotice(for: routingSurface) {
+            if catalogIssues[routingSurface] == .unverified { throw ProviderFailure.unverifiedCatalog(fault) }
             throw ProviderFailure.Diagnostic(cause: .modelUnavailable, detail: fault)
         }
         let preference = ProviderRoutingSurfaceLookup.value(self.preferences, routingSurface)

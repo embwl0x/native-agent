@@ -218,12 +218,12 @@ public final class ProvidersFacade {
             let read = UUID()
             self.modelListReads[read] = Set(routes)
             self.catalogRefreshStarted = Date()
-            self.catalogRefreshTask = Task {
+            self.catalogRefreshTask = Task { [weak self] in
                 Task { [weak self] in _ = await self?.refreshSettings(refreshCatalog: false) { error, _ in error.localizedDescription } }
                 _ = await FirstPartyModelDiscovery.fetchMissing(dataRoot: dataRoot, routes: routes)
-                self.modelListReads[read] = nil
-                self.catalogRefreshTask = nil
-                self.catalogRefreshStarted = nil
+                self?.modelListReads[read] = nil
+                self?.catalogRefreshTask = nil
+                self?.catalogRefreshStarted = nil
                 Task { [weak self] in _ = await self?.refreshSettings(refreshCatalog: false) { error, _ in error.localizedDescription } }
                 return .failed(Task.isCancelled ? "Model catalog refresh cancelled." : "The model lists were asked for.")
             }
@@ -372,23 +372,15 @@ extension ProvidersFacade {
 }
 
 extension ProvidersFacade {
-    @concurrent public nonisolated func modelCatalog(
-        refresh: Bool
-    ) async throws -> ModelCatalogResponse {
-        let dataRoot = self.dataRoot
-        async let accountRefresh: Error? = {
-            guard refresh else { return nil }
-            do {
-                _ = try await ChatGPTAccountModelRefresh.shared.refresh(dataRoot: dataRoot, force: true)
-                return nil
-            } catch {
-                return error
-            }
-        }()
-        async let openRouterRefresh = OpenRouterModelCatalog.modelsWithFreshness(dataRoot: dataRoot, refresh: refresh)
-        async let moonshotRefresh = MoonshotModelCatalog.refreshSaved(dataRoot: dataRoot, refresh: refresh)
-        async let firstPartyRefresh = FirstPartyModelDiscovery.refreshConnected(dataRoot: dataRoot, refresh: refresh)
-        let accountRefreshError = await accountRefresh
+    @concurrent nonisolated func readCatalog(refresh: Bool) async throws -> (ProviderCatalogSnapshot, ModelCatalogResponse) {
+        let refreshed = refresh ? await refreshLists() : nil
+        try Task.checkCancellation()
+        let snapshot = try await routing.checkedProviderSnapshot()
+        let openRouterRead = refreshed?.openRouter ?? snapshot.openRouter
+        let firstPartyFailures = refreshed?.firstParty ?? snapshot.firstPartyFailures
+        let moonshotFailure = refreshed == nil ? snapshot.moonshotFailure : refreshed?.moonshot
+        let accountRefreshError = refreshed?.account
+
         let firstPartyModels = (
             FirstPartyModelCatalog.publicOpenAIModels
             + FirstPartyModelCatalog.anthropicModels
@@ -396,7 +388,6 @@ extension ProvidersFacade {
         ).enumerated().map { index, model in
             ModelCatalogItem(model, priority: 100 + index)
         }
-        let (openRouterRead, moonshotFailure, firstPartyFailures) = await (openRouterRefresh, moonshotRefresh, firstPartyRefresh)
         var refreshFailures: [String] = []
         if let accountRefreshError { refreshFailures.append("Your ChatGPT sign-in: " + accountRefreshError.localizedDescription) }
         if refresh, openRouterRead.freshness == .unavailable {
@@ -410,7 +401,7 @@ extension ProvidersFacade {
         var catalogNote = refreshFailures.isEmpty
             ? openRouterRead.note
             : "These model lists could not be fetched: " + refreshFailures.joined(separator: "; ")
-        let openRouterCatalogModels = openRouterRead.models
+        let openRouterCatalogModels = snapshot.openRouter.models
             .enumerated()
             .map { index, model in
                 ModelCatalogItem(
@@ -423,9 +414,9 @@ extension ProvidersFacade {
                     priority: 1_000 + index
                 )
             }
-        let codexSelectableModels = CodexAccountModelCatalog(dataRoot: dataRoot).modelCatalogItems()
+        let codexSelectableModels = snapshot.account.modelCatalogItems()
         if catalogFreshness == .unavailable, refreshFailures.isEmpty, openRouterRead.failure == nil,
-           !codexSelectableModels.isEmpty || FirstPartyModelDiscovery.anyLiveList(dataRoot: dataRoot) {
+           !codexSelectableModels.isEmpty || snapshot.hasLiveList {
             catalogFreshness = .cached
             catalogNote = nil
         }
@@ -434,7 +425,7 @@ extension ProvidersFacade {
             .filter { seenBaseline.insert($0.id).inserted }
         let efforts = defaultReasoningEffortOptions
 
-        return ModelCatalogResponse(
+        return (snapshot, ModelCatalogResponse(
             status: "ok",
             source: "first_party_capabilities_plus_signed_codex_and_openrouter",
             models: baseline,
@@ -442,7 +433,23 @@ extension ProvidersFacade {
             updatedAt: (refresh && refreshFailures.isEmpty ? Date() : openRouterRead.fetchedAt).map { $0.formatted(.iso8601) },
             catalogFreshness: catalogFreshness.rawValue,
             catalogNote: catalogNote
-        )
+        ))
+    }
+
+    private nonisolated func refreshLists() async -> (account: Error?, openRouter: ModelCatalogRead, moonshot: String?, firstParty: [String]) {
+        let dataRoot = self.dataRoot
+        async let accountRefresh: Error? = {
+            do {
+                _ = try await ChatGPTAccountModelRefresh.shared.refresh(dataRoot: dataRoot, force: true)
+                return nil
+            } catch {
+                return error
+            }
+        }()
+        async let openRouterRefresh = OpenRouterModelCatalog.modelsWithFreshness(dataRoot: dataRoot, refresh: true)
+        async let moonshotRefresh = MoonshotModelCatalog.refreshSaved(dataRoot: dataRoot)
+        async let firstPartyRefresh = FirstPartyModelDiscovery.refreshConnected(dataRoot: dataRoot)
+        return await (accountRefresh, openRouterRefresh, moonshotRefresh, firstPartyRefresh)
     }
 }
 

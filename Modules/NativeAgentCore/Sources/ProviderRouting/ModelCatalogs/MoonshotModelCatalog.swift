@@ -16,43 +16,19 @@ public enum MoonshotModelCatalog {
         fetchLive: { ModelCatalogFetch(models: try await fetchLiveModels(key: $0, session: $1), isComplete: true) }
     )
 
-    public static func modelsWithFreshness(
-        dataRoot: URL = PersistenceCore.defaultDataRoot(),
-        session: URLSession = ProviderHTTP.session,
-        refresh: Bool = false
-    ) async -> ModelCatalogRead {
-        var read = await cache.modelsWithFreshness(dataRoot: dataRoot, session: session, refresh: refresh)
-        if read.freshness == .unavailable, read.failure == nil {
-            let keyless: Bool
-            do { keyless = try cache.savedCredential(dataRoot: dataRoot) == nil } catch { keyless = false }
-            if keyless {
-                read.failure = "no key is saved"
-                read.remedy = "Add a key to see its models."
-            }
-        }
-        return read
+    static func savedRead(dataRoot: URL) -> ModelCatalogRead {
+        cache.savedRead(dataRoot: dataRoot, missingCredentialNote: "Couldn't load models: no key is saved. Add a key to see its models.")
     }
 
     public static func refreshSaved(
         dataRoot: URL = PersistenceCore.defaultDataRoot(),
-        refresh: Bool = true,
         session: URLSession = ProviderHTTP.session
     ) async -> String? {
         do {
-            if !refresh { return try cache.boundRead(dataRoot: dataRoot).refreshFailure }
             guard try cache.savedCredential(dataRoot: dataRoot) != nil else { return nil }
         } catch { return error.localizedDescription }
         let read = await cache.modelsWithFreshness(dataRoot: dataRoot, session: session, refresh: true)
         return read.freshness == .unavailable ? (read.failure ?? "the list could not be fetched") : nil
-    }
-
-    public static func isKnownCatalogModelID(
-        _ id: String,
-        dataRoot: URL = PersistenceCore.defaultDataRoot()
-    ) -> Bool {
-        let needle = id.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !needle.isEmpty else { return false }
-        return cache.currentModels(dataRoot: dataRoot)?.contains { $0.id.lowercased() == needle } ?? false
     }
 
     static func parseModelsResponse(_ data: Data) throws -> [ProviderModelInfo] {
@@ -135,8 +111,8 @@ public enum MoonshotModelCatalog {
             decode: decodeCache)
     }
 
-    private static func decodeCache(_ root: [String: JSONValue]) -> DecodedModelCatalog? {
-        guard let rows = root["models"]?.foundationObject as? [[String: Any]] else { return nil }
+    private static func decodeCache(_ values: [JSONValue]) -> DecodedModelCatalog? {
+        guard let rows = JSONValue.array(values).foundationObject as? [[String: Any]] else { return nil }
         let models = rows.compactMap { row -> ProviderModelInfo? in
             guard let id = row["id"] as? String, !id.isEmpty,
                   let name = row["name"] as? String,
@@ -160,9 +136,7 @@ public enum MoonshotModelCatalog {
             )
         }
         guard models.count == rows.count else { return nil }
-        let fetchedAt = root["updated_at"]?.stringValue.flatMap { NativeTimestampFormat.parsePlainISO8601($0) }
-        return DecodedModelCatalog(models: models, isComplete: root["complete"]?.foundationObject as? Bool, fetchedAt: fetchedAt,
-                                   credentialBinding: root["credential_binding"]?.stringValue)
+        return DecodedModelCatalog(models: models)
     }
 
     private static func displayName(for id: String) -> String {

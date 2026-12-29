@@ -109,9 +109,19 @@ public enum MacPerceptionCompiler {
         text = text.trimmingCharacters(in: .whitespacesAndNewlines)
         return text.isEmpty ? nil : text
     }
-    public static func compile(
-        snapshot: MacAXTreeSnapshot,
-        secretContext: MacScreenViewTextRedaction.NodeSecretContext,
+    struct Reading {
+        let snapshot: MacAXTreeSnapshot
+        let ordered: [MacAXNode]
+        let secretContext: MacScreenViewTextRedaction.NodeSecretContext
+
+        init(_ snapshot: MacAXTreeSnapshot) {
+            self.snapshot = snapshot
+            secretContext = MacScreenViewTextRedaction.nodeSecretContext(snapshot.nodes)
+            ordered = snapshot.nodes.sorted { pathIsBefore($0.path, $1.path) }
+        }
+    }
+    static func compile(
+        _ reading: Reading,
         app: MacAXAppInfo?,
         windowTitle: String?,
         focusPath: [Int]? = nil,
@@ -119,7 +129,7 @@ public enum MacPerceptionCompiler {
         uncapped: Bool = false
     ) -> MacLookPercept {
         let cap = uncapped ? Int.max : max(1, min(maxAffordances, MacPerceptionCompiler.maxAffordances))
-        let perception = PerceptCompilation(snapshot: snapshot, secretContext: secretContext, app: app, windowTitle: windowTitle,
+        let perception = PerceptCompilation(reading, app: app, windowTitle: windowTitle,
             focusPath: focusPath, uncapped: uncapped, cap: cap)
         perception.mintHandles()
         perception.collect()
@@ -128,15 +138,13 @@ public enum MacPerceptionCompiler {
         return perception.readoutsAndPercept()
     }
     private final class PerceptCompilation {
-        let snapshot: MacAXTreeSnapshot
-        let secretContext: MacScreenViewTextRedaction.NodeSecretContext
+        let reading: Reading
         let app: MacAXAppInfo?
         let windowTitle: String?
         let focusPath: [Int]?
         let uncapped: Bool
         let cap: Int
         var byPath: [[Int]: MacAXNode] = [:]
-        var ordered: [MacAXNode] = []
         var childrenByParent: [[Int]: [MacAXNode]] = [:]
         var ancestorLabelByPath: [[Int]: String] = [:]
         var contentNameByPath: [[Int]: String] = [:]
@@ -152,10 +160,8 @@ public enum MacPerceptionCompiler {
         var readoutCandidates: [(node: MacAXNode, text: String, source: String)] = []
         var focus: MacLookFocus?
 
-        init(snapshot: MacAXTreeSnapshot, secretContext: MacScreenViewTextRedaction.NodeSecretContext, app: MacAXAppInfo?,
-             windowTitle: String?, focusPath: [Int]?, uncapped: Bool, cap: Int) {
-            self.snapshot = snapshot
-            self.secretContext = secretContext
+        init(_ reading: Reading, app: MacAXAppInfo?, windowTitle: String?, focusPath: [Int]?, uncapped: Bool, cap: Int) {
+            self.reading = reading
             self.app = app
             self.windowTitle = windowTitle
             self.focusPath = focusPath
@@ -170,7 +176,7 @@ public enum MacPerceptionCompiler {
                 text,
                 valueChars: uncapped ? max(1, text.count) : affordanceValueChars,
                 under: caption,
-                caption: secretContext.caption(for: text, of: node)
+                caption: reading.secretContext.caption(for: text, of: node)
             )
         }
         func isContent(_ node: MacAXNode) -> Bool {
@@ -209,9 +215,8 @@ public enum MacPerceptionCompiler {
             return chain
         }
         func mintHandles() {
-            for node in snapshot.nodes { byPath[node.path] = node }
-            let ordered = snapshot.nodes.sorted { pathIsBefore($0.path, $1.path) }
-            self.ordered = ordered
+            let ordered = reading.ordered
+            for node in reading.snapshot.nodes { byPath[node.path] = node }
             for node in ordered where !node.path.isEmpty {
                 childrenByParent[Array(node.path.dropLast()), default: []].append(node)
             }
@@ -254,6 +259,7 @@ public enum MacPerceptionCompiler {
             }
         }
         func collect() {
+            let ordered = reading.ordered
             for node in ordered {
                 let attributes = node.attributes
                 let depth = node.path.count + 1
@@ -407,6 +413,7 @@ public enum MacPerceptionCompiler {
             }
         }
         func readoutsAndPercept() -> MacLookPercept {
+            let snapshot = reading.snapshot
             let rootNode = byPath[[]]
             let title = windowTitle.trimmedNonEmpty
             func readoutTier(_ path: [Int]) -> Int {

@@ -6,13 +6,13 @@ enum DeskActions {}
 
 extension DeskActions {
     static let collaborationActions: [ActionDescriptor] = [
-        ActionDescriptor(DelegationStatusArgs.self, name: "delegation_status", answers: Either<WorkGiven, WorkGiven.Now>.self,
+        ActionDescriptor(DelegationStatusArgs.self, name: "delegation_status", answers: Either<WorkGiven, Either<WorkGiven.Now, JobEntry>>.self,
             run: { context, input in
                 try await context.client.impl_delegation_status(context: context, input: input)
             }, toolClass: .read,
             description: """
-                What other agents are doing: detail now for sessions, helpers and replies since last look. Otherwise my jobs and retained \
-                deliveries newest first. Open one with agent.read {job}. Discarded text is not recoverable.
+                My jobs and deliveries, newest first. Give a job ID in detail to open it, or now for sessions, helpers and replies \
+                since last look. Discarded text is not recoverable.
                 """
         ),
     ]

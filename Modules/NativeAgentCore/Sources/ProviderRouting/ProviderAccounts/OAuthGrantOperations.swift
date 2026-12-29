@@ -71,7 +71,7 @@ public enum OAuthGrantOperations {
 
     public static func randomHex(_ byteCount: Int) -> String {
         var bytes = [UInt8](repeating: 0, count: byteCount)
-        arc4random_buf(&bytes, bytes.count)
+        unsafe arc4random_buf(&bytes, bytes.count)
         return SHA256Hex.encode(bytes)
     }
 
@@ -262,7 +262,7 @@ public enum OAuthGrantOperations {
         text.utf8.map { byte in
             switch byte {
             case 65...90, 97...122, 48...57, 45, 46, 95, 126: String(UnicodeScalar(byte))
-            default: String(format: "%%%02X", byte)
+            default: unsafe String(format: "%%%02X", byte)
             }
         }.joined()
     }

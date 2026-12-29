@@ -15,6 +15,7 @@ struct ConversationPaneView: View {
     var ended: (@MainActor (String?) -> Void)?
     var undrawn: (@MainActor (String?, String) -> Void)?
     @Environment(AppModel.self) private var appModel
+    @Environment(\.faceDrawing) private var drawing
     @Environment(\.quietOffscreenRead) private var quietOffscreenRead
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var mounting = UUID()
@@ -25,16 +26,11 @@ struct ConversationPaneView: View {
     @State private var foot: Measure?
     @State private var issue: String?
     @State private var followed: String?
-    @State private var activityTarget: ActivityTarget?
+    @State private var activityTarget: WorkDetailTarget?
 
     private struct Undrawn: Equatable {
         let revision: String?
         let why: String
-    }
-
-    private struct ActivityTarget: Identifiable {
-        let reference: WorkOverviewReference
-        var id: String { reference.kind.rawValue + ":" + reference.id }
     }
 
     var body: some View {
@@ -69,9 +65,9 @@ struct ConversationPaneView: View {
                             .frame(maxWidth: .infinity, alignment: .leading)
                     }
                 }
-                .animation(barred ? Animation.respecting(NativeAgentMotion.crossfade, reduceMotion: reduceMotion || quietOffscreenRead) : nil,
-                           value: Self.structure(shown?.face))
-                .background { Self.probe(revision) { held = $0 } }
+                .animation(barred && drawing.shown ? Animation.respecting(NativeAgentMotion.crossfade, reduceMotion: reduceMotion || quietOffscreenRead) : nil,
+                           value: barred && drawing.shown ? Self.structure(shown?.face) : [])
+                .background { if barred { Probe(revision: revision) { held = $0 } } }
                 .padding(.horizontal, inset.leading)
             }
             .scrollPosition(id: Binding(get: { session.scrollAnchor }, set: { session.scrollAnchor = $0 }), anchor: .top)
@@ -82,7 +78,7 @@ struct ConversationPaneView: View {
                     .frame(maxWidth: .infinity, alignment: .topLeading)
                     .fixedSize(horizontal: false, vertical: true)
                     .modifier(Strip(barred: barred, side: inset.leading))
-                    .background { Self.probe(revision) { foot = $0 } }
+                    .background { if barred { Probe(revision: revision) { foot = $0 } } }
             }
         }
         .padding(.top, inset.top)
@@ -95,9 +91,7 @@ struct ConversationPaneView: View {
             if let issue { FaceObservationIssue(text: issue) }
             if let followed { FaceObservationIssue(text: followed) }
         }
-        .pageSheet(item: $activityTarget) { target in
-            MacWorkOverviewDetail(reference: target.reference) { activityTarget = nil }
-        }
+        .workDetail($activityTarget)
         .onChange(of: unable.map { Undrawn(revision: revision, why: $0) }, initial: true) { _, now in
             if let now { undrawn?(now.revision, now.why) }
         }
@@ -198,13 +192,23 @@ struct ConversationPaneView: View {
         }
     }
 
-    static func probe(_ revision: String?, watch: HUDWatched? = nil, measured: @escaping @MainActor (Measure) -> Void) -> some View {
-        Color.clear
-            .onGeometryChange(for: Measure.self, of: {
-                Measure(height: $0.size.height, revision: revision, width: $0.size.width, watch: watch)
-            }) { measured($0) }
-            .id(revision)
-            .id(watch)
+    struct Probe: View {
+        let revision: String?
+        var watch: HUDWatched?
+        let measured: @MainActor (Measure) -> Void
+        @Environment(\.faceDrawing) private var drawing
+        @Environment(\.hudFeel) private var feel
+
+        var body: some View {
+            if drawing.shown || feel?.measuring == true {
+                Color.clear
+                    .onGeometryChange(for: Measure.self, of: { [revision, watch] in
+                        Measure(height: $0.size.height, revision: revision, width: $0.size.width, watch: watch)
+                    }) { measured($0) }
+                    .id(revision)
+                    .id(watch)
+            }
+        }
     }
 
     static func structure(_ face: PartFace?) -> [String] {
@@ -217,7 +221,7 @@ struct ConversationPaneView: View {
     private func open(_ link: String) {
         followed = nil
         Task {
-            do { _ = try await MacFaceLinks.follow(link, appModel: appModel) { activityTarget = ActivityTarget(reference: $0) } }
+            do { _ = try await MacFaceLinks.follow(link, appModel: appModel) { activityTarget = WorkDetailTarget(reference: $0) } }
             catch { followed = error.localizedDescription }
         }
     }

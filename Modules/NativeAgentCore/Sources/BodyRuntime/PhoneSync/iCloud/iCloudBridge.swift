@@ -49,7 +49,6 @@ public final class iCloudBridge: ObservableObject {
     var pairingKeyUnreadable = false { didSet { refreshPhoneConnection() } }
     var pairingConfirmationNote: String? { didSet { refreshPhoneConnection() } }
     var lastPhoneContactAt: Date? { didSet { refreshPhoneConnection() } }
-    var deviceReceiveBeatTask: Task<Void, Never>?
     var phoneContactReadFailure: String? { didSet { refreshPhoneConnection() } }
     let phoneContactRead = LatestRead()
     var pairedPhonesSubscription: AnyCancellable?
@@ -89,14 +88,12 @@ public final class iCloudBridge: ObservableObject {
     var lastPublishedMobileSnapshotStatus: [NAMobileSnapshotGroup: (pairing: Data, value: String)] = [:]
     var inFlightIncomingMessageIDs: Set<String> = []
     var takenInFlight: [String: String] = [:]
-    let phoneArrivals = PhoneArrivalOrder()
     var inFlightReplyIDs: Set<String> = []
     var setupTask: Task<Void, Never>?
     var setupGeneration: Int = 0
     var pendingOutcomePublications: [String: BridgeMessage] = [:]
+    var publishingOutcome: String?
     var outcomePublicationCursor = ""
-    var transportSetupTask: Task<Void, Never>?
-    var transportSetupTaskID = UUID()
     var isSetUp: Bool = false
     let incomingVerifier = ICloudIncomingVerifier()
     init(sync: DeviceSync) {
@@ -171,13 +168,11 @@ public final class iCloudBridge: ObservableObject {
         }
     }
     public func tearDown() {
-        deviceReceiveBeatTask?.cancel()
         isSetUp = false
         phoneRequests.stop()
         setupTask?.cancel()
         setupTask = nil
         setupGeneration += 1
-        transportSetupTask?.cancel()
         NotificationCenter.default.removeObserver(self)
         NSWorkspace.shared.notificationCenter.removeObserver(self)
         deviceNetworkChanges?.cancel()

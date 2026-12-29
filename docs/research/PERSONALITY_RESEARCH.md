@@ -74,7 +74,7 @@ Most of the environmental share is *non-shared*: experiences that differ even
 between siblings raised in the same house
 ([Plomin & Daniels 1987](https://doi.org/10.1017/S0140525X00055941)). Identical
 twins raised together still become different people because each lives a
-different life. This bears directly on User's requirement that the mechanism be
+different life. This bears directly on the design requirement that the mechanism be
 right for every agent. Agents that share one model share a genome.
 Individuality has to come from their non-shared experience.
 
@@ -1428,7 +1428,7 @@ Five mechanisms, with time running through all of them:
    memory. Between conversations, consolidation:
    - replays charged recent episodes alongside older related ones;
    - extracts gist and schemas about itself ("I tend to...") and about the
-     person ("User goes quiet when...");
+     person ("The user goes quiet when...");
    - finds connections (insight);
    - eases charge while keeping content, where that holds;
    - leaves what is unresolved open, to come back, some of it after a delay.

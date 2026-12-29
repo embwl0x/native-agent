@@ -94,6 +94,10 @@ struct MobileDeskBoard: View {
         version != nil && !sending && awaiting <= (version ?? -1) && !operations.contains { pending($0.item)?.answered == false }
     }
 
+    static var unavailable: String {
+        iCloudSyncEngine.shared.faces["desk"]?.error?.message ?? "The table hasn't reached this \(PhoneDevice.name) yet."
+    }
+
     static var standingTable: PartFace.Block? {
         iCloudSyncEngine.shared.faces["desk"]?.drawnFace?.sections.compactMap(\.block).first(where: \.isStandingTable)
     }
@@ -111,7 +115,7 @@ struct MobileDeskBoard: View {
         }
         guard let table, let text = table.text else { return note(unavailable) }
         do { return AnyView(content(try BoardDocument(text), table)) }
-        catch { return note("I couldn't read the table that reached this iPhone. Open NativeAgent on your Mac so it can send it again.") }
+        catch { return note("I couldn't read the table that reached this \(PhoneDevice.name). Open NativeAgent on your Mac so it can send it again.") }
     }
 
     static func palette(textScale: CGFloat) -> BoardPainter.Palette {

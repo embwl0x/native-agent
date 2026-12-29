@@ -14,14 +14,15 @@ extension NativeAgentEngine {
             let agents = try await AgentContactThreads.mobileAgents(root: root, contacts: self.contacts)
             var snapshot = MobileHelpersSnapshot()
             for record in records.prefix(100) {
+                let standing = record.standing
                 var row = MobileHelperRow(id: record.id, name: record.definition.name,
-                    status: record.statusWord,
+                    status: record.statusWord(using: standing),
                     paused: record.definition.paused,
                     canPause: record.definition.canPause)
                 row.revision = record.definition.updatedAt.timeIntervalSinceReferenceDate
-                row.standing = record.standing.line
+                row.standing = standing.line
                 do {
-                    if let latest = record.standing.lastCompleted {
+                    if let latest = standing.lastCompleted {
                         let preview = try await ExperienceStore.at(root).experience(latest.id.uuidString)?.face?.words
                         row.resultID = latest.id.uuidString
                         row.resultPreview = preview.map {

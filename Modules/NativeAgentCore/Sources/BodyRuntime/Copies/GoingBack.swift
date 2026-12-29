@@ -70,8 +70,8 @@ enum GoingBack {
                         ancestry: snapshot.flatMap { ancestry?.following($0) } ?? ancestry)
     }
 
-    static func remaining(_ life: NextLife, root: URL, staged: URL? = nil, checkingLive: Bool = true) throws -> (room: CrossingPlan, local: CrossingPlan.Tree) {
-        let local = try CrossingPlan.Tree(root: root, life: life, local: true)
+    static func remaining(_ life: NextLife, root: URL, staged: URL? = nil, checkingLive: Bool = true, planned: Set<String> = []) throws -> (room: CrossingPlan, local: CrossingPlan.Tree) {
+        let local = try CrossingPlan.Tree(root: root, life: life, local: true, staged: staged, planned: planned)
         var room = CrossingPlan()
         try room.reserve(local.bytes, at: root)
         try room.reserve(local.changes, at: root)
@@ -83,7 +83,8 @@ enum GoingBack {
     }
 
     private static func room(for rows: [CopyRow], links: [CopyLink], of copy: LifeCopy, life: NextLife, root: URL) throws -> CrossingPlan {
-        var room = try remaining(life, root: root).room
+        let planned = Set(rows.lazy.map(\.path).filter { $0.hasPrefix(MacChatFiles.held + "/") })
+        var room = try remaining(life, root: root, planned: planned).room
         var bytes: Int64 = 0
         for link in links where life.covering(link.path) { bytes = try CrossingPlan.sum(bytes, 4096) }
         for row in rows {

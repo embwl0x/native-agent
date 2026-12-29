@@ -64,52 +64,64 @@ extension AgentScreen {
         let work = WorkReading(world: world, audience: audience, now: now, root: dataRoot, seen: seen, opening: true)
         let open = audience.limited && trusted
             ? WorkReading(world: world, audience: audience.opened, now: now, root: dataRoot, seen: seen, opening: true) : work
-        let moving = open.rows.filter { $0.moving != nil }.sorted { ($0.mark.at, $0.key) > ($1.mark.at, $1.key) }
-        let underway = Set(moving.map(\.key))
-        let candidates = work.rows.filter { !underway.contains($0.key) }
+        var places: Set<String> = []
+        let underway = open.rows.filter { $0.moving != nil }.sorted { ($0.mark.at, $0.key) > ($1.mark.at, $1.key) }
+        let moving = underway.compactMap { row in row.moving.map { (row: row, now: $0) } }.filter { places.insert($0.now.place).inserted }
+        let covered = Set(underway.map(\.key))
+        let candidates = work.rows.filter { !covered.contains($0.key) && (audience.limited || $0.changed && !$0.own) }
+        let own = work.rows.filter { $0.own && $0.changed }.map { WorkRow(key: $0.key, mark: $0.mark, text: "") }
         var selected = IndexSet()
         for kind in [WorkMatter.Priority.person, .returned, .decision, .slipping] {
             if let i = candidates.firstIndex(where: { $0.priority == kind }) { selected.insert(i) }
         }
         for (i, row) in candidates.enumerated() where selected.count < 4 && row.changed && !row.needsLook { selected.insert(i) }
-        for i in candidates.indices.prefix(4) where selected.count < 4 { selected.insert(i) }
         let shown = selected.map { i in
             let row = candidates[i]
             return WorkRow(key: row.key, mark: row.mark, text: row.line(now, short: !audience.limited))
         }
-        let told = moving.prefix(4).map { WorkRow(key: $0.key, mark: $0.mark, text: $0.moving ?? "") }
-        var lines: [String] = []
-        if !told.isEmpty {
-            let rest = moving.count > told.count ? ["+\(moving.count - told.count)"] : []
-            lines.append("Moving now · " + (told.map(\.text) + rest).joined(separator: "; "))
+        var lines: [String] = [], doings: [String: Mark] = [:]
+        if !moving.isEmpty {
+            let named = moving.prefix(4).map { row -> String in
+                guard let doing = row.now.doing else { return row.now.text }
+                let name = Seen.told("moving:" + row.now.place)
+                guard seen?.marks[name]?.fp != doing else { return row.now.text }
+                doings[name] = Mark(fp: doing, line: "", at: now.timeIntervalSince1970)
+                return row.now.text + ", " + doing
+            }
+            lines.append("Moving now · " + (named + (moving.count > 4 ? ["+\(moving.count - 4)"] : [])).joined(separator: "; "))
         }
+        let movingLine = lines.first
         lines += shown.map(\.text)
-        if candidates.count > shown.count { lines.append("+\(candidates.count - shown.count) more") }
-        if work.seenReturns > 0 { lines.append("Seen returns awaiting judgment · \(work.seenReturns)") }
         if !work.gaps.isEmpty {
             let more = work.gaps.count > 4 ? " +\(work.gaps.count - 4) more" : ""
             lines.append("unexamined: " + work.gaps.prefix(4).joined(separator: ", ") + more)
         }
         var parts: [String] = []
         if !lines.isEmpty { parts.append("Ongoing work · app {page:\"home\", item:\"desk\"}\n" + lines.joined(separator: "\n")) }
-        if !audience.limited, let other = homeNews(workspace: workspace, world: world, seen: seen, dataRoot: dataRoot, scope: scope, now: now) {
-            parts.append(other)
-        }
-        let pending = (told + shown).filter { seen?.marks[$0.key] != $0.mark }
+        let home = audience.limited ? nil : homeNews(workspace: workspace, world: world, seen: seen, dataRoot: dataRoot, scope: scope, now: now)
+        if let home { parts.append(home.text) }
+        let pending = shown.filter { seen?.marks[$0.key] != $0.mark }
         let canSave = seen?.problem == nil && !workspace.previewing && workspace.turn?.doorPreview == nil
-        return PreparedWorkspaceGlance(parts.joined(separator: "\n")) { delivered in
+        return PreparedWorkspaceGlance(parts.joined(separator: "\n")) { [doings] delivered in
             guard canSave else { return }
-            WorkRow.acknowledge(pending.filter { delivered.contains($0.text) }, root: dataRoot, at: now)
+            WorkRow.acknowledge(pending.filter { delivered.contains($0.text) } + own, root: dataRoot, at: now)
+            if let movingLine, !doings.isEmpty, delivered.contains(movingLine) {
+                markSeen(dataRoot, marks: doings, only: Set(doings.keys), looked: false, now: now)
+            }
+            if let home, !home.told.isEmpty, delivered.contains(home.text) {
+                markSeen(dataRoot, marks: home.told, only: Set(home.told.keys), looked: false, now: now)
+            }
         }
     }
 
     private static func homeNews(workspace: WorkspaceOperation, world: AgentWorld, seen: Seen?, dataRoot: URL,
-                                 scope: String?, now: Date) -> String? {
+                                 scope: String?, now: Date) -> (text: String, told: [String: Mark])? {
         do {
             let person = names(dataRoot).person
-            if let problem = seen?.problem { return "Home glance — " + problem }
-            let changed = try glanceChanges(workspace: workspace, world, dataRoot: dataRoot, person: person, now: now,
-                                            since: seen, excluding: scope)
+            if let problem = seen?.problem { return ("Home glance — " + problem, [:]) }
+            let (changed, marks) = try glanceChanges(workspace: workspace, world, dataRoot: dataRoot, person: person, now: now,
+                                                     since: seen, excluding: scope)
+            var told: [String: Mark] = [:]
             var waits: [String] = [], mine: [String] = []
             let waiting = world.waiting.matters
             if let first = waiting.first {
@@ -130,37 +142,20 @@ extension AgentScreen {
             let words = ["people": "people", "desk": "desk", "bots": "helpers", "waiting": "what waits on " + person,
                          "reviews": "memories to review"]
             let unread = world.unread.map { words[$0] ?? $0 }
-            let visit = workspace.turn.flatMap(UserTurnStamp.visit)
-            let day = try daySoFar(world, visit: visit, root: dataRoot)
-            guard !changed.isEmpty || !waits.isEmpty || !mine.isEmpty || !unread.isEmpty || day != nil else { return nil }
-            var parts = ["Home glance (no calendar, mail or front app) — \(freshness(world))."]
-            if let day { parts.append(day) }
+            var parts: [String] = []
             if seen != nil, !changed.isEmpty {
                 let book = try withNames(workspace: workspace, dataRoot) { $0 }
-                let shown = tell(changed, limit: 3, width: 44, book: book).lines
+                let (shown, names) = tell(changed, limit: 3, width: 44, book: book)
+                for name in names {
+                    if let mark = marks[name] { told[Seen.told(name)] = Mark(fp: mark.fp, line: "", at: now.timeIntervalSince1970) }
+                }
                 parts.append("Since you looked: " + shown.joined(separator: " · ")
                     + (shown.last?.hasSuffix("…") == true ? "" : "."))
             }
             if !waits.isEmpty { parts.append("Waiting on " + person + ": " + waits.joined(separator: ", ") + ".") }
             if !mine.isEmpty { parts.append("Mine: " + mine.joined(separator: ", ") + ".") }
             if !unread.isEmpty { parts.append("Not read yet: " + unread.joined(separator: ", ") + ", so there may be news there.") }
-            return parts.joined(separator: " ") + " (app {} for home)"
-        } catch { return nameFailure(error) }
-    }
-
-    private static func daySoFar(_ world: AgentWorld, visit: UserTurnStamp.Visit?, root: URL) throws -> String? {
-        let read = #"app {page:"home",item:"today"}"#
-        let pointer = visit == nil ? read : (visit?.previous == nil ? "Today" : "Since we spoke") + " (sessions, results, trouble): " + read
-        guard let rows = world.today?.conversations, let last = rows.first?.activity.last,
-              let first = rows.map({ $0.activity.first }).min() else {
-            guard visit != nil, try MemoryPolicyGate.crossSessionRecallEnabled(dataRoot: root) else { return nil }
-            return pointer
-        }
-        let theirs = rows.reduce(0) { $0 + $1.activity.theirs }
-        let mine = rows.reduce(0) { $0 + $1.activity.mine }
-        let clock = DateFormatter()
-        clock.dateFormat = "HH:mm"
-        return "Today \(clock.string(from: first))–\(clock.string(from: last)): \(rows.count) chats (\(world.dayDoors.joined(separator: ", "))), "
-            + "\(theirs) in, \(mine) mine. " + pointer
+            return parts.isEmpty ? nil : (parts.joined(separator: " "), told)
+        } catch { return (nameFailure(error), [:]) }
     }
 }

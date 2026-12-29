@@ -19,6 +19,7 @@ extension MindStream {
         let earlierSources: [String]
         var mindEpoch: UInt64? = nil
         var trialsTold: [EngineSleep.TrialTold]? = nil
+        var look: CognitiveCare.Look? = nil
 
         var steering: [String] {
             let gap = opening.objectValue?["earlierDrive"]?.objectValue?["fromBeforeRecord"] == .bool(true)
@@ -96,8 +97,9 @@ extension MindStream {
         for member in try await workMembers(state.batch, reader: reader) { member.happening?.tell(reader) }
     }
 
-    static func claimSteeredArrivals(in checkpoint: TurnCheckpoint, reader: Turn) async throws {
-        for arrival in try checkpoint.attentionArrivals() {
+    static func claimSteeredArrivals(in checkpoint: TurnCheckpoint, reader: Turn, runs: Set<String>? = nil,
+                                     writer: TurnCheckpointWriter? = nil) async throws {
+        for arrival in try checkpoint.attentionArrivals() where runs?.contains(arrival.runID) != false {
             let state = try await requiredBatch(arrival.id, on: checkpoint.sessionId, dataRoot: reader.dataRoot)
             if checkpoint.sessionId != Attention.stream {
                 try checkWork(state, run: arrival.runID, words: arrival.words, reader: reader)
@@ -107,9 +109,11 @@ extension MindStream {
             guard run.turnID == arrival.turnID, run.thought.run == arrival.runID, SHA256Hex.of(utf8: arrival.words) == state.batch.digest else {
                 throw ExperienceStore.LawError.reused(arrival.id)
             }
+            if writer != nil, state.reader == reader.id, state.end == nil { continue }
             if state.end?.status != .completed || state.reader != reader.id {
                 try Task.checkCancellation()
                 _ = try requireThoughtOpening(state.batch, turnID: arrival.turnID, runID: arrival.runID, dataRoot: reader.dataRoot)
+                if state.reader == nil { try await writer?.saveForClaim() }
                 guard try await Attention.claim(state.batch, reader: reader.id, dataRoot: reader.dataRoot) else {
                     throw ExperienceStore.LawError.otherAttempt(arrival.id, reader.id)
                 }
@@ -156,7 +160,7 @@ extension MindStream {
         for id in ids.sorted() {
             let state = try await requiredBatch(id, on: session, dataRoot: reader.dataRoot)
             if session == Attention.stream {
-                try await finishSteeredThought(state, reader: reader)
+                try await finishSteeredThought(state, in: checkpoint, reader: reader)
             } else {
                 let batch = state.batch
                 let run = CausalTransitionEvidence.opaqueIdentity(id)
@@ -175,8 +179,13 @@ extension MindStream {
         }
     }
 
-    private static func finishSteeredThought(_ state: Attention.BatchState, reader: Turn) async throws {
-        let run = try thoughtRun(state.batch)
+    private static func finishSteeredThought(_ saved: Attention.BatchState, in checkpoint: TurnCheckpoint, reader: Turn) async throws {
+        let run = try thoughtRun(saved.batch)
+        var state = saved
+        if state.reader == nil, state.end == nil, run.turnID != reader.id, let runID = run.thought.run {
+            try await claimSteeredArrivals(in: checkpoint, reader: reader, runs: [runID])
+            state = try await requiredBatch(saved.batch.deliveryID, on: checkpoint.sessionId, dataRoot: reader.dataRoot)
+        }
         guard state.reader == reader.id, run.turnID != reader.id else {
             throw ExperienceStore.LawError.otherAttempt(state.batch.deliveryID, reader.id)
         }
@@ -211,8 +220,8 @@ extension MindStream {
                 let run = try thoughtRun(state.batch)
                 guard run.turnID == arrival.turnID, run.thought.run == arrival.runID,
                       SHA256Hex.of(utf8: arrival.words) == state.batch.digest else { throw ExperienceStore.LawError.reused(arrival.id) }
-                if checkpoint?.attentionDeliveries?.contains(arrival.id) == true {
-                    try await finishSteeredThought(state, reader: turn)
+                if let checkpoint, checkpoint.attentionDeliveries?.contains(arrival.id) == true {
+                    try await finishSteeredThought(state, in: checkpoint, reader: turn)
                 } else if state.end == nil, state.reader == turn.id {
                     _ = try requireThoughtOpening(state.batch, turnID: arrival.turnID, runID: arrival.runID, dataRoot: root)
                     try await Attention.release(state.batch, reader: turn.id, dataRoot: root)
@@ -258,14 +267,20 @@ extension MindStream {
         let outcome: Thought.Outcome = status == .completed ? observed : .failed
         let compares = status == .completed && steeredBy.allSatisfy { PeerDataTaint.ownerTrusts(root, $0) }
         let claims = compares ? try await readClaims(by: turn, thought: id) : []
+        var recorded = run.thought
+        if response?.isSilentCompletion != true || !claims.isEmpty || !steeredBy.isEmpty { recorded.quietEvidence = nil }
         let terminal = Experience(id: id, kind: .thought, cause: run.thought.happenings,
             evidence: [.init(source: "turn", id: turn.run)], outcome: .init(thought: outcome),
-            addressedTo: ["conversation:" + Attention.stream], claims: claims, thought: run.thought, steeredBy: steeredBy)
+            addressedTo: ["conversation:" + Attention.stream], claims: claims, thought: recorded, steeredBy: steeredBy)
         if status == .completed, steeredBy.isEmpty, !turn.careWakes.isEmpty {
             try await cognition?.settleProjects(closedBy: turn.id, in: Attention.stream)
         }
         try await finishThought(state, run: run, accepting: accepting, by: evidence, terminal: terminal, dataRoot: root)
         if compares, let cognition {
+            if outcome.isEvidence, let look = run.look, let epoch = run.mindEpoch {
+                do { try await cognition.substrate.considered(look, epoch: epoch) }
+                catch { nativeLog("MindStream: what I considered could not be kept: %@", error.localizedDescription) }
+            }
             await compare(terminal, run: run, cognition: cognition)
             await cognition.caresSourceChanged()
         }

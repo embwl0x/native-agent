@@ -73,13 +73,8 @@ private struct TranscriptResolvedAttachmentView: View {
     @Environment(\.transcriptOpenSettings) private var openSettings
     @State private var feedback: String?
     @State private var session = FacePageSession()
-    @State private var activityTarget: ActivityTarget?
+    @State private var activityTarget: WorkDetailTarget?
     @Environment(\.findMarks) private var found
-
-    private struct ActivityTarget: Identifiable {
-        let reference: WorkOverviewReference
-        var id: String { reference.kind.rawValue + ":" + reference.id }
-    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: NativeAgentSpacing.sm) {
@@ -155,7 +150,7 @@ private struct TranscriptResolvedAttachmentView: View {
     private func open(_ link: String) {
         feedback = nil
         Task {
-            do { _ = try await MacFaceLinks.follow(link, appModel: appModel) { activityTarget = ActivityTarget(reference: $0) } }
+            do { _ = try await MacFaceLinks.follow(link, appModel: appModel) { activityTarget = WorkDetailTarget(reference: $0) } }
             catch { feedback = error.localizedDescription }
         }
     }
@@ -169,32 +164,5 @@ extension EnvironmentValues {
     var transcriptOpenSettings: @Sendable @MainActor () -> Void {
         get { self[TranscriptOpenSettingsKey.self] }
         set { self[TranscriptOpenSettingsKey.self] = newValue }
-    }
-}
-
-enum TranscriptFaceReply {
-    static var unexpected: WireFailure {
-        WireFailure(code: "unexpected_transcript_reply", message: "The body returned an unexpected transcript reply.",
-                    cause: "Inspect the face act handler and its reply contract.", effects: .unknown)
-    }
-
-    static func acknowledged(_ reply: FaceActReply) throws {
-        switch reply {
-        case .acknowledged: return
-        case .failed(let failure), .refused(let failure): throw failure
-        default: throw unexpected
-        }
-    }
-
-    static func success(_ reply: FaceActReply) throws {
-        switch reply {
-        case .acknowledged, .accepted, .result: return
-        case .committed(let committed):
-            if let failure = committed.publicationFailure { throw failure }
-        case .voice(let voice):
-            if case .unavailable(let failure) = voice.state { throw failure }
-        case .failed(let failure), .refused(let failure): throw failure
-        default: throw unexpected
-        }
     }
 }

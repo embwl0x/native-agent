@@ -20,7 +20,11 @@ struct FaceRowOutcome: View {
 
     private var acted: Bool {
         FaceDecisions.shared[plan.row] != nil || act.session.unsaved(act.item, plan.row) != nil
-            || ([act.item] + plan.row.group.map { act.childItem($0) }).contains { act.session[row: $0.stateKey] != nil }
+            || hasOutcome(plan.row, act.item) || plan.row.group.contains { hasOutcome($0, act.childItem($0)) }
+    }
+
+    private func hasOutcome(_ row: PartFace.Row, _ item: FaceItemID) -> Bool {
+        act.session[row: item.stateKey] != nil || act.staleDraft(item, row.control)
     }
 
     @ViewBuilder private var lines: some View {
@@ -32,7 +36,7 @@ struct FaceRowOutcome: View {
     private func stands(_ sent: FaceActSubmission, _ outcome: FaceActOutcome, on row: PartFace.Row) -> Bool {
         if outcome.unresolved || sent.undoOf != nil || (outcome.failure != nil && sent.expectedCall.decides != nil) { return true }
         if sent.action == "set" {
-            return sent.value != row.control?.saved && sent.value.flatMap { row.control?.settingCall($0) } == sent.expectedCall
+            return sent.value != row.control?.saved && sent.expectedCall.matches(sent.value.flatMap { row.control?.settingCall($0) })
         }
         return row.offers(sent)
     }
@@ -43,6 +47,12 @@ struct FaceRowOutcome: View {
         let name = word.map { plan.row.title + " · " + $0 } ?? row.title
         if let refusal = session[row: item.stateKey]?.refusal {
             Text(named + refusal.localizedDescription).foregroundStyle(look ? style.inks.outcome(refusal.effects) : style.inks.bad).textSelection(.enabled)
+        }
+        if act.staleDraft(item, row.control) {
+            Button("Discard draft") {
+                session.drafts.clear(session.draftKey(item))
+                session[row: item.stateKey]?.refusal = nil
+            }
         }
         let asking = session.asking(item, row)
         if let unsaved = session.unsaved(item, row) { Text(named + unsaved).foregroundStyle(.secondary).textSelection(.enabled) }

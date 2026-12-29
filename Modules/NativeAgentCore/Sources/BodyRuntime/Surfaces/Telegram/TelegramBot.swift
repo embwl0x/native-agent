@@ -284,6 +284,7 @@ extension TelegramBot {
             updates = try TelegramPollLoop._tgValidateResponse(data, response: response,
                 operation: "getUpdates", resultType: [TelegramUpdate].self).value
         } catch let failure as TelegramAPIFailure {
+            if failure.rateLimited { throw failure }
             if failure.httpStatus == 401 { throw TelegramBotError.notConfigured }
             if let status = failure.httpStatus, (500..<600).contains(status) {
                 throw TelegramBotError.underlying("server status \(status)")

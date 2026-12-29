@@ -69,7 +69,7 @@ public struct MacIntegrationDeliveryActions: ChatMacIntegrationToolBridge {
     }
 
     public func remindersUpdate(input: [String: JSONValue]) async throws -> JSONValue {
-        try await LocalPIMConnectorActions.remindersUpdate(input: input, handsBack: held().context.handsBack)
+        try await LocalPIMConnectorActions.remindersUpdate(input: input, handsBack: held().context.handsBack, turn: held().turn)
     }
 
     public func remindersListDueToday(input: [String: JSONValue], dataRoot: URL) async throws -> JSONValue {
@@ -103,19 +103,19 @@ public struct MacIntegrationDeliveryActions: ChatMacIntegrationToolBridge {
     }
 
     public func calendarCreateEvent(input: [String: JSONValue]) async throws -> JSONValue {
-        try await LocalPIMConnectorActions.calendarCreateEvent(input: input, handsBack: held().context.handsBack)
+        try await LocalPIMConnectorActions.calendarCreateEvent(input: input, handsBack: held().context.handsBack, turn: held().turn)
     }
 
     public func calendarModifyEvent(input: [String: JSONValue]) async throws -> JSONValue {
-        try await LocalPIMConnectorActions.calendarModifyEvent(input: input, handsBack: held().context.handsBack)
+        try await LocalPIMConnectorActions.calendarModifyEvent(input: input, handsBack: held().context.handsBack, turn: held().turn)
     }
 
     public func calendarDeleteEvent(input: [String: JSONValue]) async throws -> JSONValue {
-        try await LocalPIMConnectorActions.calendarDeleteEvent(input: input, handsBack: held().context.handsBack)
+        try await LocalPIMConnectorActions.calendarDeleteEvent(input: input, handsBack: held().context.handsBack, turn: held().turn)
     }
 
     public func remindersCreate(input: [String: JSONValue]) async throws -> JSONValue {
-        try await LocalPIMConnectorActions.remindersCreate(input: input, handsBack: held().context.handsBack)
+        try await LocalPIMConnectorActions.remindersCreate(input: input, handsBack: held().context.handsBack, turn: held().turn)
     }
 
     public func remindersListRename(input: [String: JSONValue]) async throws -> JSONValue {
@@ -127,10 +127,10 @@ public struct MacIntegrationDeliveryActions: ChatMacIntegrationToolBridge {
     }
 
     public func remindersComplete(input: [String: JSONValue]) async throws -> JSONValue {
-        try await LocalPIMConnectorActions.remindersComplete(input: input, handsBack: held().context.handsBack)
+        try await LocalPIMConnectorActions.remindersComplete(input: input, handsBack: held().context.handsBack, turn: held().turn)
     }
     public func remindersDelete(input: [String: JSONValue]) async throws -> JSONValue {
-        try await LocalPIMConnectorActions.remindersDelete(input: input, handsBack: held().context.handsBack)
+        try await LocalPIMConnectorActions.remindersDelete(input: input, handsBack: held().context.handsBack, turn: held().turn)
     }
 
 

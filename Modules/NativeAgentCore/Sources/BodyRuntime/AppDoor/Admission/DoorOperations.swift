@@ -31,7 +31,8 @@ final class DoorOperations: NativeAgentCore.TurnPart, Sendable {
 
     init(_ turnID: String) { self.turnID = turnID }
 
-    func record(_ action: AppAction, args: [String: JSONValue], result: JSONValue, turn: Turn) {
+    func record(_ action: AppAction, args: [String: JSONValue], ran: (receipt: JSONValue, result: JSONValue), turn: Turn) {
+        let result = ran.result, receipt = ran.receipt.objectValue
         let fields = result.objectValue
         let reply = ToolResult(result)
         let landed = reply.effects == .occurred || reply.effects == .partial
@@ -40,8 +41,12 @@ final class DoorOperations: NativeAgentCore.TurnPart, Sendable {
         let uncertain = reply.outcome == .unknown || reply.effects == .unknown
         let succeeded = reply.outcome == .succeeded && !uncertain
         var effect: String?
-        if action.read, succeeded { effect = "read" }
-        if !action.read, landed || (succeeded && reply.effects == nil) { effect = action.irreversible ? "irreversible" : "write" }
+        if case .bool(let read)? = receipt?["read_only"] {
+            if read, succeeded { effect = "read" }
+            if !read, landed || (succeeded && reply.effects == nil) {
+                effect = receipt?["irreversible"] == .bool(true) ? "irreversible" : "write"
+            }
+        }
         append(action, args: args, status: uncertain ? "uncertain" : succeeded ? "succeeded" : "failed", effect: effect,
                version: fields?["version"]?.stringValue ?? fields?["candidate_digest"]?.stringValue ?? fields?["content_digest"]?.stringValue
                    ?? fields?["source"]?.objectValue?["version"]?.stringValue,

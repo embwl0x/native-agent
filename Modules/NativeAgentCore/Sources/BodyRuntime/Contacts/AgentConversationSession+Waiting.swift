@@ -15,21 +15,36 @@ extension AgentConversationSession {
         let send = input["exchange"]?.nonblankString
         let held = store.held
         let sent = send.flatMap { held.read($0).sent }
-        guard let agent = try input["agent"]?.nonblankString ?? sent?.contact ?? send.flatMap({ try contact(forExchange: $0, in: records) }) else {
-            throw AgentConversationStore.Failure(message: "Name the contact to wait for.")
+        let contact = try input["agent"]?.nonblankString ?? sent?.contact
+            ?? send.flatMap { try Self.contact(forExchange: $0, in: records) }
+        let selection = input["conversation_id"]?.nonblankString.map {
+            store.selectConversationID($0, scope: scope, agent: contact, in: records)
+        }
+        guard let agent = contact ?? selection?.agent else {
+            throw ToolFailureError("Which contact should I wait for?", argumentPath: "agent", effects: .none)
         }
         let pinned = named(input["conversation"]?.nonblankString, agent: agent, scope: scope, rows: records)
         let label = pinned.label
         let exact = input.filter { ["conversation_id", "message_id", "task_id"].contains($0.key) && $0.value != .null && $0.value != .string("") }
-        let retained = exact.isEmpty || send != nil ? nil : records.filter { row in
-            row.agent == agent && exact.allSatisfy { key, value in
-                key == "conversation_id" ? row.conversationID.map(JSONValue.string) == value : row.readInput?[key] == value
-            }
-        }.max { $0.updatedAt < $1.updatedAt }
-        var readInput = exact
-        readInput["agent"] = .string(agent)
-        if let label { readInput["conversation"] = input["conversation"] ?? .string(label) }
-        for key in ["session_id", "__session_id", "details"] { readInput[key] = input[key] }
+        let retained: AgentConversationRecord?
+        if exact.isEmpty || send != nil {
+            retained = nil
+        } else if exact.count == 1, label == nil, let selection {
+            retained = try selection.record.get()
+        } else {
+            retained = records.filter { row in
+                row.agent == agent && exact.allSatisfy { key, value in
+                    key == "conversation_id" ? row.conversationID.map(JSONValue.string) == value : row.readInput?[key] == value
+                }
+            }.max { $0.updatedAt < $1.updatedAt }
+        }
+        var selectors = exact
+        selectors["agent"] = .string(agent)
+        for key in ["conversation", "session_id", "__session_id", "details"] { selectors[key] = input[key] }
+        let filters = admit ? input.filter { key, value in
+            !key.hasPrefix("__") && !["seconds", "exchange"].contains(key) && selectors[key] == nil && value != .null && value != .string("")
+        } : [:]
+        let readInput = selectors.merging(filters) { selector, _ in selector }
         let asked: Double
         switch input["seconds"] {
         case nil, .null?: asked = 60
@@ -38,8 +53,53 @@ extension AgentConversationSession {
         default: throw ToolFailureError("seconds must be positive and at most 300 (default 60).", argumentPath: "seconds", effects: .none)
         }
         let started = Date()
-        let deadline = started.addingTimeInterval(asked)
+        let wait = ReplyWait(turn: turn, mac: mac, conversation: conversation, dataRoot: dataRoot, read: read,
+                             agent: agent, started: started, deadline: started.addingTimeInterval(asked))
         if let send {
+            return try await wait.exchange(send, sent: sent, records: records, exact: exact, input: readInput, store: store)
+        }
+        if !exact.isEmpty, retained == nil {
+            var result = try await read("agent_read", readInput, turn, conversation, mac)
+            if case .object(var fields) = result { fields["wait_outcome"] = .string("not_tracked"); result = .object(fields) }
+            return result
+        }
+        let peer = try AgentPeerStore(dataRoot: dataRoot).list().first { "peer:" + $0.id == agent }
+        if let peer, peer.ability == nil, ChatGPTDotIPCTransport.owns(peer) {
+            return try await wait.dot(peer, input: readInput, filtered: !filters.isEmpty)
+        }
+        return try await wait.conversationReply(readInput, store: store, pinned: pinned.record, label: label,
+                                                retained: retained, scope: scope, peer: peer, admission: admit ? selectors : nil, filtered: !filters.isEmpty)
+    }
+
+    private struct ReplyWait: Sendable {
+        let turn: Turn
+        let mac: MacOperationContext
+        let conversation: AgentConversationContext
+        let dataRoot: URL
+        let read: Dispatch
+        let agent: String
+        let started: Date
+        let deadline: Date
+
+        private func change(after seen: Int, for row: AgentConversationRecord?) async {
+            let wait = UUID()
+            if let session = turn.session, let row, agent.hasPrefix("peer:") {
+                let source = ContactThread.session(owner: String(agent.dropFirst("peer:".count)), conversation: row.conversationID)
+                ChatTurnSteering.Speech.waiting(session, on: [source], id: wait, root: dataRoot)
+            }
+            defer { ChatTurnSteering.Speech.finishedWaiting(wait, root: dataRoot) }
+            await AgentConversationRunning.shared.change(after: seen, until: deadline)
+        }
+
+        private func timed(_ snapshot: JSONValue, _ outcome: String) -> JSONValue {
+            guard case .object(var fields) = snapshot else { return snapshot }
+            fields["wait_outcome"] = .string(outcome)
+            fields["waited_ms"] = .int(Int64(Date().timeIntervalSince(started) * 1000))
+            return .object(fields)
+        }
+
+        func exchange(_ send: String, sent: HeldSend.Line?, records: [AgentConversationRecord], exact: [String: JSONValue],
+                      input: [String: JSONValue], store: AgentConversationStore) async throws -> JSONValue {
             let tracked = sent.flatMap { $0.contact == agent ? $0 : nil }
             let chosen = input["conversation"]?.nonblankString
             let rows = AgentConversationStore.matching(chosen, in: records.filter { $0.agent == agent })
@@ -52,10 +112,10 @@ extension AgentConversationSession {
             }
             let reached = try AgentPeerStore(dataRoot: dataRoot).list().first { "peer:" + $0.id == agent }?.transport
             func awaited() throws -> Bool {
-                guard tracked == nil else { return held.read(send).awaited }
+                guard tracked == nil else { return store.held.read(send).awaited }
                 guard let now = try store.records().first(where: { $0.id == row?.id }) else { return false }
                 guard now.operationID == send else { return now.queued?.contains { $0.id == send && $0.notSentReason == nil } == true }
-                return try replyInFlight(now, reached, dataRoot: dataRoot)
+                return try AgentConversationSession.replyInFlight(now, reached, dataRoot: dataRoot)
             }
             var outcome = "not_tracked"
             if tracked != nil || row != nil {
@@ -69,29 +129,21 @@ extension AgentConversationSession {
                     }
                     outcome = "still_waiting"
                     if Date() >= deadline { break }
-                    await AgentConversationRunning.shared.change(after: seen, until: deadline)
+                    await change(after: seen, for: row)
                 }
                 if Task.isCancelled { outcome = "cancelled" }
             }
-            var one: [String: JSONValue] = ["agent": .string(agent), "exchange": .string(send)]
+            var one = input
+            one["exchange"] = .string(send)
             one["conversation"] = row.map { JSONValue.string($0.id) }
-            for key in ["session_id", "__session_id"] { one[key] = input[key] }
             let snapshot = try await read("agent_read", one, turn, conversation.withoutConsuming, mac)
-            guard case .object(var fields) = snapshot else { return snapshot }
-            fields["wait_outcome"] = .string(outcome)
-            fields["waited_ms"] = .int(Int64(Date().timeIntervalSince(started) * 1000))
-            return .object(fields)
+            return timed(snapshot, outcome)
         }
-        if !exact.isEmpty, retained == nil {
-            var result = try await read("agent_read", readInput, turn, conversation, mac)
-            if case .object(var fields) = result { fields["wait_outcome"] = .string("not_tracked"); result = .object(fields) }
-            return result
-        }
-        let peer = try AgentPeerStore(dataRoot: dataRoot).list().first { "peer:" + $0.id == agent }
-        if let peer, peer.ability == nil, ChatGPTDotIPCTransport.owns(peer) {
+
+        func dot(_ peer: AgentPeerContact, input: [String: JSONValue], filtered: Bool) async throws -> JSONValue {
             var seen = AgentConversationRunning.shared.seen
-            var snapshot = try await read("agent_read", readInput, turn, conversation, mac)
-            if readRefused(snapshot) { return snapshot }
+            var snapshot = try await read("agent_read", input, turn, conversation, mac)
+            if AgentConversationSession.readRefused(snapshot) { return snapshot }
             var outcome = "nothing_in_flight"
             let identity = try AgentContactIdentity(dataRoot: dataRoot)
             while try ContactThread.mergedLines(dataRoot: dataRoot, owner: peer.id, identity: identity).last?.mine == true {
@@ -101,91 +153,96 @@ extension AgentConversationSession {
                 try Task.checkCancellation()
                 if Date() >= deadline { break }
                 seen = AgentConversationRunning.shared.seen
-                snapshot = try await read("agent_read", readInput, turn, conversation, mac)
-                if readRefused(snapshot) { return snapshot }
+                snapshot = try await read("agent_read", input, turn, conversation, mac)
+                if AgentConversationSession.readRefused(snapshot) { return snapshot }
                 outcome = "settled"
             }
-            guard case .object(var fields) = snapshot else { return snapshot }
-            fields["wait_outcome"] = .string(outcome)
-            fields["waited_ms"] = .int(Int64(Date().timeIntervalSince(started) * 1000))
-            return .object(fields)
-        }
-        let selects = ["message_id", "task_id"].allSatisfy { readInput[$0] == nil } && agent.hasPrefix("peer:")
-        if admit {
-            var newest = readInput
-            if selects { newest["limit"] = .int(1) }
-            let first = try await read("agent_read", newest, turn, conversation.withoutConsuming, mac)
-            if readRefused(first) { return first }
-        }
-        let transport = peer?.transport
-        var outcome = "nothing_in_flight"
-        var latest: AgentConversationRecord?
-        var watching: String?
-        defer { HeldSends.publish(dataRoot: dataRoot) }
-        defer { if let watching { AgentConversationRunning.shared.unwatch(watching) } }
-        while !Task.isCancelled {
-            let seen = AgentConversationRunning.shared.seen
-            let rows = try store.records()
-            guard let row = try (retained?.id ?? pinned.record?.id).flatMap({ id in rows.first { $0.id == id } })
-                    ?? (retained == nil ? store.find(scopeSessionID: scope, agent: agent, label: label, in: rows) : nil),
-                  retained == nil || row.operationID == retained?.operationID else { outcome = "not_opened"; break }
-            latest = row
-            if watching == nil { watching = row.id; AgentConversationRunning.shared.watch(row.id) }
-            guard try replyInFlight(row, transport, dataRoot: dataRoot)
-                    || !stoppedOrReleased(row) && heldReplyPending(row, dataRoot: dataRoot) else {
-                if outcome != "nothing_in_flight" { outcome = "settled" }
-                break
+            if filtered, outcome == "still_waiting" {
+                snapshot = try await read("agent_read", input, turn, conversation, mac)
             }
-            outcome = "still_waiting"
-            if Date() >= deadline { break }
-            await AgentConversationRunning.shared.change(after: seen, until: deadline)
+            return timed(snapshot, outcome)
         }
-        if Task.isCancelled { outcome = "cancelled" }
-        if let latest, watching != nil { turn[HeldSends.Carries.self]?.take(latest.operationID, turn: turn, dataRoot: dataRoot) }
-        let gaveUp = ["still_waiting", "cancelled"].contains(outcome)
-        if gaveUp, let row = latest, let id = watching {
-            let released = try? store.update(id: row.id, operationID: row.operationID, touch: false) { _ in
-                AgentConversationRunning.shared.unwatch(id)
-                watching = nil
+
+        func conversationReply(_ readInput: [String: JSONValue], store: AgentConversationStore, pinned: AgentConversationRecord?,
+                               label: String?, retained: AgentConversationRecord?, scope: String, peer: AgentPeerContact?,
+                               admission: [String: JSONValue]?, filtered: Bool) async throws -> JSONValue {
+            let selects = ["message_id", "task_id"].allSatisfy { readInput[$0] == nil } && agent.hasPrefix("peer:")
+            if var newest = admission {
+                if selects { newest["limit"] = .int(1) }
+                let first = try await read("agent_read", newest, turn, conversation.withoutConsuming, mac)
+                if AgentConversationSession.readRefused(first) { return first }
             }
-            if let current = released {
-                latest = current
-                if outcome == "still_waiting", try !(replyInFlight(current, transport, dataRoot: dataRoot)
-                    || !stoppedOrReleased(current) && heldReplyPending(current, dataRoot: dataRoot)) { outcome = "settled" }
+            let transport = peer?.transport
+            func pending(_ row: AgentConversationRecord) throws -> Bool {
+                try AgentConversationSession.replyInFlight(row, transport, dataRoot: dataRoot)
+                    || !AgentConversationSession.stoppedOrReleased(row) && AgentConversationSession.heldReplyPending(row, dataRoot: dataRoot)
             }
-        }
-        let details = input["details"] == .bool(true)
-        var snapshot: JSONValue = .null
-        if !gaveUp {
-            var last = readInput
-            if selects, !details { last["limit"] = .int(1) }
-            snapshot = try await read("agent_read", last, turn, conversation.withoutConsuming, mac)
-            if let row = latest { latest = try store.records().first { $0.id == row.id && $0.operationID == row.operationID } ?? row }
-        }
-        if let latest, gaveUp || selects && !details && !readRefused(snapshot) {
-            snapshot = details ? AgentConversationView.detailed(latest, dataRoot: dataRoot) : lastSend(latest, turn: turn, dataRoot: dataRoot)
-        }
-        guard case .object(var fields) = snapshot else { return .object(["wait_outcome": .string(outcome)]) }
-        if transport == .grokBot, ["settled", "nothing_in_flight"].contains(outcome), !Task.isCancelled, let latest, agent.hasPrefix("peer:"),
-           details || ContactStory.shows(latest.operationID, whole: snapshot),
-           let delivered = AgentConversationView.reply(latest.sendEvidence), let message = latest.readInput?["message_id"]?.nonblankString {
-            let clipped = latest.sendEvidence["reply_truncated"] == .bool(true)
-            try GrokRequestStore(dataRoot: dataRoot).shown(message, peer: String(agent.dropFirst(5)), by: "wait") {
-                $0 == delivered || (clipped && $0.hasPrefix(delivered))
+            var outcome = "nothing_in_flight"
+            var latest: AgentConversationRecord?
+            var watching: String?
+            defer { HeldSends.publish(dataRoot: dataRoot) }
+            defer { if let watching { AgentConversationRunning.shared.unwatch(watching) } }
+            while !Task.isCancelled {
+                let seen = AgentConversationRunning.shared.seen
+                let rows = try store.records()
+                guard let row = try (retained?.id ?? pinned?.id).flatMap({ id in rows.first { $0.id == id } })
+                        ?? (retained == nil ? store.find(scopeSessionID: scope, agent: agent, label: label, in: rows) : nil),
+                      retained == nil || row.operationID == retained?.operationID else { outcome = "not_opened"; break }
+                latest = row
+                if watching == nil { watching = row.id; AgentConversationRunning.shared.watch(row.id) }
+                guard try pending(row) else {
+                    if outcome != "nothing_in_flight" { outcome = "settled" }
+                    break
+                }
+                outcome = "still_waiting"
+                if Date() >= deadline { break }
+                await change(after: seen, for: row)
             }
+            if Task.isCancelled { outcome = "cancelled" }
+            if let latest, watching != nil { turn[HeldSends.Carries.self]?.take(latest.operationID, turn: turn, dataRoot: dataRoot) }
+            let gaveUp = ["still_waiting", "cancelled"].contains(outcome)
+            if gaveUp, let row = latest, let id = watching {
+                let released = try? store.update(id: row.id, operationID: row.operationID, touch: false) { _ in
+                    AgentConversationRunning.shared.unwatch(id)
+                    watching = nil
+                }
+                if let current = released {
+                    latest = current
+                    if outcome == "still_waiting", try !pending(current) { outcome = "settled" }
+                }
+            }
+            let details = readInput["details"] == .bool(true)
+            var snapshot: JSONValue = .null
+            if !gaveUp || (filtered && !Task.isCancelled) {
+                var last = readInput
+                if selects, !filtered, !details { last["limit"] = .int(1) }
+                snapshot = try await read("agent_read", last, turn, conversation.withoutConsuming, mac)
+                if let row = latest { latest = try store.records().first { $0.id == row.id && $0.operationID == row.operationID } ?? row }
+            }
+            if !filtered, let latest, gaveUp || selects && !details && !AgentConversationSession.readRefused(snapshot) {
+                snapshot = details ? AgentConversationView.detailed(latest, dataRoot: dataRoot) : AgentConversationSession.lastSend(latest, turn: turn, dataRoot: dataRoot)
+            }
+            guard case .object(var fields) = snapshot else { return .object(["wait_outcome": .string(outcome)]) }
+            if transport == .grokBot, ["settled", "nothing_in_flight"].contains(outcome), !Task.isCancelled, let latest, agent.hasPrefix("peer:"),
+               details || ContactStory.shows(latest.operationID, whole: snapshot),
+               let delivered = AgentConversationView.reply(latest.sendEvidence), let message = latest.readInput?["message_id"]?.nonblankString {
+                let clipped = latest.sendEvidence["reply_truncated"] == .bool(true)
+                try GrokRequestStore(dataRoot: dataRoot).shown(message, peer: String(agent.dropFirst(5)), by: "wait") {
+                    $0 == delivered || (clipped && $0.hasPrefix(delivered))
+                }
+            }
+            let detail = switch outcome {
+            case "settled": "The reply in flight settled while you waited; this is the conversation now."
+            case "still_waiting": "Still in flight when the wait ran out; nothing was resent. Wait again, or carry on: the answer still arrives."
+            case "not_opened": "There is no conversation with that contact here to wait on."
+            case "cancelled": "The wait was stopped."
+            default: "Nothing was in flight on this conversation, so there was nothing to wait for."
+            }
+            fields["wait_detail"] = .string(detail)
+            return timed(.object(fields), outcome)
         }
-        fields["wait_outcome"] = .string(outcome)
-        fields["waited_ms"] = .int(Int64(Date().timeIntervalSince(started) * 1000))
-        let detail = switch outcome {
-        case "settled": "The reply in flight settled while you waited; this is the conversation now."
-        case "still_waiting": "Still in flight when the wait ran out; nothing was resent. Wait again, or carry on: the answer still arrives."
-        case "not_opened": "There is no conversation with that contact here to wait on."
-        case "cancelled": "The wait was stopped."
-        default: "Nothing was in flight on this conversation, so there was nothing to wait for."
-        }
-        fields["wait_detail"] = .string(detail)
-        return .object(fields)
     }
+
     static func lastSend(_ row: AgentConversationRecord, turn: Turn, dataRoot: URL) -> JSONValue {
         let peer = row.agent.hasPrefix("peer:") ? (try? AgentPeerStore(dataRoot: dataRoot).list())?.first { "peer:" + $0.id == row.agent } : nil
         return ContactStory(agent: row.agent, name: row.name, dataRoot: dataRoot, turn: turn, cursor: row.operationID, limit: 1)

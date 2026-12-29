@@ -10,12 +10,7 @@ extension ChatView {
             VStack(spacing: 0) {
                 ChatRoomHeaderView()
                 ShellRoom {
-                    ShellRoom {
-                        chatRoom
-                            .overlay(alignment: .bottomTrailing) {
-                                if chatPageIsVisible { latestPillOverlay }
-                            }
-                    }
+                    ShellRoom { chatRoom }
                     .safeAreaInset(edge: .bottom, spacing: 0) {
                         ChatComposerDock(
                             composerCardState: composerCardState,
@@ -23,21 +18,13 @@ extension ChatView {
                             inputFocused: $inputFocused,
                             acts: ChatComposerActs(
                                 toggleVoice: toggleVoice, captureScreen: captureScreen, attach: pickFileToAttach,
-                                send: send, suggestsCommands: true, goTo: { transcriptHandle.goTo($0) }
+                                send: send, suggestsCommands: true, transcript: transcriptHandle
                             )
                         )
                     }
                 }
             }
-                .onChange(of: transcriptLatestRequest) { _, _ in
-                    guard chatPageIsVisible else { return }
-                    transcriptHandle.goToLatest()
-                }
-                .liveTask {
-                    let ahead = !appModel.client.isConnected
-                    await appModel.loadChatState()
-                    if !ahead { transcriptLatestRequest &+= 1 }
-                }
+                .liveTask { await appModel.loadChatState() }
                 .moodTintProseGuard(
                     columnWidth: NativeAgentShellLayout.roomColumn, visible: chatPageIsVisible
                 )

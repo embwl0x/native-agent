@@ -48,7 +48,7 @@ public enum MacScreenRender {
                 return "ax"
             case .vision(let confidence):
                 let clamped = confidence.isFinite ? min(1, max(0, confidence)) : 0
-                return "vision " + String(format: "%.2f", clamped)
+                return unsafe "vision " + String(format: "%.2f", clamped)
             }
         }
 

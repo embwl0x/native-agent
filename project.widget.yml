@@ -1,3 +1,4 @@
+# Blueprint: | `project.widget.yml` | Mac build with the embedded widget extension |
 include:
   - project.yml
 

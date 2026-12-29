@@ -14,6 +14,7 @@ enum LifeCrossing {
         try plan.room.check()
         do {
             taken.carrying = true
+            taken.carriedSelections = plan.local.carriedSelections
             try taken.save(in: next)
             let left = try plan.local.write(to: next)
             if !left.isEmpty {
@@ -60,7 +61,9 @@ enum LifeCrossing {
 
     private static func clear(_ folder: URL, _ path: String, _ life: NextLife) throws {
         for child in try children(of: folder, path) where child.path != NextLife.marker {
-            if life.covering(child.path) || life.holdsCovered(child.path) {
+            if path == MacChatFiles.held, life.carriedSelections?.contains(child.url.lastPathComponent) == true {
+                try FileManager.default.removeItem(at: child.url)
+            } else if life.covering(child.path) || life.holdsCovered(child.path) {
                 if try CopyFiles.isFolder(child.url) { try clear(child.url, child.path, life) }
             } else {
                 try FileManager.default.removeItem(at: child.url)
@@ -71,7 +74,7 @@ enum LifeCrossing {
     private static func acknowledge(_ row: inout [String: JSONValue], in next: URL) {
         guard case .string(let raw)? = row["id"], let id = NativeAgentChatSessionID.normalizedPathComponent(raw),
               let known = row[ChatSessionIndexFile.acknowledgedTranscriptKey]?.objectValue?["bytes"],
-              let standing = ChatSessionIndexFile.transcriptVersion(at: next.appendingPathComponent("chat/messages/\(id).jsonl")),
+              let standing = ChatSessionIndexFile.transcriptVersion(at: DataRootPaths.liveTranscript(id, in: next)),
               standing.objectValue?["bytes"] == known else { return }
         row[ChatSessionIndexFile.acknowledgedTranscriptKey] = standing
     }

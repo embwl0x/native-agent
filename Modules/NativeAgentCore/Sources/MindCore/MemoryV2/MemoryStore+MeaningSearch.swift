@@ -7,13 +7,32 @@ extension MemoryStore {
         { try await resolvedOwner(dataRoot: root).search($0) }
     }
 
-    @concurrent package nonisolated func search(_ texts: [String]) async throws -> MeaningSearch {
+    @concurrent package nonisolated func search(_ texts: [String], reading: ContextQueryEmbeddingValue? = nil) async throws -> MeaningSearch {
         guard let embedder = await self.embedder else { throw MemoryV2Error.storageUnavailable }
         try Task.checkCancellation()
         if let managed = embedder as? ManagedEmbeddingProvider { try await managed.warmUp() }
         let parts = texts.map { embedder.queryPassages(of: $0) }
         let queries = parts.flatMap { $0 }
-        let batch = try await embedder.embedQueriesWithEpoch(queries)
+        let batch: MemoryEmbeddingBatch
+        if let reading, embedder is ManagedEmbeddingProvider, reading.modelID.utf8.elementsEqual(embedder.modelId.utf8),
+           try embedder.embeddingEpoch.rawValue == reading.modelFingerprint {
+            let epoch = MemoryEmbeddingEpoch(rawValue: reading.modelFingerprint)
+            var vectors = reading.passages
+            var needed = Set<Data>()
+            let keys = queries.map { Data($0.utf8) }
+            let missing = keys.indices.filter { vectors[keys[$0]] == nil && needed.insert(keys[$0]).inserted }
+            if !missing.isEmpty {
+                let fill = try await embedder.embedQueriesWithEpoch(missing.map { queries[$0] })
+                guard fill.epoch == epoch, fill.vectors.count == missing.count else {
+                    throw MemoryV2Error.underlying("The search model changed or returned an incomplete reading.")
+                }
+                for (index, vector) in zip(missing, fill.vectors) { vectors[keys[index]] = vector }
+            }
+            batch = MemoryEmbeddingBatch(epoch: epoch, vectors: keys.compactMap { vectors[$0] })
+        } else {
+            batch = try await embedder.embedQueriesWithEpoch(queries)
+        }
+        try Task.checkCancellation()
         guard batch.vectors.count == queries.count else { throw MemoryV2Error.underlying("The search model missed a question.") }
         let floor = ContextSelectionConfiguration().memorySemanticFloor(forModel: embedder.modelId) ?? 1
         var questions: [MeaningSearch.Question] = []

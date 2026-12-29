@@ -25,12 +25,13 @@ enum ActivitySection: String, Sendable, Identifiable {
 
 struct TodayView: View {
     @Environment(AppModel.self) private var appModel
+    @Environment(\.facePageStage) private var stage
     @Environment(\.quietOffscreenRead) private var quietOffscreenRead
     @State private var sheet: ActivitySection?
 
     var body: some View {
         FacePageView(page: "today", readsAlways: true, activity: openSection)
-            .readingPieces(enabled: !quietOffscreenRead && sheet == nil) { appModel.sawNews($0) }
+            .readingPieces(enabled: stage.shown && !quietOffscreenRead && sheet == nil) { appModel.sawNews($0) }
             .pageSheet(item: $sheet) { section in
                 PageSheetHost(title: section.sheetTitle, onDone: { sheet = nil }) {
                     switch section {

@@ -52,7 +52,7 @@ extension DreamCycleRunner {
         for (index, exchange) in exchanges.enumerated() {
             try Task.checkCancellation()
             let rows = exchange.messages
-            let overhead = rows.reduce(0) { $0 + $1.role.count + 4 }
+            let overhead = rows.reduce(0) { $0 + $1.role.count + exchange.address.count + 4 }
             let length = rows.reduce(overhead) { $0 + $1.content.count }
             if !page.messages.isEmpty, page.messages.count + rows.count > Self.convCountLimit || length > available {
                 page.remaining = exchanges[index...].reduce(0) { $0 + $1.messages.count }
@@ -70,10 +70,11 @@ extension DreamCycleRunner {
                     livedDate: DreamREMSchedule.todayKey(now: row.at), messageID: row.run == nil ? nil : row.id)
                 let reference = source.reference
                 let safe = DreamPart.redact(reference) == reference
-                page.messages.append((exchange.room, row.role, content, safe ? reference : nil))
+                let role = exchange.address + row.role
+                page.messages.append((exchange.room, role, content, safe ? reference : nil))
                 if safe {
                     page.sources.append(source)
-                    page.material[reference] = CognitiveReflectionCause(text: "\(row.role):\n\(content)", sourcePeerIds: [])
+                    page.material[reference] = CognitiveReflectionCause(text: "\(role):\n\(content)", sourcePeerIds: [])
                 }
             }
             page.newest = exchange.at

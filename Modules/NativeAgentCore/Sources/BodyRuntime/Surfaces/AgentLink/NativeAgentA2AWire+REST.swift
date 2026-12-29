@@ -8,12 +8,13 @@ extension AgentContactA2AEndpoint {
     public enum RESTResponse: @unchecked Sendable {
         case json(Int, [String: Any], onSent: (@Sendable () async -> Void)? = nil, onFailed: (@Sendable () -> Void)? = nil)
         case stream(AsyncStream<AgentContactEvent>, metadata: JSONValue,
-                    onSent: @Sendable (AgentContactEvent) async -> Void, settle: @Sendable (Bool) -> Void)
+                    onSent: @Sendable (AgentContactEvent) async -> Void, unfinished: @Sendable () -> Void,
+                    settle: @Sendable (Bool) -> Void)
 
         func failed() {
             switch self {
             case .json(_, _, _, let onFailed): onFailed?()
-            case .stream(_, _, _, let settle): settle(false)
+            case .stream(_, _, _, let unfinished, let settle): unfinished(); settle(false)
             }
         }
     }
@@ -98,8 +99,8 @@ extension AgentContactA2AEndpoint {
             let request: [String: Any] = ["jsonrpc": "2.0", "id": "rest", "method": operation, "params": params]
             let envelopeBytes = try JSONSerialization.data(withJSONObject: request, options: [.sortedKeys]).count
             switch await handle(request, byteCount: max(body.count, envelopeBytes), principal: principal, version: version ?? "1.0") {
-            case .stream(_, let events, _, let metadata, let onSent, let settle):
-                return .stream(events, metadata: metadata, onSent: onSent, settle: settle)
+            case .stream(_, let events, _, let metadata, let onSent, let unfinished, let settle):
+                return .stream(events, metadata: metadata, onSent: onSent, unfinished: unfinished, settle: settle)
             case .json(let envelope, let onSent, let onFailed):
                 if let error = envelope["error"] as? [String: Any] {
                     onFailed?()

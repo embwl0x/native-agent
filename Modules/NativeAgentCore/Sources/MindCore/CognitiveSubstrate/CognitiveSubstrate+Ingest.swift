@@ -5,9 +5,6 @@ import PersistenceCore
 // Blueprint: | `CognitiveSubstrate+Ingest.swift` | `CognitiveSubstrate`: `ingest`, `ingestResident`, `reconsolidateCompletion` |
 
 extension CognitiveSubstrate {
-    public static let replyCharacterCountMetadataKey = "replyCharacterCount"
-    public static let replyTailMetadataKey = "replyTail"
-
     public func ingest(_ event: CognitiveEvent) async {
         _ = try? await ingest(event, epoch: mindEpoch, defersPersistenceToMicrocycle: false)
     }
@@ -124,9 +121,8 @@ extension CognitiveSubstrate {
         noteTurnForContext(event)
         let contributesToLivedState = event.turnKind.contributesToLivedState
         if contributesToLivedState, event.kind == .assistantTurnCompleted {
-            capsulePresentationState.soundRutTurnsSinceSurfaced = min(capsulePresentationState.soundRutTurnsSinceSurfaced + 1, Self.soundRutTurnCounterCap)
             capsulePresentationState.remindedOfTurnsSinceSurfaced = min(
-                capsulePresentationState.remindedOfTurnsSinceSurfaced + 1, Self.soundRutTurnCounterCap)
+                capsulePresentationState.remindedOfTurnsSinceSurfaced + 1, Self.reminderTurnCounterCap)
             capsulePresentationDirty = true
         }
         if contributesToLivedState, event.kind == .userMessageReceived {
@@ -163,7 +159,7 @@ extension CognitiveSubstrate {
                 let expired = age < 0 || age > Self.pendingCompletionMaxAge
                 if (expired && !Self.isUserAuthored(event.kind)) || !semanticMetadata.isEmpty { pendingCompletion = nil }
                 if !semanticMetadata.isEmpty {
-                    reconsolidateCompletion(pending, outcome: ingestOutcome, now: now,
+                    reconsolidateCompletion(pending, outcome: ingestOutcome,
                                             reaction: userAppraisal.valence)
                 }
             }
@@ -204,14 +200,9 @@ extension CognitiveSubstrate {
     func reconsolidateCompletion(
         _ completion: PendingCompletion,
         outcome: ContinuityField.IngestOutcome?,
-        now: Date,
         reaction: Double
     ) {
         guard outcome?.key != completion.nodeKey else { return }
-        if let landedNode = field.node(forKey: completion.nodeKey) {
-            stampLandingScore(Self.landingScore(fromReactionValence: reaction),
-                              forNodeId: landedNode.id, at: now)
-        }
         if reaction != 0, let current = field.storedEmotionTag(forKey: completion.nodeKey) {
             field.stampEmotionTag(
                 key: completion.nodeKey,

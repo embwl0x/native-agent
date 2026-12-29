@@ -26,6 +26,13 @@ public actor ChromeControlRuntime {
     private var acceptTask: Task<Void, Never>?
     var channel: ChromeControlChannel?
     var connectingChannel: ChromeControlChannel?
+    package nonisolated let pages = ChromePageWatches()
+    private var connectingWalls: Set<String>?
+    private var connectingTab: JSONValue?
+    private(set) var browserBirth: UInt64?
+    private var greeting = false
+    var linkChanged = ScopedWaiter()
+    var attaching: Bool { greeting || extensionReload?.pending == true }
     var extensionCanReload = false
     var extensionHasTabProtocol = false
     var readyChannel: ChromeControlChannel? { extensionHasTabProtocol ? channel : nil }
@@ -109,9 +116,9 @@ public actor ChromeControlRuntime {
         activeTabObservers.removeValue(forKey: id)
     }
 
-    private func receiveActiveTab(_ payload: JSONValue, installation: UInt64) {
-        guard !runtimeStopped, installation == installationGeneration,
-              channel != nil || connectingChannel != nil else { return }
+    private func receiveActiveTab(_ payload: JSONValue, installation: UUID) {
+        if connectingChannel?.installation == installation { connectingTab = payload; return }
+        guard !runtimeStopped, channel?.installation == installation else { return }
         let tab: ChromeActiveTab?
         switch payload {
         case .null:
@@ -133,8 +140,9 @@ public actor ChromeControlRuntime {
         if changed, channel != nil { publishActiveTab() }
     }
 
-    private func receiveWalls(_ standing: Set<String>, installation: UInt64) {
-        guard !runtimeStopped, installation == installationGeneration else { return }
+    private func receiveWalls(_ standing: Set<String>, installation: UUID) {
+        if connectingChannel?.installation == installation { connectingWalls = standing; return }
+        guard !runtimeStopped, channel?.installation == installation else { return }
         standingWalls = standing
         Task { await wallsMoved(self) }
     }
@@ -151,21 +159,31 @@ public actor ChromeControlRuntime {
     func publishConnectionState() {
         let state = connectionState
         for observer in connectionObservers.values { observer.yield(state) }
+        BrowserConnectionMirror.set(state, attaching: channel == nil && attaching)
         guard state != lastPublishedConnectionState else { return }
         lastPublishedConnectionState = state
-        BrowserConnectionMirror.set(state)
         NotificationCenter.default.post(ConnectionDidChange())
     }
 
-    private func connectionEnded(installation: UInt64) {
-        guard installation == installationGeneration else { return }
-        clearActiveTab()
-        channel = nil
-        connectingChannel = nil
+    func linkSettled() {
+        linkChanged.resume()
+        linkChanged = ScopedWaiter()
         publishConnectionState()
     }
+
+    private func connectionEnded(installation: UUID, context: MacOperationContext) async {
+        guard channel?.installation == installation else { return }
+        clearActiveTab()
+        channel = nil
+        publishConnectionState()
+        guard !runtimeStopped, !greeting, listenerDescriptor >= 0 else { return }
+        let socket = ChromeHostIdentity.FileIdentity(path: socketPath)
+        let token = ChromeHostIdentity.FileIdentity(path: ChromeHostIdentity.tokenPath(forSocketPath: socketPath))
+        guard socket == nil || token == nil, socket == nil || socket == socketIdentity, token == nil || token == tokenIdentity else { return }
+        closeListener()
+        await reconcilePolicy(context: context)
+    }
     var listenerGeneration: UInt64 = 0
-    private var installationGeneration: UInt64 = 0
     var policyGeneration: UInt64 = 0
     private var handshakingDescriptors: [Int32: UInt64] = [:]
     private var socketIdentity: ChromeHostIdentity.FileIdentity?
@@ -288,33 +306,15 @@ public actor ChromeControlRuntime {
 
     public func existingPageAddress(host: String, tabID: Int64? = nil, context: MacOperationContext) async throws -> [String: JSONValue] {
         guard await transportAvailable() else { throw transportAuthorityFailure! }
-        guard let channel = readyChannel else { throw await connectionFailure( context: context) }
-        return try await channel.existingPageAddress(host: host, tabID: tabID)
+        let connection = try await attachedChannel(context: context)
+        return try await connection.existingPageAddress(host: host, tabID: tabID)
     }
 
-    public func pageChanges(host: String, tabID: Int64, context: MacOperationContext) async throws -> AsyncThrowingStream<JSONValue, Error> {
+    public func pageChanges(host: String, tabID: Int64, context: MacOperationContext, id: UUID = UUID()) async throws
+        -> AsyncThrowingStream<JSONValue, Error> {
         guard await transportAvailable() else { throw transportAuthorityFailure! }
-        guard let channel = readyChannel else { throw await connectionFailure( context: context) }
-        return try await channel.pageChanges(host: host, tabID: tabID)
-    }
-
-    func performOnChannel(
-        _ effect: ChromeControlEffect, payload: [String: JSONValue],
-        turn: Turn, context: MacOperationContext
-    ) async throws -> (response: JSONValue, channel: ChromeControlChannel) {
-        if context.driver == nil {
-            let binding = try await MacAttentionSessionStore.shared.bindDriver()
-            return try await withTaskCancellationHandler {
-                try await context.holding(\.driver, binding) { context in
-                    try await performOnChannel(effect, payload: payload, turn: turn, context: context)
-                }
-            } onCancel: { binding.cancel() }
-        }
-        if effect.requiresEffectTimeAuthorization {
-            try await authorizeEffect(origin: turn.chromeOrigin, turn: turn)
-        }
-        guard let connection = effect.actsOnPage ? actingChannel : readyChannel else { throw await connectionFailure( context: context) }
-        return (try await connection.request(action: effect, payload: payload, context: context), connection)
+        let connection = try await attachedChannel(context: context)
+        return try await connection.pageChanges(id: id, host: host, tabID: tabID)
     }
 
     public func stop() async {
@@ -330,6 +330,8 @@ public actor ChromeControlRuntime {
     private func beginHandshake(_ descriptor: Int32, generation: UInt64) -> Bool {
         guard generation == listenerGeneration else { return false }
         handshakingDescriptors[descriptor] = generation
+        greeting = true
+        publishConnectionState()
         return true
     }
 
@@ -346,6 +348,12 @@ public actor ChromeControlRuntime {
             _ = Darwin.shutdown(descriptor, SHUT_RDWR)
             Darwin.close(descriptor)
             return
+        }
+        defer {
+            if generation == listenerGeneration {
+                greeting = false
+                linkSettled()
+            }
         }
         if let rejection {
             recordHandshake("rejected", reason: rejection)
@@ -368,39 +376,38 @@ public actor ChromeControlRuntime {
         guard socketPath.utf8CString.count <= MemoryLayout<sockaddr_un>.size - 2 else {
             throw ChromeControlRuntimeError.socketPathTooLong
         }
-        try unlinkSocketIfPresent(path: socketPath)
         let token = ChromeControlHandshake.mintToken()
-        try DurableFiles.writeDataAtomicDurable(Data(token.utf8),
-            to: URL(fileURLWithPath: ChromeHostIdentity.tokenPath(forSocketPath: socketPath)))
-        tokenIdentity = ChromeHostIdentity.FileIdentity(path: ChromeHostIdentity.tokenPath(forSocketPath: socketPath))
+        let tokenPath = ChromeHostIdentity.tokenPath(forSocketPath: socketPath)
+        let staging = parent.appendingPathComponent(UUID().uuidString)
+        try DurableFiles.writeDataAtomicDurable(Data(token.utf8), to: staging)
+        guard let staged = ChromeHostIdentity.FileIdentity(path: staging.path) else { throw ChromeControlRuntimeError.unsafeSocketPath }
+        defer {
+            if ChromeHostIdentity.FileIdentity(path: staging.path) == staged { try? FileManager.default.removeItem(at: staging) }
+        }
+        let firstStart = listenerStartedAt == nil
+        if firstStart { try unlinkSocketIfPresent(path: socketPath) }
         let descriptor = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
         guard descriptor >= 0 else { throw ChromeControlRuntimeError.socketFailure(errno) }
-        do {
-            try bindUnixSocket(descriptor: descriptor, path: socketPath)
-            guard Darwin.listen(descriptor, 1) == 0 else {
-                throw ChromeControlRuntimeError.socketFailure(errno)
-            }
-            chmod(socketPath, 0o600)
-        } catch {
-            Darwin.close(descriptor)
-            do { try unlinkSocketIfPresent(path: socketPath) }
-            catch let cleanup {
-                throw ToolFailureError("Chrome listener setup failed: \(error.localizedDescription); socket cleanup failed: \(cleanup.localizedDescription)",
-                    effects: .unknown, owner: socketPath, instruction: "Repair access to the Chrome control socket, then enable Chrome control again.")
-            }
-            throw error
-        }
         listenerDescriptor = descriptor
+        try bindUnixSocket(descriptor: descriptor, path: socketPath)
+        guard let bound = ChromeHostIdentity.FileIdentity(path: socketPath) else { throw ChromeControlRuntimeError.unsafeSocketPath }
+        socketIdentity = bound
+        let flags = firstStart ? UInt32(0) : UInt32(RENAME_EXCL)
+        guard unsafe renamex_np(staging.path, tokenPath, flags) == 0 else { throw ChromeControlRuntimeError.socketFailure(errno) }
+        tokenIdentity = staged
+        guard Darwin.listen(descriptor, 1) == 0 else { throw ChromeControlRuntimeError.socketFailure(errno) }
+        guard ChromeHostIdentity.FileIdentity(path: socketPath) == bound,
+              ChromeHostIdentity.FileIdentity(path: tokenPath) == staged else { throw ChromeControlRuntimeError.unsafeSocketPath }
+        guard unsafe chmod(socketPath, 0o600) == 0 else { throw ChromeControlRuntimeError.socketFailure(errno) }
         listenerStartedAt = Date()
         listenerFailure = nil
-        socketIdentity = ChromeHostIdentity.FileIdentity(path: socketPath)
         listenerGeneration &+= 1
         let generation = listenerGeneration
         let acceptQueue = DispatchQueue(label: "com.nativeagent.chromecontrol.accept", qos: .utility)
         acceptTask = Task.detached(priority: .utility) { [weak self] in
             while !Task.isCancelled {
                 let (accepted, acceptError) = await offPool(acceptQueue) {
-                    let accepted = unsafe Darwin.accept(descriptor, nil, nil)
+                    let accepted = Darwin.accept(descriptor, nil, nil)
                     return (accepted, accepted < 0 ? errno : 0)
                 }
                 if accepted < 0 {
@@ -423,9 +430,7 @@ public actor ChromeControlRuntime {
                         let browserPID = try ChromeControlHandshake.validateConnection(
                             descriptor: accepted, expecting: expectedPeers, token: token
                         )
-                        guard ChromeControlHandshake.sendHelloAck(descriptor: accepted, generation: generation) else {
-                            return ("Chrome handshake rejected: the app could not acknowledge the relay greeting.", nil)
-                        }
+                        try ChromeControlHandshake.sendHelloAck(descriptor: accepted, generation: generation)
                         return (nil, browserPID)
                     } catch { return (error.localizedDescription, nil) }
                 }
@@ -450,59 +455,55 @@ public actor ChromeControlRuntime {
             Darwin.close(descriptor)
             return
         }
-        installationGeneration &+= 1
-        let installation = installationGeneration
-        let previous = channel
-        let previousConnecting = connectingChannel
-        clearActiveTab()
-        channel = nil
-        connectingChannel = nil
-        publishConnectionState()
-        if let previous { await previous.shutdown() }
-        if let previousConnecting { await previousConnecting.shutdown() }
-        guard generation == listenerGeneration,
-              installation == installationGeneration else {
-            Darwin.close(descriptor)
-            return
-        }
-        let next = ChromeControlChannel(descriptor: descriptor, previousTabs: groupTabs, onReloadFailure: { [weak self] id, reason in
+        let installation = UUID()
+        connectingTab = nil
+        connectingWalls = nil
+        let next = ChromeControlChannel(descriptor: descriptor, installation: installation, pages: pages, onReloadFailure: { [weak self] id, reason in
             Task { await self?.extensionReloadFailed(id: id, reason: reason) }
         }, onCaptureFailure: { [weak self] tabID, reason, at in
-            Task { await self?.recordCaptureError(reason, tabID: tabID, at: at) }
+            Task { await self?.recordCaptureError(reason, tabID: tabID, at: at, installation: installation) }
         }, onTabReleased: { [weak self] tab in
-            await self?.recordReleasedTab(tab)
+            await self?.recordReleasedTab(tab, installation: installation)
         }, onActiveTabChanged: { [weak self] payload in
             await self?.receiveActiveTab(payload, installation: installation)
         }, onWallsChanged: { [weak self] standing in
             await self?.receiveWalls(standing, installation: installation)
         }) { [weak self] in
-            Task { await self?.connectionEnded(installation: installation) }
+            Task { await self?.connectionEnded(installation: installation, context: context) }
         }
         connectingChannel = next
+        let previous = channel
+        let confirms: Bool
         await next.start(context: context)
         do {
-            let response = try await next.request(action: .attach, payload: [:], context: context)
+            let response = try await next.request(action: .attach, payload: ["confirmAttach": .bool(true)], context: context)
             guard case .object(let envelope) = response, case .object(let result)? = envelope["result"],
                   result["hostId"] == .string("com.nativeagent.chrome"), result["protocolVersion"] == .int(1),
                   case .string(let version)? = result["extensionVersion"], !version.isEmpty,
                   version.utf8.count <= 128, ChromeExtensionFiles.components(version) != nil else {
                 throw ChromeControlRuntimeError.handshakeRejected("the extension returned an invalid attach greeting.")
             }
-            guard installation == installationGeneration, generation == listenerGeneration,
-                  connectingChannel === next, await transportAvailable(),
-                  installation == installationGeneration, generation == listenerGeneration,
-                  connectingChannel === next else {
-                if connectingChannel === next {
-                    clearActiveTab()
-                    connectingChannel = nil
-                }
-                await next.shutdown()
+            guard generation == listenerGeneration, connectingChannel === next, await transportAvailable(),
+                  generation == listenerGeneration, connectingChannel === next else {
+                if connectingChannel === next { connectingChannel = nil }
+                await next.shutdown(error: ChromeControlRuntimeError.disconnected)
                 return
+            }
+            if let returning = result["returningFrom"] {
+                guard case .string(let token) = returning, let id = UUID(uuidString: token),
+                      channel == nil || channel?.installation == id else {
+                    throw ChromeControlRuntimeError.handshakeRejected("This worker's connection was superseded.")
+                }
             }
             guard let tabs = next.tabs() else { throw ChromeControlRuntimeError.disconnected }
             let capabilities: [JSONValue] = if case .array(let list)? = result["capabilities"] { list } else { [] }
+            let hasTabs = result["tabs"]?.arrayValue != nil && capabilities.contains(.string("tab.close"))
+            guard hasTabs || readyChannel == nil else {
+                throw ChromeControlRuntimeError.handshakeRejected("A worker without the tab protocol cannot replace the connected extension.")
+            }
+            confirms = capabilities.contains(.string("attach.accepted"))
             extensionCanReload = capabilities.contains(.string("extension.reload"))
-            extensionHasTabProtocol = if case .array? = result["tabs"] { capabilities.contains(.string("tab.close")) } else { false }
+            extensionHasTabProtocol = hasTabs
             extensionReportsWhatItDid = ["receipts.observed", "forms.held", "presses.inside_only"].allSatisfy { capabilities.contains(.string($0)) }
             groupTabs = tabs
             if case .object(let error)? = result["lastExtensionError"],
@@ -520,27 +521,34 @@ public actor ChromeControlRuntime {
             facts.extensionCode = if case .string(let code)? = result["codeDigest"], code.count == 16,
                                      code.allSatisfy(\.isHexDigit) { code } else { nil }
             facts.extensionSeenAt = Date()
-            recordHandshake("accepted")
         } catch {
-            if installation == installationGeneration, generation == listenerGeneration {
+            if connectingChannel === next, generation == listenerGeneration {
                 let reason = (error as? ChromeControlRuntimeError).map { failure in
                     if case .handshakeRejected = failure { return failure.localizedDescription }
                     return "Chrome handshake rejected: extension attach failed: \(failure.localizedDescription)"
                 } ?? "Chrome handshake rejected: extension attach failed: \(error.localizedDescription)"
                 recordHandshake("rejected", reason: reason)
-                clearActiveTab()
                 connectingChannel = nil
-
             }
-            await next.shutdown()
+            await next.shutdown(error: error)
             return
         }
+        let birth = browserPID.flatMap { ChromeHostIdentity.processBirthStamp($0) }
+        let sameBrowser = birth != nil && birth == browserBirth && browserPID == connectedBrowserPID
+        let watches = pages.attach(channel: installation, tabs: extensionHasTabProtocol ? groupTabs : [:], sameBrowser: sameBrowser)
         connectingChannel = nil
         channel = next
         connectedBrowserPID = browserPID
+        browserBirth = birth
         extensionConnectedThisRun = true
-        if activeTab != nil { publishActiveTab() }
-        publishConnectionState()
+        if confirms { next.confirmAttach(pages: watches, context: context) }
+        receiveActiveTab(connectingTab ?? .null, installation: installation)
+        if let connectingWalls { receiveWalls(connectingWalls, installation: installation) }
+        connectingTab = nil
+        connectingWalls = nil
+        recordHandshake("accepted")
+        if let previous { await previous.shutdown(error: ChromeControlRuntimeError.disconnected) }
+        guard channel === next else { return }
         readExtensionFiles(fresh: true, context: context)
         if let attempt = extensionReload, attempt.pending, let version = facts.extensionVersion {
             let running = facts.extensionCode, folder = extensionFiles?.code
@@ -602,7 +610,21 @@ public actor ChromeControlRuntime {
         }
         channel = nil
         connectingChannel = nil
-        publishConnectionState()
+        greeting = false
+        linkSettled()
+        closeListener()
+        let shutdownError: any Error = runtimeStopped ? ChromeControlRuntimeError.stopped
+            : transportAuthorityFailure ?? ChromeControlRuntimeError.disconnected
+        pages.end(error: shutdownError)
+        if let existing {
+            await existing.shutdown(error: shutdownError)
+        }
+        if let existingConnecting {
+            await existingConnecting.shutdown(error: shutdownError)
+        }
+    }
+
+    private func closeListener() {
         acceptTask?.cancel()
         acceptTask = nil
         listenerGeneration &+= 1
@@ -623,13 +645,6 @@ public actor ChromeControlRuntime {
             try? FileManager.default.removeItem(atPath: tokenPath)
         }
         tokenIdentity = nil
-        let shutdownError: ChromeControlRuntimeError = runtimeStopped ? .stopped : (pause ?? .disabled)
-        if let existing {
-            await existing.shutdown(error: shutdownError)
-        }
-        if let existingConnecting {
-            await existingConnecting.shutdown(error: shutdownError)
-        }
     }
 
     package func bodyTabs(for pid: pid_t) async -> (active: ChromeActiveTab?, observedAt: Date?, owned: [Int64])? {
@@ -669,5 +684,5 @@ private func unlinkSocketIfPresent(path: String) throws {
     guard (info.st_mode & S_IFMT) == S_IFSOCK else {
         throw ChromeControlRuntimeError.unsafeSocketPath
     }
-    guard unlink(path) == 0 else { throw ChromeControlRuntimeError.socketFailure(errno) }
+    guard unsafe unlink(path) == 0 else { throw ChromeControlRuntimeError.socketFailure(errno) }
 }

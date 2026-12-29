@@ -6,7 +6,7 @@ import PersistenceCore
 public enum SenseSandboxProfile {
     public static let senseLibraries = ["frame.js", "lib/zip.js", "lib/xml.js", "lib/documents.js", "lib/iwork.js", "lib/rtf.js"]
     public static let analyzerLibraries = ["analyzer/acorn.js", "analyzer/program.js"]
-    public static let partLibrary = "part-kit.js"
+    public static let partLibrary = "part-kit.js", faceLibrary = "face-kit.js"
 
     public static func resources(for helper: URL) -> URL {
         helper.deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("Resources/Senses")
@@ -20,7 +20,7 @@ public enum SenseSandboxProfile {
     public static func containsResolved(_ candidate: URL, roots: [URL]) throws -> Bool {
         let identities = try roots.compactMap { root -> stat? in
             var info = stat()
-            guard stat(root.path, &info) == 0 else {
+            guard unsafe stat(root.path, &info) == 0 else {
                 let code = errno
                 if code == ENOENT || code == ENOTDIR { return nil }
                 throw NSError(domain: NSPOSIXErrorDomain, code: Int(code), userInfo: [NSFilePathErrorKey: root.path])
@@ -30,7 +30,7 @@ public enum SenseSandboxProfile {
         var ancestor = candidate.path
         while true {
             var info = stat()
-            if stat(ancestor, &info) == 0,
+            if unsafe stat(ancestor, &info) == 0,
                identities.contains(where: { $0.st_dev == info.st_dev && $0.st_ino == info.st_ino }) { return true }
             if ancestor == "/" { return false }
             let parent = (ancestor as NSString).deletingLastPathComponent
@@ -78,7 +78,7 @@ public enum SenseSandboxProfile {
             throw SenseFailure(code: "bad_reach", message: "Sense scratch must be an owned 0700 directory outside data and persona roots.")
         }
         let resources = Self.resources(for: helperURL)
-        let libraries = (senseLibraries + analyzerLibraries + ["sense.js", partLibrary]).map { "(literal \(path(resources.appendingPathComponent($0))))" }
+        let libraries = (senseLibraries + analyzerLibraries + ["sense.js", partLibrary, faceLibrary]).map { "(literal \(path(resources.appendingPathComponent($0))))" }
         var rules = [
             "(version 1)", "(deny default)",
             "(allow process-info* (target self) (target children))",
@@ -107,8 +107,8 @@ public enum SenseSandboxProfile {
                   }) else {
                 throw SenseFailure(code: "bad_reach", message: "Sense network reach requires exact hosts without wildcards, ports or URLs.")
             }
-            var hints = addrinfo()
-            hints.ai_family = AF_UNSPEC; hints.ai_socktype = SOCK_STREAM
+            var hints = unsafe addrinfo()
+            unsafe hints.ai_family = AF_UNSPEC; unsafe hints.ai_socktype = SOCK_STREAM
             var result: UnsafeMutablePointer<addrinfo>?
             guard unsafe getaddrinfo(host, nil, &hints, &result) == 0, let first = unsafe result else {
                 throw SenseFailure(code: "bad_reach", message: "Sense network host could not be resolved: \(host).")
@@ -121,7 +121,7 @@ public enum SenseSandboxProfile {
                 if unsafe getnameinfo(info.pointee.ai_addr, info.pointee.ai_addrlen, &numeric, socklen_t(numeric.count), nil, 0, NI_NUMERICHOST) == 0 {
                     addresses.insert(String(decoding: numeric.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }, as: UTF8.self))
                 }
-                cursor = unsafe info.pointee.ai_next
+                unsafe cursor = unsafe info.pointee.ai_next
             }
             guard !addresses.isEmpty else { throw SenseFailure(code: "bad_reach", message: "Sense network host has no IP addresses.") }
             for address in addresses.sorted() {

@@ -124,6 +124,7 @@ public struct InHand: Codable, Hashable, Sendable {
     public var from: Source?
     public var told: String?
     public var point: Point?
+    public var crossing: AnswerEdge.Crossing?
     public var spot: Spot?
     public var path: String?
     public var attachment: String?
@@ -165,6 +166,7 @@ public struct InHand: Codable, Hashable, Sendable {
         from = try fields.decodeIfPresent(Source.self, forKey: .from)
         told = try fields.decodeIfPresent(String.self, forKey: .told)
         point = try fields.decodeIfPresent(Point.self, forKey: .point)
+        crossing = try fields.decodeIfPresent(AnswerEdge.Crossing.self, forKey: .crossing)
         spot = try fields.decodeIfPresent(Spot.self, forKey: .spot)
         path = try fields.decodeIfPresent(String.self, forKey: .path)
         attachment = try fields.decodeIfPresent(String.self, forKey: .attachment)
@@ -194,14 +196,16 @@ public struct InHand: Codable, Hashable, Sendable {
         guard let spot else { return self }
         var held = self
         held.spot = spot
-        let time = spot.at.flatMap { Int(exactly: $0.rounded(.down)) }.map { String(format: "%ld:%02ld", $0 / 60, $0 % 60) }
+        let time = spot.at.flatMap { Int(exactly: $0.rounded(.down)) }.map { unsafe String(format: "%ld:%02ld", $0 / 60, $0 % 60) }
         if let time, let piece = madePiece { held.line = "Cut \(piece.version) · " + time }
         else { held.line = "A part of " + line + (time.map { ", at " + $0 } ?? "") }
         return held
     }
 
+    private static let sharedFrom = Source(app: "another app on the \(PhoneDevice.name)")
+
     public static func handedFromPhone(_ words: String) -> InHand {
-        InHand(.words, line: Self.line(words), message: "", words: words, from: .init(app: "another app on the iPhone"))
+        InHand(.words, line: Self.line(words), message: "", words: words, from: sharedFrom)
     }
 
     private static let sentKey = "inHand"
@@ -234,7 +238,7 @@ public struct InHand: Codable, Hashable, Sendable {
 
     public var outside: Bool { from != nil || kind == .thing || kind == .alert }
 
-    public var quoteLimit: Int { outside ? Self.carryLimit : Self.wordsLimit }
+    public var quoteLimit: Int { outside || crossing != nil ? Self.carryLimit : Self.wordsLimit }
 
     public var whereOutside: String {
         guard let from else { return kind == .alert ? "That was a notification." : "That was in another app." }

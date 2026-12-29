@@ -45,7 +45,8 @@ extension ExperienceStore {
     }
 
     static func foldReadable(_ db: Database, matching: String, arguments: StatementArguments = [],
-                             order: String = "experience.id", view: FoldView = .records) throws -> Folded {
+                             order: String = "experience.id", view: FoldView = .records,
+                             consume: ((String, Experience) -> Void)? = nil) throws -> Folded {
         var folded = Folded()
         var current: RecordFold?
         var currentOpen = false
@@ -57,7 +58,8 @@ extension ExperienceStore {
         }
         func settle() {
             guard let value = current?.experience else { return }
-            folded.experiences.append(value)
+            if let consume, let currentID { consume(currentID, value) }
+            else { folded.experiences.append(value) }
             if currentOpen { folded.open.append(value) }
             if view == .history { folded.histories[value.id] = .object(["owes": .object(owes.mapValues(JSONValue.array)), "outcome_at": outcomeAt]) }
         }

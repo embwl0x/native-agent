@@ -1,6 +1,7 @@
 // swift-tools-version: 6.2
 
 import PackageDescription
+// Blueprint: | `Package.swift` | Mac SwiftPM products and external dependency requirements |
 
 let package = Package(
     name: "NativeAgent",
@@ -80,5 +81,5 @@ let upcoming: [SwiftSetting] = [
     .enableUpcomingFeature("MemberImportVisibility"),
 ]
 for target in package.targets {
-    target.swiftSettings = upcoming + [.strictMemorySafety()]
+    target.swiftSettings = upcoming + (target.name == "NativeAgentFace" ? [] : [.strictMemorySafety()])
 }

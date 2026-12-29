@@ -182,11 +182,7 @@ public struct CognitiveCapsulePresentationState: Sendable, Equatable {
     public var fingerprintFamily: String?
     public var owedSinceGap: Date?
     public var lastSessionBridgeAt: Date?
-    var lastSoundEchoNodeIds: Set<UUID> = []
-    public var soundRutSignature: String?
-    public var soundRutLastSurfacedAt: Date?
-    public var soundRutTurnsSinceSurfaced: Int
-    public var soundRutEarlyRepeatSpent: Bool
+    var shownHabits: Set<String> = []
     public var remindedOfLastSurfacedAt: Date?
     public var remindedOfTurnsSinceSurfaced: Int
     public var remindedOfSurfaced: [String: Date]
@@ -202,10 +198,6 @@ public struct CognitiveCapsulePresentationState: Sendable, Equatable {
         fingerprintFamily: String? = nil,
         owedSinceGap: Date? = nil,
         lastSessionBridgeAt: Date? = nil,
-        soundRutSignature: String? = nil,
-        soundRutLastSurfacedAt: Date? = nil,
-        soundRutTurnsSinceSurfaced: Int = 0,
-        soundRutEarlyRepeatSpent: Bool = false,
         remindedOfLastSurfacedAt: Date? = nil,
         remindedOfTurnsSinceSurfaced: Int = 0,
         remindedOfSurfaced: [String: Date] = [:],
@@ -214,10 +206,6 @@ public struct CognitiveCapsulePresentationState: Sendable, Equatable {
         self.fingerprintFamily = fingerprintFamily
         self.owedSinceGap = owedSinceGap
         self.lastSessionBridgeAt = lastSessionBridgeAt
-        self.soundRutSignature = soundRutSignature
-        self.soundRutLastSurfacedAt = soundRutLastSurfacedAt
-        self.soundRutTurnsSinceSurfaced = max(0, soundRutTurnsSinceSurfaced)
-        self.soundRutEarlyRepeatSpent = soundRutEarlyRepeatSpent
         self.remindedOfLastSurfacedAt = remindedOfLastSurfacedAt
         self.remindedOfTurnsSinceSurfaced = max(0, remindedOfTurnsSinceSurfaced)
         self.remindedOfSurfaced = remindedOfSurfaced
@@ -236,7 +224,6 @@ public struct CognitiveFrozenRead: Sendable, Equatable {
     public let associationMissingEndpointCount: Int
     public let affect: CognitiveAffectState
     public let mood: CognitiveMoodReading
-    public let soundLandingScores: [UUID: Double]
     public let capsulePresentationState: CognitiveCapsulePresentationState
     public let associationSuppressions: [CognitiveAssociationSuppression]
     public let cares: [CognitiveCare]
@@ -259,7 +246,6 @@ public struct CognitiveFrozenRead: Sendable, Equatable {
         associationMissingEndpointCount: Int,
         affect: CognitiveAffectState = CognitiveAffectState(),
         mood: CognitiveMoodReading = CognitiveMoodReading(valence: 0, basis: 0),
-        soundLandingScores: [UUID: Double] = [:],
         capsulePresentationState: CognitiveCapsulePresentationState = CognitiveCapsulePresentationState(),
         associationSuppressions: [CognitiveAssociationSuppression] = [],
         mindEpoch: UInt64 = 0,
@@ -283,7 +269,6 @@ public struct CognitiveFrozenRead: Sendable, Equatable {
         self.associationMissingEndpointCount = associationMissingEndpointCount
         self.affect = affect
         self.mood = mood
-        self.soundLandingScores = soundLandingScores
         self.capsulePresentationState = capsulePresentationState
         self.associationSuppressions = associationSuppressions
         self.cares = cares

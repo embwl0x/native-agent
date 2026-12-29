@@ -49,7 +49,8 @@ final class JobDoorOut: Sendable {
             switch outcome {
             case .finished: OrganPulse.record(organ, .worked, note: "finished the job")
             case .stopped(let why), .interrupted(let why): OrganPulse.record(organ, .stopped, note: String(why.prefix(300)))
-            case .failed(let why), .unknown(let why, _), .notSent(let why): OrganPulse.record(organ, .failed, note: String(why.prefix(300)))
+            case .unknown: OrganPulse.record(organ, .worked, note: "No confirmed result yet")
+            case .failed(let why), .notSent(let why): OrganPulse.record(organ, .failed, note: String(why.prefix(300)))
             }
         case .needsYou, .suspended, .answered, .deliverable, .stopUnconfirmed: break
         }

@@ -31,25 +31,17 @@ public enum ContextBudgetPolicy {
     static let referenceFloorTotalCharacters =
         22_000 + UserPicture.recallFloorRows * (UserPicture.recallFloorRowCharacters + memoryRowOverheadChars) + floorCapsuleChars
 
-    static let maximumMemoryBlockCharacters = 24_000
-    static let maximumRelevantCharacters = 24_000
     static let maximumCapsuleCharacters = 8_000
     static let maximumPacketCharacters = 32_000
     static let maximumPacketExpandedCharacters = 48_000
     static let maximumPacketPostMandatoryReserve = 40_000
 
-    static let maximumRowScale = 4.0
-
     static let memoryRowOverheadChars = 64
-
-    package static let wideRecallRowLimit = 12
-    static let wideRecallWindowTokens = 120_000
 
 
     package static let packetAtomExpandThresholdChars = 400
 
 
-    static let floorRelevantChars = 2_400
     static let floorCapsuleChars = 4_000
     static let floorPacketChars = 6_000
     static let floorPacketExpandedChars = 24_000
@@ -57,11 +49,9 @@ public enum ContextBudgetPolicy {
 
 
     public struct Resolved: Sendable {
-        public let relevantChars: Int
-
-        public let recallRowLimit: Int
-        public let memoryRowChars: Int
-        public let memoryBlockChars: Int
+        public let recallRowLimit = 3
+        public let memoryRowChars = UserPicture.recallFloorRowCharacters
+        public var memoryBlockChars: Int { recallRowLimit * (memoryRowChars + ContextBudgetPolicy.memoryRowOverheadChars) }
 
         public let capsuleChars: Int
 
@@ -118,28 +108,8 @@ public enum ContextBudgetPolicy {
     private static func deriveBudget(windowTokens: Int) -> Resolved {
         let allowance = derivedCharacterAllowance(windowTokens: windowTokens)
         let scale = max(1.0, Double(allowance) / Double(referenceFloorTotalCharacters))
-        let rowScale = min(scale, maximumRowScale)
-
-        let recallRowLimit = windowTokens >= wideRecallWindowTokens
-            ? wideRecallRowLimit
-            : UserPicture.recallFloorRows
-        let floorMemoryRowChars = UserPicture.recallFloorRowCharacters
-        let memoryRowChars = min(
-            grow(floorMemoryRowChars, rowScale),
-            max(
-                floorMemoryRowChars,
-                (maximumMemoryBlockCharacters / recallRowLimit) - memoryRowOverheadChars
-            )
-        )
 
         return Resolved(
-            relevantChars: min(maximumRelevantCharacters, grow(floorRelevantChars, scale)),
-            recallRowLimit: recallRowLimit,
-            memoryRowChars: memoryRowChars,
-            memoryBlockChars: min(
-                maximumMemoryBlockCharacters,
-                recallRowLimit * (memoryRowChars + memoryRowOverheadChars)
-            ),
             capsuleChars: min(maximumCapsuleCharacters, grow(floorCapsuleChars, scale)),
             packetChars: min(maximumPacketCharacters, grow(floorPacketChars, scale)),
             packetExpandedChars: min(
@@ -157,10 +127,6 @@ public enum ContextBudgetPolicy {
 
     private static func floorBudget(windowTokens: Int) -> Resolved {
         Resolved(
-            relevantChars: floorRelevantChars,
-            recallRowLimit: UserPicture.recallFloorRows,
-            memoryRowChars: UserPicture.recallFloorRowCharacters,
-            memoryBlockChars: UserPicture.recallFloorCharacters,
             capsuleChars: floorCapsuleChars,
             packetChars: floorPacketChars,
             packetExpandedChars: floorPacketExpandedChars,

@@ -114,21 +114,26 @@ public struct AgentJobStore: Sendable {
             let parts = name.split(separator: ".", omittingEmptySubsequences: false).map(String.init)
             guard let id = parts.first, AgentJob.isID(id), !live.contains(id),
                   parts == [id, "patch"] || (parts.count == 4 && parts[1].utf8.count == 64 && parts[2...] == ["report", "md"]) else { continue }
-            _ = unlink(files.appendingPathComponent(name).path)
+            _ = unsafe unlink(files.appendingPathComponent(name).path)
         }
     }
 
     func withdraw(_ id: String) throws {
-        try locked {
+        let removed: AgentJob? = try locked {
             var rows = try load()
-            rows.removeAll { $0.id == id && $0.state == .working && ($0.attempt?.sent == nil || $0.send != nil) }
+            guard let index = rows.firstIndex(where: { $0.id == id && $0.state == .working && ($0.attempt?.sent == nil || $0.send != nil) }),
+                  rows[index].messageStanding?.heard != true else { return nil }
+            let row = rows.remove(at: index)
             try save(rows)
+            return row
         }
+        if let removed, !removed.isOwn, let session = removed.commission.session { AgentMessageStanding.Moved.post(session) }
     }
 
     @discardableResult
     func update(_ id: String, _ change: (inout AgentJob) throws -> Void) throws -> AgentJob {
-        try locked {
+        var notify: String?
+        let updated: AgentJob = try locked {
             var rows = try load()
             guard let i = rows.firstIndex(where: { $0.id == id }) else { throw Failure(message: "Job \(id) is no longer in \(fileURL.path).") }
             let before = rows[i]
@@ -137,8 +142,14 @@ public struct AgentJobStore: Sendable {
             rows[i].updatedAt = Date()
             if rows[i].state.isTerminal, rows[i].endedAt == nil { rows[i].endedAt = rows[i].updatedAt }
             try save(rows)
+            if let session = rows[i].messageSession, !rows[i].isOwn,
+               before.messageStanding != rows[i].messageStanding || before.messageID != rows[i].messageID {
+                notify = session
+            }
             return rows[i]
         }
+        if let notify { AgentMessageStanding.Moved.post(notify) }
+        return updated
     }
 
     func reopen(_ id: String, _ change: (inout AgentJob) throws -> Bool) throws -> AgentJob? {
@@ -150,8 +161,9 @@ public struct AgentJobStore: Sendable {
             rows[i].updatedAt = Date()
             try save(rows)
             if let superseded, Self.isDigest(superseded), rows[i].report?.whole != superseded,
+               rows[i].attempt?.background?.findings?.values.contains(where: { $0.report.whole == superseded }) != true,
                rows[i].earlier?.contains(where: { $0.report?.whole == superseded }) != true {
-                _ = unlink(reportURL(id, superseded).path)
+                _ = unsafe unlink(reportURL(id, superseded).path)
             }
             return rows[i]
         }
@@ -162,8 +174,9 @@ public struct AgentJobStore: Sendable {
         let job = try update(id) {
             guard !$0.state.isTerminal else { return }
             change(&$0)
-            if $0.state.isTerminal, !told {
+            if $0.state.isTerminal {
                 $0.returnOwed = true
+                $0.returnTold = told ? true : nil
                 owesReturn = true
             }
         }
@@ -206,6 +219,7 @@ public struct AgentJobStore: Sendable {
             var rows = try load()
             guard let i = rows.firstIndex(where: { $0.id == id && $0.returnOwed == true && $0.returnOnce == once }) else { return }
             rows[i].returnOwed = nil
+            rows[i].returnTold = nil
             try save(rows)
         }
     }

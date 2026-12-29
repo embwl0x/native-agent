@@ -111,9 +111,6 @@ package enum ChatWorkspaceBinding {
                 + (more > 0 ? (shown.isEmpty ? "" : ", ") + "+\(more) more" : "") + suffix
         }
 
-        func modelVisibleCatalogToolNames(_ names: Set<String>) -> Set<String> {
-            ToolDispatcher.modelVisibleCatalogToolNames(names)
-        }
         func appAction(_ tool: String) -> String? { ToolNameAliases.appAction(tool) }
         func macIntegrationAccess(_ name: String) -> MacIntegrationAccess? {
             do { return try ToolDispatcher.integrationGate(tool: name, input: [:], turn: nil,

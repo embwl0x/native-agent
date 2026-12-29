@@ -10,6 +10,16 @@ public struct TelegramDestination: Sendable, Hashable {
         self.threadId = threadId
     }
 
+    var address: [(String, Int)] {
+        var address = [("chat_id", chatId)]
+        if let threadId { address.append(("message_thread_id", threadId)) }
+        return address
+    }
+
+    var fields: [String: JSONValue] {
+        Dictionary(uniqueKeysWithValues: address.map { ($0.0, JSONValue.int(Int64($0.1))) })
+    }
+
     public static func chat(_ chatId: Int) -> TelegramDestination {
         TelegramDestination(chatId: chatId)
     }

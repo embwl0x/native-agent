@@ -40,7 +40,7 @@ private enum LinkFailure: Error {
         let value = JSONValue.object(["detail": .string(detail), "remedy": remedy])
         guard let data = try? value.serializedData(pretty: false) else { return nil }
         FileHandle.standardError.write(data + Data([10]))
-        return try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+        return value.foundationObject as? [String: Any]
     }
 }
 
@@ -143,7 +143,7 @@ private enum BridgeHTTP {
         else { throw LinkFailure.response }
     }
 
-    static func post(_ payload: [String: Any], descriptor: BridgeDescriptor, caller: ContactCaller? = nil,
+    static func post(_ payload: [String: Any], descriptor: BridgeDescriptor, caller: ContactCaller? = nil, initialized: String? = nil,
                      forward: (@Sendable ([String: Any]) -> Void)? = nil) async throws -> [String: Any]? {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.connectionProxyDictionary = [:]
@@ -161,6 +161,7 @@ private enum BridgeHTTP {
         request.setValue("application/json, text/event-stream", forHTTPHeaderField: "Accept")
         request.setValue("2025-11-25", forHTTPHeaderField: "MCP-Protocol-Version")
         request.setValue("1", forHTTPHeaderField: "X-NativeAgent-Relay-SSE")
+        if let initialized { request.setValue(initialized, forHTTPHeaderField: ContactCaller.sessionHeader) }
         if let caller { request.setValue(caller.headerValue, forHTTPHeaderField: ContactCaller.header) }
         let bytes: URLSession.AsyncBytes
         let response: URLResponse
@@ -219,10 +220,6 @@ private enum BridgeHTTP {
 
 @main
 private struct NativeAgentLink {
-    static func exactUUID(_ value: String) -> Bool {
-        UUID(uuidString: value)?.uuidString.lowercased() == value.lowercased()
-    }
-
     static let usage = """
     nativeagent-link message <text> [--session id] [--request id] [--contact id]
     nativeagent-link reply --session id --request id [--offset n] [--artifact id] [--contact id]
@@ -230,9 +227,8 @@ private struct NativeAgentLink {
     nativeagent-link mcp
     nativeagent-link contacts
 
-    Connects to the running NativeAgent on this Mac. Message waits up to 25 s
-    for the reply; if it is still in progress it returns the enqueue
-    acknowledgement (status enqueued). Keep both IDs and use reply to recover.
+    Connects to the running NativeAgent on this Mac. Message returns when
+    queued. Keep session_id and request_id and use reply to read the answer.
     Never automatically resend an uncertain message. The mcp command relays
     newline-delimited MCP JSON-RPC over stdio; configure it as an MCP server command.
     """
@@ -272,7 +268,7 @@ private struct NativeAgentLink {
             var remaining = args.dropFirst()
             var arguments: [String: Any] = [:]
             if operation == "message" {
-                guard let text = remaining.first, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, text.utf8.count <= 64_000,
+                guard let text = remaining.first, BridgeCore.validMCPMessage(text),
                       !text.hasPrefix("--") else { throw LinkFailure.invalidArguments }
                 arguments["text"] = text
                 remaining.removeFirst()
@@ -284,22 +280,22 @@ private struct NativeAgentLink {
                 let key = remaining.removeFirst(), value = remaining.removeFirst()
                 guard seen.insert(key).inserted else { throw LinkFailure.invalidArguments }
                 switch key {
-                case "--session", "--request":
-                    if key == "--session" {
-                        guard value.hasPrefix("mcp-"), exactUUID(String(value.dropFirst(4))) else {
-                            throw LinkFailure.invalidArguments
-                        }
-                    } else if !exactUUID(value) { throw LinkFailure.invalidArguments }
-                    arguments[key == "--session" ? "session_id" : "request_id"] = value
+                case "--session":
+                    guard operation == "reply" ? BridgeCore.validReplyContext(value) : BridgeCore.validMCPSession(value) else {
+                        throw LinkFailure.invalidArguments
+                    }
+                    arguments["session_id"] = value
+                case "--request":
+                    guard BridgeCore.exactUUID(value) else { throw LinkFailure.invalidArguments }
+                    arguments["request_id"] = value
                 case "--contact":
-                    guard exactUUID(value), value == value.lowercased() else { throw LinkFailure.invalidArguments }
+                    guard BridgeCore.exactUUID(value), value == value.lowercased() else { throw LinkFailure.invalidArguments }
                     contact = value
                 case "--offset":
-                    guard operation == "reply", let offset = Int(value), offset >= 0 else { throw LinkFailure.invalidArguments }
+                    guard operation == "reply", let offset = Int(value) else { throw LinkFailure.invalidArguments }
                     arguments["offset"] = offset
                 case "--artifact":
-                    guard operation == "reply", value.utf8.count == 64,
-                          value.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }) else { throw LinkFailure.invalidArguments }
+                    guard operation == "reply", BridgeCore.validMCPArtifact(value) else { throw LinkFailure.invalidArguments }
                     arguments["artifact_id"] = value
                 default: throw LinkFailure.invalidArguments
                 }
@@ -308,12 +304,13 @@ private struct NativeAgentLink {
                 arguments["session_id"] = arguments["session_id"] ?? ("mcp-" + UUID().uuidString.lowercased())
                 arguments["request_id"] = arguments["request_id"] ?? UUID().uuidString
             }
-            guard let session = arguments["session_id"], let request = arguments["request_id"] else {
+            guard let session = arguments["session_id"] as? String, let request = arguments["request_id"] as? String,
+                  BridgeCore.mcpOffsets(artifact: arguments["artifact_id"] != nil).contains(arguments["offset"] as? Int ?? 0) else {
                 throw LinkFailure.invalidArguments
             }
-            recovery = ["session_id": session, "request_id": request,
-                        "read_with": ["command": "nativeagent-link", "arguments": ["reply", "--session", session, "--request", request]
-                            + (contact.map { ["--contact", $0] } ?? [])]]
+            let read = operation == "reply" ? args
+                : ["reply", "--session", session, "--request", request] + (contact.map { ["--contact", $0] } ?? [])
+            recovery = ["session_id": session, "request_id": request, "read_with": ["command": "nativeagent-link", "arguments": read]]
             let descriptor: BridgeDescriptor
             if let contact {
                 let credential = try GrokLinkCredential.read(peer: contact)
@@ -353,7 +350,7 @@ private struct NativeAgentLink {
 
     static func submitReply(peer: String) async {
         do {
-            guard exactUUID(peer), peer == peer.lowercased() else { throw LinkFailure.invalidArguments }
+            guard BridgeCore.exactUUID(peer), peer == peer.lowercased() else { throw LinkFailure.invalidArguments }
             let data = try readInput(STDIN_FILENO, limit: GrokReplyInput.maximumBytes, failure: .invalidArguments)
             let reply = try GrokReplyInput.parse(data)
             let credential = try GrokLinkCredential.read(peer: peer)
@@ -379,6 +376,7 @@ private struct NativeAgentLink {
             caller = nil
         }
         await withDiscardingTaskGroup { group in
+            var initialized: String?
             var line = Data()
             var discarding = false
             var buffer = [UInt8](repeating: 0, count: 4096)
@@ -400,7 +398,12 @@ private struct NativeAgentLink {
                     if end == rest.endIndex { break }
                     if !discarding && !line.isEmpty {
                         let request = line
-                        group.addTask { await relayOne(request, caller: caller) }
+                        if request.range(of: Data("initialize".utf8)) != nil,
+                           let rpc = try? JSONSerialization.jsonObject(with: request) as? [String: Any],
+                           rpc["method"] as? String == "initialize" {
+                            initialized = (rpc["params"] as? [String: Any]).flatMap(ContactCaller.sessionHint)
+                        }
+                        group.addTask { [initialized] in await relayOne(request, caller: caller, initialized: initialized) }
                     }
                     discarding = false
                     line.removeAll(keepingCapacity: true)
@@ -410,14 +413,14 @@ private struct NativeAgentLink {
         }
     }
 
-    private static func relayOne(_ request: Data, caller: ContactCaller?) async {
+    private static func relayOne(_ request: Data, caller: ContactCaller?, initialized: String?) async {
         guard let payload = try? JSONSerialization.jsonObject(with: request) as? [String: Any] else {
             output(["jsonrpc": "2.0", "id": NSNull(), "error": ["code": -32700, "message": "Invalid JSON object"]])
             return
         }
         let id = payload["id"]
         do {
-            let response = try await id == nil ? postToBridge(payload, caller: caller) : postWhenBridgeReturns(payload, caller: caller)
+            let response = try await id == nil ? postToBridge(payload, caller: caller, initialized: initialized) : postWhenBridgeReturns(payload, caller: caller, initialized: initialized)
             if let id {
                 guard let response, response["jsonrpc"] as? String == "2.0",
                       let responseID = response["id"] as? NSObject,
@@ -441,18 +444,18 @@ private struct NativeAgentLink {
         }
     }
 
-    private static func postToBridge(_ payload: [String: Any], caller: ContactCaller?) async throws -> [String: Any]? {
-        try await BridgeHTTP.post(payload, descriptor: BridgeDescriptor.load(), caller: caller, forward: { output($0) })
+    private static func postToBridge(_ payload: [String: Any], caller: ContactCaller?, initialized: String?) async throws -> [String: Any]? {
+        try await BridgeHTTP.post(payload, descriptor: BridgeDescriptor.load(), caller: caller, initialized: initialized, forward: { output($0) })
     }
 
-    private static func postWhenBridgeReturns(_ payload: [String: Any], caller: ContactCaller?) async throws -> [String: Any]? {
-        do { return try await postToBridge(payload, caller: caller) } catch LinkFailure.bridgeAbsent {}
+    private static func postWhenBridgeReturns(_ payload: [String: Any], caller: ContactCaller?, initialized: String?) async throws -> [String: Any]? {
+        do { return try await postToBridge(payload, caller: caller, initialized: initialized) } catch LinkFailure.bridgeAbsent {}
         let changes = FileChangeEvents(paths: [URL(fileURLWithPath: BridgeDescriptor.path)])
         let budget: Duration = payload["method"] as? String == "initialize" ? .seconds(20) : .seconds(30)
         let deadline = Task { try? await Task.sleep(for: budget); changes.cancel() }
         defer { deadline.cancel(); changes.cancel() }
         for await _ in changes.stream {
-            do { return try await postToBridge(payload, caller: caller) } catch LinkFailure.bridgeAbsent {}
+            do { return try await postToBridge(payload, caller: caller, initialized: initialized) } catch LinkFailure.bridgeAbsent {}
         }
         throw LinkFailure.bridgeAbsent
     }

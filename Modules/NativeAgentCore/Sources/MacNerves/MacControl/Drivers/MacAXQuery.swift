@@ -164,15 +164,15 @@ package struct MacAXQuery: Sendable {
                     : snapshot.truncationReasons.first ?? "redaction_coverage_unavailable"
                 return Self.status("withheld", reason, truncated: true)
             }
+            lazy var captions = MacScreenViewTextRedaction.nodeSecretContext(snapshot.nodes)
             guard let root = snapshot.nodes.first, let frame = root.attributes.frame,
                   [frame.x, frame.y, frame.w, frame.h].allSatisfy(\.isFinite), frame.w > 0, frame.h > 0,
                   let masks = MacScreenViewTextRedaction.secretFrames(nodes: snapshot.nodes,
-                    geometry: MacScreenViewGeometry(bounds: frame, pixelWidth: 1, pixelHeight: 1), deadline: deadline, strict: true, context: context)
+                    geometry: MacScreenViewGeometry(bounds: frame, pixelWidth: 1, pixelHeight: 1), deadline: deadline, strict: true, context: context, captions: captions)
             else { return Self.status("withheld", "redaction_coverage_unavailable") }
             if let watched, !MacAXWindowIdentity.rectsMatch(frame, watched.window) {
                 return Self.status("withheld", "watch_window_unverified")
             }
-            let captions = MacScreenViewTextRedaction.nodeSecretContext(snapshot.nodes)
             let strictMasks = masks + (watched.map { Array($0.masks) } ?? [])
             func legend(_ node: MacAXNode, cap: Int, scrub: (String) -> String) -> [String: JSONValue] {
                 MacScreenViewTextRedaction.redactedNodeFields(node, valueChars: cap, context: captions,

@@ -50,11 +50,16 @@ enum MobileNotificationRouting {
             throw NSError(domain: "NativeAgentNotification", code: 2,
                 userInfo: [NSLocalizedDescriptionKey: "The alert's letter is not in the conversation."])
         }
+        return (try routed(envelope, pairing: pairing, metadata: metadata, sound: content.sound), pairing)
+    }
+
+    static func routed(_ envelope: BridgeMessage, pairing: String, metadata: [String: String],
+                       sound: UNNotificationSound? = nil) throws -> UNMutableNotificationContent {
         let alert = PhoneAlert(name: CommunicationNotification.name(for: pairing), letter: envelope)
         let copy = UNMutableNotificationContent()
         copy.userInfo[BridgeMessage.notificationPairingKey] = pairing
         copy.userInfo["notificationSentAt"] = envelope.timestamp.timeIntervalSince1970
-        copy.sound = content.sound
+        copy.sound = sound
         copy.title = alert.title
         copy.body = alert.body
         copy.categoryIdentifier = noteCategory
@@ -74,10 +79,10 @@ enum MobileNotificationRouting {
             copy.userInfo[replyEnvelopeKey] = try replyEnvelope(envelope)
             copy.categoryIdentifier = messageCategory
         }
-        return (copy, pairing)
+        return copy
     }
 
-    private static func letter(_ id: String, pairing: String, container: String) async throws -> BridgeMessage? {
+    static func letter(_ id: String, pairing: String, container: String) async throws -> BridgeMessage? {
         let transport = try DeviceSyncTransportResolver.makeCloudKitTransport(role: .ios, containerIdentifier: container)
         let zone = ZoneName.zone(fingerprint: pairing)
         guard let letter = try await transport.zoneThing(ZoneName.letter(id), in: zone) else { return nil }

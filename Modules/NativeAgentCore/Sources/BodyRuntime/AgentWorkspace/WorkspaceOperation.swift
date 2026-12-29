@@ -23,7 +23,6 @@ package struct AgentWorkspacePeer: Sendable {
 package protocol AgentWorkspaceToolPort: Sendable {
     func readout(_ input: JSONValue, dataRoot: URL) async throws -> JSONValue
     func readoutFace(_ input: JSONValue, dataRoot: URL) async -> PartCallResult<PartFace>
-    func modelVisibleCatalogToolNames(_ names: Set<String>) -> Set<String>
     func appAction(_ tool: String) -> String?
     func macIntegrationAccess(_ name: String) -> MacIntegrationAccess?
     func readTrust(_ sources: [String], dataRoot: URL) -> PeerDataTaint.TrustRead

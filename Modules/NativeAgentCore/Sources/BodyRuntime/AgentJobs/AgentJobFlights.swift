@@ -24,7 +24,7 @@ actor AgentJobFlights {
     private var landed: Set<Key> = []
     private var changingWatch: Set<Key> = []
     private var leaving: Set<URL> = []
-    enum Change: Sendable { case job, user, elapsed }
+    enum Change: Sendable { case job, gap(String), user, elapsed }
     private var waits: [UUID: (keys: Set<Key>, landed: AsyncStream<Change>.Continuation)] = [:]
 
     enum Reopening: Sendable { case flew, flying, refused }
@@ -88,7 +88,7 @@ actor AgentJobFlights {
 
     func unattended(_ job: AgentJob, dataRoot: URL) -> Bool {
         let key = Key(root: dataRoot.standardizedFileURL, id: job.id)
-        return job.state == .working && flights[key] == nil && (landed.contains(key) || job.startedAt < AbandonedTurnReconciler.processEpoch)
+        return job.state == .working && job.attempt?.sight == nil && flights[key] == nil && (landed.contains(key) || job.startedAt < AbandonedTurnReconciler.processEpoch)
     }
 
     func unboard(_ id: String, dataRoot: URL) { land(Key(root: dataRoot.standardizedFileURL, id: id)) }
@@ -141,10 +141,11 @@ actor AgentJobFlights {
         if pickupBy != nil { ReplyRecovery.PickupChanged(root: source.root).post() }
     }
 
-    func refreshCodex(_ id: String, source: CodexSessions.Source) {
+    func refreshCodex(_ id: String, source: CodexSessions.Source) -> Bool {
         guard let watch = flights[Key(root: source.root.standardizedFileURL, id: id)]?.observation,
-              watch.source == source else { return }
+              watch.source == source else { return false }
         watch.refresh()
+        return true
     }
 
     func pickedUp(_ id: String, root: URL) {
@@ -176,9 +177,9 @@ actor AgentJobFlights {
         return Set(held.keys.compactMap { flights[$0] == nil ? nil : $0.id })
     }
 
-    func changed(_ id: String, dataRoot: URL) {
+    func changed(_ id: String, dataRoot: URL, change: Change = .job) {
         let key = Key(root: dataRoot.standardizedFileURL, id: id)
-        for held in waits.values where held.keys.contains(key) { held.landed.yield(.job) }
+        for held in waits.values where held.keys.contains(key) { held.landed.yield(change) }
     }
 
     func leave(_ wait: UUID) {

@@ -35,7 +35,7 @@ extension iCloudBridge {
         let attachments: [MultimodalAttachment]?
     }
 
-    nonisolated static func chatKey(_ messageID: String) -> String { MacSyncSnapshotIntegrity.digest(Data(messageID.utf8)) }
+    nonisolated static func chatKey(_ messageID: String) -> String { SHA256Hex.of(utf8: messageID) }
 
     nonisolated static func holdingChat<Value: Sendable>(_ messageID: String, dataRoot: URL,
                                                          _ body: @Sendable () async throws -> Value) async throws -> Value {
@@ -76,7 +76,7 @@ extension iCloudBridge {
     }
 
     nonisolated static func bodyDigest(_ message: BridgeMessage) throws -> String {
-        MacSyncSnapshotIntegrity.digest(try message.canonicalBodyForSigning())
+        SHA256Hex.of(try message.canonicalBodyForSigning())
     }
 
     nonisolated private static func chatRecord(_ row: Asked.Kept) throws -> ChatRecord {

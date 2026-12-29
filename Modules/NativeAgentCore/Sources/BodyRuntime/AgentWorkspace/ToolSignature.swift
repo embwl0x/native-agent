@@ -4,8 +4,8 @@ import PersistenceCore
 // Blueprint: | `ToolSignature.swift` | `call`, `doorArgs`: checked argument shapes |
 
 public enum ToolSignature {
-    private static func properties(_ data: Data) throws -> (props: [String: [String: Any]], required: Set<String>) {
-        guard let raw = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+    private static func properties(_ schema: Any) throws -> (props: [String: [String: Any]], required: Set<String>) {
+        guard let raw = schema as? [String: Any] else {
             throw ToolFailureError("The action's parameter schema is not an object. Repair its schema before reading its arguments or running it.",
                 effects: .none, code: "tool_schema_unavailable")
         }
@@ -61,6 +61,7 @@ public enum ToolSignature {
     }
 
     private static func shape(_ property: [String: Any], depth: Int = 0) -> String {
+        if let form = property["doorForm"] as? String { return form }
         if let kind = property[ThingArgument.mark] as? String {
             let forms = property["anyOf"] as? [[String: Any]] ?? []
             return forms.contains { type($0) == "array" } ? kind + "|[" + kind + "]" : kind
@@ -97,7 +98,11 @@ public enum ToolSignature {
     }
 
     public static func call(_ name: String, _ parametersJSON: Data) throws -> String {
-        let (props, required) = try properties(parametersJSON)
+        try call(name, schema: JSONSerialization.jsonObject(with: parametersJSON))
+    }
+
+    static func call(_ name: String, schema: Any) throws -> String {
+        let (props, required) = try properties(schema)
         let parts = ordered(props, required).map { key -> String in
             let property = props[key] ?? [:]
             let mark = required.contains(key) ? "*" : ""
@@ -110,7 +115,11 @@ public enum ToolSignature {
     }
 
     public static func doorArgs(_ parametersJSON: Data) throws -> [String] {
-        let (props, required) = try properties(parametersJSON)
+        try doorArgs(schema: JSONSerialization.jsonObject(with: parametersJSON))
+    }
+
+    static func doorArgs(schema: Any) throws -> [String] {
+        let (props, required) = try properties(schema)
         return ordered(props, required).map { key in
             let property = props[key] ?? [:]
             let nullable = (property["type"] as? [String])?.contains("null") == true
@@ -179,13 +188,17 @@ public enum ToolSignature {
     }
 
     public static func argumentNames(_ parametersJSON: Data) throws -> (required: [String], optional: [String]) {
-        let (props, required) = try properties(parametersJSON)
+        try argumentNames(schema: JSONSerialization.jsonObject(with: parametersJSON))
+    }
+
+    static func argumentNames(schema: Any) throws -> (required: [String], optional: [String]) {
+        let (props, required) = try properties(schema)
         let all = ordered(props, required)
         return (all.filter(required.contains), all.filter { !required.contains($0) })
     }
 
     public static func params(_ parametersJSON: Data, limit: Int = 90) throws -> [String] {
-        let (props, required) = try properties(parametersJSON)
+        let (props, required) = try properties(JSONSerialization.jsonObject(with: parametersJSON))
         return ordered(props, required).compactMap { key in
             guard let about = (props[key]?["description"] as? String)?
                 .replacingOccurrences(of: "\n", with: " ")

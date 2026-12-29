@@ -39,12 +39,13 @@ public enum FaceKey: Hashable, Sendable, Codable {
     case contextReceipt(session: String)
     case macControl
     case voice(UUID)
+    case readAloud
     case unsentSpeech
     case microphone
 
     fileprivate var isLive: Bool {
         switch self {
-        case .turns, .voice, .microphone, .macControl: true
+        case .turns, .voice, .readAloud, .microphone, .macControl: true
         default: turnSession != nil
         }
     }

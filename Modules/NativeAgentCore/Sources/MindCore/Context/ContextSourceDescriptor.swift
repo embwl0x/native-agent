@@ -4,6 +4,7 @@ import PersistenceCore
 
 public struct ContextEntity: Codable, Equatable, Hashable, Sendable {
     public static let actKind = "act"
+    public static let exchangeKind = "lived_exchange"
     public let kind: String
     public let id: String
     public let label: String

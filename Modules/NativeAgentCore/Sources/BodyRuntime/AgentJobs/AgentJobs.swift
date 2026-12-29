@@ -28,13 +28,13 @@ public enum AgentJobs {
         catch { return refused("invalid_args", error.localizedDescription, path: "destination") }
         let codexThread: String?
         if let value = input["codex_thread"] {
-            guard to.lowercased() != AgentJob.own, let thread = CodexSessions.identifier(value) else {
+            guard to.lowercased() != AgentJob.own, let thread = SessionStory.identifier(value) else {
                 return refused("invalid_thread", "Use a Codex contact and the full UUID from codex.sessions.", path: "codex_thread")
             }
             codexThread = thread
         } else { codexThread = nil }
         if to.lowercased() == AgentJob.own, let given = input["continue"], given != .null {
-            return try await carryOn(input, brief: brief, verified: verified, turn: turn, limits: limits, service: service, register: register)
+            return try await carryOn(input, brief: brief, verified: verified, surface: surface, turn: turn, limits: limits, service: service, register: register)
         }
         if to.lowercased() == AgentJob.own {
             return try await line(input, destination: destination, brief: brief, session: session, verified: verified, surface: surface, turn: turn, limits: limits,
@@ -93,7 +93,8 @@ public enum AgentJobs {
             }
         }
         let job = contactJob(id: id, life: life, peer: peer, brief: brief, limits: limits,
-            commission: .init(session: session, surface: surface, origin: origin, turn: turn?.id, ownWork: turn?.ownWork), envelope: envelope,
+            commission: .init(session: session, surface: surface, origin: origin, turn: turn?.id, ownWork: turn?.ownWork,
+                reply: Happening.replyAddress(turn?.replyRoute?.stringFields, surface: surface)), envelope: envelope,
             place: place, worktree: worktree, done: done, desk: desk ?? prior?.desk, codexThread: codexThread,
             destination: destination ?? prior?.destination, follows: turn.flatMap { turn in prior.map { following($0, turn: turn) } }, attempt: .init(words: brief))
         let store = service.store
@@ -124,7 +125,9 @@ public enum AgentJobs {
                 "agent": .string(job.agent), "name": .string(peer.name), "detail": .string(words)])
         }
         turn?.openedJob(job.id)
-        var entry = view(job, jobs: nil, dataRoot: dataRoot)
+        let current = try store.job(job.id)
+        var entry = view(current, jobs: nil, dataRoot: dataRoot, reading: turn)
+        entry.messageFacts = current.messageFacts
         if let prior {
             prior.observed(by: turn)
             entry.continues = prior.returnOnce
@@ -133,14 +136,14 @@ public enum AgentJobs {
                 that session's conversation did not. words_sent in agent.read is exactly what it was given.
                 """ : "This is a new turn in the same chat, which holds what was said there before."
         }
-        var receipt: [String: JSONValue] = ["completed": .bool(false)]
+        var receipt: [String: JSONValue] = ["completed": .bool(current.state.isTerminal)]
         if codexThread != nil {
             entry.detail = "Codex must open this chat. The result returns automatically."
             return try entry.answer(status: "accepted", receipt)
         }
-        if runner is A2AJobDoor { receipt["sent"] = .bool(true) }
+        if runner is A2AJobDoor, current.messageStanding?.heard == true { receipt["sent"] = .bool(true) }
         let helper = (try? SessionConversation.checkedIsHelper(session, dataRoot: dataRoot, includingArchived: true)) == true
-        entry.detail = "\(peer.name) took it. The result returns " + (helper ? "to my thoughts." : "here automatically.")
+        entry.detail = current.messageWord + ". The result returns " + (helper ? "to my thoughts." : "here automatically.")
         return try entry.answer(status: "accepted", receipt)
     }
 
@@ -193,6 +196,7 @@ public enum AgentJobs {
                 limits: (steering.sources, steering.elevated, turn.fileAccessCeiling), commission: commission,
                 envelope: .init(writes: false, network: false, folder: nil), done: terms.done, desk: terms.desk ?? prior?.desk, send: send,
                 destination: terms.destination ?? prior?.destination, follows: prior.map { following($0, turn: turn) }, attempt: .init(words: text, id: id))
+            job.commission.reply = Happening.replyAddress(turn.replyRoute?.stringFields, surface: commission.surface)
             job.checkout = checkout
             job.attempt?.relay = relay
             try await AgentJobStore(dataRoot: root).insert(job)
@@ -203,6 +207,7 @@ public enum AgentJobs {
     static func sent(_ job: AgentJob, prior: AgentJob?, accepted: Bool, turn: Turn, root: URL) -> JobEntry {
         turn.openedJob(job.id)
         var entry = JobEntry(named: job, state: job.progressState)
+        entry.messageFacts = job.messageFacts
         entry.destination = job.destination
         entry.desk = job.desk
         entry.done = job.done
@@ -247,7 +252,8 @@ public enum AgentJobs {
         var made = AgentJob(id: "job-" + UUID().uuidString.lowercased(), lifeID: life, contact: AgentJob.own, name: "your line", brief: brief,
             instructions: shape.instructions, peers: peers.isEmpty ? nil : peers, fileAccess: limits.fileAccess,
             place: nil, worktree: nil, envelope: .init(writes: false, network: false, folder: nil), done: done,
-            desk: desk?.isEmpty == false ? desk : nil, state: .working, deliverables: [], commission: .init(session: session, surface: surface, turn: turn?.id, ownWork: turn?.ownWork),
+            desk: desk?.isEmpty == false ? desk : nil, state: .working, deliverables: [], commission: .init(session: session, surface: surface, turn: turn?.id, ownWork: turn?.ownWork,
+                reply: Happening.replyAddress(turn?.replyRoute?.stringFields, surface: surface)),
             startedAt: now, updatedAt: now)
         made.destination = destination
         made.helper = shape.helper
@@ -280,9 +286,8 @@ public enum AgentJobs {
     }
 
     static func contacts(_ name: String, in peers: [AgentPeerContact]) -> [AgentPeerContact] {
-        let key = name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return peers.filter { "peer:" + $0.id == key || $0.id == key || $0.name.lowercased() == key
-            || ($0.handles ?? []).contains { $0.lowercased() == key } }
+        let name = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        return peers.filter { $0.isCalled(name) }
     }
 
     static func start(_ job: AgentJob, peer: AgentPeerContact, dataRoot: URL, elevated: [String] = []) async throws -> JobStart {

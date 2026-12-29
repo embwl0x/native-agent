@@ -6,6 +6,7 @@ public struct PhonePlaceEvent: Codable, Sendable, Identifiable, Equatable {
     public enum Transition: String, Codable, Sendable { case arrived, left, at }
     public static let messageKind = "phone_place_event"
     public let id: String
+    public var device: String?
     public let placeID: String
     public let name: String
     public let transition: Transition

@@ -62,7 +62,7 @@ struct ResearchView: View {
                     message: "I haven't confirmed that this search finished. The results shown are from my last completed search.",
                     cause: nil, effects: .unknown))
             }
-            guard submission.action == "search", submission.expectedCall == PartFace.Call("research.search"),
+            guard submission.action == "search", submission.expectedCall.matches(PartFace.Call("research.search")),
                   let values = submission.values, case .string(let query)? = values["query"] else {
                 return .interrupted(WireFailure(code: "research_form_invalid",
                     message: "The research query is missing. Open Research again.", cause: nil, effects: .none))

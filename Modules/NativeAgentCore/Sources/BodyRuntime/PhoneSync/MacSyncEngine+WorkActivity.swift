@@ -110,15 +110,22 @@ extension MacSyncEngine {
                 experiences = []
                 unavailable = error.localizedDescription
             }
-            let rows = await MobileSnapshotBuilder.shared.build {
-                Array(experiences.compactMap(Self.activity).sorted {
+            guard let pairing = try await sync.storage.perform({ try PairingSecret.existingSecretBase64() }) else { return }
+            var snapshot = await MobileSnapshotBuilder.shared.build {
+                let rows = experiences.compactMap(Self.activity).sorted {
                     if $0.content.updatedAt != $1.content.updatedAt { return $0.content.updatedAt > $1.content.updatedAt }
                     return $0.id < $1.id
-                }.prefix(64))
+                }.prefix(64)
+                let ids = Set(rows.map(\.id))
+                var snapshot = MobileWorkActivitySnapshot(activities: Array(rows), pairingFingerprint: SHA256Hex.of(utf8: pairing))
+                snapshot.experiences = experiences.filter { ids.contains("turn:" + $0.id) }.map { source in
+                    let matches = Set(source.evidence.filter { $0.source == "correlation" || $0.source == "run" })
+                    var match = Experience(id: source.id, kind: source.kind, evidence: matches.sorted { ($0.source, $0.id) < ($1.source, $1.id) })
+                    match.at = source.at
+                    return match
+                }.sorted { $0.id < $1.id }
+                return snapshot
             }
-            guard let pairing = try await sync.storage.perform({ try PairingSecret.existingSecretBase64() }) else { return }
-            var snapshot = MobileWorkActivitySnapshot(activities: rows, pairingFingerprint: SHA256Hex.of(utf8: pairing))
-            snapshot.experiences = await MobileSnapshotBuilder.shared.build { experiences.map(\.mobile) }
             snapshot.unavailable = unavailable
             snapshot.turnSessions = try await sync.owner.turnSessionsFace()
             var changed: [String: SnapshotCommit] = [:]

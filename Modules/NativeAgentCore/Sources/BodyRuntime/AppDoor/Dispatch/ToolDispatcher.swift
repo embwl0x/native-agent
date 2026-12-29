@@ -70,20 +70,14 @@ public struct ToolDispatcher: ToolDispatchClient {
 
     init(runtime: ActionRuntime, appTools: AppToolExecutor?, appEnvironment: AppActionEnvironment? = nil) {
         self.appEnvironment = appEnvironment
-        let descriptors = appTools?.descriptors ?? []
-        precondition(Set(descriptors.map(\.name)).isDisjoint(with: Self.nativeCanonicalToolNames),
-                     "Contributed tools must not shadow Core tools; declare replacements instead.")
-        let replacements = appTools?.replacesCoreTools ?? []
-        precondition(replacements.isSubset(of: Self.nativeCanonicalToolNames), "Only registered Core tools can be replaced.")
-        self.executorDescriptors = Dictionary(uniqueKeysWithValues:
-            (descriptors + replacements.compactMap { Self.nativeToolDescriptors[$0] }).map { ($0.name, $0) })
+        self.executorDescriptors = appTools == nil ? [:] : AppToolExecutor.sharedDescriptorsByName
         self.runtime = runtime
         self.appTools = appTools
     }
 
     public func listAvailableToolSchemas(named names: Set<String>, turn: Turn?, surface: String) async throws -> [LLMToolSchema] {
         if names == ["app"] {
-            return try await handSchemas(turn: turn, surface: surface).filter { names.contains($0.name) }
+            return try await handSchemas(turn: turn, surface: surface) { _ in AppToolExecutor.Hand.door() }
         }
         return try await catalogSnapshot(turn: turn, includeSchemas: true, schemaNames: names, surface: surface).schemas
     }
@@ -113,7 +107,7 @@ public struct ToolDispatcher: ToolDispatchClient {
         if includeSchemas {
             let registry = try Self.authoredTools(records: records, named: schemaNames).filter { $0.answer == nil }.map(\.schema)
             let combined = builtIn.map { executorDescriptors[$0.name]?.schema ?? $0 } + registry
-            let hand = try await handSchemas(turn: turn, surface: surface, access: access, activity: activity)
+            let hand = try await handSchemas(turn: turn, surface: surface, access: access, activity: activity) { $0.modelSchemas }
             schemas = withContributedSchemas(usesCanonicalBody
                 ? combined
                 : combined.filter { !Self.canonicalBodyOnlyToolNames.contains($0.name) }, hand: hand, named: schemaNames)
@@ -131,9 +125,10 @@ public struct ToolDispatcher: ToolDispatchClient {
         }
     }
 
-    func handSchemas(turn: Turn?, surface: String, access: FullMacToolAccess? = nil, activity: Bool? = nil) async throws -> [LLMToolSchema] {
+    private func handSchemas(turn: Turn?, surface: String, access: FullMacToolAccess? = nil, activity: Bool? = nil,
+                             draw: (AppToolExecutor) -> [LLMToolSchema]) async throws -> [LLMToolSchema] {
         guard let appTools else { return [] }
-        let schemas = appTools.modelSchemas
+        let schemas = draw(appTools)
         guard let pending = AppToolExecutor.Hand.pending else { return schemas }
         let now: (access: FullMacToolAccess, activity: Bool)
         if let access, let activity { now = (access, activity) } else {
@@ -142,14 +137,13 @@ public struct ToolDispatcher: ToolDispatchClient {
         let offered = pending.filter { tool in
             ActionCatalog.current.tools[tool].map { Self.offers($0.availability, access: now.access, activity: now.activity) } ?? false
         }
-        return AppToolExecutor.Hand.settle(pending, offered: offered) ? schemas : appTools.modelSchemas
+        return AppToolExecutor.Hand.settle(pending, offered: offered) ? schemas : draw(appTools)
     }
 
     private func withContributedSchemas(_ native: [LLMToolSchema], hand: [LLMToolSchema], named names: Set<String>?) -> [LLMToolSchema] {
         guard appTools != nil else { return native }
         precondition(!native.contains { contributes($0.name) }, "Tool ownership collision in catalog.")
         return native + hand.filter { contributes($0.name) && names?.contains($0.name) != false }
-            .sorted { $0.name < $1.name }
     }
 
     func contributes(_ name: String) -> Bool {
@@ -188,20 +182,8 @@ public struct ToolDispatcher: ToolDispatchClient {
             && CanonicalToolNameDispatcher.canonical(id) == id
     }
 
-    package static func authoredTools(dataRoot: URL) -> [AuthoredTool] {
-        switch checkedAuthoredTools(dataRoot: dataRoot) {
-        case .success(let tools): return tools
-        case .failure: return []
-        }
-    }
-
-    package static func checkedAuthoredTools(dataRoot: URL) -> Result<[AuthoredTool], any Error> {
-        checkedAuthoredCatalog(dataRoot: dataRoot).map(\.tools)
-    }
-
     package struct AuthoredCatalog: Sendable {
         package let tools: [AuthoredTool]
-        package let aliases: [String: String]
         let hands: [String: Hand]
     }
 
@@ -226,10 +208,8 @@ public struct ToolDispatcher: ToolDispatchClient {
         if let memo = authoredToolsMemo.withLock({ $0 }), memo.key == key { return .success(memo.catalog) }
         return authoredRegistry(dataRoot: dataRoot, snapshot: snapshot).flatMap { records in
             Result {
-                var aliases: [String: String] = [:]
-                for record in records { aliases[record.id] = record.id }
-                let catalog = try AuthoredCatalog(tools: authoredTools(records: records), aliases: aliases,
-                    hands: Hand.standing(offered(records)))
+                let admitted = offered(records)
+                let catalog = try AuthoredCatalog(tools: authoredTools(admitted: admitted), hands: Hand.standing(admitted))
                 let clean = try snapshot?.isClean ?? store.inventory().damaged.isEmpty
                 if clean {
                     try store.publishCatalogProjection(revision: revision) {
@@ -264,8 +244,12 @@ public struct ToolDispatcher: ToolDispatchClient {
     }
 
     static func authoredTools(records: [ToolRecord], named names: Set<String>? = nil) throws -> [AuthoredTool] {
+        try authoredTools(admitted: offered(records, named: names))
+    }
+
+    private static func authoredTools(admitted: [ToolRecord]) throws -> [AuthoredTool] {
         var tools: [AuthoredTool] = []
-        for row in offered(records, named: names) {
+        for row in admitted {
             let id = row.id
             guard case .object(let schemaObject)? = row.fields["inputSchema"], schemaObject["type"] == .string("object") else {
                 throw ToolFailureError("The admitted ability \(id) has no valid object inputSchema.", effects: .none,

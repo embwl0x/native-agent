@@ -66,18 +66,6 @@ private struct AliveRowInset: ViewModifier {
     }
 }
 
-struct AliveDivider: View {
-    @Environment(\.aliveInList) private var inList
-
-    var body: some View {
-        if !inList {
-            Rectangle().fill(AlivePalette.hairline).frame(height: NativeAgentMobileTheme.Layout.hairline)
-                .padding(.leading, AliveMetrics.rowInsetH)
-                .accessibilityHidden(true)
-        }
-    }
-}
-
 struct AliveFootnote: View {
     let text: String
     init(_ text: String) { self.text = text }

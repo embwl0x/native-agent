@@ -6,48 +6,8 @@ import PersistenceCore
 
 public actor PartFaces {
     public typealias Call = @Sendable (_ id: String, _ input: JSONValue, _ version: String) async -> PartCallResult<PartFace>
-    public typealias Run = @Sendable (_ call: PartFace.Call, _ tap: Tap) async throws -> FaceActOutcome
-    public struct Tap: Sendable, Equatable {
-        public let page: String
-        public let row: String
-        public let action: String
-        public let door: String
-        public let device: String?
-        public let chat: String?
-        public let decided: Bool
-        public let renderer: UUID?
-        public let inHand: InHand?
-        public let shown: ShownRequest?
-        public let showing: String?
-        public init(page: String, row: String, action: String, door: String, device: String?, chat: String?, decided: Bool, renderer: UUID? = nil,
-                    inHand: InHand? = nil, shown: ShownRequest? = nil, showing: String? = nil) {
-            self.page = page; self.row = row; self.action = action; self.door = door; self.device = device; self.chat = chat
-            self.decided = decided
-            self.renderer = renderer
-            self.inHand = inHand
-            self.shown = shown
-            self.showing = showing
-        }
-    }
     private(set) var run: Run?
-    public struct Mark: Sendable {
-        public let carries: Bool
-        public let looks: Bool
-        public let grants: Bool
-        public init(carries: Bool, looks: Bool, grants: Bool) { self.carries = carries; self.looks = looks; self.grants = grants }
-    }
-    public typealias Authority = @Sendable (PartFace.Call) -> Mark
     private(set) var authority: Authority?
-    struct UndoKey: Hashable {
-        let page: String; let row: String; let door: String; let device: String?; let renderer: UUID?
-    }
-    struct Inverse {
-        let operation: UUID
-        let call: PartFace.Call
-        let tap: Tap
-        let part: String
-        let version: String?
-    }
     var inverses: [UndoKey: Inverse] = [:]
     var acts = FaceActLedger<FaceActOutcome>()
 
@@ -571,8 +531,8 @@ public actor PartFaces {
         let recovering = catalog?.failure != nil
         let changed = Set(own.keys).union(claimed.keys).filter { own[$0] != claimed[$0] || recovering }
         publishCatalog(.init(claims: claimed))
+        if !changed.isEmpty { inverses = inverses.filter { !changed.contains($0.key.page) } }
         for page in changed {
-            inverses = inverses.filter { $0.key.page != page }
             refreshes.removeValue(forKey: page)?.cancel()
             gate(page).write {
                 drawnFrom.removeValue(forKey: page)
@@ -656,29 +616,15 @@ public actor PartFaces {
 
     public func runs(_ run: @escaping Run) { self.run = run }
 
-    public typealias DemandRead = @Sendable (PartFace.Call) async throws -> JSONValue
     var demandRead: DemandRead?
     var documentProjection: Call?
 
-    public typealias Body = @MainActor @Sendable (_ item: String) async throws -> String
     var bodies: [String: Body] = [:]
     var bodyClaims: [String: @Sendable (String) async throws -> Bool] = [:]
 
-
-    public typealias Item = @Sendable (_ item: String, _ request: FaceReadRequest) async throws -> PartFace
-    package typealias SourcedItem = @Sendable (_ item: String, _ request: FaceReadRequest) async throws
-        -> (face: PartFace, sources: [String: [String]])
     var items: [String: SourcedItem] = [:]
     var itemClaims: [String: @Sendable (String) async throws -> Bool] = [:]
-    struct ItemDemand: Sendable {
-        let page: String
-        let item: String
-        let request: FaceReadRequest
-        let snapshot: PartFaceSnapshot
-    }
     var itemDemands: [String: ItemDemand] = [:]
-
-
 
     public func remove(id: String) async {
         inverses = inverses.filter { $0.key.page != id }
@@ -727,7 +673,6 @@ public actor PartFaces {
     }
 
     private func publishRemoval(_ id: String) {
-        inverses = inverses.filter { $0.key.page != id }
         guard !stopped else { return }
         publication.yield(.removal(id, .init(part: id, version: nil, sourceEpoch: 0, status: .unavailable, face: nil,
             error: .init(code: "page_removed", message: "The owner removed the \(id) face."), owed: false)))

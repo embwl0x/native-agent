@@ -27,16 +27,13 @@ extension LifeCapture {
     func holdAttention(_ folders: Set<String>) async throws {
         let store = ExperienceStore.at(root)
         let root = root
-        var hold = try await store.withWritesHeld { () throws -> Hold in
+        await store.drained()
+        var hold = try await store.withWritesHeld { owed throws -> Hold in
             var now = Hold()
-            if folders.contains("experiences") {
-                if try Self.isFile(Self.experiences, in: root) { now.experiences = try store.offDiskSnapshot() }
-                now.taken.insert(Self.experiences)
-                for path in Self.owed {
-                    if try Self.isFile(path, in: root) { now.owed[path] = try Data(contentsOf: root.appendingNativeRelativePath(path)) }
-                    now.taken.insert(path)
-                }
-            }
+            now.owed = owed
+            now.taken.formUnion(Self.owed)
+            if try Self.isFile(Self.experiences, in: root) { now.experiences = try store.offDiskSnapshot() }
+            now.taken.insert(Self.experiences)
             if folders.contains("cognition") {
                 if try Self.isFile(Self.cognition, in: root) {
                     var configuration = Configuration()
@@ -96,6 +93,7 @@ extension LifeCapture {
                       unsafe sqlite3_step(statement) == SQLITE_ROW,
                       let text = unsafe sqlite3_column_text(statement, 0),
                       unsafe String(cString: text).lowercased() == expected else {
+                    if unsafe sqlite3_errcode(db) == SQLITE_FULL { throw POSIXError(.ENOSPC) }
                     throw CopyFiles.error(500, "The copy of \(path) does not check out as a database.")
                 }
             }
@@ -103,7 +101,7 @@ extension LifeCapture {
                 try answers("PRAGMA journal_mode=DELETE", "delete")
                 try answers("PRAGMA quick_check", "ok")
             } catch {
-                guard Self.isExtra(path) else { throw error }
+                guard Self.isExtra(path), !DiskRoom.full(error) else { throw error }
                 try discard(path)
                 withheld.append(WithheldFile(path: path, reason: "it is damaged: its own check does not pass"))
             }

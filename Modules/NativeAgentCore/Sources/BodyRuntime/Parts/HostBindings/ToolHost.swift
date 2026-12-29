@@ -116,13 +116,13 @@ struct ToolHost: OwnedProgramHostProfile {
     func shownScript(_ source: String) -> String { base.shownScript(source) }
     func evidence(_ receipt: JSONValue) -> OwnedProgramReceiptEvidence { base.evidence(receipt) }
     func receiptField(_ key: String, in receipt: JSONValue) -> JSONValue? { base.receiptField(key, in: receipt) }
-    func answer(_ receipt: JSONValue) -> JSONValue { base.answer(receipt) }
+    func answer(_ receipt: JSONValue, read: Bool) -> JSONValue { base.answer(receipt, read: read) }
     func answerForm(_ value: JSONValue, input: [String: JSONValue], read: Bool, flatContinuation: JSONValue?) -> OwnedProgramAnswerForm? {
         guard let binding = try? dottedRead(input), binding.action.read else {
             return base.answerForm(value, input: input, read: read, flatContinuation: flatContinuation)
         }
         let receipt = value.objectValue
-        var form = base.answerForm(base.answer(value), input: binding.input, read: read,
+        var form = base.answerForm(base.answer(value, read: false), input: binding.input, read: read,
                                    flatContinuation: receipt?["next_call"] ?? flatContinuation)
         if let key = form?.covers, receipt?["action"] != nil, receipt?["result"]?.objectValue?[key] != nil {
             form?.valueInResult = true
@@ -375,7 +375,7 @@ struct ToolHost: OwnedProgramHostProfile {
         if operation == "part.call" {
             do {
                 let (id, input) = try partRequest(arguments)
-                guard let version = try Parts(root: dataRoot).row(id)?["codeFingerprint"]?.stringValue else {
+                guard let version = try Parts(root: dataRoot).callIdentity(id, checkingCatalog: true)?.fingerprint else {
                     throw Parts.missing(id)
                 }
                 var execution = execution

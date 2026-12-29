@@ -159,6 +159,7 @@ extension BodyFaceTranscripts {
                 links.titles.merge(step.titles) { first, _ in first }
             }
             if message.role == "user" {
+                if let outcome = message.metadata?.crossedOutcome { row.under.append(outcome) }
                 if queued, message.metadata?.awaitingConsumption == true { row.line = "Waiting" }
                 else if let run = message.metadata?.receivingRun ?? message.runId, stopped.contains(run) { row.line = "Stopped partway" }
             }
@@ -179,12 +180,15 @@ extension BodyFaceTranscripts {
             beside[after, default: .init()].under.append(gapLine)
         }
         for since in around.since {
-            beside[since.message, default: .init()].under.append(TranscriptQuietLine(id: "since-" + since.message, words: since.words, place: since.link))
+            beside[since.message, default: .init()].under.append(TranscriptQuietLine(id: "since-" + since.message + "-" + since.link, words: since.words, place: since.link))
         }
         let trouble = ChatTurnFailure.read(around.newest.messages)
         if let trouble {
             beside[trouble.message.id, default: .init()].trouble = .init(words: trouble.failure.line(),
-                retries: !trouble.message.id.hasPrefix(MacChatTurnRuntime.syntheticErrorIDPrefix))
+                retries: !trouble.message.id.hasPrefix(MacChatTurnRuntime.syntheticErrorIDPrefix)
+                    && (!around.newest.isComplete && !around.newest.messages.contains { $0.role == "user" }
+                        || MacChatRetrySnapshot.capture(target: trouble.message, messages: around.newest.messages,
+                                                        sessionId: session, isSyntheticNotice: false) != nil))
         }
         standing.beside = beside
         let waiting = around.newest.messages.contains {

@@ -27,6 +27,13 @@ public struct AttentionNode: Sendable, Equatable {
     public let care: UUID?
 }
 
+public struct AttentionClaim: Sendable {
+    public let id: UUID
+    public let node: AttentionNode
+    public let drive: Double
+    public let epoch: UInt64
+}
+
 public enum AttentionInputError: Error, LocalizedError, Sendable, Equatable {
     case missingCare(UUID)
     case invalidWorth
@@ -157,31 +164,38 @@ extension CognitiveSubstrate {
               payload: .object(["pending": attentionLanding?.payload ?? .null]))
     }
 
-    public func attend(_ node: String, at: Date) -> Double? {
-        guard let drive = field.drain(node) else { return nil }
+    public func attend(_ node: AttentionNode, drive: Double, at: Date, epoch: UInt64) async throws -> AttentionClaim? {
+        await waitForMaintenanceTransition()
+        try requireMindEpoch(epoch)
+        let claim = AttentionClaim(id: dependencies.makeUUID(), node: node, drive: drive, epoch: epoch)
+        guard field.drain(claim) else { return nil }
         markDirty(at: at)
-        return drive
+        return claim
     }
 
-    public func releaseAttentionClaim(_ node: String) {
-        field.claimedAttentionNodes.remove(node)
+    public func spend(_ claim: AttentionClaim) async {
+        await waitForMaintenanceTransition()
+        if claim.epoch == mindEpoch { _ = field.release(claim) }
     }
 
-    public func restoreDrive(_ node: String, _ drive: Double) throws -> Bool {
+    public func restoreDrive(_ claim: AttentionClaim, _ drive: Double) async throws -> Bool {
+        await waitForMaintenanceTransition()
+        try requireMindEpoch(claim.epoch)
+        guard field.release(claim) else { return false }
         let now = dependencies.now()
-        guard try field.restore(drive, to: node, now: now) else { return false }
+        guard try field.restore(drive, to: claim.node.key, now: now) else { return false }
         if drive > 0 { markDirty(at: now) }
         return true
     }
 
-    public func igniting() -> (at: Date, nodes: [(node: AttentionNode, drive: Double)]) {
+    public func igniting() -> (at: Date, epoch: UInt64, nodes: [(node: AttentionNode, drive: Double)]) {
         let at = dependencies.now()
-        guard configuration.enabled, configuration.backgroundMicrocyclesEnabled else { return (at, []) }
+        guard configuration.enabled, configuration.backgroundMicrocyclesEnabled else { return (at, mindEpoch, []) }
         let nodes: [(node: AttentionNode, drive: Double)] = field.igniting(at: at).map { key, node in
             let care = node.kind == .care ? UUID(uuidString: node.subjectReference.id).flatMap { cares[$0] == nil ? nil : $0 } : nil
             return (AttentionNode(key: key, about: node.summary, care: care), node.drive)
         }
-        return (at, nodes)
+        return (at, mindEpoch, nodes)
     }
 
     public func attentionAffect() -> (arousal: Double, taskPressure: Double, warmth: Double)? {

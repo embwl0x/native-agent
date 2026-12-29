@@ -61,10 +61,8 @@ public actor ProviderRouter: Sendable {
         let savedSurfaces = (try? Self.loadSurfacePreferencesChecked(at: surfacesPath)) ?? [:]
         let savedActive = (try? Self.loadActiveProviderStateChecked(at: activeProviderPath)) ?? [:]
         let soleConnected = soleConnectedProviderID()
-        let providers = try nativeListProviders(
-            openRouterModels: OpenRouterModelCatalog.cache.currentModels(dataRoot: dataRoot),
-            moonshotModels: MoonshotModelCatalog.cache.currentModels(dataRoot: dataRoot)
-        ).providers
+        let catalogs = Catalogs(dataRoot)
+        let providers = try nativeListProviders(catalogs: catalogs).providers
         for (surface, value) in surfaces {
             let model: String?
             switch value {
@@ -75,7 +73,7 @@ public actor ProviderRouter: Sendable {
             guard let model, let route = routes[surface],
                   let provider = providers.first(where: { $0.id == route }), provider.configured == true,
                   case .array(let models)? = provider.modelCatalog,
-                  let row = FirstPartyModelCatalog.pickerRow(model, providerID: route, rows: models, dataRoot: dataRoot) else {
+                  let row = catalogs[route].pickerRow(model, visible: models) else {
                 throw ProviderRoutingError.configurationFailed("Reconstruction needs a connected account and an available model for \(surface).")
             }
             guard ModelSlot.mayHold(model, rowOffered: row["offered"] != .bool(false),
@@ -449,8 +447,5 @@ public actor ProviderRouter: Sendable {
         if connected.count == 1 { return connected.first }
         if Set(connected) == ["openai_oauth_direct", "codex"] { return "openai_oauth_direct" }
         return nil
-    }
-    public func activeProvidersForSurfacesChecked() async throws -> [String: String] {
-        try await checkedRoutingSnapshot().activeProviders
     }
 }

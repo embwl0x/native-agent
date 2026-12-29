@@ -34,6 +34,12 @@ public struct ProviderRoutingSnapshot: Sendable, Codable, Equatable {
         })
     }
     public let unusablePicks: [String: String]
+    public enum CatalogIssue: Sendable, Equatable { case unverified, missing }
+    public var catalogIssues: [String: CatalogIssue] = [:]
+
+    private enum CodingKeys: CodingKey {
+        case revision, preferences, activeProviders, pinnedProviders, pinnedModels, telegramPinDiffers, unusablePicks
+    }
 
     public init(
         preferences: [String: SurfacePreference],

@@ -3,12 +3,13 @@ import NativeAgentShared
 // Blueprint: | `ChatStore+UnsentSpeech.swift` | The conversation speech belongs to, and spoken words from the moment they are recognised: saved there under the identity they are sent with, the outgoing message in one step with what was in the box at the press, or left with the reason until the user sends or discards them |
 
 struct UnsentSpeech: Identifiable, Codable, Equatable, Sendable {
-    private enum CodingKeys: String, CodingKey { case id, session, text, unsure, reason, pairing, draft }
+    private enum CodingKeys: String, CodingKey { case id, session, text, unsure, evidence, reason, pairing, draft }
 
     let id: UUID
     let session: String
     var text: String
     var unsure: String?
+    var evidence: SpeechUtterance?
     var reason: String
     var pairing: String?
     var draft: ChatDraft?
@@ -57,11 +58,14 @@ extension ChatStore {
     func editUnsentSpeech(_ id: UUID, text: String) {
         guard let index = unsentSpeech.firstIndex(where: { $0.id == id }), unsentSpeech[index].text != text else { return }
         unsentSpeech[index].text = text
-        unsentSpeech[index].unsure = nil
+        var evidence = unsentSpeech[index].evidence
+        evidence?.correctedText = text
+        let doubts = evidence?.doubts ?? []
+        unsentSpeech[index].unsure = doubts.isEmpty ? nil : doubts.joined(separator: "\n")
     }
 
     @discardableResult
-    func sendUnsentSpeech(_ id: UUID, client: PairedMacClient, controls: ChatRuntimeControls) -> ChatSubmission {
+    func sendUnsentSpeech(_ id: UUID, client: PairedMacClient, controls: ChatRuntimeControls, viewpoint: MessageViewpoint?) -> ChatSubmission {
         guard let spoken = unsentSpeech.first(where: { $0.id == id }) else { return .refused("These words are no longer here.") }
         let outcome: ChatSubmission
         if belongsElsewhere(spoken) {
@@ -71,7 +75,8 @@ extension ChatStore {
         } else {
             var draft = spoken.draft ?? ChatDraft(pairing: spoken.pairing ?? "", session: spoken.session, text: "", attachments: [], controls: controls)
             draft.controls.answerHeard = controls.answerHeard
-            outcome = submit(draft, client: client, speech: spoken)
+            draft.controls.heardTo = controls.heardTo
+            outcome = submit(draft, client: client, speech: spoken, viewpoint: viewpoint)
         }
         if case .refused(let reason) = outcome { leaveUnsentSpeech(id, because: reason) }
         return outcome

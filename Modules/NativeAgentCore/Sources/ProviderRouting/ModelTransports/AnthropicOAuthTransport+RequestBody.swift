@@ -191,7 +191,7 @@ extension AnthropicOAuthTransport {
         coercedModel: String,
         maxTokens: Int,
         call: LLMCall,
-        dataRoot: URL = PersistenceCore.defaultDataRoot()
+        descriptor: FirstPartyModelDescriptor?
     ) throws -> (body: [String: Any], thread: ReasoningThread) {
         let segments = Self.validatedSystemSegments(system, segments: call.systemSegments)
         let systemBlocks: [[String: Any]]
@@ -213,8 +213,7 @@ extension AnthropicOAuthTransport {
         Self.cacheConversationPrefix(&body, sourceMessages: messages,
             wireSourceIndices: conversation.sources, usesPrefixShape: segments != nil, call: call)
         body["stream"] = true
-        try FirstPartyExecutionControls.applyAnthropicControls(to: &body, model: coercedModel, call: call,
-                                                               providerID: "anthropic_oauth_direct", dataRoot: dataRoot)
+        try FirstPartyExecutionControls.applyAnthropicControls(to: &body, model: coercedModel, call: call, descriptor: descriptor)
         return (body, conversation.thread)
     }
 

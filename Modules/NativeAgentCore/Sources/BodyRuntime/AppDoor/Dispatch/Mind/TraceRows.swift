@@ -31,9 +31,7 @@ struct TraceRows: Sendable {
     private let root: URL
     private var standings: [String: String]?
     private(set) var unreadableStandings = false
-    private var selected: [String: (entry: Entry, acting: Bool)] = [:]
-    private var duplicates = Set<String>()
-    var ambiguous: Bool { !duplicates.isEmpty }
+    private var selected: [String: [(entry: Entry, acting: Bool)]] = [:]
     private(set) var unresolved = 0
     var matches: Int { matched - unresolved }
     private let turn: Turn
@@ -97,7 +95,7 @@ struct TraceRows: Sendable {
         if let since, event.ts < since { excluded.append("since") }
         if let turnID, event.turnId != turnID { excluded.append("turn_id") }
         if let kind, !event.kind.lowercased().contains(kind) { excluded.append("kind") }
-        if let status, (payload["status"]?.stringValue ?? "").lowercased() != status { excluded.append("status") }
+        if let status, !Self.statuses(payload).contains(status) { excluded.append("status") }
         if let name, event.kind != "tool.dispatch" || !Self.named(name, in: payload) { excluded.append("name") }
         if effectsOnly {
             let receipt = payload["receipt"]?.objectValue, did = Self.did(receipt)
@@ -121,7 +119,7 @@ struct TraceRows: Sendable {
         let entry = Entry(event: event, payload: payload)
         if receiptIDs != nil {
             guard ended, let id = entry.receipt?["id"]?.stringValue else { return true }
-            if selected.updateValue((entry, acting), forKey: id) != nil { duplicates.insert(id) }
+            selected[id, default: []].append((entry, acting))
             return true
         }
         return try include(entry, acting: acting, message: message)
@@ -155,14 +153,9 @@ struct TraceRows: Sendable {
     }
 
     mutating func finish() throws {
-        if let receiptIDs {
-            let ordered = selected.sorted { lhs, rhs in
-                let a = lhs.value.entry.event.ts, b = rhs.value.entry.event.ts
-                return a == b ? lhs.key < rhs.key : a > b
-            }
-            for (id, match) in ordered where !duplicates.contains(id) {
-                let entry = match.entry
-                _ = try include(entry, acting: match.acting, message: showsReceipt ? Self.message(entry.event) : nil)
+        if receiptIDs != nil {
+            for match in selected.values.joined().sorted(by: { $0.entry.event.ts > $1.entry.event.ts }) {
+                _ = try include(match.entry, acting: match.acting, message: showsReceipt ? Self.message(match.entry.event) : nil)
             }
         }
         for read in reads.dropFirst(max(0, offset - acts)) {
@@ -171,12 +164,11 @@ struct TraceRows: Sendable {
         }
         reads = []
         if receiptView, let receiptIDs, receiptIDs.count > 1 {
-            for id in receiptIDs where selected[id] == nil || duplicates.contains(id) {
+            for id in receiptIDs where selected[id] == nil {
                 matched += 1
                 unresolved += 1
-                let reason = duplicates.contains(id) ? "ambiguous" : "missing in this selection"
                 guard matched > offset, rows.count < limit, !full else { continue }
-                let row = TraceRow(id: id, turnID: "unknown", sessionID: nil, at: nil, line: reason,
+                let row = TraceRow(id: id, turnID: "unknown", sessionID: nil, at: nil, line: "missing in this selection",
                     kind: "tool.dispatch", title: "", status: "unavailable", surface: nil, payloadKeys: [], receipt: nil,
                     payload: nil, payloadTruncated: nil)
                 let bytes = try JSONValue.object(TraceReceipt(row).fields()).serializedData(pretty: false).count
@@ -192,6 +184,13 @@ struct TraceRows: Sendable {
         if payload["receipt"]?.objectValue?["action"]?.stringValue?.lowercased() == name { return true }
         let title = payload["name"]?.stringValue ?? payload["tool"]?.stringValue ?? payload["model"]?.stringValue ?? ""
         return name == (ToolNameAliases.appAction(ToolNameAliases.canonical(title)) ?? title.lowercased())
+    }
+
+    private static func statuses(_ payload: [String: JSONValue]) -> [String] {
+        let receipt = payload["receipt"]?.objectValue
+        let verdict = receipt?["resultClass"]?.stringValue.flatMap(ChatToolOutcome.ExactResultClass.init(rawValue:))
+        return [payload["status"], receipt?["status"], receipt?["resultReceipt"]?.objectValue?["status"]].compactMap { $0?.stringValue?.lowercased() }
+            .filter { $0 != "failed" || verdict?.isFailure != true || verdict == .failed } + [verdict?.rawValue].compactMap(\.self)
     }
 
     private static func did(_ receipt: [String: JSONValue]?) -> ActDid? {

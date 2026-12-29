@@ -54,7 +54,7 @@ extension ChatSessionRetention {
             guard let id = NativeAgentChatSessionID.normalizedPathComponent(sessionId) else {
                 throw CocoaError(.fileReadInvalidFileName)
             }
-            let hot = messages.appendingPathComponent("\(id).jsonl")
+            let hot = DataRootPaths.liveTranscript(id, in: dataRoot)
             let cold = archived[id] ?? []
             return ((FileManager.default.fileExists(atPath: hot.path) || cold.isEmpty ? [hot] : []) + cold)
                 .map { (id, $0) }
@@ -83,7 +83,6 @@ extension ChatSessionRetention {
         guard let safeSessionId = NativeAgentChatSessionID.normalizedPathComponent(sessionId) else {
             throw CocoaError(.fileReadInvalidFileName)
         }
-        let chat = dataRoot.appendingPathComponent("chat", isDirectory: true)
         guard var row = try ArchivedConversations.now(dataRoot: dataRoot).latest[sessionId] else { return nil }
         let relative: String?
         if case .string(let path)? = row["messagesArchivePath"] { relative = path }
@@ -100,9 +99,7 @@ extension ChatSessionRetention {
                     repaired before opening it.
                     """)
         }
-        let messagesPath = chat
-            .appendingPathComponent("messages", isDirectory: true)
-            .appendingPathComponent("\(safeSessionId).jsonl")
+        let messagesPath = DataRootPaths.liveTranscript(safeSessionId, in: dataRoot)
         try await DurableFiles.withFileLock(messagesPath) {
             let hot: Data
             do { hot = try Data(contentsOf: messagesPath) }

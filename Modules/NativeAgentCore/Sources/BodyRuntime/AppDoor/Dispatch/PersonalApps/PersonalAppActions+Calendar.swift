@@ -79,8 +79,8 @@ extension PersonalAppActions {
                 run: MacCalendarFreeBusyArgs.run, toolClass: .read, reach: .person, capabilities: [.toolCall],
                 macIntegration: .init(MacIntegrationID.calendar, .read),
                 description: """
-                    Check availability in Apple Calendar only, all calendars or exact IDs, up to 31 days. Includes tentative \
-                    and unavailable intervals; unsupported availability is unknown, never free. Date words today, tomorrow, yesterday, this week \
+                    Apple Calendar, all or exact IDs, up to 31 days. room says what using it costs open needs. Tentative \
+                    and unavailable count, unsupported is unknown. Today, tomorrow, yesterday, this week \
                     and next week mean the start of that period on this Mac. Calendar Read and full access.
                     """
             ),
@@ -102,14 +102,14 @@ extension PersonalAppActions {
                 toolClass: .write, reach: .person, capabilities: [.filesystemWrite, .outsideAppDataWrite, .toolCall],
                 macIntegration: .init(MacIntegrationID.calendar, .write), thing: .makes,
                 description: """
-                    Add to Apple Calendar without invitations. Calendar Write. Today, tomorrow, yesterday, this week and next week start locally.
+                    Add without invitations. room flags lost time for open needs. Calendar Write. Today, tomorrow, yesterday, this week and next week start locally.
                     """
             ),
             ActionDescriptor(MacCalendarModifyEventArgs.self, name: "mac_calendar_modify_event", answers: PIMEvent.self,
                 run: MacCalendarModifyEventArgs.run, toolClass: .write, reach: .person,
                 macIntegration: .init(MacIntegrationID.calendar, .write),
                 description: """
-                    Edit one occurrence. Start alone keeps duration. Pass the event to guard against moves and renames. Calendar Write.
+                    Edit one occurrence. Start alone keeps duration. Pass the event to guard moves and renames. room flags lost time. Calendar Write.
                     """
             ),
             ActionDescriptor(MacCalendarDeleteEventArgs.self, name: "mac_calendar_delete_event", answers: ReceiptAnswer.self,

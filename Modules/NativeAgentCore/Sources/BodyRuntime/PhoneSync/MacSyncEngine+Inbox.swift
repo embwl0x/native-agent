@@ -109,25 +109,12 @@ extension MacSyncEngine {
               ids.messageID == declaredID else {
             return true
         }
-        if let handled = await authenticateCloudKitAction(action, data: data, message: message, generation: generation) {
-            return handled
-        }
-        return await processAuthenticatedCloudKitAction(
-            action, ids: ids, data: data, message: message, generation: generation, actionStateRoot: actionStateRoot
-        )
-    }
-
-    private func authenticateCloudKitAction(
-        _ action: InboxAction, data: Data, message: BridgeMessage, generation: UInt64
-    ) async -> Bool? {
-        let authenticationError: String?
-        if let signature = action.signature {
-            authenticationError = BridgeMessage.innerActionSignatureError(data: data, signature: signature, secret: pairingSecret)
-        } else {
-            authenticationError = "missing signature"
-        }
+        let verification = BridgeMessage.verifyInnerAction(data: data, signature: action.signature, secret: pairingSecret)
         guard isActive, generation == snapshotLifecycleGeneration else { return false }
-        if let authenticationError {
+        let actionDigest: String
+        switch verification {
+        case .verified(let bytes): actionDigest = SHA256Hex.of(bytes)
+        case .rejected(let authenticationError):
             if authenticationError.contains("pairing secret unavailable") {
                 syncError = "Rejected CloudKit action: \(authenticationError)"
                 return false
@@ -135,17 +122,8 @@ extension MacSyncEngine {
             nativeLog("[MacSyncEngine] phone action %@ was not taken: %@", message.id, authenticationError)
             return true
         }
-        return nil
-    }
-
-    private func processAuthenticatedCloudKitAction(
-        _ action: InboxAction, ids: ValidatedInboxActionIDs, data: Data, message: BridgeMessage,
-        generation: UInt64, actionStateRoot: URL
-    ) async -> Bool {
-        guard isActive, generation == snapshotLifecycleGeneration else { return false }
 
         let transactionId = ids.transactionID
-        let actionDigest = Self.inboxActionDigest(envelope: data)
         let envelopeAge = Date().timeIntervalSince(message.timestamp)
         let envelopeFreshnessError: String? = envelopeAge > 24 * 60 * 60
             ? "message too old: \(Int(envelopeAge))s"
@@ -287,7 +265,7 @@ extension MacSyncEngine {
         do {
             try await sync.bridge.sendCloudKitActionResponse(response, correlationID: action.msgId)
             guard isActive, generation == snapshotLifecycleGeneration else { return false }
-            if !["faceRead", MadeFileRequest.action, "workActivityState"].contains(action.action) {
+            if !["faceRead", MadeFileRequest.action, "workActivityState", NAPairingConfirmation.status].contains(action.action) {
                 await writeSnapshots(forceHeavy: true)
             }
             guard isActive, generation == snapshotLifecycleGeneration else { return false }

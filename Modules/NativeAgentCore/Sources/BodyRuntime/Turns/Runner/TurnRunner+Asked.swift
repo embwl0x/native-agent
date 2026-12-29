@@ -47,7 +47,7 @@ extension TurnRunner {
         guard let metadata = row.objectValue?["metadata"]?.objectValue,
               metadata["kind"] == .string(InlineInteractionWire.transcriptKind) else {
             try await DurableFiles.withFileLock(path) { () async throws -> Void in
-                try await ContactThread.append(UndoEndings.join(row, at: path, turn: turn), to: path)
+                try await CrossedMessage.append(UndoEndings.join(row, at: path, turn: turn), at: path, turn: turn)
                 UndoEndings.committed(row, at: path, turn: turn)
             }
             return (nil, true)

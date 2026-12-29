@@ -7,12 +7,14 @@ import ImageIO
 import NativeAgentCore
 import NativeAgentShared
 import PersistenceCore
+import SenseCore
 import UniformTypeIdentifiers
-// Blueprint: | `MacChatFiles.swift` | The Mac composer's read-only snapshots, screen originals with pointer fractions, sources and live folder grants by id, released with the last draft or message |
+// Blueprint: | `MacChatFiles.swift` | The Mac composer's read-only snapshots, screen originals with pointer fractions, sources and live folder grants by id, pinned for copies by saved messages and checkpoints, released after the last use |
 
 public actor MacChatFiles {
     public static let shared = MacChatFiles()
 
+    static let held = "chat/held"
     static let folders = "chat/folders"
     private var opened = Set<URL>()
 
@@ -21,25 +23,34 @@ public actor MacChatFiles {
         collect(root)
     }
 
+    struct DraftFile: Decodable {
+        struct Local: Decodable {}
+        let id: String
+        let name: String
+        let byteCount: Int
+        let mimeType: String
+        let local: Local?
+    }
+
     private struct Draft: Decodable {
-        struct Item: Decodable { let id: String }
-        struct Sent: Decodable { let attachments: [Item] }
-        let attachments: [Item]
+        struct Sent: Decodable { let attachments: [DraftFile] }
+        let attachments: [DraftFile]
         let sent: [Sent]
     }
 
-    private func drafts(_ root: URL) throws -> Set<String> {
+    static func drafts(_ root: URL, passingUnreadable: Bool = false) throws -> [DraftFile] {
         let folders: [URL]
         do { folders = try FileManager.default.contentsOfDirectory(at: WindowPicture(dataRoot: root).words, includingPropertiesForKeys: nil) }
         catch CocoaError.fileReadNoSuchFile { return [] }
-        var held = Set<String>()
+        var held: [DraftFile] = []
         for folder in folders {
             let url = folder.appendingPathComponent("words.json")
             do {
                 let draft = try JSONDecoder().decode(Draft.self, from: Data(contentsOf: url))
-                held.formUnion(draft.attachments.map(\.id))
-                held.formUnion(draft.sent.flatMap(\.attachments).map(\.id))
+                held += draft.attachments
+                held += draft.sent.flatMap(\.attachments)
             } catch CocoaError.fileReadNoSuchFile { continue }
+            catch is DecodingError where passingUnreadable { nativeLog("The unsent words at %@ could not be read; going back leaves them here.", url.path) }
         }
         return held
     }
@@ -57,7 +68,10 @@ public actor MacChatFiles {
                 }
             }
             guard !places.isEmpty else { return }
-            let held = try drafts(root)
+            let held = Set(try Self.drafts(root).map(\.id))
+            let asked = Set(places.map(\.lastPathComponent))
+            var saved: [String: Set<String>] = [:]
+            var archive: ChatSessionRetention.ArchiveTranscriptCatalog?
             for place in places where !held.contains(place.lastPathComponent) {
                 let id = place.lastPathComponent
                 if released == nil, cleared == nil, id.hasPrefix("."), UUID(uuidString: String(id.dropFirst())) != nil {
@@ -69,17 +83,101 @@ public actor MacChatFiles {
                 do {
                     let selection = try Self.record(place)
                     if let cleared, !selection.sessions.contains(cleared) { continue }
-                    let saved = try selection.sessions.contains { session in
+                    for session in selection.sessions where saved[session] == nil {
                         guard NativeAgentChatSessionID.normalizedPathComponent(session) == session else { throw CocoaError(.fileReadCorruptFile) }
-                        let path = SessionHistoryReader.liveTranscript(session, in: root)
-                        return try Data(contentsOf: path, options: .alwaysMapped).range(of: Data(id.utf8)) != nil
+                        if archive == nil { archive = try ChatSessionRetention.archiveTranscriptCatalog(dataRoot: root) }
+                        guard archive?.unavailableSessionIDs.contains(session) != true else { throw CocoaError(.fileReadUnknown) }
+                        var ids = Set<String>()
+                        for file in archive?.files[session] ?? [] { ids.formUnion(try Self.named(asked, in: file)) }
+                        let live = DataRootPaths.liveTranscript(session, in: root)
+                        if try CopyFiles.exists(live) { ids.formUnion(try Self.named(asked, in: live)) }
+                        else if archive?.sessionIDs.contains(session) != true { throw CocoaError(.fileReadNoSuchFile) }
+                        for turn in try TurnCheckpoint.turnIds(dataRoot: root, sessionId: session) {
+                            let path = try TurnCheckpoint.path(dataRoot: root, sessionId: session, turnId: turn)
+                            ids.formUnion(try Self.named(asked, in: path))
+                        }
+                        saved[session] = ids
                     }
-                    if !saved { try files.removeItem(at: place) }
+                    if !selection.sessions.contains(where: { saved[$0]?.contains(id) == true }) { try files.removeItem(at: place) }
                 } catch CocoaError.fileReadNoSuchFile { continue }
                 catch { nativeLog("Chat selection could not be released: %@", error.localizedDescription) }
             }
         } catch CocoaError.fileReadNoSuchFile { return }
         catch { nativeLog("Chat selections could not be checked: %@", error.localizedDescription) }
+    }
+
+    static func heldIDs(_ root: URL) throws -> Set<String> {
+        do { return Set(try FileManager.default.contentsOfDirectory(atPath: home(root, folder: false).path).filter { UUID(uuidString: $0)?.uuidString == $0 }) }
+        catch CocoaError.fileReadNoSuchFile { return [] }
+    }
+
+    static func named(_ ids: Set<String>, in file: URL) throws -> Set<String> {
+        try CopyFiles.requireFile(file)
+        guard !ids.isEmpty else { return [] }
+        let bytes = try Data(contentsOf: file, options: .alwaysMapped)
+        return unsafe bytes.withUnsafeBytes { (raw: UnsafeRawBufferPointer) -> Set<String> in
+            var found = Set<String>(), dash = 8
+            while dash + 28 <= raw.count {
+                if unsafe raw[dash] == 45 && raw[dash + 5] == 45 && raw[dash + 10] == 45 && raw[dash + 15] == 45 {
+                    let id = unsafe String(decoding: raw[(dash - 8)..<(dash + 28)], as: UTF8.self)
+                    if ids.contains(id) { found.insert(id) }
+                }
+                dash += 1
+            }
+            return found
+        }
+    }
+
+    static func pair(_ id: String, in root: URL, matching draft: DraftFile? = nil) throws -> [String] {
+        let folder = try place(id, root, folder: false)
+        try CopyFiles.requireFolder(root.appendingPathComponent("chat"))
+        try CopyFiles.requireFolder(home(root, folder: false))
+        try CopyFiles.requireFolder(folder)
+        try CopyFiles.requireFolder(folder.appendingPathComponent("file"))
+        try CopyFiles.requireFile(folder.appendingPathComponent("selection.json"))
+        let selection = try record(folder)
+        guard selection.folder == nil, !selection.name.contains("\0") else { throw CocoaError(.fileReadCorruptFile) }
+        if let draft {
+            guard selection.name == draft.name, selection.bytes == draft.byteCount, selection.mime == draft.mimeType else {
+                throw CocoaError(.fileReadCorruptFile)
+            }
+        }
+        let file = try selection.address(in: folder)
+        try CopyFiles.requireFile(file)
+        let prefix = held + "/" + id + "/"
+        return [prefix + "selection.json", prefix + "file/" + selection.name]
+    }
+
+    typealias PinnedFile = (path: String, stamp: String?, mode: Int)
+
+    func pin(_ ids: Set<String>, root: URL, into data: URL) throws -> (files: [PinnedFile], excluded: [WithheldFile]) {
+        var files: [PinnedFile] = [], excluded: [WithheldFile] = []
+        for id in ids.sorted() where UUID(uuidString: id)?.uuidString == id {
+            try Task.checkCancellation()
+            do {
+                let paths = try Self.pair(id, in: root)
+                if let path = paths.first(where: { !CopyLaw.isHeld($0) || !CopyFiles.isValidPath($0) }) {
+                    excluded.append(WithheldFile(path: path, reason: CopyLaw.isKey(path) ? CopyLaw.lookedLikeKey : "its name cannot be written in a copy"))
+                    continue
+                }
+                var pinned: [PinnedFile] = []
+                for path in paths {
+                    let destination = data.appendingNativeRelativePath(path)
+                    try FileManager.default.createDirectory(at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
+                    let source = root.appendingNativeRelativePath(path)
+                    guard let info = try CopyFiles.entry(source) else { throw CocoaError(.fileReadNoSuchFile) }
+                    try FileManager.default.copyItem(at: source, to: destination)
+                    guard try CopyFiles.entry(source).map(CopyStamp.of) == CopyStamp.of(info) else { throw CocoaError(.fileReadUnknown) }
+                    pinned.append((path, CopyStamp.of(info), Int(info.st_mode & 0o777)))
+                }
+                files += pinned
+            } catch {
+                guard !(error is CancellationError), !DiskRoom.full(error) else { throw error }
+                try? FileManager.default.removeItem(at: data.appendingNativeRelativePath(Self.held + "/" + id))
+                excluded.append(WithheldFile(path: Self.held + "/" + id, reason: "this attachment could not be read: " + String(error.localizedDescription.prefix(200))))
+            }
+        }
+        return (files, excluded)
     }
 
     private struct Selection: Codable {
@@ -122,7 +220,7 @@ public actor MacChatFiles {
     }
 
     private static func home(_ root: URL, folder: Bool) -> URL {
-        root.appendingPathComponent(folder ? folders : "chat/held", isDirectory: true)
+        root.appendingPathComponent(folder ? folders : held, isDirectory: true)
     }
 
     private static func place(_ id: String, _ root: URL, folder: Bool) throws -> URL {
@@ -166,7 +264,7 @@ public actor MacChatFiles {
         attributes.bitmapcount = UInt16(ATTR_BIT_MAP_COUNT)
         attributes.dirattr = attrgroup_t(ATTR_DIR_ENTRYCOUNT)
         var result: (UInt32, UInt32) = (0, 0)
-        guard getattrlist(url.path, &attributes, &result, 8, 0) == 0, result.0 == 8 else { return nil }
+        guard unsafe getattrlist(url.path, &attributes, &result, 8, 0) == 0, result.0 == 8 else { return nil }
         return Int(result.1)
     }
 
@@ -206,7 +304,7 @@ public actor MacChatFiles {
         return try store(selection, id: value.id, at: destination, directory: folder ? source : nil) { copy in
             let before = SnapshotTailOpLog.fileStamp(source)
             let flags = copyfile_flags_t(COPYFILE_CLONE | COPYFILE_EXCL | COPYFILE_NOFOLLOW_SRC | COPYFILE_DATA)
-            guard copyfile(source.path, copy.path, nil, flags) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+            guard unsafe copyfile(source.path, copy.path, nil, flags) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
             let saved = try copy.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey, .isSymbolicLinkKey])
             guard saved.isSymbolicLink != true, saved.isRegularFile == true, saved.fileSize == value.byteCount,
                   before != nil, before == SnapshotTailOpLog.fileStamp(source) else {

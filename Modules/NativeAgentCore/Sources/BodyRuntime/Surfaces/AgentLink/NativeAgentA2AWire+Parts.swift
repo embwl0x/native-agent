@@ -131,7 +131,7 @@ public enum AgentContactPart: Codable, Sendable, Equatable {
     }
 
     static func carrying(_ said: [Self], _ attachments: [MultimodalAttachment], after commentary: Substring = "", taskID: String,
-                         here: Bool, written: [ChatWrittenFileArtifacts.File] = []) -> (parts: [Self], failures: [String]) {
+                         here: Bool, written: [ChatWrittenFileArtifacts.File] = [], jobFolder: URL? = nil) -> (parts: [Self], failures: [String]) {
         var files: [Self] = [], places: [Int?] = [], failures: [String] = []
         let already = commentary.isEmpty ? 0 : TranscriptPlace.written(String(commentary))
         var budget = ReplyBudget()
@@ -154,6 +154,12 @@ public enum AgentContactPart: Codable, Sendable, Equatable {
                                      metadata: .object(["source": .string("agent"), "taskId": .string(taskID)]))
                 parts.append(try budget.fitting(part, at: nil))
             } catch { failures.append(file.name + ": " + error.localizedDescription) }
+        }
+        if let jobFolder {
+            do {
+                if places.isEmpty && written.isEmpty { try budget.measure(parts) }
+                failures += try AgentContactJob.appendFiles(in: jobFolder, taskID: taskID, to: &parts, budget: &budget)
+            } catch { failures.append("Job files: \(error.localizedDescription)") }
         }
         return (parts, failures)
     }
@@ -201,7 +207,7 @@ public enum AgentContactPart: Codable, Sendable, Equatable {
             guard decoded.count <= maximumFileBytes else { return named(name, bytes: decoded.count, at: here ? attachment.path : nil) }
             bytes = decoded
         } else if let path = attachment.path {
-            let fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+            let fd = unsafe open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
             guard fd >= 0 else { throw AgentContactFailure(code: -32603, message: "The produced file could not be read") }
             defer { close(fd) }
             var info = stat()
@@ -209,7 +215,7 @@ public enum AgentContactPart: Codable, Sendable, Equatable {
             guard info.st_size <= maximumFileBytes else { return named(name, bytes: Int(info.st_size), at: here ? path : nil) }
             var collected = Data(), buffer = [UInt8](repeating: 0, count: 65536)
             while true {
-                let count = read(fd, &buffer, buffer.count)
+                let count = unsafe read(fd, &buffer, buffer.count)
                 if count == 0 { break }
                 guard count > 0, collected.count + count <= maximumFileBytes else { throw invalidPart }
                 collected.append(contentsOf: buffer.prefix(count))

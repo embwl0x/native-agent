@@ -148,7 +148,7 @@ public struct Sight: Sendable {
         }
         switch kind {
         case .picture:
-            if let source = CGImageSourceCreateWithURL(file as CFURL, nil), Raster.holdsPixels(source) {
+            if let source = Raster.Original.file(file).open(), Raster.holdsPixels(source) {
                 return try Raster.open(.file(file), source, at: moment)
             }
             return try Vector(file)
@@ -178,7 +178,7 @@ public struct Sight: Sendable {
 
     static func canvas(_ size: CGSize, white: CGFloat) -> CGContext? {
         guard let space = CGColorSpace(name: CGColorSpace.sRGB),
-              let context = CGContext(data: nil, width: max(1, Int(size.width.rounded())), height: max(1, Int(size.height.rounded())), bitsPerComponent: 8,
+              let context = unsafe CGContext(data: nil, width: max(1, Int(size.width.rounded())), height: max(1, Int(size.height.rounded())), bitsPerComponent: 8,
                                       bytesPerRow: 0, space: space, bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) else { return nil }
         context.setFillColor(gray: white, alpha: 1)
         context.fill(CGRect(origin: .zero, size: size))
@@ -281,9 +281,9 @@ public struct MovieSight: TimedPictures {
 
     var count: Int { Sight.moments(in: seconds) }
     var moments: [Double] { Sight.samples(0..<pictured, count: count) }
-    var extent: String { String(format: "%.3f seconds", seconds) }
+    var extent: String { unsafe String(format: "%.3f seconds", seconds) }
     func holds(_ at: Double) -> Bool { at >= 0 && at <= seconds }
-    func name(_ at: Double) -> String { String(format: "%.3fs", at) }
+    func name(_ at: Double) -> String { unsafe String(format: "%.3fs", at) }
 
     @concurrent func frames(at moments: [Double], area: CGRect, side: Int) async throws -> [(image: CGImage, at: Double)] {
         let film = AVAssetImageGenerator(asset: AVURLAsset(url: file))

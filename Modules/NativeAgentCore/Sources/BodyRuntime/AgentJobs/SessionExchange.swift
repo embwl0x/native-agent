@@ -25,13 +25,14 @@ struct SessionExchange: DoorAnswer {
         let at: String?
         let textClipped: Bool?
         let with: [String]?
+        var saidNext: String? = nil
+        var saidNextClipped: Bool? = nil
     }
 
     struct Changed: Codable, Sendable, Equatable {
         var files: [String]? = nil
         var filesMore: Int? = nil
         var commits: [String]? = nil
-        var commitsMore: Int? = nil
         var pushed: [String]? = nil
         var pushedMore: Int? = nil
 
@@ -62,6 +63,10 @@ struct SessionExchange: DoorAnswer {
     var askedBy: String? = nil
     var answer: String? = nil
     var lastSaid: String? = nil
+    var during: [Also]? = nil
+    var duringMore: Int? = nil
+    var earlierCursor: String? = nil
+    var endedAt: String? = nil
     var ended: String = ""
     var at: String? = nil
     var tookSeconds: Int? = nil

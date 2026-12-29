@@ -19,7 +19,7 @@ extension SecurityCenter {
             if let snapshot {
                 checkedSnapshot = snapshot
             } else {
-                checkedSnapshot = try await trustCenter.loadAuthorizationSnapshotChecked()
+                checkedSnapshot = try trustCenter.loadAuthorizationSnapshotChecked()
             }
             let originAssessment = try await assessOrigin(origin, policy: checkedSnapshot.policy, turn: turn)
             return Self.fullMacYoloAuthority(

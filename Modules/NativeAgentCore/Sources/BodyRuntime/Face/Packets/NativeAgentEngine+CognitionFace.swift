@@ -70,7 +70,7 @@ extension NativeAgentEngine {
     }
 
     @concurrent private func cognitionPage() async throws -> PartFace {
-        if await cognition == nil {
+        if cognition == nil {
             throw PartCallError(code: "cognition_unavailable", message: "This root has no resident mind.")
         }
         guard let detail = await cognitionView.detail else {
@@ -326,7 +326,7 @@ extension NativeAgentEngine {
         return (String(revision), String(row))
     }
 
-    @concurrent private func evidenceBody(page: String, key: String) async throws -> String {
+    @concurrent private func evidenceBody(page: String, key: String) async throws -> (String, String?) {
         guard let identity = Self.evidenceIdentity(key) else {
             throw PartCallError(code: "evidence_identity_invalid", message: "This document has no evidence identity. Open its row again.")
         }
@@ -341,7 +341,7 @@ extension NativeAgentEngine {
                 guard section.revision == identity.revision else {
                     throw PartCallError(code: "stale_read", message: "This evidence changed. Open its current row before reading it.")
                 }
-                return detail
+                return (detail, section.revision)
             }
         }
         throw PartCallError(code: "evidence_unavailable", message: "This evidence is absent from the owner's current reading. Open the page again.")

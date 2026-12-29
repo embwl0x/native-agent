@@ -113,6 +113,7 @@ public struct TranscriptReadout: Sendable {
         }
     }
     public var messages: [ChatMessage]
+    var places: [UInt64: Int] = [:]
     public var isComplete = true
     public var gap: TranscriptGap?
     var interactions: [(rowID: String, interaction: InlineInteraction)] = []

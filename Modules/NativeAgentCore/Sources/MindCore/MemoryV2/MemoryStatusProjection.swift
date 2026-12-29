@@ -80,43 +80,13 @@ public enum MemoryRecoveryReadout {
             return DateInterval(start: start, end: end)
         }
         guard let start = windows.map(\.start).min(), let end = windows.map(\.end).max() else { return [] }
-        var lessons: [String: (firstSeen: Int, misses: [(date: Date, miss: MemoryMiss)])] = [:]
-        for occurrence in try await storage.correctionOccurrences(from: start, to: end) {
-            let m = occurrence.memory
-            let week = isoWeek(occurrence.date)
-            guard weeks.contains(week) else { continue }
-            let record = MemoryRecord(stored: m)
-            let shown = surface == nil || MemoryRecordDisclosurePolicy.classify(
-                personaID: record.personaId, status: "active", lifecycle: nil, tags: record.tags, metadata: record.extras
-            )?.permits(surface: surface, personaID: nil) == true
-            let name = !shown ? "not shown on this surface"
-                : m.metadata?.objectValue?["lesson"]?.stringValue ?? lesson(metadata: m.metadata, text: m.content)
-            let text = shown ? m.content : ""
-            let miss = MemoryMiss(originId: occurrence.originID, memoryId: m.id, text: text, at: occurrence.at, week: week,
-                                  sessionId: occurrence.sessionID, history: occurrence.history)
-            let firstSeen = lessons.count
-            lessons[name, default: (firstSeen, [])].misses.append((occurrence.date, miss))
-        }
-        var groups: [(name: String, firstSeen: Int, misses: [(date: Date, miss: MemoryMiss)])] = []
-        for (name, group) in lessons {
-            let misses = group.misses.sorted { $0.date > $1.date }
-            groups.append((name: name, firstSeen: group.firstSeen, misses: misses))
-        }
-        groups.sort { a, b in
-            let latestA = a.misses[0].date, latestB = b.misses[0].date
-            return latestA == latestB ? a.firstSeen < b.firstSeen : latestA > latestB
-        }
-        return groups.map { group in
-            let counts = Dictionary(grouping: group.misses, by: { $0.miss.week }).mapValues { $0.count }
-            return MemoryMissLesson(lesson: group.name, countsByWeek: counts,
-                                    misses: group.misses.prefix(10).map(\.miss))
-        }
+        return try await storage.correctionLessons(from: start, to: end, weeks: Set(weeks), surface: surface)
     }
 
     public static func isoWeek(_ date: Date = Date(), ago: Int = 0) -> String {
         let date = date.addingTimeInterval(-Double(ago) * 7 * 86_400)
         let parts = Calendar(identifier: .iso8601).dateComponents([.yearForWeekOfYear, .weekOfYear], from: date)
-        return String(format: "%04d-W%02d", parts.yearForWeekOfYear ?? 0, parts.weekOfYear ?? 0)
+        return unsafe String(format: "%04d-W%02d", parts.yearForWeekOfYear ?? 0, parts.weekOfYear ?? 0)
     }
 
     public static let genericSubjects: Set<String> = [

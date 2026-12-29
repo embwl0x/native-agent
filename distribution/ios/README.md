@@ -4,11 +4,8 @@ This directory contains non-secret App Store distribution inputs. It does not
 contain an Apple team ID, certificates, provisioning profiles, API keys, or an
 App Store Connect session.
 
-Permanent public identifiers:
-
-- iOS app: `io.github.embwl0x.nativeagent.ios`
-- shared CloudKit container: `iCloud.io.github.embwl0x.nativeagent`
-- Mac companion: `io.github.embwl0x.nativeagent.mac`
+See [App Store submission](../../docs/app_store_submission.md) for identifiers,
+capabilities, listing requirements and the [current review notes draft](../../docs/app_store_submission.md#review-notes-draft).
 
 Run the fail-closed readiness check from the repository root:
 
@@ -28,9 +25,14 @@ The export-options template uses `__NATIVEAGENT_TEAM_ID__`. The release script
 replaces that marker in a temporary copy with the resolved local development
 team. The committed template therefore stays reusable and identity-neutral.
 
-The script intentionally has no upload mode. Uploading the IPA, completing
-App Store Connect privacy answers, selecting the production CloudKit
-container, deploying its production schema, and submitting the TestFlight/App
-Store build remain explicit account-owner actions.
+## Account owner steps
 
-Metadata drafts live in `metadata/en-US`. Preflight checks the draft files and the public HTTPS support and privacy-policy URLs from the build settings. Keep private review contact information and credentials out of the repository.
+- Select the production container and deploy its reviewed schema deliberately.
+  [Device sync](../../docs/release_setup.md#device-sync) explains what preflight checks.
+- Inspect the signed app and extensions. Upload the chosen IPA only with authorization.
+  Verify the processed build on a real device with the matching Mac release.
+- Check the listing against `metadata/en-US`, current screenshots and the build's support
+  and privacy URLs. Fill in the review draft for this pair of builds. Keep contact details,
+  access credentials and requested recordings in App Store Connect.
+- Complete privacy, age rating, availability and export answers. Submit separately
+  when authorized. The local script never uploads.

@@ -16,6 +16,8 @@ public struct CheckResult: Sendable, Codable, Equatable, Identifiable {
     public var human_action: String?
     public var repair_available: Bool?
     public var automaticRepairEligible: Bool?
+    public var canRepairAttachment: Bool?
+    public var affectedAccounts: [String]?
     public var ask: DoctorAskKind?
     public var owner: DoctorOwner?
     public var source: String?
@@ -36,7 +38,9 @@ public struct CheckResult: Sendable, Codable, Equatable, Identifiable {
         repair_available: Bool? = nil,
         automaticRepairEligible: Bool? = nil,
         ask: DoctorAskKind? = nil,
-        owner: DoctorOwner? = nil
+        owner: DoctorOwner? = nil,
+        canRepairAttachment: Bool? = nil,
+        affectedAccounts: [String]? = nil
     ) {
         self.id = id
         self.title = title
@@ -49,10 +53,20 @@ public struct CheckResult: Sendable, Codable, Equatable, Identifiable {
         self.human_action = human_action
         self.repair_available = repair_available
         self.automaticRepairEligible = automaticRepairEligible
+        self.canRepairAttachment = canRepairAttachment
+        self.affectedAccounts = affectedAccounts
         self.ask = ask
         self.owner = owner
         self.source = source
         self.nextCall = nextCall
+    }
+
+    func carryingReceipt(from previous: CheckResult?) -> CheckResult {
+        guard let previous, previous.repairApplied != nil else { return self }
+        var current = self
+        current.receipt = previous.receipt
+        current.repairApplied = previous.repairApplied
+        return current
     }
 
     public static func unread(source: String, id: String, title: String, detail: String,

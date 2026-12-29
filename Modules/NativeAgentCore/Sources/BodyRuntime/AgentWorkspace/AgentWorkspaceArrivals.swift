@@ -10,6 +10,13 @@ import MindCore
 package enum AgentWorkspaceArrivals {
     enum Kind: String, Sendable {
         case reply, finished, failure, decision, activity
+        static func helper(_ status: BotRunStatus) -> Kind {
+            switch status {
+            case .completed: .finished
+            case .waitingForApproval, .waitingOnPerson: .decision
+            case .failed, .interrupted, .stopped: .failure
+            }
+        }
         var priority: Int { self == .failure || self == .decision ? 0 : 1 }
         var detail: String {
             switch self {
@@ -22,18 +29,6 @@ package enum AgentWorkspaceArrivals {
         }
     }
 
-    struct Preview: Sendable {
-        let text: String
-        let source: String
-        let truncated: Bool
-        let whose: String?
-        var value: JSONValue {
-            var fields: [String: JSONValue] = ["text": .string(text), "source": .string(source), "truncated": .bool(truncated)]
-            if let whose { fields[WhoseWords.key] = .array([.string(whose)]) }
-            return .object(fields)
-        }
-    }
-
     struct Candidate: Sendable {
         var source: String
         var revision: String
@@ -41,7 +36,7 @@ package enum AgentWorkspaceArrivals {
         var kind: Kind?
         var location: AgentWorkspaceLocation
         var eventID: String? = nil
-        var preview: Preview? = nil
+        var preview: JSONValue? = nil
         var from: String? = nil
         var status: String? = nil
         var peer: String? = nil
@@ -53,7 +48,7 @@ package enum AgentWorkspaceArrivals {
         let title: String
         let kind: Kind
         let location: AgentWorkspaceLocation
-        var preview: Preview? = nil
+        var preview: JSONValue? = nil
         var from: String? = nil
         var status: String? = nil
         var peer: String? = nil
@@ -62,7 +57,7 @@ package enum AgentWorkspaceArrivals {
             var result: [String: JSONValue] = ["title": .string(String(title.prefix(120))),
                 "kind": .string(kind.rawValue), "attention_needed": .bool(kind.priority == 0),
                 "detail": .string(kind.detail), "open": .object(["tool": .string("app"), "input": .object(["item": .string(id)])])]
-            if let preview { result["preview"] = preview.value }
+            result["preview"] = preview
             if let from { result["from"] = .string(String(from.prefix(120))) }
             if let status { result["recorded_status"] = .string(String(status.prefix(80))) }
             if let peer {
@@ -118,50 +113,43 @@ package enum AgentWorkspaceArrivals {
         return await AgentWorkspaceNavigation.shared.arrivalNotice(workspace: workspace, dataRoot: dataRoot, scope: scope, announce: announce)
     }
 
-    static func preview(_ text: String?, source: String, alreadyTruncated: Bool = false, whose: String? = nil) -> Preview? {
+    static func conversationPreview(_ text: String?) -> JSONValue? {
         guard let text, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
-        let excerpt = String(text.prefix(240))
-        return .init(text: excerpt, source: source, truncated: alreadyTruncated || text.count > excerpt.count, whose: whose)
-    }
-
-    static func receiptPreview(_ receipt: [String: JSONValue], kind: Kind?) -> Preview? {
-        let keys = kind?.priority == 0
-            ? ["detail", "execution_error", "error", "reply", "answer", "agent_reply_text", "agent_reply_text_head", "completion_text_head", "findings"]
-            : ["reply", "answer", "agent_reply_text", "agent_reply_text_head", "completion_text_head", "findings"]
-        for key in keys {
-            let source = key == "completion_text_head" && receipt["record_kind"] == .string("delivery_receipt")
-                ? "Delivery record" : ["detail", "execution_error", "error"].contains(key)
-                    ? "Recorded issue" : key.hasSuffix("_head") ? "Retained answer excerpt" : "Saved answer"
-            if let value = preview(receipt[key]?.stringValue, source: source,
-                alreadyTruncated: key.hasSuffix("_head") || receipt["reply_truncated"] == .bool(true)
-                    || (key == "agent_reply_text" && receipt["agent_reply_truncated"] != .bool(false))) { return value }
-        }
-        return nil
+        return .object(["text": .string(String(text.prefix(240))), "source": .string("Conversation index preview"), "truncated": .bool(true)])
     }
 
     static func conversations(workspace: WorkspaceOperation, dataRoot: URL, scope: String) throws -> [Candidate] {
         try workspace.ports.conversations.records(dataRoot: dataRoot, locked: true).filter { $0.scopeSessionID == scope }.map { row in
             let receipt = row.sendEvidence
             let status = (receipt["run_status"] ?? receipt["status"] ?? receipt["state"])?.stringValue ?? row.phase
+            let waits = AgentConversationView.needsDecision(status, in: receipt)
             var kind: Kind?
-            if receipt["needs_input"] == .bool(true) || receipt["needs_authentication"] == .bool(true)
-                || ["waiting_approval", "waiting_for_approval", "waiting_on_you", "waiting_on_person", "input-required", "auth-required"].contains(status) {
-                    kind = .decision }
-            else if row.phase == "attention" { kind = .failure }
-            else if row.phase == "ready", status != "sent" {
-                kind = ["completed", "succeeded", "done"].contains(status) ? .finished : .reply
-            } else { kind = nil }
-            if row.shownInline == row.operationID + ":" + row.phase { kind = nil }
             var input: [String: JSONValue] = ["agent": .string(row.agent)]
             var event: String?
-            if row.agent.hasPrefix("bot-run:"), let exact = row.readInput {
-                input = exact.filter { ["agent", "message_id"].contains($0.key) }
-                if kind == .finished, let check = row.completedCheck {
+            if row.agent.hasPrefix("bot-run:") {
+                if let exact = row.readInput { input = exact.filter { ["agent", "message_id"].contains($0.key) } }
+                else { input["conversation"] = .string(row.label) }
+                if row.phase == "attention" { kind = .failure }
+                else if row.phase == "ready", let check = row.receivedCheck {
+                    if status == "refused" { kind = .failure }
+                    else if waits { kind = .decision }
+                    else if let outcome = BotRunStatus(rawValue: status) {
+                        kind = outcome == .completed && row.completedCheck == nil ? .reply : .helper(outcome)
+                    } else { kind = .reply }
                     event = helperEvent(bot: check.bot.uuidString, entry: check.run.uuidString)
+                } else if waits { kind = .decision }
+                else if row.phase == "ready" { kind = .reply }
+            } else {
+                if waits { kind = .decision }
+                else if row.phase == "attention" { kind = .failure }
+                else if row.phase == "ready", status != "sent" {
+                    kind = ["completed", "succeeded", "done"].contains(status) ? .finished : .reply
                 }
-            } else if row.agent.hasPrefix("bot:") {
-                event = helperEvent(bot: String(row.agent.dropFirst(4)), entry: (receipt["entry_id"] ?? receipt["message_id"])?.stringValue)
-            } else { input["conversation"] = .string(row.label) }
+                if row.agent.hasPrefix("bot:") {
+                    event = helperEvent(bot: String(row.agent.dropFirst(4)), entry: (receipt["entry_id"] ?? receipt["message_id"])?.stringValue)
+                } else { input["conversation"] = .string(row.label) }
+            }
+            if row.shownInline == row.operationID + ":" + row.phase { kind = nil }
             let location = AgentWorkspaceLocation.record(tool: "agent_read", input: input, title: row.name + " — " + row.label)
             let fingerprint = try AgentWorkspaceChanges.evaluate(location: location,
                 result: AgentConversationView.conversationPresentation(row), previous: nil)?.nextStamp?.fingerprint
@@ -170,7 +158,7 @@ package enum AgentWorkspaceArrivals {
                 revision: row.operationID + ":" + row.phase + ":" + fingerprint,
                 title: row.name + " — " + row.label, kind: kind, location: location,
                 eventID: event,
-                preview: receiptPreview(receipt, kind: kind), from: row.name, status: status,
+                from: row.name, status: status,
                 peer: row.agent.hasPrefix("peer:") ? row.agent : nil)
         }
     }

@@ -20,8 +20,9 @@ its complete redacted `feelingFrame` within the detail ceiling. See
 ## Results, pictures and files
 
 `ProviderToolResultRecoveryStore` keeps a redacted result head up to 4 MiB
-under `tool_results/` and names a cut in its reference and body. A read made by a script or
-an ability keeps 256 KiB there: the program had the whole answer, and its call can be made again. Beside them it keeps
+under `tool_results/`. `ChatToolDispatchTracer` uses 256 KiB when dispatch evidence
+includes `reader`. A cut is marked in both reference and body. These are disk limits.
+[The running program and turn have separate limits](ONE_DOOR.md#three-limits-on-a-read). The store also keeps
 every picture a model was shown, as `picture-<id>`, so `reply.attach` and `chat.post`
 can send it later, and each screen a step showed the user in the Work pane, as
 `picture-seen-<hash>`, which its line in an opened work fold draws. Its store-time
@@ -35,8 +36,10 @@ takes no room while the original stands; a smaller copy made for a door that tak
 a document names, are cloned read-only into `make/<ref>/sources/vN/`, never rewritten there, and go with the piece. A take is such a clone too: nothing removes one by a rule.
 
 The window keeps [what it last held](../Modules/NativeAgentCore/FACE_LINK.md#before-the-body-joins)
-in `window_picture/`: the newest 24 conversations still listed and spoken in, each with
-the rows last read, one file a page and one for the list, each rewritten in place. `window_words/`
+in `window_picture/`. `HeldPicture` trims resting conversations toward a total of 12
+in memory, releasing eligible resting conversations under memory pressure. Disk holds
+the last rows of the newest 24 listed conversations with messages, one file per page
+and one for the list. The window rewrites each in place. `window_words/`
 holds [what the user has not sent](canonical_data_paths.md#other-durable-owners). Copies leave both out.
 
 `ContextFedRecord` keeps the last saved context per conversation in
@@ -52,9 +55,9 @@ record itself cannot be saved, the app can show that error for its current sessi
 | `JSONLPathOwnedCapPolicy` | `activity/events.jsonl` and `telegram/receipts.jsonl` trim from over 5,000 rows to 4,000 rows. |
 | `BrowserCaptureCache` | Browser captures share 128 MiB, 256 groups and seven days, enforced on writes. An artifact is limited to 16 MiB and a group to 32 MiB. Eviction groups only recognized regular capture files and skips unknown names and symlinks. |
 | `AppToolExecutor` | Page PNGs in `diagnostics/page_shots/` trim after a save, at seven days, 64 files and 64 MiB. The current PNG is protected even if it exceeds the byte target. A trim failure returns the saved path before delivery. A delivered inline PNG owns its bytes independently of later file rotation. |
-| `FaceLinkLog` | The body and Face keep `diagnostics/FaceLink.log`, with turnover at 32 MiB. The writer attempts to preserve one previous copy, truncates the current file and records turnover, including a failed copy's cause. |
+| `FaceLinkLog` | The body and Face keep `diagnostics/FaceLink.log`, with turnover at 32 MiB under an exclusive lock. The writer attempts to preserve one previous copy, truncates the current file and records turnover, including a failed copy's cause. |
 
-`appendPathOwnedJSONL` checks both feeds on the first append and every 128
+`appendJSONLCapped` checks `activity/events.jsonl` and `telegram/receipts.jsonl` on the first append and every 128
 appends after that, allowing up to 127 extra rows between checks. LF and CRLF
 rows count alike. The activity feed reserves samples of rare kinds.
 

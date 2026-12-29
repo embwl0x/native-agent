@@ -142,9 +142,9 @@ private struct ShellAskLine: View {
     private func send(_ draft: ChatComposerDraft) {
         let session = appModel.activeChatSessionId
         guard draft.sessionId == subject, appModel.readiness(in: subject, to: session) == .ready else { return }
-        let submitted = appModel.readFaceComposer(session: draft.sessionId)
+        let submitted = appModel.submission(in: draft.sessionId)
         let opening: String
-        if hand.thing?.kind == .item || UserMessageIntentSignals.isControlHandoff(submitted.text) || UserMessageIntentSignals.isTakeOver(submitted.text) {
+        if hand.thing?.kind == .item || UserMessageIntentSignals.isControlHandoff(submitted.snapshot.text) || UserMessageIntentSignals.isTakeOver(submitted.snapshot.text) {
             opening = ""
         } else if let link = address.link {
             opening = "[\(link)] "
@@ -184,7 +184,7 @@ private struct ShellAskField: View {
             .onSubmit(onSend)
             .accessibilityLabel(placeholder)
             .background {
-                ComposerKeys(draft: draft, active: isEnabled && focused, breaksLines: false, move: { _ in false }, onPaste: takes)
+                ComposerKeys(draft: draft, active: isEnabled && focused, breaksLines: false, move: { _ in false }, onPaste: takes?.callAsFunction)
             }
     }
 }

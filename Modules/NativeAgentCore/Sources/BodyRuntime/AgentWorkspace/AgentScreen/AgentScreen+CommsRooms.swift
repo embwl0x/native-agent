@@ -187,8 +187,7 @@ extension AgentScreen {
                 guard let row = JSONValue.objectArray(object["messages"]).first else { return nil }
                 let bound = input.filter { MailReadLocator.fields.union(["mailbox"]).contains($0.key) }
                 header += [who(text(row["sender"])), when(text(row["date"]), now: now)] + (row["unread"] == .bool(true) ? ["unread"] : [])
-                let (lines, used) = bodyLines(text(row["body"]) ?? "")
-                let start = row["body_offset"]?.strictInt ?? 0, total = row["body_total"]?.strictInt ?? 0
+                let (lines, used) = bodyLines(row["body"]?.stringValue ?? "")
                 let body = tabled(lines, row["body_tables"])
                 sections = [section("SUBJECT", [clip(text(row["subject"]) ?? "(no subject)", 100)])]
                 let recipients = mailRecipients(row)
@@ -196,10 +195,11 @@ extension AgentScreen {
                 sections.append(section("BODY", body.isEmpty ? ["(empty)"] : body))
                 let attachments = mailAttachmentLines(row)
                 if !attachments.isEmpty { sections.append(section("ATTACHMENTS", attachments)) }
-                if start + used < total {
-                    sections.append(["+\(total - start - used) more characters · \(name).more"])
-                    keep[name + ".more"] = .open(.record(tool: "mail.recent", input: bound.merging(["body_offset": .int(Int64(start + used))]) { _,
-                        new in new }, title: title))
+                if let more = AgentWorkspaceMail.continuation(row, shown: used) {
+                    if let offset = more.offset {
+                        sections.append(["+\(more.remaining) more characters · \(name).more"])
+                        keep[name + ".more"] = .open(.record(tool: "mail.recent", input: bound.merging(["body_offset": offset]) { _, new in new }, title: title))
+                    } else { sections.append(["Body offset limit reached · \(more.remaining) characters left"]) }
                 }
                 let actions = AgentWorkspaceMail.itemActions(input: bound, title: title)
                 for (word, about) in [("draft", "saves an unsent reply in Mail → Drafts (text)"), ("reply", "sends a reply now to the sender (text)"),
@@ -350,7 +350,11 @@ extension AgentScreen {
             }
             if let body = text(row["body"]) { lines += tabled(wrap(body, width: 100), row["body_tables"]) }
             lines += mailAttachmentLines(row)
-            if row["truncated"] == .bool(true), let end = row["body_end"], AgentWorkspaceReadiness.allows(workspace: workspace, tool: "mail.recent") {
+            if let continuation = AgentWorkspaceMail.continuation(row), AgentWorkspaceReadiness.allows(workspace: workspace, tool: "mail.recent") {
+                guard let end = continuation.offset else {
+                    lines.append("Body offset limit reached · \(continuation.remaining) characters left")
+                    return lines.map { UntrustedText.neutralized($0) }
+                }
                 lines.append("Body continues at " + (text(end) ?? "?"))
                 let bound = row.filter { MailReadLocator.fields.contains($0.key) }
                     .merging(["body_offset": end]) { _, new in new }

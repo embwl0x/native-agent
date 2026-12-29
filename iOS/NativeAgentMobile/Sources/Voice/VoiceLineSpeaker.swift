@@ -18,7 +18,11 @@ final class VoiceLineSpeaker: NSObject, PhraseSpeaker, AVAudioPlayerDelegate {
     private var announcing: String?
     @ObservationIgnored private var silencingCue = false
 
-    var isPlayingCue: Bool { tone != nil || announcing != nil }
+    @ObservationIgnored private var reading: UUID?
+    @ObservationIgnored private var starting: Task<Void, Never>?
+    private var startingCue = false
+
+    var isPlayingCue: Bool { startingCue || tone != nil || announcing != nil }
 
     override init() {
         super.init()
@@ -41,7 +45,38 @@ final class VoiceLineSpeaker: NSObject, PhraseSpeaker, AVAudioPlayerDelegate {
 
     func speak(_ phrase: String) {
         dismiss()
-        voice.speak(phrase)
+        if reading != nil || VoiceLine.shared.liveSince != nil { return voice.speak(phrase) }
+        startReading { self.voice.speak(phrase) }
+    }
+
+    private func startReading(cue: Bool = false, play: @escaping @MainActor () throws -> Void) {
+        let id = UUID()
+        reading = id
+        startingCue = cue
+        starting = Task {
+            let output = VoiceLine.shared.output
+            do {
+                try await VoiceLineAudio.shared.beginReading(id, mixing: output.isSpeaking)
+                guard reading == id else { return await VoiceLineAudio.shared.endReading(id) }
+                if output.isSpeaking && !output.stillHere { return output.stop() }
+                startingCue = false
+                try play()
+            } catch {
+                guard reading == id else { return }
+                endReading()
+                if cue { VoiceLine.shared.notice = .init(words: error.localizedDescription) }
+                else { onSound(.failed(error)) }
+            }
+        }
+    }
+
+    func endReading() {
+        guard let reading else { return }
+        self.reading = nil
+        starting?.cancel()
+        starting = nil
+        startingCue = false
+        Task { await VoiceLineAudio.shared.endReading(reading) }
     }
 
     func expect(_ phrases: [String]) { voice.expect(phrases) }
@@ -49,10 +84,12 @@ final class VoiceLineSpeaker: NSObject, PhraseSpeaker, AVAudioPlayerDelegate {
     func silence() {
         silencingCue = false
         voice.silence()
+        endReading()
     }
 
     func dismiss(_ words: String? = nil) {
         if let words, words != announcing { return }
+        guard isPlayingCue else { return }
         tone?.delegate = nil
         tone?.stop()
         tone = nil
@@ -61,10 +98,16 @@ final class VoiceLineSpeaker: NSObject, PhraseSpeaker, AVAudioPlayerDelegate {
             silencingCue = true
             voice.silence()
         }
+        endReading()
     }
 
     func play(_ cue: Cue) throws {
         dismiss()
+        if VoiceLine.shared.liveSince != nil { try sound(cue) }
+        else { startReading(cue: true) { try self.sound(cue) } }
+    }
+
+    private func sound(_ cue: Cue) throws {
         let session = AVAudioSession.sharedInstance()
         guard !session.currentRoute.outputs.isEmpty, session.outputNumberOfChannels > 0, session.outputVolume > 0 else {
             throw SpeechListener.Failure("I can’t play sounds on this audio route.")
@@ -91,6 +134,7 @@ final class VoiceLineSpeaker: NSObject, PhraseSpeaker, AVAudioPlayerDelegate {
         Task { @MainActor in
             guard self.tone.map(ObjectIdentifier.init) == id else { return }
             self.tone = nil
+            self.endReading()
         }
     }
 

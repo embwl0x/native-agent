@@ -14,8 +14,11 @@ enum StudioWanderLane {
         var today = 0
         var hour: Date?
         var opened: [String: Date] = [:]
+        let checking: String?
+        var claimed = false
 
         mutating func note(_ thought: Thought, at: Date, spent: Bool) {
+            if let checking, thought.isHour, thought.happenings.contains(checking) { claimed = true }
             if spent, thought.isHour {
                 hour = max(hour ?? at, at)
                 if at >= day.start && at < day.end { today += 1 }
@@ -24,9 +27,9 @@ enum StudioWanderLane {
         }
     }
 
-    static func taken(dataRoot: URL, now: Date) async throws -> Taken {
+    static func taken(dataRoot: URL, now: Date, checking offer: String? = nil) async throws -> Taken {
         guard let day = Calendar.current.dateInterval(of: .day, for: now) else { throw CocoaError(.coderReadCorrupt) }
-        var taken = Taken(day: day)
+        var taken = Taken(day: day, checking: offer)
         let open = try await Attention.openBatches(on: Attention.stream, dataRoot: dataRoot)
         var history = try await Attention.thoughtHistory(dataRoot: dataRoot, now: now)
         let limited = OwnWork.current != .whenever
@@ -39,6 +42,7 @@ enum StudioWanderLane {
             return at >= day.start && at < day.end
         }) { throw CocoaError(.coderReadCorrupt) }
         let settled = Set(history.experiences.map(\.id))
+        if let offer, settled.contains(MindStream.thoughtID(offer)) { taken.claimed = true }
         for experience in history.experiences where experience.outcome?.thought != .failed {
             guard let thought = experience.thought, let at = NativeTimestampFormat.parseISO8601FractionalFirst(experience.at) else {
                 if limited { throw CocoaError(.coderReadCorrupt) }

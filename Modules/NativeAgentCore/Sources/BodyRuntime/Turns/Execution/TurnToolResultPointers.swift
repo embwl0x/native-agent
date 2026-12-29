@@ -77,7 +77,7 @@ enum TurnToolResultPointers {
         var plan = available
         let messages = plan.original
         var released = plan.replacements.reduce(0) { $0 + $1.saving }
-        guard released < characters, let answered = messages.lastIndex(where: { $0.role == .assistant }) else { return plan }
+        guard released < characters, let answered = messages.lastIndex(where: \.isAssistantReply) else { return plan }
         for index in plan.next.index..<answered {
             let content = messages[index].content
             for at in plan.next.block..<content.count {

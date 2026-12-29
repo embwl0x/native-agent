@@ -30,11 +30,11 @@ extension MindMemoryJudgment {
             case .stance: row["is"] = .string("a stance of my own")
             }
             row["move"] = one.move.map(JSONValue.string)
-            row["by"] = one.by.map { .string(Self.localTime($0)) }
-            row["since"] = one.since.map { .string(Self.localTime($0)) }
+            row["by"] = one.by.map { .string(NativeTimestampFormat.local($0)) }
+            row["since"] = one.since.map { .string(NativeTimestampFormat.local($0)) }
             return .object(row)
         }
-        let prompt = try completionPolicy("counted", arguments: [Self.localTime(at), TurnSecretRedactor.redactText(sender),
+        let prompt = try completionPolicy("counted", arguments: [NativeTimestampFormat.local(at), TurnSecretRedactor.redactText(sender),
             EvidenceFrame.quoted(shown), JSONValue.array(rows).serialize(pretty: false)])
         let call = LLMCall(turn: nil, surface: route.surface, purpose: "counted")
         let text = try await judgedText(prompt: prompt,
@@ -62,10 +62,6 @@ extension MindMemoryJudgment {
                 return Touch(index: Int(id) - 1, breaks: does == "breaks", words: words, source: source)
             }
         }
-    }
-
-    static func localTime(_ at: Date) -> String {
-        NativeTimestampFormat.localInstant(NativeTimestampFormat.plainZulu(at), in: .autoupdatingCurrent)
     }
 
     private static func standing(_ quote: String, in content: String) -> String? {

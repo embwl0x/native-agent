@@ -4,16 +4,18 @@ import NativeAgentCore
 import PersistenceCore
 // Blueprint: | `CognitiveSubstrate+CaresNight.swift` | `CognitiveSubstrate`: checked nightly care/self settlement and pure previews |
 
-public struct CognitiveCareNight: Sendable, Equatable {
+public struct CognitiveCareNight: Codable, Sendable, Equatable {
     public var block: String
     public var readAt: Date
     public var keys: [String: CognitiveCare]
-    public var questions: [String: [UUID]]
+    private var questions: [String: [UUID]]?
+    public var shownQuestions: [String: [UUID]] {
+        questions ?? keys.mapValues { $0.questions.map(\.id) }.filter { $0.value.count == 1 }
+    }
     public var answers: [String]
     public var clusters: [[UUID]]
     public var merges: [CognitiveCareMerge]
     public var mergesMalformed: Int
-    public var stanceChanges: [CognitiveCareStanceChange]
     public var mindEpoch: UInt64?
     public var selfStoryRefs: Set<String>
     public var selfChangeRefs: Set<String>
@@ -24,7 +26,7 @@ public struct CognitiveCareNight: Sendable, Equatable {
     public var source: String
 
     public init(block: String, readAt: Date, keys: [String: CognitiveCare], questions: [String: [UUID]] = [:], answers: [String] = [], source: String = "",
-                clusters: [[UUID]] = [], merges: [CognitiveCareMerge] = [], mergesMalformed: Int = 0, stanceChanges: [CognitiveCareStanceChange] = [],
+                clusters: [[UUID]] = [], merges: [CognitiveCareMerge] = [], mergesMalformed: Int = 0,
                 mindEpoch: UInt64? = nil, selfStoryRefs: Set<String> = [], selfChangeRefs: Set<String> = [],
                 selfPeople: Set<String> = [], traits: [CognitiveSelfKnowledge.Trait] = [],
                 story: [CognitiveSelfKnowledge.Story] = [], people: [CognitiveSelfKnowledge.Person] = []) {
@@ -37,7 +39,6 @@ public struct CognitiveCareNight: Sendable, Equatable {
         self.clusters = clusters
         self.merges = merges
         self.mergesMalformed = mergesMalformed
-        self.stanceChanges = stanceChanges
         self.mindEpoch = mindEpoch
         self.selfStoryRefs = selfStoryRefs
         self.selfChangeRefs = selfChangeRefs
@@ -55,8 +56,8 @@ public struct CognitiveCareNight: Sendable, Equatable {
 
 public enum CognitiveCareNightPreview: Sendable {
     public struct Evaluation: Sendable {
-        public let answers, stances, merges: [JSONValue]
-        public let mergesMalformed, wouldMerge, wouldChangeStances, wouldSettle, wouldLetGo: Int
+        public let answers, merges: [JSONValue]
+        public let mergesMalformed, wouldMerge, wouldSettle, wouldLetGo: Int
     }
 
     case unavailable(String)
@@ -209,25 +210,6 @@ extension CognitiveSubstrate {
                 """)
         }
         for care in clusters.joined() { _ = key(care) }
-        let pressured = live.filter { !Self.careStancePressure($0).isEmpty }
-            .sorted { $0.updatedAt != $1.updatedAt ? $0.updatedAt > $1.updatedAt : $0.id.uuidString < $1.id.uuidString }
-        for care in pressured {
-            lines.append("--- STANCE PRESSURE: \(key(care)): \(care.about) | held: \(care.stance?.text ?? "") ---")
-            for (index, entry) in Self.careStancePressure(care).enumerated() {
-                guard let stance = entry.stancePressure else { continue }
-                lines.append("""
-                    \(index + 1). \(NativeTimestampFormat.calendarDay(entry.at)): \(stance.text) | because: \(stance.because) | unless: \
-                    \(stance.wouldChangeMind)
-                    """)
-            }
-        }
-        if !pressured.isEmpty {
-            lines.append("""
-                Where a care's entries point the same way and you confirm changing its stance, add "stance_changes": [{"care": "<key>", "pressure": [<its \
-                entry numbers pointing the same way>], "stance": {"text": "...", "because": "...", "unless": "..."}}], each stance field at most \
-                \(CognitiveCare.stanceCharacters) characters. Judge the lived evidence, not its age or repetition count. Leave the key out when nothing changes.
-                """)
-        }
         let selfMaterial = selfNightMaterial(keys: &keys, live: Array(live))
         lines += selfMaterial.lines
         return CognitiveCareNight(block: lines.isEmpty ? "" : lines.joined(separator: "\n") + "\n\n", readAt: now, keys: keys, questions: questions,
@@ -284,8 +266,6 @@ extension CognitiveSubstrate {
         var settled = 0, letGo = 0, faded = 0, deepened = 0
         let original = cares
         let answers = applyCareAnswers(night, original: original, at: now, cares: &cares, changed: &changed, settled: &settled, letGo: &letGo)
-        var stanceOutcomes: [JSONValue] = []
-        let stances = applyCareStances(night, original: original, at: now, cares: &cares, changed: &changed, outcomes: &stanceOutcomes)
         var mergeOutcomes: [JSONValue] = []
         let merged = applyCareMerges(night, original: original, at: now, cares: &cares, changed: &changed, outcomes: &mergeOutcomes)
         considerCareQuestions(night, at: now, cares: &cares, changed: &changed)
@@ -322,15 +302,14 @@ extension CognitiveSubstrate {
             "source": .string(night.source),
             "settled": .int(Int64(settled)), "letGo": .int(Int64(letGo)),
             "faded": .int(Int64(faded)), "deepened": .int(Int64(deepened)),
-            "merged": .int(Int64(merged)), "stancesChanged": .int(Int64(stances)),
+            "merged": .int(Int64(merged)),
             "readyForLife": .array(ready.map { .string($0.id.uuidString) }),
             "clustersShown": .array(night.clusters.map { ids in
                 .array(ids.map { id in .string(original[id].map { String($0.about.prefix(80)) } ?? id.uuidString) })
             }),
             "mergesChosen": .int(Int64(night.merges.count)),
             "merges": .array(mergeOutcomes), "mergesMalformed": .int(Int64(night.mergesMalformed)),
-            "stancesProposed": .int(Int64(night.stanceChanges.count)),
-            "stances": .array(stanceOutcomes), "answers": .array(answers),
+            "answers": .array(answers),
         ])
     }
 
@@ -343,13 +322,12 @@ extension CognitiveSubstrate {
         }
         let original = cares, at = dependencies.now()
         var projected = original
-        var changed: [UUID] = [], merges: [JSONValue] = [], stances: [JSONValue] = []
+        var changed: [UUID] = [], merges: [JSONValue] = []
         var settled = 0, letGo = 0
         let answers = Self.applyCareAnswers(night, original: original, at: at, cares: &projected, changed: &changed, settled: &settled, letGo: &letGo)
-        let stanceCount = Self.applyCareStances(night, original: original, at: at, cares: &projected, changed: &changed, outcomes: &stances)
         let mergeCount = Self.applyCareMerges(night, original: original, at: at, cares: &projected, changed: &changed, outcomes: &merges)
-        return .evaluated(.init(answers: answers, stances: stances, merges: merges, mergesMalformed: night.mergesMalformed,
-            wouldMerge: mergeCount, wouldChangeStances: stanceCount, wouldSettle: settled, wouldLetGo: letGo))
+        return .evaluated(.init(answers: answers, merges: merges, mergesMalformed: night.mergesMalformed,
+            wouldMerge: mergeCount, wouldSettle: settled, wouldLetGo: letGo))
     }
 
     public func deepenCareToLife(_ id: UUID, source: String) async -> Bool {

@@ -10,6 +10,7 @@ extension Presences {
             let mark: SnapshotTailOpLog.FileStamp?
             let standing: SessionStory.Standing
             let tail: ClaudeSessions.Sources.Tail
+            let writtenAt: Date?
         }
 
         private(set) var local = ClaudeSessions.Local()
@@ -85,6 +86,20 @@ extension Presences {
             return next
         }
 
+        func writing(after since: Date) -> [Presence] {
+            guard let contact = presences.first else { return [] }
+            return endings.compactMap { id, entry in
+                let tail = entry.tail
+                guard let at = entry.writtenAt, at > since,
+                      tail.exchange.by == nil, tail.exchange.sender == nil, tail.exchange.relay == nil else { return nil }
+                var here = Presence(peer: contact.peer, name: contact.name, session: id,
+                                    folder: local.live[id]?.cwd ?? local.catalog.sessions[id]?.cwd ?? tail.cwd,
+                                    standing: entry.standing, known: .recorded(.claude), exchange: tail.exchange)
+                here.exchange.writtenAt = at
+                return here
+            }
+        }
+
         static func date(_ milliseconds: Int64?) -> Date? {
             milliseconds.map { Date(timeIntervalSince1970: Double($0) / 1_000) }
         }
@@ -95,9 +110,11 @@ extension Presences {
             do {
                 let file = try sources.open(transcript)
                 defer { try? file.close() }
-                let tail = try sources.tail(file, size: file.seekToEnd(), saved: nil, briefs: sources.briefs(id, in: []),
-                                            standing: standing, newestOnly: true)
-                return Ended(mark: mark, standing: standing, tail: tail)
+                let heard = endings[id]?.tail.asked
+                var tail = try sources.tail(file, size: file.seekToEnd(), saved: nil, briefs: sources.briefs(id, in: []),
+                                            standing: standing, newestOnly: standing != .working || heard != nil)
+                if tail.asked == nil { tail.asked = heard }
+                return Ended(mark: mark, standing: standing, tail: tail, writtenAt: NativeTimestampFormat.parseOptionalISO8601FractionalFirst(tail.askedAt))
             } catch { return nil }
         }
 
@@ -122,6 +139,7 @@ extension Presences {
                 } else if let needed = Presence.kept(saved?.needsAction) {
                     here.standing = .waiting
                     here.question = needed
+                    here.closingQuestion = true
                 }
             default: break
             }
@@ -138,6 +156,7 @@ extension Presence {
         why = tail.why
         title = title ?? Presence.kept(tail.title, 480)
         request = tail.request
+        asked = tail.asked
         progress = tail.latest
         moved = NativeTimestampFormat.parseOptionalISO8601FractionalFirst(tail.at)
         if standing != .working, let end = exchange.endedAt { stopped = end }

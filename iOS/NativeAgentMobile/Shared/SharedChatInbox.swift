@@ -70,29 +70,42 @@ enum SharedChatInbox {
             .filter { $0.pathExtension == "json" }.sorted { $0.lastPathComponent < $1.lastPathComponent }
     }
 
-    static func readPendingItems() throws -> (items: [(URL, SharedChatItem)], errors: [String]) {
-        var items: [(URL, SharedChatItem)] = []
+    private struct Header: Decodable { let createdAt: Date }
+
+    @concurrent static func pending() async throws -> (files: [URL], errors: [String]) {
+        var files: [(Date, URL)] = []
         var errors: [String] = []
         for url in try pendingFiles() {
-            do { items.append((url, try JSONDecoder().decode(SharedChatItem.self, from: Data(contentsOf: url)))) }
-            catch {
-                do {
-                    try retain(url, in: "Unreadable")
-                    errors.append("A shared item could not be read. Its original file was kept in ChatShareInbox/Unreadable: \(url.lastPathComponent)")
-                } catch {
-                    errors.append("A shared item could not be moved aside and is still waiting: \(url.lastPathComponent) — \(error.localizedDescription)")
+            do {
+                let name = url.deletingPathExtension().lastPathComponent
+                if let split = name.firstIndex(of: "_"), let time = Double(name[..<split]), time.isFinite {
+                    files.append((Date(timeIntervalSinceReferenceDate: time), url))
+                } else {
+                    let header = try JSONDecoder().decode(Header.self, from: Data(contentsOf: url, options: .mappedIfSafe))
+                    files.append((header.createdAt, url))
                 }
-            }
+            } catch { errors.append(unreadable(url, error)) }
         }
-        return (items.sorted { $0.1.createdAt < $1.1.createdAt }, errors)
+        return (files.sorted { $0.0 < $1.0 }.map(\.1), errors)
+    }
+
+    @concurrent static func read(_ url: URL) async throws -> SharedChatItem {
+        do { return try JSONDecoder().decode(SharedChatItem.self, from: Data(contentsOf: url, options: .mappedIfSafe)) }
+        catch { throw failure(unreadable(url, error)) }
+    }
+
+    private static func unreadable(_ url: URL, _ cause: any Error) -> String {
+        guard (cause as? DecodingError) != nil else { return cause.localizedDescription }
+        do {
+            try retain(url, in: "Unreadable")
+            return "A shared item could not be read. Its original file was kept in ChatShareInbox/Unreadable: \(url.lastPathComponent)"
+        } catch { return "A shared item is still waiting. \(error.localizedDescription)" }
     }
 
     static func rejectUnbound(_ url: URL) throws -> String {
         try retain(url, in: "Unbound")
-        return "This shared item had no saved pairing. Its file is in ChatShareInbox/Unbound. Share it again after connecting this iPhone."
+        return "This shared item had no saved pairing. Its file is in ChatShareInbox/Unbound. Share it again after connecting this \(PhoneDevice.name)."
     }
-
-    static func file(_ id: UUID) throws -> URL { try directory().appendingPathComponent(id.uuidString + ".json") }
 
     static func retireTransferred(_ url: URL) throws {
         do { try FileManager.default.removeItem(at: url) }
@@ -105,22 +118,36 @@ enum SharedChatInbox {
         try FileManager.default.moveItem(at: url, to: directory.appendingPathComponent(UUID().uuidString + "-" + url.lastPathComponent))
     }
 
-    static func save(_ item: SharedChatItem) throws {
+    static func item(id: UUID, note: String, words: String, attachments: [MultimodalAttachment],
+                     pairing: String?, place: SharedChatPlace?) throws -> SharedChatItem {
+        let text = note.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard text.utf8.count + words.utf8.count <= maxTextBytes else {
+            throw failure("This text is too long to share. Select a shorter passage.")
+        }
+        var files = attachments
+        var handed = words.isEmpty ? nil : words
+        if words.count > InHand.carryLimit {
+            let whole = Data(words.utf8)
+            files.append(MultimodalAttachment(type: "file", base64: whole.base64EncodedString(), mime: "text/plain",
+                                               name: "Shared text.txt", byteSize: whole.count))
+            handed = nil
+        }
+        return SharedChatItem(id: id, createdAt: Date(), text: text, handed: handed, attachments: files,
+                              pairingFingerprint: pairing, place: place)
+    }
+
+    static func save(_ item: SharedChatItem) throws -> URL {
         guard try pendingFiles().count < 20 else {
             throw failure("20 things you shared are still waiting to go. Share this once they have.")
         }
         guard (!item.text.isEmpty || item.handed != nil || !item.files.isEmpty),
-              item.text.utf8.count + (item.handed?.utf8.count ?? 0) <= maxTextBytes,
               item.files.count <= maxItems,
               item.files.allSatisfy({ $0.byteSize > 0 && $0.byteSize <= ChatAttachmentTypeResolver.fileByteLimit }) else {
             throw failure("This share is too large. Use less text or a smaller file.")
         }
-        try write(item)
-    }
-
-    static func write(_ item: SharedChatItem) throws {
-        let url = try file(item.id)
+        let url = try directory().appendingPathComponent("\(item.createdAt.timeIntervalSinceReferenceDate)_\(item.id.uuidString).json")
         try JSONEncoder().encode(item).write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+        return url
     }
 
     static func agentName() throws -> String {

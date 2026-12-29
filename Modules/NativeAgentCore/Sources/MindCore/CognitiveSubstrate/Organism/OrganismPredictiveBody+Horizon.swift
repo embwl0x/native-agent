@@ -107,7 +107,7 @@ public enum OrganismHorizonRegister {
         concern: String? = nil
     ) -> String {
         let clean = valence.isFinite ? valence.clampedSigned() : 0
-        var fields = [
+        var fields = unsafe [
             sourceKind.rawValue,
             String(dueAt.timeIntervalSince1970),
             String(format: "%.2f", clean),
@@ -222,7 +222,7 @@ extension OrganismPredictiveBody {
         to ledger: OrganismPredictionLedger,
         chemicalState: ChemicalState,
         at now: Date
-    ) -> (ledger: OrganismPredictionLedger, chemicalState: ChemicalState) {
+    ) -> (ledger: OrganismPredictionLedger, chemicalState: ChemicalState, changed: Bool) {
         var nextLedger = ledger
         applyHorizonSources(signal: signal, at: now, ledger: &nextLedger)
         applyPeerJobs(signal: signal, ledger: &nextLedger)
@@ -236,8 +236,9 @@ extension OrganismPredictiveBody {
             nextLedger.predictions[id] = row
             nextLedger.expiredCount = min(nextLedger.expiredCount, Int.max - 1) + 1
         }
-        if nextLedger != ledger { nextLedger.lastUpdatedAt = max(nextLedger.lastUpdatedAt ?? .distantPast, now) }
-        return (nextLedger, chemicalState)
+        let changed = nextLedger != ledger
+        if changed { nextLedger.lastUpdatedAt = max(nextLedger.lastUpdatedAt ?? .distantPast, now) }
+        return (nextLedger, chemicalState, changed)
     }
 
     private static func applyHorizonSources(

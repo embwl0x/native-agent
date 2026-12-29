@@ -56,7 +56,7 @@ public enum NativeAgentSecretRedactor {
         }
     }
 
-    private static let auditSecrets = TextMemo<Bool>(byteBound: 16 << 20) { _ in 1 }
+    private static let auditSecrets = TextMemo<Bool>(byteBound: 2 << 20) { _ in 0 }
 
     public static func containsAuditSecret(_ value: String) -> Bool {
         auditSecrets.value(for: value, compute: inspectsAsAuditSecret)

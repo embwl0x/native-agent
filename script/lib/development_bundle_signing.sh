@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 
 # Development-bundle signing contract used by the dist builder.
-# Callers must source provisioning_profile_contract.sh first.
+# Callers must source provisioning_profile_contract.sh and nested_signing.sh first.
 #
 # Select one signing mode and product before compilation; missing prerequisites
 # and failed signatures stop that mode. No identity or capability substitution.
@@ -69,43 +69,6 @@ nativeagent_prepare_development_signing() {
         echo "$log_prefix Selected widget product requires App Group $group in both profiles." >&2; return 1;
       }
     done
-  fi
-}
-
-_nativeagent_sign_nested_plain() {
-  local bundle="$1" identity="$2"
-  local signing_root
-  signing_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)" || return 1
-  if [[ ! -d "$bundle/Contents/Helpers/NativeAgentFace.app" ]]; then
-    echo '[sign] Missing NativeAgentFace renderer' >&2
-    return 1
-  fi
-  local face_sparkle="$bundle/Contents/Helpers/NativeAgentFace.app/Contents/Frameworks/Sparkle.framework"
-  if [[ ! -d "$face_sparkle" ]]; then
-    echo '[sign] Missing NativeAgentFace Sparkle framework' >&2
-    return 1
-  fi
-  codesign --force --deep --sign "$identity" --options runtime --timestamp=none "$face_sparkle" || return 1
-  codesign --force --sign "$identity" --options runtime --timestamp=none \
-    "$bundle/Contents/Helpers/NativeAgentFace.app" || return 1
-  if [[ ! -f "$bundle/Contents/MacOS/NativeAgentSenseHost" ]]; then
-    echo '[sign] Missing NativeAgentSenseHost helper' >&2
-    return 1
-  fi
-  codesign --force --sign "$identity" --options runtime --timestamp=none \
-    --entitlements "$signing_root/Config/NativeAgentSenseHost.entitlements" \
-    "$bundle/Contents/MacOS/NativeAgentSenseHost" || return 1
-  if [[ -f "$bundle/Contents/MacOS/nativeagent-link" ]]; then
-    codesign --force --sign "$identity" --options runtime --timestamp=none \
-      "$bundle/Contents/MacOS/nativeagent-link" || return 1
-  fi
-  if [[ -f "$bundle/Contents/MacOS/NativeAgentChromeRelay" ]]; then
-    codesign --force --sign "$identity" --options runtime --timestamp=none \
-      "$bundle/Contents/MacOS/NativeAgentChromeRelay" || return 1
-  fi
-  if [[ -d "$bundle/Contents/Frameworks/Sparkle.framework" ]]; then
-    codesign --force --deep --sign "$identity" --options runtime --timestamp=none \
-      "$bundle/Contents/Frameworks/Sparkle.framework" || return 1
   fi
 }
 
@@ -244,7 +207,7 @@ _nativeagent_sign_with_development_identity() {
 
 _nativeagent_sign_adhoc_bundle() {
   local bundle="$1" adhoc_entitlements="$2"
-  _nativeagent_sign_nested_plain "$bundle" "-" || return 1
+  nativeagent_sign_nested "$bundle" - --timestamp=none || return 1
   local expanded="$bundle/../app-sign.$$.entitlements"
   cp "$adhoc_entitlements" "$expanded" || return 1
   if ! _nativeagent_set_widget_group "$bundle" "$expanded"; then
@@ -285,7 +248,7 @@ nativeagent_sign_development_bundle() (
   else
     echo "$log_prefix Apple Development cert + provisioning profile + iCloud entitlements"
     _nativeagent_sign_widget "$bundle" "$sign_identity" "$root" "$snapshot_dir/widget.plist" || return 1
-    _nativeagent_sign_nested_plain "$bundle" "$sign_identity" || return 1
+    nativeagent_sign_nested "$bundle" "$sign_identity" --timestamp=none || return 1
     _nativeagent_sign_with_development_identity \
       "$bundle" "$sign_identity" "$source_entitlements" "$bundle_id" "$log_prefix" "$profile_plist" || return 1
   fi

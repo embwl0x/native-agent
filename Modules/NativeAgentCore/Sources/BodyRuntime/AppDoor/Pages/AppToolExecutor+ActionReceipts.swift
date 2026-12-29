@@ -190,7 +190,7 @@ extension AppToolExecutor {
         guard let id = ToolNameAliases.appAction(tool), let actions = try? AppActions.all,
               let action = AppActions.action(id, in: actions), action.tool == tool, action.proves != nil else { return .object(fields) }
         guard case .array(let ops) = deskOps,
-              let observation = await deskObservation(ops, receipt: &fields, surface: surface, turn: turn, execution: execution) else { return .object(fields) }
+              let observation = await deskObservation(ops, receipt: &fields, surface: surface, turn: turn.unseeing, execution: execution) else { return .object(fields) }
         return projectWorld(.object(fields), action: action, observation: observation)
     }
 
@@ -247,7 +247,9 @@ extension AppToolExecutor {
             } else {
                 var reading = execution
                 reading.handsBack = true
-                read = try await doorRead(page: page, item: item, surface: surface, turn: turn, execution: reading)
+                let opened = try await doorRead(page: page, item: item, surface: surface, turn: turn.unseeing, execution: reading)
+                read = opened.page.id == pageID && opened.item == item ? opened.result
+                    : AgentWorkspace.resolvedRead(opened.result, as: opened.address)
             }
             let reply = ToolResult(read)
             let evidence = read.objectValue
@@ -297,7 +299,7 @@ extension AppToolExecutor {
         var allowed = Set<String>()
         for handle in Set(ops.compactMap({ $0.objectValue?["handle"]?.stringValue })) {
             do {
-                let check = try await door.dispatchNormalized(tool: "desk_read", input: ["handle": .string(handle)],
+                let check = try await door.judgeCall(tool: "desk_read", input: ["handle": .string(handle)],
                                                               surface: surface, turn: turn, work: work)
                 if check.objectValue?["status"] == .string("admitted") { allowed.insert(handle) }
                 else { gaps.append(ChatToolOutcome.explanation(check) ?? "I could not read the Desk record for " + handle + ".") }

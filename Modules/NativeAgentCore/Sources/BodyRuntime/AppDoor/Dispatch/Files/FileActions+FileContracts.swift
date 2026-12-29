@@ -8,19 +8,28 @@ import SenseCore
 // Blueprint: | `FileActions+FileContracts.swift` | Declared file read, metadata and mutation forms |
 
 enum FileActions {
+    enum Touch: ToolInvocationPart {
+        enum Mode: String, Sendable { case read, write }
+        static let unset: (@Sendable (String?, String, Mode, [String]?) -> Void)? = nil
+    }
+
     static func present(_ fields: inout [String: JSONValue], action: String) {
         guard action == "files.list" || action == "files.read" || action == "files.excerpt" else { return }
         if fields["has_more"] == .bool(false), fields["truncated"] == .bool(false) { fields["truncated"] = nil }
         if fields["sense_place"] == fields["path"] { fields["sense_place"] = nil }
         if fields["returned_bytes"] == fields["bytes"] { fields["returned_bytes"] = nil }
+        if action == "files.read", var body = fields["result"]?.objectValue, body["read_mode"] == .string("sheet") {
+            present(&body, action: action)
+            fields["result"] = .object(body)
+        }
         if action == "files.read", fields["image_pixels"] == .bool(true) {
-            if fields["read_mode"] == .string("sheet"), let files = fields["files"]?.arrayValue {
-                fields["files"] = .array(files.map { file in
-                    guard var row = file.objectValue, var result = row["result"]?.objectValue, result["image_pixels"] == .bool(true) else { return file }
-                    result["image_pixels"] = nil
-                    row["result"] = .object(result)
-                    return .object(row)
-                })
+            if fields["read_mode"] == .string("sheet"), fields["note"] != nil {
+                let exceptions = fields["files"]?.arrayValue?.filter { file in
+                    guard let result = file.objectValue?["result"]?.objectValue else { return true }
+                    return result["error"] != nil || result["take_error"] != nil || result["take"] != nil
+                } ?? []
+                fields["files"] = exceptions.isEmpty ? nil : .array(exceptions)
+                for key in ["width", "height", "created", "matched", "read_mode", "name", "image_pixels", "next", "has_more"] { fields[key] = nil }
             } else if fields["kind"] == nil, let id = fields["name"]?.stringValue, fields["note"] == .string("Below. " + LocalToolImage.replyHint(id)) {
                 fields["note"] = .string("Only you see it. reply.attach {image:\"\(id)\"}. Compare via paths.")
             }
@@ -33,9 +42,9 @@ enum FileActions {
 }
 
 struct ReadFileArgs: DoorArgs {
-    static let pathField = DoorFieldDescriptor.thing("path", FileEntry.self, "Workspace, project://Name/file, docs/, approved absolute, ~/, or sheet original.")
-    static let pathsField = DoorFieldDescriptor.strings("paths", "Pictures side by side in order, named and numbered.", minItems: 1)
-    static let sheetField = DoorFieldDescriptor.bool("sheet", "Compare pictures in a folder, optionally filtered by match.")
+    static let pathField = DoorFieldDescriptor.thing("path", FileEntry.self, "Workspace, project://Name/file, docs/, approved path or sheet://id[/N].")
+    static let pathsField = DoorFieldDescriptor.strings("paths", "Files in order. Pictures side by side.", minItems: 1)
+    static let sheetField = DoorFieldDescriptor.bool("sheet", "Compare folder pictures, optionally by match.")
     static let matchField = DoorFieldDescriptor.string("match", "Folder glob like *.png. Add query to search text.")
     static let queryField = DoorFieldDescriptor.string("query", """
         Lines holding every word. With none, nearest gives the closest by meaning. PDF and Word name the page or paragraph. Check coverage, nearest and next. \
@@ -115,7 +124,7 @@ struct ReadFileArgs: DoorArgs {
         wrong = try door.bool(Self.wrongField)
         why = try door.string(Self.whyField)
         guard (path != nil) != (paths != nil) else {
-            throw DoorDecodeError(path: door.path, accepted: "path or ordered picture paths")
+            throw DoorDecodeError(path: door.path, accepted: "path or ordered paths")
         }
         if tail == true, !wire.keys.allSatisfy({ ["path", "tail", "max_lines", "version"].contains($0) }) {
             throw DoorDecodeError(path: door.path, accepted: "tail:true with path and optional max_lines and version")
@@ -123,7 +132,7 @@ struct ReadFileArgs: DoorArgs {
         if paths != nil || sheet == true {
             guard paths == nil ? match?.isEmpty != true : match == nil && sheet != false && after == nil,
                   wire.keys.allSatisfy({ ["path", "paths", "match", "sheet", "after"].contains($0) }) else {
-                throw DoorDecodeError(path: door.path, accepted: "picture paths or folder path with sheet:true and optional match")
+                throw DoorDecodeError(path: door.path, accepted: "paths alone, or pictures with sheet:true and paths or folder path plus optional match")
             }
         }
         if interval != nil || path?.hasPrefix(FileSystemActions.Original.prefix) == true {
@@ -379,12 +388,10 @@ extension FileActions {
     static let fileActions: [ActionDescriptor] = {
         [
             ActionDescriptor(ReadFileArgs.self, name: "read_file", answers: FileReading.self,
-                run: { context, input in
-                    try await context.client.dispatchNormalizedFileRead(turn: context.turn, invocation: context.invocation, tool: context.tool, input: input, metadata: context.transportMetadata, surface: context.surface)
-                }, toolClass: .read,
+                run: ToolDispatcher.readFile, toolClass: .read,
                 description: """
-                    Read a file. Follow next for text (200,000 bytes), next_call for pending pictures. PDF text needs Read PDFs. \
-                    Image size and pixels, or OCR without vision. Compare paths or folder path + sheet:true. Video and audio give duration, size, speech, sounds and levels. \
+                    Follow next for text (200,000 bytes), next_call for pending pictures. PDF text needs Read PDFs. \
+                    Pixels or OCR. Picture paths or folder + sheet:true. sheet://id whole, /next, /N original. Video/audio give size, duration, speech, sounds, levels. \
                     Sheets show film and GIF frames, document pages, offline HTML screens or model sides. interval:[start,end] samples seconds, at opens one, crop a part. \
                     Folder match reads pictures and up to 8 other files. Add query to search all matches, up to 50 hits per page, gaps in unread. \
                     Relative to workspace, docs/ to app. Full Mac admits absolute paths except private stores.
@@ -392,9 +399,7 @@ extension FileActions {
             ),
             canonicalContextExpand,
             ActionDescriptor(ListDirArgs.self, name: "list_dir", answers: FolderListing.self,
-                run: { context, args in
-                    try await context.client.dispatchNormalizedFileMetadata(turn: context.turn, invocation: context.invocation, tool: context.tool, input: args, surface: context.surface)
-                }, toolClass: .read,
+                run: ToolDispatcher.readFileMetadata, toolClass: .read,
                 description: """
                     List children or search a tree, hidden names included. See total_matching. \
                     Follow next this turn. See partial_paths for gaps. sort:size measures disk usage. \
@@ -402,17 +407,13 @@ extension FileActions {
                     """
             ),
             ActionDescriptor(FileInfoArgs.self, name: "file_info", answers: FileEntry.self,
-                run: { context, args in
-                    try await context.client.dispatchNormalizedFileMetadata(turn: context.turn, invocation: context.invocation, tool: context.tool, input: args, surface: context.surface)
-                }, toolClass: .read,
+                run: ToolDispatcher.readFileMetadata, toolClass: .read,
                 description: """
                     Read one approved path's details. Does not follow the final symbolic link. Uses the same file access as files.list.
                     """
             ),
             ActionDescriptor(WriteFileArgs.self, name: "write_file", answers: FileWritten.self,
-                run: { context, args in
-                    try await context.client.dispatchNormalizedFileMutation(turn: context.turn, invocation: context.invocation, tool: context.tool, input: args, surface: context.surface)
-                },
+                run: ToolDispatcher.mutateFile,
                 toolClass: .write, capabilities: [.filesystemWrite, .outsideAppDataWrite, .toolCall],
                 description: """
                     Create or write a file; UTF-8, creating missing parent folders automatically; append is optional. Ordinary project work belongs \
@@ -424,8 +425,7 @@ extension FileActions {
             ActionDescriptor(TrashFileArgs.self, name: "trash_file", answers: FileTrashed.self,
                 run: { context, args in
                     try await withTaskExecutorPreference(DispatchQueue.global(qos: .utility)) {
-                        try await context.client.dispatchNormalizedFileMutation(turn: context.turn, invocation: context.invocation,
-                            tool: context.tool, input: args, surface: context.surface)
+                        try await ToolDispatcher.mutateFile(context, args)
                     }
                 },
                 toolClass: .write, capabilities: [.filesystemWrite, .outsideAppDataWrite, .toolCall],
@@ -435,9 +435,7 @@ extension FileActions {
                     """
             ),
             ActionDescriptor(MoveFileArgs.self, name: "move_file", answers: FileMoved.self,
-                run: { context, args in
-                    try await context.client.dispatchNormalizedFileMutation(turn: context.turn, invocation: context.invocation, tool: context.tool, input: args, surface: context.surface)
-                },
+                run: ToolDispatcher.mutateFile,
                 toolClass: .write, capabilities: [.filesystemWrite, .outsideAppDataWrite, .toolCall],
                 description: """
                     Move or rename a file or folder; same filesystem, creating missing destination parent folders. Uses the same writable \
@@ -446,9 +444,7 @@ extension FileActions {
                     """
             ),
             ActionDescriptor(CopyFileArgs.self, name: "copy_file", answers: FileMoved.self,
-                run: { context, args in
-                    try await context.client.dispatchNormalizedFileMutation(turn: context.turn, invocation: context.invocation, tool: context.tool, input: args, surface: context.surface)
-                },
+                run: ToolDispatcher.mutateFile,
                 toolClass: .write, capabilities: [.filesystemWrite, .outsideAppDataWrite, .toolCall],
                 description: """
                     Copy a file; a regular one, preserving its data and metadata and creating missing destination parent folders. Uses the same writable \

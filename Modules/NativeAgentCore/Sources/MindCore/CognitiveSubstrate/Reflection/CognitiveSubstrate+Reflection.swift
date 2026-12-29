@@ -3,7 +3,7 @@ import NativeAgentCore
 import PersistenceCore
 import SenseCore
 import NativeAgentShared
-// Blueprint: | `CognitiveSubstrate+Reflection.swift` | `CognitiveSubstrate`: `planReflectionChecked`, frozen causes and receipts |
+// Blueprint: | `CognitiveSubstrate+Reflection.swift` | `CognitiveSubstrate`: `planReflectionChecked`, frozen causes, receipts and disposition claims |
 
 public struct CognitiveReflectionAdmission: Sendable, Equatable {
     public var admitted: Bool
@@ -32,7 +32,7 @@ extension CognitiveSubstrate {
         let admission = await reflectionAdmission(reason: reason)
         guard admission.admitted else { return .refused(admission) }
         let now = dependencies.now()
-        let read = await frozenRead(at: now)
+        let read = frozenRead(at: now)
         let capsule = compileFrozenCapsulePresentation(
             CognitiveCapsuleRequest(
                 surface: "reflection",
@@ -52,8 +52,8 @@ extension CognitiveSubstrate {
                     sourceNodeIds: [node.id])
             }
         }
-        let references = causes.flatMap { [$0.key] + $0.value.sourceRefs }
-            + nodes.map { "\($0.subjectReference.type):\($0.subjectReference.id)" }
+        let subjects = nodes.map { "\($0.subjectReference.type):\($0.subjectReference.id)" }
+        let references = causes.flatMap { [$0.key] + $0.value.sourceRefs } + subjects
         let identities: [String: String]
         do {
             identities = try await ConversationHistory.experienceIdentities(for: references,
@@ -64,12 +64,20 @@ extension CognitiveSubstrate {
             refused.reason = "Reflection source identity unavailable: \(error)"
             return .refused(refused)
         }
-        for (ref, cause) in Array(causes) {
-            let sources = Set(([ref] + cause.sourceRefs).compactMap { identities[$0] })
-            causes[ref]?.sourceNodeIds = Array(Set(cause.sourceNodeIds + nodes.filter { node in
-                sources.contains("message:" + node.id.uuidString)
-                    || identities["\(node.subjectReference.type):\(node.subjectReference.id)"].map(sources.contains) == true
-            }.map(\.id))).sorted { $0.uuidString < $1.uuidString }
+        var byIdentity: [String: [UUID]] = [:]
+        for (node, subject) in zip(nodes, subjects) {
+            let message = "message:" + node.id.uuidString
+            byIdentity[message, default: []].append(node.id)
+            if let identity = identities[subject], identity != message {
+                byIdentity[identity, default: []].append(node.id)
+            }
+        }
+        for (ref, cause) in causes {
+            var ids = Set(cause.sourceNodeIds)
+            for source in [ref] + cause.sourceRefs {
+                if let identity = identities[source], let matches = byIdentity[identity] { ids.formUnion(matches) }
+            }
+            causes[ref]?.sourceNodeIds = ids.sorted { $0.uuidString < $1.uuidString }
         }
         let ordered = causes.sorted { $0.key < $1.key }
         let sourceExcerpts = ordered.map { "[\($0.key)]\n\($0.value.text)" }
@@ -207,6 +215,7 @@ extension CognitiveSubstrate {
         if let epoch = receipt.integrationEpoch, epoch != mindEpoch { throw CognitiveWriteDiscarded() }
         if receipt.careIntegrationPending == true, configuration.enabled, configuration.reflectiveCallsEnabled {
             try await applyReflectionCares(receipt: receipt)
+            await waitForMaintenanceTransition()
             try requireMindEpoch(epoch)
             guard let current = reflectionReceipts[input.id] else { throw CognitiveWriteDiscarded() }
             receipt = current
@@ -217,8 +226,6 @@ extension CognitiveSubstrate {
             reflectionReceipts[receipt.id] = receipt
         }
         let at = dependencies.now()
-        let previous = disposition
-        var nudged = false
         if receipt.dispositionSaveFailed {
             if !configuration.enabled || !configuration.reflectiveCallsEnabled {
                 receipt.integrationSkipped = "reflection disabled"
@@ -228,8 +235,7 @@ extension CognitiveSubstrate {
                 }
                 if !reflectionDispositionClaims.contains(receipt.id) {
                     if tone != 0, weight > 0 {
-                        integrateDispositionInMemory(tone: tone, at: at, weight: weight, source: "reflection")
-                        nudged = true
+                        nudgeDisposition(tone: tone, at: at, weight: weight, source: "reflection")
                     }
                     reflectionDispositionClaims.insert(receipt.id)
                 }
@@ -239,16 +245,10 @@ extension CognitiveSubstrate {
             dirtyRevision &+= 1
         }
         let artifacts = try reflectionEffectArtifacts(receipt, at: at)
-        let written = disposition
         try await persistArtifactTransition(epoch: epoch, artifacts: artifacts, at: at)
         try requireMindEpoch(epoch)
         if receipt.journalPending == true, !configuration.persistenceEnabled { throw CognitivePersistenceError.storeUnavailable }
         try requireIntegratedReflectionReceipt(receipt)
-        if nudged {
-            try await recordDispositionUndo(what: "undertone nudge: reflection", previous: .object([
-                "valence": .double(previous.valence), "updatedAt": .double(previous.updatedAt.timeIntervalSince1970)
-            ]), stamp: Self.undoStamp(written), epoch: epoch)
-        }
     }
 
     private func reflectionEffectArtifacts(_ receipt: CognitiveReflectionReceipt, at: Date) throws -> [CognitiveArtifactWrite] {
@@ -262,8 +262,7 @@ extension CognitiveSubstrate {
         artifacts.append(CognitiveArtifactWrite(kind: "reflection_receipt", id: receipt.id,
             status: receipt.persistenceStatus, score: 0, payload: receipt.toJSON()))
         if reflectionDispositionClaims.contains(receipt.id) {
-            artifacts.append(CognitiveArtifactWrite(kind: "disposition", id: stableArtifactID("disposition"),
-                status: "current", score: (disposition.valence + 1) / 2, payload: dispositionArtifactPayload()))
+            artifacts += dispositionArtifacts(at: at)
         }
         return artifacts
     }
@@ -378,8 +377,7 @@ extension CognitiveSubstrate {
         if let question = judgment.question { candidates.append((question, nil, question, nil)) }
         for (text, stance, open, understood) in candidates {
             let target: CognitiveCareJudgment.Target
-            let root = open != nil && named.flatMap { cares[$0]?.origin } == .seed
-            if let key, key != "new", !root {
+            if let key, key != "new" {
                 guard let named, let care = cares[named], care.fadedAt == nil else {
                     await recordReceipt(kind: "reflection.care_refused", payload: .object([
                         "reflectionId": .string(receipt.id.uuidString), "care": .string(key),

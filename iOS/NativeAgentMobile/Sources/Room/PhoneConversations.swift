@@ -1,6 +1,6 @@
 import NativeAgentShared
 import SwiftUI
-// Blueprint: | `PhoneConversations.swift` | The conversations in the drawer: the main one, the ones kept at hand and the rest by when they last moved; choosing one stands in it, and letting one go from hand says what the Mac answered |
+// Blueprint: | `PhoneConversations.swift` | The conversations in the drawer: the main one, local drafts, the ones kept at hand and the rest by when they last moved; choosing one stands in it, and letting one go from hand says what the Mac answered |
 
 @MainActor enum PhoneConversations {
     static func choose(_ id: String, client: PairedMacClient) {
@@ -55,10 +55,17 @@ struct PhoneConversationRows: View {
         let rest = sessions.filter {
             $0.archived != true && $0.id != main && !held.contains($0.id) && ($0.messageCount ?? 0) > 0 && $0.isWorkingConversation == false
         }
-        .sorted { ($0.updatedAt ?? $0.createdAt) > ($1.updatedAt ?? $1.createdAt) }
+        .recentFirst()
 
         if let main {
             row(main, title: sessions.first { $0.id == main }?.displayTitle.trimmedNonEmpty ?? "Our conversation", symbol: "bubble.left.fill", at: nil)
+        }
+        if PhoneRoom.shared.isDrawerOpen || PhoneRoom.shared.showsDrawerColumn {
+            let archived = sync.sessions.lazy.filter { $0.archived == true }.map(\.id)
+            let published = held.union(rest.map(\.id)).union(archived).union([main].compactMap { $0 })
+            ForEach(store.draftRows(excluding: published), id: \.id) { draft in
+                row(draft.id, title: draft.title, symbol: "pencil", at: nil, draft: true)
+            }
         }
         ForEach(pinned) { session in
             HStack(spacing: 0) {
@@ -89,10 +96,10 @@ struct PhoneConversationRows: View {
         }
     }
 
-    private func row(_ id: String, title: String, symbol: String?, at: Date?) -> some View {
+    private func row(_ id: String, title: String, symbol: String?, at: Date?, draft: Bool = false) -> some View {
         let isShown = id == (store.selectedSessionID ?? sync.chatAnchor?.cleanSessionId)
         return Button { PhoneConversations.choose(id, client: client) } label: {
-            PhoneDrawerLine(title: title, symbol: symbol, value: at.map { $0.formatted(.relative(presentation: .numeric)) }, isShown: isShown)
+            PhoneDrawerLine(title: title, symbol: symbol, value: draft ? "Draft" : at.map { $0.formatted(.relative(presentation: .numeric)) }, isShown: isShown)
         }
         .buttonStyle(.plain)
         .disabled(store.isSwitchingSession)

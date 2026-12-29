@@ -3,7 +3,7 @@ import NativeAgentCore
 import PersistenceCore
 // Blueprint: | `RecallWalk.swift` | `RecallCursor`, `RecallWalk`: one ranking read into places from the last memory shown, memories close to a place's first following it in their own words |
 
-package struct RecallCursor {
+package struct RecallCursor: Sendable {
     let score: Double
     let id: String
 
@@ -22,7 +22,7 @@ package struct RecallCursor {
     }
 }
 
-struct RecallPage {
+struct RecallPage: Sendable {
     var hits: [(memory: ScoredMemoryRecord, passage: String?, closeTo: String?)] = []
     var next: RecallCursor?
     var withheld = 0

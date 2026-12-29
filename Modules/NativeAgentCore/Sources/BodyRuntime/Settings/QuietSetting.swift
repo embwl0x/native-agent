@@ -326,10 +326,9 @@ public struct QuietSetting: Sendable {
         let guidance = directional ? "Raise only in the user’s turn." : mindOwned ? "Yours to set in either direction; no request needed." : ""
         let notes = [guidance, note].filter { !$0.isEmpty }
         if !notes.isEmpty { row["note"] = .string(notes.joined(separator: " ")) }
-        if ownerOnly && !writable {
-            row["owner_only"] = .bool(true)
-            row["refusal"] = .string(SettingsActions.ownerOnlyRefusal)
-        }
+        if ownerOnly && !writable { row["owner_only"] = .bool(true) }
+        if write == nil { row["refusal"] = .string("Read only.") }
+        else if ownerOnly && !writable { row["refusal"] = .string(SettingsActions.ownerOnlyRefusal) }
         return .object(row)
     }
 }

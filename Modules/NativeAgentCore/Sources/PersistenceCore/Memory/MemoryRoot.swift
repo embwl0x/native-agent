@@ -6,6 +6,7 @@ import NativeAgentShared
 public struct MemoryRoot: Sendable, Hashable, Codable {
     public enum How: String, Sendable, Codable, CaseIterable {
         case told, noticed, inferred, verified, remembered, kept
+        case keptReply = "kept_reply"
 
         public static let stated: [How] = [.told, .noticed, .inferred, .verified, .remembered]
     }
@@ -221,6 +222,7 @@ public struct MemoryRoot: Sendable, Hashable, Codable {
         case .inferred: return "I worked this out on \(date)"
         case .verified: return "I checked this on \(date)"
         case .remembered: return byInLine.map { "From \($0), I've known this since \(date)" } ?? "I've known this since \(date)"
+        case .keptReply: return "The user kept my reply on \(date)"
         case .kept: return "I've kept this since \(date)" + (from.isEmpty ? "; where it came from isn't recorded" : "")
         }
     }
@@ -234,6 +236,7 @@ public struct MemoryRoot: Sendable, Hashable, Codable {
         case .inferred: return "I worked it out \(date)"
         case .verified: return "I checked it \(date)"
         case .remembered: return byInLine.map { "from \($0), known since \(date)" } ?? "known since \(date)"
+        case .keptReply: return "my reply, kept by the user on \(date)"
         case .kept: return "kept since \(date)" + (from.isEmpty ? ", source unrecorded" : "")
         }
     }

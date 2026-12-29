@@ -43,8 +43,8 @@ private struct InlineFaceText: NSViewRepresentable {
         view.isSelectable = true
         view.drawsBackground = false
         view.textContainerInset = .zero
-        view.textContainer?.lineFragmentPadding = 0
-        view.textContainer?.widthTracksTextView = true
+        unsafe view.textContainer?.lineFragmentPadding = 0
+        unsafe view.textContainer?.widthTracksTextView = true
         return view
     }
 
@@ -88,7 +88,7 @@ private struct InlineFaceText: NSViewRepresentable {
             guard selectedRange().length == 0, session?.copyMenus.contains(id) != true, let pending else { return }
             self.pending = nil
             copyText = pending.copyText
-            if attributedString() != pending.words { textStorage?.setAttributedString(pending.words) }
+            if attributedString() != pending.words { unsafe textStorage?.setAttributedString(pending.words) }
         }
 
         func textViewDidChangeSelection(_ notification: Notification) {

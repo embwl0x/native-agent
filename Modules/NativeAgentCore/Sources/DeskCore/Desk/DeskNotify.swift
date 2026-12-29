@@ -33,6 +33,7 @@ public struct DeskNotificationRead: Sendable {
     public let now: Date
     public let unmute: Bool
     private let positions: [String: Int]
+    private static let closeIsNews: TimeInterval = 2 * 86_400
 
     public static func read(dataRoot: URL, now: Date, unmute: Bool = false) async throws -> Self {
         let store = DeskStore(dataRoot: dataRoot)
@@ -56,7 +57,7 @@ public struct DeskNotificationRead: Sendable {
         var needed = Set<String>()
         for item in state.items {
             let reminder = config.enabled && !item.status.isTerminal && config.scopeEnabled(for: item)
-            guard reminder || notificationConsent(item) != nil else { continue }
+            guard reminder || !endIsHistory(item) && notificationConsent(item) != nil else { continue }
             var current: DeskItem? = item
             while let row = current, needed.insert(row.handle).inserted {
                 current = row.parent.flatMap { self.item($0) }
@@ -77,7 +78,7 @@ public struct DeskNotificationRead: Sendable {
             let parked = parking(item)
             facts[item.handle] = .object([
                 "updated": seconds(DeskClock.parseISO(item.updatedAt)),
-                "closed": seconds(item.closedAt.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.flatMap(DeskClock.parseISO)),
+                "closed": seconds(closed(item)),
                 "last": seconds(item.notify.lastNotifiedAt.flatMap(DeskClock.parseISO)),
                 "lastSet": .bool(item.notify.lastNotifiedAt != nil),
                 "cooldown": item.notify.cooldown.flatMap(DeskPage.parseDuration).map(JSONValue.double) ?? .null,
@@ -184,10 +185,19 @@ public struct DeskNotificationRead: Sendable {
         var errorDescription: String? { "The Desk notification proposal exceeds its native consent or source bounds; this proposal was not published." }
     }
 
+    private func endIsHistory(_ item: DeskItem) -> Bool {
+        guard item.status.isTerminal else { return false }
+        guard let closed = closed(item) else { return true }
+        return now.timeIntervalSince(closed) > Self.closeIsNews
+    }
+
+    private func closed(_ item: DeskItem) -> Date? {
+        item.closedAt.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.flatMap(DeskClock.parseISO)
+    }
+
     package func notificationConsent(_ item: DeskItem) -> NotifyPolicy? {
         if let last = item.notify.lastNotifiedAt.flatMap(DeskClock.parseISO) {
-            let revision = item.status.isTerminal
-                ? item.closedAt.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.flatMap(DeskClock.parseISO) : DeskClock.parseISO(item.updatedAt)
+            let revision = item.status.isTerminal ? closed(item) : DeskClock.parseISO(item.updatedAt)
             guard !item.notify.isExplicitOnly, let revision, revision > last else { return nil }
         }
         if [.direct, .urgent].contains(item.notify.level) { return item.notify }

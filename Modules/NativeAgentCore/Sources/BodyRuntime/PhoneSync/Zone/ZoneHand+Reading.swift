@@ -3,7 +3,7 @@ import NativeAgentCore
 import NativeAgentShared
 import PersistenceCore
 import SenseCore
-// Blueprint: | `ZoneHand+Reading.swift` | What the phones wrote after this Mac's place: their messages, their letters and their own presence, which a message brings with it, the conversation someone speaks in there opened as a composer opens it (`HeldOpenings`), how long their last talks took, times only, the newest reading of each sense, and the pages it asks for though nobody looks; a page that could not be fetched is asked for again; the zone is read first and made only when it is missing, and an answer to a request stays, so there is only ever one |
+// Blueprint: | `ZoneHand+Reading.swift` | What the phones wrote after this Mac's place: their messages, their letters and their own presence, which a message brings with it, the conversation someone speaks in there opened as a composer opens it (`HeldOpenings`), how long their last talks took, times only, the newest reading of each sense, and the pages it asks for though nobody looks; a page that could not be fetched is asked for again; the zone is read first and made only when it is missing, and each device’s answer stays after handling |
 
 extension ZoneHand {
     func readWhatChanged(_ road: Road) async throws -> Int {
@@ -16,7 +16,8 @@ extension ZoneHand {
                 try await layAgain(road)
                 return 0
             } catch ZoneFailure.placeExpired {
-                try road.store.forgetPlace()
+                guard let start else { throw ZoneFailure.placeExpired }
+                try road.store.forgetPlace(start)
                 continue
             }
             page.changed.removeAll { ($0.pen != .user && !Self.requestLetter($0)) || !$0.isSealed(with: road.secret) }
@@ -25,6 +26,8 @@ extension ZoneHand {
             if start == nil || !page.deleted.isEmpty || page.changed.contains(where: { $0.kind == .device || $0.kind == .letter }) {
                 requestsChanged = true
             }
+            if start == nil || page.deleted.contains(where: { $0.hasPrefix("m.") }) || page.changed.contains(where: { $0.kind == .message }) { messagesChanged = true }
+            if start == nil || page.changed.contains(where: { $0.kind == .letter && $0.pen == .user }) { lettersChanged = true }
             found += page.changed.count
             for thing in page.changed where thing.pen == .user { await meet(thing, road) }
             if !page.more { break }
@@ -50,7 +53,9 @@ extension ZoneHand {
         case .message: (try? thing.read(ZoneMessage.self))?.device
         default: nil
         }
-        if let senses = word?.senses { await sync.bridge.takeSenses(senses) }
+        if let device = word, thing.kind == .device, !device.id.isEmpty, thing.name == ZoneName.device(device.id) {
+            await sync.bridge.takeSenses(device.senses, device: device.id)
+        }
         guard let device = word, !device.id.isEmpty, let at = thing.saved?.at,
               await sync.bridge.acceptPhoneForegroundPresence(device.presence, writtenAt: at, originatingPairing: road.secret,
                                                               device: device.id, isLooking: device.looking,
@@ -58,6 +63,7 @@ extension ZoneHand {
         await noteDrawn(device, road)
         sync.phonesLooking.tell()
         noteTalks(device, road)
+        guard sync.phonesLooking.isLatest(device.id, at: at) else { return }
         let fresh = thing.kind == .device && Date().timeIntervalSince(at) < NAPhoneForegroundPresence.window
         if fresh { answerAsking(device, road: road) }
         await hold(fresh && device.looking ? device.speakingIn : nil, for: device.id)
@@ -133,35 +139,45 @@ extension ZoneHand {
     }
 
     private func readLetters(_ road: Road) {
-        guard letters == nil else { return }
+        guard letters == nil, lettersChanged || requestsChanged else { return }
         letters = Task { [weak self] in await self?.handleLetters(road) }
     }
 
     private func handleLetters(_ road: Road) async {
         defer { letters = nil }
         var tried: Set<String> = []
-        while isRunning, self.road === road {
-            let waiting = ((try? road.store.letters(pen: .user)) ?? []).filter { !tried.contains($0.name) }
+        guard isRunning, self.road === road else { return }
+        let read = lettersChanged
+        lettersChanged = false
+        while read, isRunning, self.road === road {
+            let waiting: [ZoneThing]
+            do { waiting = try road.store.letters(pen: .user).filter { !tried.contains($0.name) } }
+            catch {
+                lettersChanged = true
+                await note("phone letters", error)
+                break
+            }
             guard let letter = waiting.first(where: isControl) ?? waiting.first else { break }
             tried.insert(letter.name)
             var isAnswer = false
             let message: BridgeMessage?
             do { message = try await ZoneLetter.message(in: letter, through: road.transport, zone: road.zone) }
             catch {
+                lettersChanged = true
                 nativeLog("[iCloudBridge] a long phone letter could not be fetched yet: %@", error.localizedDescription)
                 continue
             }
-            if message == nil, (try? letter.read(BridgeMessage.self))?.metadata?["kind"] == PhoneRequestResult.messageKind { continue }
+            if message == nil, (try? letter.read(BridgeMessage.self))?.metadata?["kind"] == PhoneRequestResult.messageKind { lettersChanged = true; continue }
             if let message {
                 isAnswer = message.metadata?["kind"] == PhoneRequestResult.messageKind
-                guard await sync.bridge.receive(message) else { continue }
+                guard await sync.bridge.receive(message) else { lettersChanged = true; continue }
             }
             do {
                 try road.store.handled(letter: letter.name, stays: isAnswer)
                 let done = Array(try road.store.handledLetters(pen: .user, stayedSince: Date() - Self.letterLife).prefix(200))
                 try await road.transport.saveZone([], removing: done, in: road.zone)
                 try road.store.remove(done)
-            } catch { nativeLog("[iCloudBridge] a handled phone letter could not be cleared: %@", error.localizedDescription) }
+            } catch { lettersChanged = true; nativeLog("[iCloudBridge] a handled phone letter could not be cleared: %@", error.localizedDescription) }
         }
         guard isRunning, self.road === road, requestsChanged else { return }
         requestsChanged = false

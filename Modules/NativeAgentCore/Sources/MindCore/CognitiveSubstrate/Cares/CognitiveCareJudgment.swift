@@ -31,6 +31,7 @@ public struct CognitiveCareJudgment: Codable, Sendable, Equatable {
     public var rests: Bool?
     var shared: Share?
     var move: UUID?
+    var again: Bool?
 
     public init(target: Target, moved: Double, by: CognitiveCare.Mover, felt: String, note: String,
                 open: String? = nil, closes: Bool = false, stance: CognitiveCare.Stance? = nil, acted: Bool? = nil,

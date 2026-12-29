@@ -35,13 +35,14 @@ extension ConversationPanes {
         let face: JSONValue
         let reads: PartFace.Value?
         var owned: PartFace?
+        var answer: Answer?
     }
 
     static func projected(_ pane: Pane, tools: ToolsFacade) async -> Result<Projection, PartCallError> {
         let prepared: NativeAgentSecretRedactor.FaceInput
         do { prepared = try await Parts(root: tools.dataRoot).prepareFace(id: pane.id, input: input(pane)) }
         catch { return .failure(.init(code: error is CancellationError ? "cancelled" : "input_limit", message: error.localizedDescription)) }
-        let reads = prepared.value.objectValue?["reads"].map(PartFace.Value.init)
+        var reads: PartFace.Value? { prepared.value.objectValue?["reads"].map(PartFace.Value.init) }
         switch pane.face {
         case .fixed: return .success(Projection(face: applying(pane.controls, to: whole(pane) ?? .null), reads: reads))
         case .subject:
@@ -49,10 +50,8 @@ extension ConversationPanes {
             let shape = composed(pane, answer: answer)
             return .success(Projection(face: shape.face, reads: reads, owned: shape.owned))
         case .code(let code):
-            switch await tools.paneFace(id: pane.id, source: faceCode(code), input: prepared) {
-            case .success(let face): return .success(Projection(face: face, reads: reads))
-            case .failure(let error): return .failure(error)
-            }
+            do { return .success(try await coded(code, id: pane.id, input: prepared, tools: tools)) }
+            catch { return .failure(refusal(error).failure) }
         }
     }
 

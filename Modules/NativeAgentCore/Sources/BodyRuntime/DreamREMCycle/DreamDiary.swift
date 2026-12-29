@@ -4,7 +4,7 @@ import PersistenceCore
 // Blueprint: | `DreamDiary.swift` | The agent's dreams as its memory store holds them: the night's boundary, publication, and the entries its readers take |
 
 public struct DreamDiary: Sendable {
-    static let boundarySource = "memory/memory.sqlite#dream_boundary"
+    static let publicationSource = "memory/memory.sqlite#dreams.changed_at"
     private let dataRoot: URL
 
     public init(dataRoot: URL) {
@@ -15,6 +15,10 @@ public struct DreamDiary: Sendable {
         try await MemoryStore.resolvedStorage(dataRoot: dataRoot)
     }
 
+    func latestPublication() async throws -> Date? {
+        try await storage().latestDreamPublication()
+    }
+
     func readCutoff() async throws -> MemoryStorage.DreamBoundary? {
         try await storage().dreamBoundary()
     }
@@ -23,26 +27,32 @@ public struct DreamDiary: Sendable {
         try await storage().dream(named: name).map { Data($0.text.utf8) }
     }
 
-    func publish(_ publication: DreamPendingWork.Publication, date: String, identity: String) async throws {
+    struct Section: Equatable, Sendable {
+        let id: UUID
+        let date: String
+        let written: Bool
+        let dreamt: DreamReport.Dreamt?
+        let snippet: DreamNight.Dream?
+    }
+
+    func publish(_ publication: DreamPendingWork.Publication, work: DreamPendingWork) async throws -> Section {
+        let date = work.date
         guard !publication.entry.contains(0), let text = String(validating: publication.entry, as: UTF8.self),
               publication.previousDiary.map({ String(validating: $0, as: UTF8.self) != nil }) ?? true else {
             throw PersistenceCoreError.ioFailure("the captured dream for \(date) is not UTF-8 text; preserved for repair")
         }
-        try await storage().publishDream(
+        let written = try await storage().publishDream(
             name: date, day: date, text: text, previous: publication.previousDiary.map { String(decoding: $0, as: UTF8.self) },
-            identity: identity, consumedThrough: publication.consumedThrough, materialThrough: publication.materialThrough,
+            identity: work.identityMarker, consumedThrough: publication.consumedThrough, materialThrough: publication.materialThrough,
             memoriesThrough: publication.memoriesThrough, exchangesSince: publication.exchangesSince, exchanges: publication.exchanges)
+        let added = publication.entry.dropFirst(publication.previousDiary?.count ?? 0)
+        return Section(id: work.id, date: date, written: written, dreamt: publication.dreamt,
+            snippet: DreamNight(String(decoding: added, as: UTF8.self)).latest)
     }
 
     public func unrested() async throws -> [DreamEntry] {
         try await storage().dreams(rested: false)
             .sorted { $0.day == $1.day ? $0.name < $1.name : $0.day < $1.day }
-            .map { Self.entry($0, date: $0.day) }
-    }
-
-    public func entries(on day: String) async throws -> [DreamEntry] {
-        try await storage().dreams(day: day, rested: false)
-            .sorted { $0.changedAt > $1.changedAt }
             .map { Self.entry($0, date: $0.day) }
     }
 

@@ -23,10 +23,18 @@ struct ActionCatalogue: Sendable {
             self.authored = authored
             ids = Dictionary(actions.indices.map { (actions[$0].id, $0) }, uniquingKeysWith: { first, _ in first })
             tools = Dictionary(grouping: authored, by: { $0.tool.lowercased() }).compactMapValues(AppActions.strictest)
-            pages = Dictionary(uniqueKeysWithValues: Set(actions.map(\.page) + ["tools"]).map { page in
-                (page, actions.indices.filter { ActionCatalogue.shows(actions[$0], on: page) })
-            })
-            everywhere = actions.indices.filter { actions[$0].page == "*" }
+            let keys = Set(actions.map(\.page) + ["tools"])
+            var pages: [String: [Int]] = [:]
+            for (index, action) in actions.enumerated() {
+                if action.page == "*" {
+                    for page in keys { pages[page, default: []].append(index) }
+                } else {
+                    pages[action.page, default: []].append(index)
+                    if action.authored, action.page != "tools" { pages["tools", default: []].append(index) }
+                }
+            }
+            self.pages = pages
+            everywhere = pages["*"] ?? []
             var policy = Dictionary((actions.filter { !$0.authored } + authored).map { ($0.id.lowercased(), $0.binding) },
                                     uniquingKeysWith: { first, _ in first })
             for (tool, action) in tools where policy[tool] == nil { policy[tool] = action.binding }
@@ -168,16 +176,7 @@ extension ActionCatalogue {
     }
 
     private static func make(authored: [AppAction], reads: [AppAction], isAgent: Bool) throws -> Made {
-        let discoveryOnlyItem = AppActions.cognitionCapsuleRead?.id
-        let items = AppDoorNames.items.sorted { $0.key < $1.key }.flatMap { page, items in
-            items.sorted { $0.key < $1.key }.filter {
-                !$0.key.contains("<") && page + "/" + $0.key != discoveryOnlyItem
-            }.map { item, title in
-                AppAction(page + "/" + item, page, title, answers: OpenAnswer.self,
-                    tool: "app_page_read", input: ["page": .string(page), "item": .string(item)], read: true)
-            }
-        }
         let own = try AppActions.seedActions.filter { isAgent || $0.id != TurnAssembly.action }
-        return Made(actions: items + own + authored + reads, authored: authored)
+        return Made(actions: own + authored + reads, authored: authored)
     }
 }

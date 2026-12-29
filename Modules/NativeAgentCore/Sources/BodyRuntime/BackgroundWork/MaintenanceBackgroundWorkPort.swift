@@ -4,8 +4,7 @@ import PersistenceCore
 
 public protocol MaintenanceBackgroundWorkPort: BackgroundWorkNotificationPort {
     func assistanceCard(dataRoot: URL, input: JSONValue) async throws -> AssistanceCardContent
-    func backupDeadline(dataRoot: URL, input: JSONValue) async throws -> Double?
-    func backupTrigger(dataRoot: URL, input: JSONValue) async throws -> BackupTrigger
+    func copyIsDue(dataRoot: URL, input: JSONValue) async throws -> Bool
     func diskStorageOwners(dataRoot: URL) -> [DiskStorageOwner]
     func runAutoDoctor(checks: DoctorChecks, dataRoot: URL) async throws -> [CheckResult]
 }

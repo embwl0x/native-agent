@@ -81,6 +81,7 @@ public struct ReplyCompletionLedger: Sendable {
         var principal: String? = nil
         var source: String? = nil
         var answeredIn: String? = nil
+        var sentFrom: String? = nil
     }
 
     public static let processOwnerInstanceId = UUID().uuidString
@@ -112,7 +113,8 @@ public struct ReplyCompletionLedger: Sendable {
         responseRunId: String,
         route: AgentBridgeCompletionRoute? = nil,
         principal: String? = nil,
-        source: String? = nil
+        source: String? = nil,
+        sentFrom: String? = nil
     ) async throws -> ClaimDecision {
         try await holding(deliveryId) {
             let state = try load(deliveryId)
@@ -134,6 +136,7 @@ public struct ReplyCompletionLedger: Sendable {
                 created.route = route
                 created.principal = principal
                 created.source = source
+                created.sentFrom = sentFrom
                 try write(created)
                 return ClaimDecision.start
             }
@@ -366,19 +369,35 @@ public struct ReplyCompletionLedger: Sendable {
                 nativeLog("Reply record %@ does not read: %@", saved.row.key, String(describing: error))
                 continue
             }
-            if saved.row.open, state.response?.terminalState == .stopped || state.phase == .stopped {
+            let recorded = saved.row.state
+            if saved.row.open, state.response?.terminalState == .stopped || state.status.map({ $0 != recorded || !state.isOpen }) == true {
                 let id = state.deliveryId
-                guard let stopped = try await holding(id, { () async throws -> State? in
+                guard let current = try await holding(id, { () async throws -> State? in
                     guard var state = try load(id) else { return nil }
                     if state.phase != .stopped, state.response?.terminalState == .stopped, state.isOpen { Self.stop(&state, detail: "turn_stopped") }
-                    if state.phase == .stopped { try write(state) }
+                    if state.status.map({ $0 != recorded || !state.isOpen }) == true { try write(state) }
                     return state
                 }) else { continue }
-                state = stopped
+                state = current
             }
-            guard let status = state.status else { continue }
+            let status = state.status ?? recorded
             let terminal = ["delivered", "let_go", "stopped"].contains(status)
             if !terminal || owing.contains(saved.row.key) { try Self.project(state, dataRoot: dataRoot, born: !terminal) }
+            if saved.row.open, let route = state.route, route.kind == .telegram, Self.replyIsOwed(status),
+               state.ownerInstanceId != ownerInstanceId || state.phase == .settled || state.detail != nil {
+                guard let release = carry(state.deliveryId) else { continue }
+                defer { release() }
+                do {
+                    guard let latest = try load(state.deliveryId), latest.status == state.status, latest.phase == state.phase,
+                          latest.requestDigest == state.requestDigest, latest.route == route else { continue }
+                    if try await settleTelegramReceipt(latest, route: route) { continue }
+                } catch is CancellationError { throw CancellationError() }
+                catch {
+                    nativeLog("Telegram receipt %@ could not be settled: %@", state.deliveryId, error.localizedDescription)
+                    continue
+                }
+            }
+            guard state.status != nil else { continue }
             rows.append((state.deliveryId, state.requestDigest, status, state.response, state.route, state.routeSettled, state.principal))
         }
         return rows

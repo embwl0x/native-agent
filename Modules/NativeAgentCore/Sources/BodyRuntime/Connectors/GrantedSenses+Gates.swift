@@ -57,8 +57,8 @@ extension GrantedSenses {
     private static func gate(_ authorization: LocalPIMConnectorActions.EventKitAuthorization) -> Gate {
         switch authorization {
         case .granted: .open
-        case .limited, .denied, .restricted, .notDetermined: .off
-        case .unknown: .unknown("macOS did not say whether it is granted.")
+        case .limited, .denied, .restricted: .off
+        case .notDetermined, .unknown: .unknown("macOS did not say whether it is granted.")
         }
     }
 

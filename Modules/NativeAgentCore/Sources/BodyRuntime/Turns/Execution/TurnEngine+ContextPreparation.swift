@@ -61,7 +61,7 @@ extension TurnEngine {
             turn: turn)
         let queryMessage = gathering.queryMessage, currentTurnClock = gathering.currentTurnClock, pages = self.pages
         let recallWords = gathering.recallSubject ?? queryMessage
-        async let opened = openHistory(history, turn: turn)
+        async let opened = openHistory(history, turn: turn, work: work)
         let recallAtOpening = try admitRecall(gathering, turn: turn)
         async let currentFacts = includeClockContext
             ? try currentTurnFacts(clock: clockReading,
@@ -72,17 +72,16 @@ extension TurnEngine {
         async let meant = readIntentions(at: currentTurnClock, sessionID: sessionID, surface: surface, turn: turn)
         async let offered = loadToolCatalog(surface: surface, offeredToolNames: offeredToolNames, turn: turn)
         async let body = readOpeningBody(sessionID: sessionID, turn: turn)
-        async let pointing = ChatHistoryIndex.pointsBack(recallWords, dataRoot: turn.dataRoot)
         let read = try await readAttention(gathering, surface: surface, sessionID: sessionID)
         let historyJoinNs = DispatchTime.now().uptimeNanoseconds
         let conversation = try await opened
         let prompt = conversation.prompt
         gathering.trace.record(.historyJoin, since: historyJoinNs, of: .contextBase)
-        let asked = await askMemories(gathering, after: prompt.recentTurns, crossSessionRecall: recallAtOpening, turn: turn)
+        let telling = await ChatHistoryIndex.telling(recallWords, dataRoot: turn.dataRoot)
+        let asked = await askMemories(gathering, crossSessionRecall: recallAtOpening, turn: turn)
         let semantic = try await awaitQueryEmbedding(gathering, semanticQuery: asked.query, queryEmbeddingTicket: asked.ticket,
             contextFlowMode: read.contextFlowMode, crossSessionRecall: recallAtOpening)
-        let pointsBack = await pointing
-        async let standing = Self.meet(queryMessage, reading: semantic.readyQueryEmbedding, pointsBack: pointsBack, surface: surface,
+        async let standing = Self.meet(queryMessage, reading: semantic.readyQueryEmbedding, saysLittle: telling.saysLittle, surface: surface,
                                        session: sessionID, pages: pages, turn: turn)
         let openingJoinNs = DispatchTime.now().uptimeNanoseconds
         var core = try await userCore
@@ -96,7 +95,7 @@ extension TurnEngine {
         gathering.take(core.notes)
         gathering.take(intentions.notes)
         let preparedContextTurn = try await prepareContextFlow(gathering, surface: surface, personaOverride: personaOverride,
-            sessionID: sessionID, recentTurns: prompt.recentTurns, pointsBack: pointsBack,
+            sessionID: sessionID, telling: telling, inFront: prompt.inFront,
             attention: read.attention,
             suppressActiveIntent: read.suppressActiveIntent, contextFlowMode: read.contextFlowMode, crossSessionRecall: crossSessionRecall,
             readyQueryEmbedding: semantic.readyQueryEmbedding, semanticRecallEnabled: semantic.semanticRecallEnabled,
@@ -104,7 +103,7 @@ extension TurnEngine {
         let personaPick = try await compilePersona(gathering, surface: surface, personaOverride: personaOverride, sessionID: sessionID,
             preparedContextTurn: preparedContextTurn, userMemoryCore: core.userMemoryCore, turn: turn)
         let memories = try await recallMemories(gathering, surface: surface, sessionID: sessionID, recallQueryOverride: recallQueryOverride,
-            recallHistory: history == nil ? nil : prompt.room.rendered, preparedContextTurn: preparedContextTurn, crossSessionRecall: crossSessionRecall)
+            recallQuery: asked.query, preparedContextTurn: preparedContextTurn, crossSessionRecall: crossSessionRecall)
         let catalogJoinNs = DispatchTime.now().uptimeNanoseconds
         let catalog = try await offered
         gathering.take(catalog.notes)
@@ -154,10 +153,10 @@ extension TurnEngine {
         finalContext.met = met
         return (finalContext, conversation, closedNs)
     }
-    @concurrent private nonisolated static func meet(_ ask: String, reading: ContextQueryEmbeddingValue?, pointsBack: Bool, surface: String,
+    @concurrent private nonisolated static func meet(_ ask: String, reading: ContextQueryEmbeddingValue?, saysLittle: Bool, surface: String,
         session: String?, pages: PartFaces?, turn: Turn) async -> (met: Met?, parts: AppActions.Suggestions) {
-        let met = await Met.open(reading, pointsBack: pointsBack, surface: surface, session: session, turn: turn)
-        return (met, await AppActions.comesToMind(ask, met: met, pages: pages, dataRoot: turn.dataRoot, turn: turn))
+        let met = await Met.open(reading, saysLittle: saysLittle, surface: surface, session: session, turn: turn)
+        return (met, await AppActions.comesToMind(ask, met: met, reading: reading, pages: pages, dataRoot: turn.dataRoot, turn: turn))
     }
     final class ContextGathering {
         let associations = NativeCognitionRuntime.replySettings().associations

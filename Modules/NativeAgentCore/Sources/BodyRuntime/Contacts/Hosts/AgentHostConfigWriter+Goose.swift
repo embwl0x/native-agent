@@ -11,7 +11,7 @@ extension AgentHostConfigWriter {
                 if result.data == data { return nil }
                 return result
             }
-            if configuration.checking == true { throw Failure.unparsable("missing connector at \(path):extensions.\(name); connect this host") }
+            if configuration.mode == .verifyExisting { throw Failure.unparsable("missing connector at \(path):extensions.\(name); connect this host") }
             _ = try GooseEntrySplice.edit(configuration: configuration, result.data, name: name, entry: nil)
             return result
         }

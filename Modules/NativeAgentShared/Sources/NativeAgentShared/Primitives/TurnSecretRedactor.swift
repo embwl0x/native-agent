@@ -1,7 +1,6 @@
 import Foundation
-import Synchronization
 
-// Blueprint: | `TurnSecretRedactor.swift` | `TurnSecretRedactor`: shared credential recognition; callers own size bounds. `TextMemo` holds what a text came to, in two halves: a full half becomes the past one and what is asked for again moves out of it, so a long reading never drops what every turn asks |
+// Blueprint: | `TurnSecretRedactor.swift` | `TurnSecretRedactor`: shared credential recognition; callers own size bounds. |
 
 public enum TurnSecretRedactor {
     private static let credentialName = #"(?!(?:next|pagination)_token(?![\w-]))"#
@@ -59,7 +58,7 @@ public enum TurnSecretRedactor {
         .init("AWS_BEDROCK_API_KEY", #"\b(?:ABSK[A-Za-z0-9+/]{20,}={0,2}|bedrock-api-key-[A-Za-z0-9+/=%]{20,})"#,
               signs: [["absk", "bedrock-api-key-"]]),
         .init("BASIC_AUTH", #"\bBasic\s+(?=[A-Za-z0-9+/]*(?:[0-9+/=]|(?-i:[a-z][A-Z])))[A-Za-z0-9+/]{8,}={0,2}"#, signs: [["basic"]]),
-        .init("AUTHENTICATED_URL", #"\b[A-Za-z][A-Za-z0-9+.-]*://[^\s/@:]+:[^\s/@]+@[^\s/]+"#, signs: [["://"], ["@"]]),
+        .init("AUTHENTICATED_URL", #"\b[A-Za-z][A-Za-z0-9+.-]*://[^\s/@:"<>]+:[^\s/@"<>]+@[^\s/"<>]+"#, signs: [["://"], ["@"]]),
         .init("COOKIE", #"\b(?:Set-Cookie|Cookie)\s*:\s*[^\r\n]+"#, signs: [["cookie"], [":"]]),
         .init("HUGGINGFACE_TOKEN", #"\bhf_[A-Za-z0-9]{20,}\b"#, signs: [["hf_"]]),
         .init("GITLAB_TOKEN", #"\bglpat-[A-Za-z0-9_-]{20,}\b"#, signs: [["glpat-"]]),
@@ -150,10 +149,10 @@ public enum TurnSecretRedactor {
         }
     }
 
-    private static let memo = TextMemo<String>(byteBound: 48 << 20)
+    private static let memo = TextMemo<String?>(byteBound: 8 << 20)
 
     public static func redactText(_ value: String) -> String {
-        memo.value(for: value) { text in
+        memo.redacted(value) { text in
             redactText(text, patterns: secretPatterns) { kind, _ in "[REDACTED_\(kind)]" }
         }
     }
@@ -189,48 +188,4 @@ public enum TurnSecretRedactor {
             return safe + nsText.substring(from: start)
         }
     }
-}
-
-public final class TextMemo<Value: Sendable>: Sendable {
-    private struct State: Sendable {
-        var values: [Data: Value] = [:]
-        var past: [Data: Value] = [:]
-        var bytes = 0
-    }
-
-    private let state = Mutex(State())
-    private let byteBound: Int
-    private let size: @Sendable (Value) -> Int
-
-    public init(byteBound: Int, size: @escaping @Sendable (Value) -> Int) {
-        self.byteBound = byteBound
-        self.size = size
-    }
-
-    public func value(for text: String, compute: (String) -> Value) -> Value {
-        let key = Data(text.utf8)
-        let (known, stands) = state.withLock { state -> (Value?, Bool) in
-            if let known = state.values[key] { return (known, true) }
-            return (state.past[key], false)
-        }
-        if let known, stands { return known }
-
-        let result = known ?? compute(text)
-        let cost = key.count + size(result)
-        guard cost <= byteBound / 8 else { return result }
-
-        state.withLock { state in
-            if state.bytes + cost > byteBound / 2 {
-                state.past = state.values
-                state.values = [:]
-                state.bytes = 0
-            }
-            if state.values.updateValue(result, forKey: key) == nil { state.bytes += cost }
-        }
-        return result
-    }
-}
-
-extension TextMemo where Value == String {
-    public convenience init(byteBound: Int) { self.init(byteBound: byteBound) { $0.utf8.count } }
 }

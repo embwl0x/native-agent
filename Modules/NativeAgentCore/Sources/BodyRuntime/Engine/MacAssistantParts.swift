@@ -11,8 +11,7 @@ enum MacAssistantParts {
     static func dueReminders(input: [String: JSONValue], dataRoot: URL, turn: Turn,
                              context: MacOperationContext) async throws -> JSONValue {
         let invocation = ChatToolInvocation().serving(mac: context)
-        let execution = AppActionExecution(invocation: invocation, deadlines: invocation.deadlines,
-            turnWork: .init(toolInvocation: invocation))
+        let execution = AppActionExecution(turnWork: .init(toolInvocation: invocation))
         return try await NativeAgentEngine.forRoot(dataRoot).withPartDoor(
             envelope: TurnEnvelope.current(turn: turn, surface: "chat"), fileAccess: turn.fileAccess ?? "auto",
             turn: turn, execution: execution) { door in

@@ -75,7 +75,7 @@ import SwiftUI
 
     func release(_ grips: [String: Grip]) {
         guard let hold else { return }
-        guard grips[hold.grip.row]?.call == hold.grip.call else { return drop() }
+        guard hold.grip.call.matches(grips[hold.grip.row]?.call) else { return drop() }
         end()
         settle(hold)
     }
@@ -130,7 +130,7 @@ import SwiftUI
     }
 
     func drawn(_ old: Grip?, _ grip: Grip?) {
-        if let hold, hold.grip.call != grip?.call { return drop() }
+        if let hold, !hold.grip.call.matches(grip?.call) { return drop() }
         guard old?.number.value != grip?.number.value else { return }
         if let grip { seen.insert(grip.number.value) }
         guard hold == nil, standing != nil, awaits || grip == nil else { return }

@@ -17,6 +17,7 @@ extension TranscriptDocumentController {
 
     func seek(to value: Double) {
         guard !pendingOpen else { return }
+        chooseDestination()
         go(to: conversationPlace(at: value, document: documentHeight, viewport: clip.bounds.height))
     }
 
@@ -28,6 +29,7 @@ extension TranscriptDocumentController {
     func reachUnread() {
         guard let row = unreadRow, !pendingOpen, isDrawnWhole, let rows = held?.rows(from: row) else { return }
         guard let position = rows.lazy.compactMap({ self.paragraph(ofMessage: $0.id) }).first else { unreadRow = nil; return showScroller() }
+        unreadRow = nil
         go(to: .paragraph(position, part: 0))
     }
 

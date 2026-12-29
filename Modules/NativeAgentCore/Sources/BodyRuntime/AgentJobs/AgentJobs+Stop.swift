@@ -20,7 +20,8 @@ extension AgentJobs {
             now.observed(by: turn)
             let cut = now.check?.verdict == .unfinished
             entry.stopped = cut ? true : now.state.isTerminal ? false : nil
-            return try entry.answer(status: cut ? "check_stopped" : now.state.isTerminal ? "already_finished" : "stop_unconfirmed",
+            if cut { entry.detail = "The check stopped. What the job left is as it was." }
+            return try entry.answer(status: cut ? "completed" : now.state.isTerminal ? "already_finished" : "stop_unconfirmed",
                                     ["effects": .string(cut ? "occurred" : now.state.isTerminal ? "none" : "unknown")])
         }
         let first = asked.ask == .first
@@ -63,6 +64,7 @@ extension AgentJobs {
 
     private static func receipt(_ job: AgentJob, first: Bool, dataRoot: URL) throws -> JSONValue {
         var entry = JobEntry(named: job)
+        entry.messageFacts = job.messageFacts
         func answer(_ status: String, _ stopped: Bool?, _ detail: String) throws -> JSONValue {
             entry.stopped = stopped
             entry.detail = detail
@@ -70,11 +72,14 @@ extension AgentJobs {
         }
         let who = job.isOwn ? "your line" : job.name
         if job.send != nil, job.state == .stopped, job.stopStands {
-            return try answer("stopped", true, "Observation ended. The remote message and session were left alone. Nothing was resent.")
+            return try answer("completed", true, "Observation ended. The remote message and session were left alone. Nothing was resent.")
         }
         switch job.ending {
+        case .finished? where first && job.attempt?.stop != nil && job.attempt?.background?.told != nil:
+            return try answer("completed", false, "Taken as finished. What it said stands as its answer."
+                + (job.send == nil ? "" : " What it left running there goes on."))
         case .stopped? where job.stopStands && first:
-            return try answer("stopped", true, (job.detail ?? "Stopped") + ". Nothing was resent.")
+            return try answer("completed", true, (job.detail ?? "Stopped") + ". Nothing was resent.")
         case nil where job.attempt?.stop != nil, .interrupted? where job.attempt?.stop != nil:
             entry.readWith = look(job, dataRoot: dataRoot)
             return try answer("stop_unconfirmed", nil, TodayWords.capitalizedFirst(job.stopAsker) + " asked it to stop. Whether \(who) stopped is not confirmed"
@@ -84,7 +89,7 @@ extension AgentJobs {
             return try answer("already_finished", false, "It had already ended\(ending == .finished ? " and its result is being taken in here" : ""). "
                 + "Nothing was stopped, and its ending comes back to you.")
         default:
-            return try answer(first ? "already_finished" : "already_" + job.state.rawValue, false,
+            return try answer("already_finished", false,
                               "This job already ended: \(job.state.rawValue). Nothing was stopped.")
         }
     }

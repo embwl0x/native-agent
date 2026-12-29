@@ -388,7 +388,7 @@ public enum EngineSleep {
                         effort.expectedTurns = expectedTurns
                         effort.neededTurns = needed
                         let line = "\(id) completed one input \(completed) times, averaging "
-                            + "\(String(format: "%.2f", mean)) tool rounds per turn in \(measured) measured turns. Could it take fewer? "
+                            + (unsafe "\(String(format: "%.2f", mean)) tool rounds per turn in \(measured) measured turns. Could it take fewer? ")
                             + "A comparison needs at least \(needed) trial turns."
                         candidates.append((Double(uses) * turnsPerRun * (mean - 1), effort, line))
                         continue
@@ -411,7 +411,7 @@ public enum EngineSleep {
                 surprise.expectedUses = expected
                 surprise.neededUses = needed
                 surprise.longRun = longRun
-                let spent = record.meanRounds.map { "it averages " + String(format: "%.1f", $0) + " tool rounds per recorded turn that used it" }
+                let spent = record.meanRounds.map { unsafe "it averages " + String(format: "%.1f", $0) + " tool rounds per recorded turn that used it" }
                     ?? "its tool rounds per recorded turn are unmeasured"
                 let line = "\(id) surprised more than its record: \(misses) of \(uses) uses missed in this window against a long-run "
                     + "\(Self.percent(longRun)) miss rate; \(spent); "
@@ -457,8 +457,8 @@ public enum EngineSleep {
         case .open:
             guard let effort = verdict.effort, effort.fewerRounds else { return nil }
             let mean = effort.trialMean, prior = effort.keptMean
-            return "\(id) took fewer rounds per turn on input \(effort.digest.prefix(8)), averaging \(String(format: "%.2f", mean)) over "
-                + "\(effort.trialTurns) turns, down from \(String(format: "%.2f", prior)) over \(effort.keptTurns). The trial stays open for your judgment."
+            return (unsafe "\(id) took fewer rounds per turn on input \(effort.digest.prefix(8)), averaging \(String(format: "%.2f", mean)) over ")
+                + (unsafe "\(effort.trialTurns) turns, down from \(String(format: "%.2f", prior)) over \(effort.keptTurns). The trial stays open for your judgment.")
         }
     }
 

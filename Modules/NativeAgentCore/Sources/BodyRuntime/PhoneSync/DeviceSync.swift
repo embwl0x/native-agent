@@ -45,25 +45,44 @@ public final class DeviceSync {
 
     nonisolated func phoneKnows(_ words: [KnownWord]) async throws {
         let forPerson = ForPerson.at(dataRoot)
+        var changes: [String: Date] = [:]
         var receipts: [String: Date] = [:]
+        var failure: (any Error)?
         for word in words {
+            if let receipt = word.today { changes[receipt] = changes[receipt] ?? word.at }
             guard let event = word.event else { continue }
             if event.hasPrefix(KnownWord.piecePrefix) {
                 receipts[event] = receipts[event] ?? word.at
                 continue
             }
-            guard let matter = try await forPerson.matter(phoneEvent: event),
-                  matter.face?.from != ForPerson.answer,
-                  try await relay.publishedItem(eventID: event.lowercased()) == matter.id else { continue }
-            try await forPerson.know(matter.id, by: .opened, at: word.at)
+            do {
+                guard let matter = try await forPerson.matter(phoneEvent: event),
+                      matter.face?.from != ForPerson.answer,
+                      try await relay.publishedItem(eventID: event.lowercased()) == matter.id else { continue }
+                try await forPerson.know(matter.id, by: .opened, at: word.at)
+            } catch { failure = error }
         }
-        guard !receipts.isEmpty else { return }
+        if !changes.isEmpty {
+            do { try await owner.today.sawChanges(changes) }
+            catch { failure = error }
+        }
+        if !receipts.isEmpty {
+            try await sawPieces(receipts, forPerson: forPerson)
+        }
+        if let failure { throw failure }
+    }
+
+    private nonisolated func sawPieces(_ receipts: [String: Date], forPerson: ForPerson) async throws {
         let keys = Set(receipts.keys)
+        var failure: (any Error)?
         for item in try await DeskStore(dataRoot: dataRoot).liveState().items where item.isPursuit {
-            guard let piece = try await TodaySource.Piece.finished(item, root: dataRoot, matching: keys),
-                  let at = receipts[piece.key] else { continue }
-            try await forPerson.sawPiece(piece.matter, at: at)
+            do {
+                guard let piece = try await TodaySource.Piece.finished(item, root: dataRoot, matching: keys),
+                      let at = receipts[piece.key] else { continue }
+                try await forPerson.sawPiece(piece.matter, at: at)
+            } catch { failure = error }
         }
+        if let failure { throw failure }
     }
 
     nonisolated func phoneDrew(_ drawn: ZoneDevice.Drawn) async throws -> Bool {
@@ -72,8 +91,8 @@ public final class DeviceSync {
 
     nonisolated var cognition: NativeCognitionRuntime? { mind() }
 
-    nonisolated func evaluateNeedsUser(items: [DeskItem]) async {
-        do { try await needsUser.evaluate(items: items) }
+    nonisolated func evaluateNeedsUser(items: [DeskItem], excluding: Set<String>) async {
+        do { try await needsUser.evaluate(items: items, excluding: excluding) }
         catch {
             let failure = "Desk questions remain owed: \(error.localizedDescription)"
             await MainActor.run { self.engine.syncError = failure }

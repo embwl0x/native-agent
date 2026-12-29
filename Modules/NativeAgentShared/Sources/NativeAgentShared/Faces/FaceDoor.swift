@@ -158,6 +158,7 @@ public struct ClosureFaceDoor: FaceDoor {
     public func scoped(to item: String) -> any FaceDoor { scoping?(item) ?? self }
 }
 public struct FaceReadRequest: Codable, Sendable, Equatable {
+    public var phoneDetail: Bool?
     public var scope: String {
         key + "/request:" + id.uuidString + (cursor.map { "/cursor:" + String($0.utf8.count) + ":" + $0 } ?? "")
     }

@@ -129,7 +129,7 @@ extension AttentionRouter {
             throw NSError(domain: "RequestedResult", code: 1,
                           userInfo: [NSLocalizedDescriptionKey: "Result delivery has no valid conversation."])
         }
-        let path = dataRoot.appendingPathComponent("chat/messages/\(safe).jsonl")
+        let path = DataRootPaths.liveTranscript(safe, in: dataRoot)
         let eventID = "requested-result:" + deliveryID
         for row in try await StandingTranscripts.saved(at: path).rows.reversed() {
             guard case .object(let intent)? = row.facts["resultDelivery"], intent["eventId"] == .string(eventID) else { continue }

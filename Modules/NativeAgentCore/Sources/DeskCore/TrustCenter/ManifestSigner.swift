@@ -59,7 +59,7 @@ public actor ManifestSigner {
                         recovery: .correctArguments)
             }
             if d == d.rounded() && abs(d) < 1e16 {
-                out += String(format: "%.1f", d)
+                unsafe out += String(format: "%.1f", d)
             } else {
                 out += String(d)
             }
@@ -186,7 +186,7 @@ public actor ManifestSigner {
         var micros = Int((frac * 1_000_000.0).rounded())
         if micros < 0 { micros = 0 }
         if micros > 999_999 { micros = 999_999 }
-        let base = String(
+        let base = unsafe String(
             format: "%04d-%02d-%02dT%02d:%02d:%02d",
             comps.year ?? 0, comps.month ?? 0, comps.day ?? 0,
             comps.hour ?? 0, comps.minute ?? 0, comps.second ?? 0
@@ -194,6 +194,6 @@ public actor ManifestSigner {
         if micros == 0 {
             return base + "+00:00"
         }
-        return base + String(format: ".%06d", micros) + "+00:00"
+        return unsafe base + String(format: ".%06d", micros) + "+00:00"
     }
 }

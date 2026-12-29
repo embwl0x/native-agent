@@ -62,8 +62,10 @@ extension AppToolExecutor {
                     turn: turn)
                 return .object(waited)
             }
-            if effect == .navigate, execution.invocation.readOccasion == nil {
-                await NativeChromeNews.shared.opened(result, chrome: chrome(), context: context)
+            if execution.invocation.readOccasion == nil, effect != .wait, effect != .snapshot,
+               effect == .navigate || (result.objectValue?["verification"] == .string("verified") && result.objectValue?["documentId"] != nil) {
+                await NativeChromeNews.shared.opened(result, navigating: effect == .navigate, origin: turn[ActConsequences.self],
+                    chrome: chrome(), context: context)
             }
             if explicitClose {
                 return SenseDoor.signedRaw(result, line: "raw view · Chrome explicit tab ownership control; no page was served")
@@ -252,6 +254,11 @@ extension AppToolExecutor {
             throw ChromeControlRuntimeError.invalidResponse
         }
         if [.click, .doubleClick, .keypress].contains(effect), input["__only_inside"] == .bool(true) { payload["onlyInside"] = .bool(true) }
+        if [.click, .fill, .select, .keypress].contains(effect) {
+            payload["byName"] = input["__chrome_by_name"]
+            payload["near"] = input["near"]
+            payload["exact"] = input["__chrome_exact"]
+        }
         if effect.rawValue.hasPrefix("page.element.") {
             payload["snapshotId"] = .string(string("snapshot_id") ?? "")
             payload["nodeId"] = .string(string("node_id") ?? "")

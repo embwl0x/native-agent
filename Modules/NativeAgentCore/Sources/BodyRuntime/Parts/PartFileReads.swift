@@ -27,7 +27,7 @@ package enum PartFileReads {
             let prefix = NativeAgentWorkspaceRoot.canonicalFileURL(prefixURL).pathComponents
             let rest = pattern.dropFirst(literal.count)
             guard prefix.count + rest.count <= parts.count, zip(prefix, parts).allSatisfy({ $0.utf8.elementsEqual($1.utf8) }) else { return false }
-            return zip(rest, parts.dropFirst(prefix.count)).allSatisfy { fnmatch($0, $1, 0) == 0 }
+            return zip(rest, parts.dropFirst(prefix.count)).allSatisfy { unsafe fnmatch($0, $1, 0) == 0 }
         }
         guard covered else {
             throw SenseFailure(code: "undeclared_path", message: "\(url.path) is not under this part's readPaths; declare it in reach.readPaths.")

@@ -150,9 +150,7 @@ public enum SessionIdentityLedger {
                 unreadable += 1
                 continue
             }
-            let transcript = DataRootPaths.chatDirectory(in: dataRoot)
-                .appendingPathComponent("messages", isDirectory: true)
-                .appendingPathComponent("\(safeId).jsonl")
+            let transcript = DataRootPaths.liveTranscript(safeId, in: dataRoot)
             let inspected = inspection(transcript.standardizedFileURL.path)
             let stamp = inspected == nil ? SnapshotTailOpLog.fileStamp(transcript) : ContactThread.regularFileRevision(at: transcript)
             if let inspected, inspected.stamp != stamp {

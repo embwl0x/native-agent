@@ -31,9 +31,7 @@ final class BodyFaceServices {
         await Self.removeProtection(connection)
     }
 
-    func handle(_ act: FaceAct) async throws -> FaceActReply? {
-        if let reply = try await transcripts.handle(act) { return reply }
-        if let reply = try await voice.handle(act) { return reply }
+    func handle(_ act: FaceAct) async throws -> FaceActReply {
         switch act {
         case .addDeskNote(let handle, let text):
             let action = DeskQuickAction.note(handle: handle, text: text)
@@ -99,7 +97,7 @@ final class BodyFaceServices {
         case .quitBody:
             AppDelegate.quitFromRunLoop()
             return .acknowledged
-        default: return nil
+        default: throw FaceWireError.invalidFeedOrder
         }
     }
 
@@ -434,9 +432,9 @@ final class BodyFaceServices {
     }
 
     @concurrent private static func protectedWindows(_ report: ProtectedWindowsReport) async {
-        PersonOnlyWindows.updateRenderer(connection: report.connection, windows: report.windows.map { window in
+        PersonOnlyWindows.updateRenderer(connection: report.connection, processID: report.processID, windows: report.windows.map { window in
             .init(number: window.number, frame: .init(x: window.frame.x, y: window.frame.y,
-                width: window.frame.width, height: window.frame.height))
+                width: window.frame.width, height: window.frame.height), name: window.name, holdsEntry: window.holdsEntry)
         })
     }
 

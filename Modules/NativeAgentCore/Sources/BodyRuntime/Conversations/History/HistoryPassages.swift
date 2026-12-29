@@ -1,7 +1,7 @@
 import Foundation
 import MindCore
 import NativeAgentCore
-// Blueprint: | `HistoryPassages.swift` | `HistoryPassages`: the one measure of what was said. Texts are cut into short passages and counted once under their words, so a question ranks every passage it may ask without walking a text. A word says less the more passages hold it, and the last exchange, asked with a message, says together no more than a short message does. A word asked for in part answers by the share of the found word it covers. New texts join as their own run and small runs fold together, and what stood before a change is cut from the run it is in, never counted again |
+// Blueprint: | `HistoryPassages.swift` | `HistoryPassages`: the one measure of what was said. Texts are cut into short passages and counted once under their words, so a question ranks every passage it may ask without walking a text. A word says less the more passages hold it. A word asked for in part answers by the share of the found word it covers. New texts join as their own run and small runs fold together |
 
 struct HistoryPassages: Sendable {
     typealias Asked = (passages: HistoryPassages, rows: [Bool])
@@ -42,19 +42,6 @@ struct HistoryPassages: Sendable {
             for (term, counts) in words.terms {
                 postings[term, default: []].append(contentsOf: counts.map { (document: first + $0.passage, count: $0.count) })
             }
-        }
-
-        func front(_ count: Int) -> Run {
-            var front = self
-            let kept = documents.firstIndex { $0.row >= count } ?? documents.count
-            front.end = count
-            front.documents.removeSubrange(kept...)
-            front.cut.removeAll { $0 >= count }
-            for (term, entries) in postings {
-                guard let last = entries.last, last.document >= kept else { continue }
-                front.postings[term] = entries.lastIndex { $0.document < kept }.map { Array(entries[...$0]) }
-            }
-            return front
         }
 
         mutating func join(_ next: Run) {
@@ -101,17 +88,6 @@ struct HistoryPassages: Sendable {
         }
     }
 
-    func front(_ count: Int) -> HistoryPassages {
-        var front = self
-        while let last = front.runs.popLast() {
-            let start = front.rows
-            if start >= count, count < last.end { continue }
-            front.runs.append(last.end > count ? last.front(count) : last)
-            break
-        }
-        return front
-    }
-
     mutating func admit(_ words: [Words]) {
         guard !words.isEmpty else { return }
         runs.append(words.reduce(into: Run(end: rows)) { $0.admit($1) })
@@ -121,7 +97,7 @@ struct HistoryPassages: Sendable {
         }
     }
 
-    static func best(for terms: [String], after exchange: [String] = [], in asked: [Asked], parts: Bool) -> [Found] {
+    static func best(for terms: [String], in asked: [Asked], parts: Bool) -> [Found] {
         let runs = asked.enumerated().flatMap { source, asked in asked.passages.runs.map { (source: source, run: $0, rows: asked.rows) } }
         var count = 0, length = 0
         for (_, run, rows) in runs {
@@ -132,8 +108,7 @@ struct HistoryPassages: Sendable {
         }
         guard count > 0 else { return [] }
         let measure = MemoryRecallScoring.BM25(documents: count, length: length)
-        let every = terms + exchange
-        let answering: [[String: Double]] = parts ? words(holding: every, in: runs.map(\.run)) : every.map { [$0: 1] }
+        let answering: [[String: Double]] = parts ? words(holding: terms, in: runs.map(\.run)) : terms.map { [$0: 1] }
         let hits = answering.map { words -> [(share: Double, hits: [[(document: Int32, count: Int32)]])] in
             words.map { word, share in
                 (share: share, hits: runs.map { _, run, rows in
@@ -142,13 +117,11 @@ struct HistoryPassages: Sendable {
             }
         }
         let rarities = hits.map { found in measure.rarity(hits: found.reduce(0) { $0 + $1.hits.reduce(0) { $0 + $1.count } }) }
-        let short = ContextSelectionConfiguration.shortMessageWeight * measure.rarity(hits: 0)
-        let beside = short / max(short, rarities.dropFirst(terms.count).reduce(0, +))
         var scores = runs.map { [Double](repeating: 0, count: $0.run.documents.count) }
         var evidence = runs.map { [Double](repeating: 0, count: $0.run.documents.count) }
         var touched: [(Int, Int)] = []
         for (asked, found) in hits.enumerated() {
-            let rarity = asked < terms.count ? rarities[asked] : rarities[asked] * beside
+            let rarity = rarities[asked]
             for (share, hits) in found {
                 for (at, entries) in hits.enumerated() {
                     for entry in entries {
@@ -206,11 +179,6 @@ struct HistoryPassages: Sendable {
     static func range(of passage: Int, in text: String) -> Range<String.Index>? {
         let cut = Self.ranges(in: text)
         return cut.indices.contains(passage) ? cut[passage] : nil
-    }
-
-    static func excerpt(_ range: Range<String.Index>, of text: String) -> String {
-        (range.lowerBound == text.startIndex ? "" : "…") + text[range].trimmingCharacters(in: .whitespacesAndNewlines)
-            + (range.upperBound == text.endIndex ? "" : "…")
     }
 
     static func terms(_ text: String) -> [String] {

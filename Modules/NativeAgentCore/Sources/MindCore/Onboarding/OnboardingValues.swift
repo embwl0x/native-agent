@@ -104,8 +104,7 @@ public enum OnboardingError: Error, Sendable, Equatable, LocalizedError {
     case conflict(String)
     public var errorDescription: String? {
         switch self {
-        case .ioFailure(let s): return "io failure: \(s)"
-        case .conflict(let s): return s
+        case .ioFailure(let words), .conflict(let words): return words
         }
     }
 }

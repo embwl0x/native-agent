@@ -36,7 +36,17 @@ extension TurnEngine {
             let rv = recall[right.0.atomID]?.rank ?? right.0.features.semanticCosine
             return lv != rv ? lv > rv : left.0.atomID < right.0.atomID
         }
-        let unscored = receipt.withheldAgreements.keys.filter { id in !scored.contains { $0.0.atomID == id } }.sorted()
+        var remaining = Set(receipt.withheldAgreements.keys)
+        var nearest: [(ContextCandidateScore, String)] = []
+        for entry in scored {
+            remaining.remove(entry.0.atomID)
+            let cosine = entry.0.features.semanticCosine
+            let place = nearest.firstIndex { cosine > $0.0.features.semanticCosine } ?? nearest.count
+            guard place < 3 else { continue }
+            if nearest.count == 3 { nearest.removeLast() }
+            nearest.insert(entry, at: place)
+        }
+        let unscored = remaining.sorted()
         guard !scored.isEmpty || !pointers.isEmpty || !unscored.isEmpty else { return nil }
         func r(_ value: Double) -> JSONValue { .double((value * 1000).rounded() / 1000) }
         func base(_ id: ContextAtomID, _ fate: String) -> [String: JSONValue] {
@@ -67,7 +77,6 @@ extension TurnEngine {
                 fields["reachability"] = r(why.reachability)
                 if let rank = why.rank { fields["rank"] = r(rank) }
                 if let served = why.served { fields["served"] = r(served) }
-                if let reading = why.reading { fields["reading"] = .string(reading.rawValue) }
             }
             return .object(fields)
         }
@@ -84,7 +93,7 @@ extension TurnEngine {
             "floor": receipt.memoryRelevanceFloor.map(r) ?? .null,
             "winners": .array(scored.filter { admitted.contains($0.1) }.map { row($0.0, $0.1) }),
             "candidates": .array(withheld + shown.map { row($0.0, $0.1) }),
-            "nearest": .array(scored.sorted { $0.0.features.semanticCosine > $1.0.features.semanticCosine }.prefix(3).map { row($0.0, $0.1) }),
+            "nearest": .array(nearest.map { row($0.0, $0.1) }),
         ]
         if hiddenWithheld > 0 { payload["more_withheld"] = .int(Int64(hiddenWithheld)) }
         if !pointers.isEmpty {

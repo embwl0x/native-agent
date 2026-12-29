@@ -109,7 +109,7 @@ private struct MacGitStatusArgs: MacWireArgs {
 private struct MacGitDiffArgs: MacWireArgs {
     static let stagedField = DoorFieldDescriptor.bool("staged", "Use --staged.")
     static let sinceField = DoorFieldDescriptor.string("since", """
-        Optional committed history boundary: today means local midnight; otherwise a Git date. Cannot combine with staged.
+        Optional committed history boundary: today means local midnight; otherwise a length like 3h or a Git date. Cannot combine with staged.
         """)
     static let pathField = DoorFieldDescriptor.string("path", "Optional path filter.")
     static let doorFields: [DoorFieldDescriptor] = [MacGitStatusArgs.cwdField, stagedField, sinceField, pathField]
@@ -138,7 +138,7 @@ private struct MacGitDiffArgs: MacWireArgs {
 
 private struct MacGitLogArgs: MacWireArgs {
     static let limitField = DoorFieldDescriptor.int("limit", "Commit count, default 10, capped at 100.")
-    static let sinceField = DoorFieldDescriptor.string("since", "Optional history boundary: today means local midnight; otherwise a Git date.")
+    static let sinceField = DoorFieldDescriptor.string("since", "Optional history boundary: today means local midnight; otherwise a length like 3h or a Git date.")
     static let doorFields: [DoorFieldDescriptor] = [MacGitStatusArgs.cwdField, limitField, sinceField, MacGitDiffArgs.pathField]
 
     let cwd: String?
@@ -188,6 +188,7 @@ private struct MacRepoDirtySummaryArgs: MacWireArgs {
     }
 
     static func run(_ context: ActionContext, _ args: Self) async throws -> JSONValue {
+        context.invocation[FileActions.Touch.self]?(context.turn.act, context.tool, .read, nil)
         let destination = try Projects.Destination.read(args.destination)
         if destination != nil && args.pushed == false { throw JobRefusal("A destination checks a live branch. Omit pushed:false.") }
         if let commit = args.commit, destination == nil || !Projects.Git.looksLikeID(commit) {
@@ -267,11 +268,16 @@ private struct MacRestartAppArgs: DoorArgs {
 }
 
 extension MacActions {
+    private static func readFiles<Args: MacWireArgs>(_ context: ActionContext, _ args: Args, at path: String?) async throws -> JSONValue {
+        context.invocation[FileActions.Touch.self]?(context.turn.act, context.tool, .read, path.map { [$0] })
+        return try await Args.local(context, args)
+    }
+
     static func builderActions() -> [ActionDescriptor] {
         [
             ActionDescriptor(MacFileExcerptArgs.self,
                 name: "file_excerpt", answers: FileReading.self,
-                availability: .files, run: MacFileExcerptArgs.local,
+                availability: .files, run: { try await readFiles($0, $1, at: $1.path) },
                 toolClass: .read, capabilities: [.toolCall],
                 description: """
                     Read numbered lines of a local text file, or query its whole source for matching complete lines with positions and \
@@ -280,7 +286,7 @@ extension MacActions {
             ),
             ActionDescriptor(MacGrepArgs.self,
                 name: "grep", answers: GrepMatches.self,
-                availability: .files, run: MacGrepArgs.local,
+                availability: .files, run: { try await readFiles($0, $1, at: $1.path) },
                 toolClass: .read, capabilities: [.toolCall],
                 description: """
                     Search a file or folder recursively by regex, with line numbers. Set case_sensitive:false to ignore ASCII case. Requires Full Mac file access.
@@ -288,7 +294,7 @@ extension MacActions {
             ),
             ActionDescriptor(MacGitStatusArgs.self,
                 name: "git_status", answers: GitStatus.self,
-                availability: .files, run: MacGitStatusArgs.local,
+                availability: .files, run: { try await readFiles($0, $1, at: nil) },
                 toolClass: .read,
                 description: """
                     Read parsed branch, ahead/behind counts, and staged, unstaged, and untracked changes once, without raw status duplication. \
@@ -298,7 +304,7 @@ extension MacActions {
             ),
             ActionDescriptor(MacGitDiffArgs.self,
                 name: "git_diff", answers: GitDiff.self,
-                availability: .files, run: MacGitDiffArgs.local,
+                availability: .files, run: { try await readFiles($0, $1, at: $1.path) },
                 toolClass: .read, capabilities: [.toolCall],
                 description: """
                     Read staged or unstaged changes, or committed patches since a date, optionally limited to a path. Omitted cwd uses the \
@@ -307,7 +313,7 @@ extension MacActions {
             ),
             ActionDescriptor(MacGitLogArgs.self,
                 name: "git_log", answers: GitLog.self,
-                availability: .files, run: MacGitLogArgs.local,
+                availability: .files, run: { try await readFiles($0, $1, at: $1.path) },
                 toolClass: .read, capabilities: [.toolCall],
                 description: """
                     Read commits and changed files across them, optionally since a date. Omitted cwd uses the app's verified source checkout, \
@@ -361,7 +367,8 @@ extension MacActions {
             ActionDescriptor(MacApplyPatchArgs.self,
                 name: "apply_patch", answers: ProcessRun.self,
                 availability: .files, run: { context, input in
-                    await ToolDispatcher.impl_apply_patch(turn: context.turn, input: input, dataRoot: context.runtime.dataRoot)
+                    context.invocation[FileActions.Touch.self]?(context.turn.act, context.tool, .write, nil)
+                    return await ToolDispatcher.impl_apply_patch(turn: context.turn, input: input, dataRoot: context.runtime.dataRoot)
                 },
                 toolClass: .write, capabilities: [.filesystemWrite, .outsideAppDataWrite, .processSpawn, .shell, .toolCall],
                 description: """

@@ -12,8 +12,8 @@ message when prompted.
 
 `AskResidentAgentIntent` goes on in the conversation the user is in, or starts one when there is
 none, and waits for the reply. If which conversation that is cannot be read, it fails and sends
-nothing. **Files** is optional: the listed types and a 10 MB limit, checked before the bytes, and
-a file it can't take fails the action with why. Approvals opens what waits on the user and returns
+nothing. **Files** accepts PNG, JPG/JPEG, HEIC, WEBP, GIF, PDF, TXT and MD up to 10 MB each.
+If any file can’t be used, the action stops and explains why. Approvals opens what waits on the user and returns
 the number. Create NativeAgent Desk Task returns the item with its ID and title. Pending Proposals
 says how many and returns the text. An action that runs without opening the app opens no window,
 also when it is what starts the app (`ApplicationLifetime.startsQuietly`). Query Memory and Remember
@@ -30,15 +30,15 @@ receipts](ONE_DOOR.md#authority-and-receipts)
 | Ask Your Agent | `MobileAskIntent` writes the message into our conversation and waits for the answer to that message, by its name. |
 | Approve | `MobileApproveIntent` lists the pending requests that may be answered away from the Mac, confirms, and submits the synced Inbox row's own call. |
 | Status | `MobileStatusIntent` reads the synced status. |
-| Talk | `VoicePressIntent` starts [the voice line](mobile_companion.md#the-voice-key) from the Action button, Control Center or the Lock Screen only with a Live Activity. A second press finishes talking and keeps the activity through the spoken reply. Without a pairing it opens pairing and says so. |
+| Talk | `VoicePressIntent` starts [the voice line](mobile_companion.md#the-voice-key) from the Action button, Control Center or the Lock Screen only with a Live Activity. Press again after permission setup. A press while listening finishes talking. During the answer it turns voice off. Without a pairing it opens pairing and says so. |
 
 All four declare authentication, so on a locked phone iOS asks for Face ID or the passcode first,
 and all four use the current pairing. Ask holds its pairing until the answer: a changed pairing, a
 message taken out of the conversation, or an answer that ended early or failed ends it in words,
 with what had arrived. While the phone has not yet read which conversation is ours, it says so and
-sends nothing. The Approve picker works with no open app: it asks the Mac for fresh pages, waits for
-them and takes its rows from a checked read. With the Mac out of reach it stays empty until iOS ends
-the wait. A failed read makes the picker unavailable, even after an earlier empty list.
+sends nothing. The Approve picker can work without opening the app. It asks the Mac for pages,
+waits for acknowledgment, then requires both a checked core snapshot and a successful local
+read of approvals. If either is missing, the picker is unavailable. With the Mac out of reach it can wait until iOS ends the request.
 The picker and the decision both require a request the Mac allows the phone to answer.
 The phone checks the pairing again after confirmation and before sending the decision.
 
@@ -75,7 +75,8 @@ Reply goes to the conversation named by the banner. A named message is in
 hand, looked up in that conversation just as for
 a phone reply. A missing message contributes no quotation. A banner without a named message
 quotes the notice. Only a notice with no conversation starts a new one.
-`BannerReplies` keeps the words before handing them to the window in order. It skips a reply
+`BannerReplies` checks each saved press before recording the opening or acknowledging the
+window, then hands replies over in order. It skips a reply
 already saved in the conversation. If the conversation is gone or archived, the Mac keeps the
 reply unsent with the reason and shows a notice without the words. One the window has but could not send stays in the conversation with why, **Send again**,
 **Edit** and **Remove**, across a restart too. When the window is the one macOS tells, it keeps the

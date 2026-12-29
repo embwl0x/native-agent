@@ -139,7 +139,7 @@ enum StandingTranscripts {
     }
 
     static func letGo(_ session: String, dataRoot: URL) {
-        let key = Self.key(session, SessionHistoryReader.liveTranscript(session, in: dataRoot))
+        let key = Self.key(session, DataRootPaths.liveTranscript(session, in: dataRoot))
         standing.letGo(key)
         ends.letGo(key)
         LaidHistories.letGo(session, dataRoot: dataRoot)

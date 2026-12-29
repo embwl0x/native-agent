@@ -13,7 +13,9 @@ public struct DreamReport: Sendable, Equatable {
     public var moreMessagesRemain: Bool = false
     public var repair: JSONValue?
     public var sessionsProcessed: Int
-    public var entriesWritten: Int
+    var sections: [DreamDiary.Section] = []
+    public var entriesWritten: Int { sections.filter(\.written).count }
+    var advanced = false
     public var errors: [String]
     public var busy: [String] = []
     public var disabled: Bool
@@ -24,7 +26,7 @@ public struct DreamReport: Sendable, Equatable {
     public var effectsSettled: Int = 0
     var droppedOptionalItems: Int = 0
     public var lessonsSaved: Int = 0
-    public var dreamt: [Dreamt] = []
+    public var dreamt: [Dreamt] { sections.compactMap(\.dreamt) }
     public var nightTotal: Int?
     public var nightCovered: Int?
 
@@ -38,19 +40,17 @@ public struct DreamReport: Sendable, Equatable {
         }
     }
 
-    public var committed: Bool { entriesWritten > 0 && !disabled && errors.isEmpty }
+    public var committed: Bool { entriesWritten > 0 }
     var stopped: Bool { !errors.isEmpty && errors.allSatisfy { $0 == DreamCycleRunner.stopPendingWords } }
 
     public init(
         sessionsProcessed: Int = 0,
-        entriesWritten: Int = 0,
         errors: [String] = [],
         disabled: Bool = false,
         trigger: DreamTrigger = .schedule,
         skipReason: String? = nil
     ) {
         self.sessionsProcessed = sessionsProcessed
-        self.entriesWritten = entriesWritten
         self.errors = errors
         self.disabled = disabled
         self.trigger = trigger

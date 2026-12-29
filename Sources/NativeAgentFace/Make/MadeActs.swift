@@ -71,7 +71,7 @@ struct MadeActs: View {
             if alone { arguments["alone"] = .bool(true) }
             let reply = try await appModel.client.act(.deskCommand(.init(command: "make_again", handle: version.reference,
                                                                          arguments: arguments, operation: operation)))
-            guard case .object(let fields) = try FaceWindowReply.value(reply), let landed = fields["version"]?.stringValue else {
+            guard case .object(let fields) = try reply.checkedCommit().value, let landed = fields["version"]?.stringValue else {
                 throw WireFailure(code: "make_again_unconfirmed", message: "I can't confirm which version came of it. Look at the newest one.",
                                   cause: nil, effects: .unknown)
             }
@@ -91,7 +91,7 @@ struct MadeActs: View {
             let reply = try await appModel.client.act(.exportMake(.init(reference: version.reference, version: version.version,
                 destination: destination, operation: operation)))
             if case .makeExportChoice = reply { return reply }
-            _ = try FaceWindowReply.committed(reply)
+            _ = try reply.checkedCommit()
             return reply
         } ended: { reply in
             guard case .committed(let result) = reply else { return nil }

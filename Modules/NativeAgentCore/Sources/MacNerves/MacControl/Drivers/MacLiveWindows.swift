@@ -78,7 +78,7 @@ final class MacLiveWindows: Sendable {
 
     private static func app(of window: MacAXNativeElementIdentity) -> MacAXNativeElementIdentity? {
         var pid: pid_t = 0
-        guard AXUIElementGetPid(window.element, &pid) == .success else { return nil }
+        guard unsafe AXUIElementGetPid(window.element, &pid) == .success else { return nil }
         return MacAXNativeElementIdentity(element: AXUIElementCreateApplication(pid))
     }
 

@@ -16,19 +16,6 @@ public enum MemoryRecallQueryExpansion {
         rewrite(text, speaker: names.agent, addressee: names.user)
     }
 
-    public static func rewriteIncoming(_ text: String, names: Names, turn: Turn) -> String? {
-        if let author = turn.afterTurnOrigin?.attribution ?? turn.messageAttribution {
-            let speaker = author.speakerName(dataRoot: turn.dataRoot, user: names.user, agent: names.agent)
-            return rewrite(text, speaker: speaker, addressee: names.agent)
-        }
-        let origin = turn.origin
-        let recordedAgent = origin?.agent
-        let speaker = origin?.authored == .agent
-            ? recordedAgent.flatMap { $0 == "self" ? names.agent : $0 }
-            : names.user
-        return rewrite(text, speaker: speaker, addressee: names.agent)
-    }
-
     public static func rewrite(_ text: String, speaker: String?, addressee: String?) -> String? {
         guard speaker != nil || addressee != nil else { return nil }
         let matches = text.matches(of: /\b(?:I(?:'m)?|(?i:me|myself|my|mine|you|yourself|your|yours))\b/)

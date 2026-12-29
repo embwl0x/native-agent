@@ -1,3 +1,4 @@
+import Synchronization
 import MindCore
 import Foundation
 import SenseCore
@@ -22,9 +23,7 @@ struct CognitiveSourceWakes: Sendable {
     var horizonReady = false
     var canonDirty = true
     var canonNextAt: Date?
-    var horizonDirty = true
-    var horizonNextAt: Date?
-    var horizonRunning = false
+    var horizon = HorizonSources()
     var clockDirty = true
     var sourceTimesDirty = true
 
@@ -99,8 +98,17 @@ extension NativeCognitionRuntime {
         let canonEvents: @Sendable () -> AsyncStream<Void> = {
             Self.canonSourceEvents(at: root)
         }
-        let horizonEvents = EventDeadlinePhysiology.storeAndFileEvents(
-            paths: memory + desk + [AgentJobStore(dataRoot: root).fileURL, approvals])
+        let groups: [HorizonSource: [URL]] = [
+            .memory: memory, .desk: desk, .jobs: [AgentJobStore(dataRoot: root).fileURL],
+            .peers: [root.appendingPathComponent("agents/peers.json")], .approvals: [approvals]
+        ]
+        let sources = Dictionary(uniqueKeysWithValues: groups.flatMap { source, paths in
+            paths.map { ($0.standardizedFileURL, source) }
+        })
+        let ringing = Mutex(Set<HorizonSource>())
+        let horizonEvents = EventDeadlinePhysiology.storeAndFileEvents(paths: Array(sources.keys)) { path in
+            if let source = sources[path] { _ = ringing.withLock { $0.insert(source) } }
+        }
         let clock = EventDeadlinePhysiology.storeAndFileEvents(paths: [preferences], notifications: [
             .NSCalendarDayChanged, .NSSystemTimeZoneDidChange, .NSSystemClockDidChange
         ])
@@ -117,10 +125,14 @@ extension NativeCognitionRuntime {
             }
         }
         sourceWakes.horizonObservation = Task { [weak self] in
-            await self?.horizonSourceChanged()
+            await self?.horizonSourceChanged(HorizonSource.all)
             for await _ in horizonEvents {
                 guard !Task.isCancelled else { return }
-                await self?.horizonSourceChanged()
+                let changed = ringing.withLock { sources in
+                    defer { sources.removeAll(keepingCapacity: true) }
+                    return sources
+                }
+                if !changed.isEmpty { await self?.horizonSourceChanged(changed) }
             }
         }
         let people = EventDeadlinePhysiology.storeAndFileEvents(paths: [root.appendingPathComponent("agents/peers.json")])
@@ -175,11 +187,11 @@ extension NativeCognitionRuntime {
         }
     }
 
-    private func horizonSourceChanged() async {
+    private func horizonSourceChanged(_ changed: Set<HorizonSource>) {
         guard !isAdmissionClosed else { return }
         sourceWakes.horizonReady = true
-        sourceWakes.horizonDirty = true
-        await rescheduleResidualRepairDeadline()
+        sourceWakes.horizon.dirty.formUnion(changed)
+        if mindStarted, horizonRefreshTask == nil { considerHorizonExpectations() }
     }
 
     func thermalPressureChanged() {
@@ -192,7 +204,7 @@ extension NativeCognitionRuntime {
         rhythm.dirty = true
         sourceWakes.clockDirty = true
         sourceWakes.canonDirty = true
-        sourceWakes.horizonDirty = true
+        sourceWakes.horizon.dirty = HorizonSource.all
         bodyReadOrder.write { cachedBodyRead = nil }
         await rescheduleCognitionMaintenanceDeadline(force: true)
         await rescheduleResidualRepairDeadline()
@@ -270,9 +282,9 @@ extension NativeCognitionRuntime {
         let canon = backgroundThinkingEnabled && sourceWakes.canonReady && studioCanonTask == nil ? (sourceWakes.canonDirty
             ? lastStudioCanonTendingAt?.addingTimeInterval(Self.studioCanonTendingMinimumInterval) ?? at
             : sourceWakes.canonNextAt) : nil
-        let horizon = sourceWakes.horizonReady && horizonRefreshTask == nil ? (sourceWakes.horizonDirty
+        let horizon = sourceWakes.horizonReady && horizonRefreshTask == nil ? (sourceWakes.horizon.needsRefresh
             ? at
-            : sourceWakes.horizonNextAt) : nil
+            : sourceWakes.horizon.deadlines.values.min()) : nil
         let rhythmAt = rhythm.refresh == nil ? (rhythm.dirty ? at : [rhythm.due, rhythm.nightDue].compactMap { $0 }.min()) : nil
         return [canon, horizon, rhythmAt].compactMap { $0 }.min()
     }

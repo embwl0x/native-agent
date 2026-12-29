@@ -28,7 +28,7 @@ extension AppQuietToolHost {
                     ["status": .string("stopped"), "began": .string(NativeTimestampFormat.plainZulu(began)),
                      "effects": .string("occurred")])
             case .alreadyRunning(let began):
-                return (false, "The night that began at \(NativeTimestampFormat.plainZulu(began)) is already running; "
+                return (false, "The night that began at \(NativeTimestampFormat.local(began)) is already running; "
                     + "mind.night shows its reading once it settles.",
                     ["status": .string("already_running"), "began": .string(NativeTimestampFormat.plainZulu(began)),
                      "execution": .string("not_run"), "effects": .string("none")])

@@ -4,9 +4,58 @@ import NativeAgentCore
 import NativeAgentShared
 import PersistenceCore
 import SenseCore
-// Blueprint: | `ConversationPanes+Until.swift` | How long a view stays, checked once at admission: done (its line ends it, `ConversationPanes+Line`, and what it is when nothing was said), closed (the user's own word: it stays past its end until it is closed), or a deadline for this showing alone (duration or ISO time, cancelled on replacement or retirement), a closed one staying closed on a re-show; an ending finishes that showing (`finish`): its reads and levers stop, the answers it held and its `turn.record` reads read once more are drawn, and it is a still, its last; in its conversation it ends there, taken out that still is published as leaving, which the HUD lets go unless the user has hold of it; every `turn.record` read of a pane, resolved as the door resolves it, is bound to the showing turn (a re-show in a later turn rebinds it), hears its record's moves and is read once more when that turn ends (`turnEnded`), and a read naming another turn is refused |
+// Blueprint: | `ConversationPanes+Until.swift` | The answer that can end a view or settle a Desk question, and how long a view stays, checked once at admission: done (its line ends it, `ConversationPanes+Line`, and what it is when nothing was said), closed (the user's own word: it stays past its end until it is closed), or a deadline for this showing alone (duration or ISO time, cancelled on replacement or retirement), a closed one staying closed on a re-show; an ending finishes that showing (`finish`): its reads and levers stop, the answers it held and its `turn.record` reads read once more are drawn, and it is a still, its last; in its conversation it ends there, taken out that still is published as leaving, which the HUD lets go unless the user has hold of it; every `turn.record` read of a pane, resolved as the door resolves it, is bound to the showing turn (a re-show in a later turn rebinds it), hears its record's moves and is read once more when that turn ends (`turnEnded`), and a read naming another turn is refused |
 
 extension ConversationPanes {
+    struct Answer: Sendable {
+        let value: JSONValue
+        let verdict: String
+        let facts: [String: JSONValue]
+        let unknown: Set<String>
+
+        var stands: Bool { verdict != "unknown" }
+
+        init(_ value: JSONValue, reads: [String: JSONValue]) throws {
+            let bad = PartCallError(code: "bad_question", message: "Return kit.fact(reads, name, test), kit.all(…) or kit.any(…) over the named reads.")
+            guard let fields = value.objectValue, let verdict = fields["answer"]?.stringValue,
+                  ["yes", "no", "unknown"].contains(verdict), let facts = fields["facts"]?.objectValue,
+                  let pending = fields["unknown"]?.arrayValue else { throw bad }
+            let unknown = Set(pending.compactMap(\.stringValue))
+            guard unknown.count == pending.count, unknown.isSubset(of: reads.keys), unknown.isDisjoint(with: facts.keys),
+                  (verdict == "unknown") == !unknown.isEmpty, !facts.isEmpty || !unknown.isEmpty else { throw bad }
+            var safe: [String: JSONValue] = [:]
+            for (name, fact) in facts {
+                guard let read = reads[name]?.objectValue, read["error"] == nil, read["partial"] == nil, read["stale"] == .bool(false),
+                      let value = read["value"], value != .null, let test = fact.objectValue?["is"]?.boolValue else { throw bad }
+                var proof: [String: JSONValue] = ["is": .bool(test)]
+                if let words = fact.objectValue?["words"] {
+                    guard let line = words.stringValue else { throw bad }
+                    proof["words"] = .string(TextClipping.ellipsized(TurnTraceRedactor.redactText(line), ViewLine.limit))
+                }
+                safe[name] = .object(proof)
+            }
+            if verdict != "unknown", !safe.values.contains(where: { $0.objectValue?["is"] == .bool(verdict == "yes") }) { throw bad }
+            self.verdict = verdict
+            self.facts = safe
+            self.unknown = unknown
+            self.value = .object(["answer": .string(verdict), "facts": .object(safe), "unknown": .array(unknown.sorted().map(JSONValue.string))])
+        }
+    }
+
+    static func coded(_ source: String, id: String, input: NativeAgentSecretRedactor.FaceInput, tools: ToolsFacade,
+                      watching: Bool = false) async throws -> Projection {
+        let reads = input.value.objectValue?["reads"]
+        let returned: JSONValue
+        switch await tools.paneFace(id: id, source: faceCode(source), input: input) {
+        case .failure(let error): throw error
+        case .success(let value): returned = value
+        }
+        var fields = returned.objectValue
+        let until = fields?.removeValue(forKey: "until") ?? (watching ? returned : nil)
+        let answer = try until.map { try Answer($0, reads: reads?.objectValue ?? [:]) }
+        return Projection(face: fields.map(JSONValue.object) ?? returned, reads: watching ? nil : reads.map(PartFace.Value.init), answer: answer)
+    }
+
     enum Until: Sendable, Equatable {
         case done, closed, at(Date)
 

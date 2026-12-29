@@ -3,7 +3,7 @@ import MindCore
 // Blueprint: | `CopyWords.swift` | How a moment, a size and what a copy holds are said to a person |
 
 enum CopyWords {
-    static let driveOff = "iCloud Drive is off. Daily copies stop. Earlier copies stay in iCloud."
+    static let driveOff = "iCloud Drive is off. Monthly copies stop. Earlier copies stay in iCloud."
 
     static func moment(_ date: Date) -> String {
         let calendar = Calendar.current

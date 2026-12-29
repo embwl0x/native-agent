@@ -28,14 +28,14 @@ final class ModelCatalogDecodeCache: Sendable {
     func read(
         url: URL,
         malformed: @autoclosure () -> any Error,
-        decode: ([String: JSONValue]) -> DecodedModelCatalog?
+        decode: ([JSONValue]) -> DecodedModelCatalog?
     ) throws -> DecodedModelCatalog? {
         let url = url.resolvingSymlinksInPath()
         let key = url.path
         let modifiedAt: Date
         do { modifiedAt = try modificationDate(url) }
         catch CocoaError.fileReadNoSuchFile {
-            entries.withLock { $0.removeValue(forKey: key) }
+            _ = entries.withLock { $0.removeValue(forKey: key) }
             return nil
         }
         if let cached = entries.withLock({ $0[key] }), cached.modifiedAt == modifiedAt { return cached.catalog }
@@ -43,10 +43,13 @@ final class ModelCatalogDecodeCache: Sendable {
         let failure = root["refresh_failure"]
         var decoded: DecodedModelCatalog
         if root["models"] == nil, failure != nil {
-            decoded = DecodedModelCatalog(models: [], isComplete: nil, fetchedAt: nil, credentialBinding: nil, hasModelList: false)
+            decoded = DecodedModelCatalog(models: [], hasModelList: false)
         } else {
-            guard let catalog = decode(root) else { throw malformed() }
+            guard let rows = root["models"]?.arrayValue, let catalog = decode(rows) else { throw malformed() }
             decoded = catalog
+            decoded.isComplete = catalog.models.count == rows.count ? root["complete"]?.boolValue : false
+            decoded.fetchedAt = root["updated_at"]?.stringValue.flatMap { NativeTimestampFormat.parsePlainISO8601($0) }
+            decoded.credentialBinding = root["credential_binding"]?.stringValue
         }
         if let failure {
             if let binding = failure.objectValue?["credential_binding"]?.stringValue, !binding.isEmpty,
@@ -88,14 +91,16 @@ public struct ModelCatalogRead: Sendable {
     public var failure: String? = nil
     public var fetchedAt: Date? = nil
     public var remedy: String? = nil
+    var isComplete: Bool?
 
     public var note: String? {
         switch freshness {
         case .unavailable:
+            if let remedy, failure == nil { return remedy }
             return "Couldn't load models: \(failure ?? "no list has been fetched yet"). \(remedy ?? "Refresh to try again.")"
         case .staleAfterFailedRefresh:
             let when = fetchedAt.map { " from \($0.formatted(date: .abbreviated, time: .shortened))" } ?? ""
-            return "Couldn't load models: \(failure ?? "the refresh failed"). The saved list\(when) is still used; refresh to update it."
+            return "Couldn't load models: \(failure ?? "the refresh failed"). The saved list\(when) is still used; refresh to update it." + (remedy.map { " " + $0 } ?? "")
         case .liveIncomplete: return "I could read only part of the model list."
         case .live, .cached: return remedy
         }
@@ -116,9 +121,9 @@ public struct ModelCatalogFetch: Sendable {
 
 struct DecodedModelCatalog: Sendable {
     let models: [ProviderModelInfo]
-    let isComplete: Bool?
-    let fetchedAt: Date?
-    let credentialBinding: String?
+    var isComplete: Bool?
+    var fetchedAt: Date?
+    var credentialBinding: String?
     var descriptors: [FirstPartyModelDescriptor] = []
     var unrunnable: Set<String> = []
     var hasModelList = true
@@ -252,19 +257,19 @@ struct ModelCatalogCache: Sendable {
         try CredentialFileLock.withLock(configPath(dataRoot)) { try credential.current(dataRoot) }
     }
 
-    private func checkedCache(dataRoot: URL) throws -> (catalog: DecodedModelCatalog?, refreshFailure: String?) {
+    private func checkedCache(dataRoot: URL) throws -> (catalog: DecodedModelCatalog?, refreshFailure: String?, keyless: Bool) {
         try CredentialFileLock.withLock(configPath(dataRoot)) {
             let saved = try credential.current(dataRoot)
-            guard let decoded = try readCache(dataRoot) else { return (nil, nil) }
+            guard let decoded = try readCache(dataRoot) else { return (nil, nil, saved == nil) }
             let binding = credentialBinding(saved)
             let failure = decoded.failure(for: binding)
-            guard decoded.hasModelList else { return (nil, failure) }
+            guard decoded.hasModelList else { return (nil, failure, saved == nil) }
             guard decoded.credentialBinding == binding else {
-                if let failure { return (nil, failure) }
+                if let failure { return (nil, failure, saved == nil) }
                 throw ProviderRoutingError.configurationFailed(
                     "The saved model catalog has no evidence for the current credential. Refresh its models in Providers.")
             }
-            return (decoded, failure)
+            return (decoded, failure, saved == nil)
         }
     }
 
@@ -278,50 +283,35 @@ struct ModelCatalogCache: Sendable {
         }
     }
 
-    func currentCache(dataRoot: URL) throws -> DecodedModelCatalog? {
-        try checkedCache(dataRoot: dataRoot).catalog
-    }
-
-    func currentModels(dataRoot: URL) -> [ProviderModelInfo]? {
-        try? currentCache(dataRoot: dataRoot)?.models
-    }
-
     private func ownerKey(_ dataRoot: URL) -> String {
         cachePath(dataRoot).standardizedFileURL.path
     }
 
-    func modelsWithFreshness(
-        dataRoot: URL,
-        session: URLSession,
-        refresh: Bool
-    ) async -> ModelCatalogRead {
-        let read: (catalog: DecodedModelCatalog?, refreshFailure: String?)
-        let cacheFailure: String?
+    func savedRead(dataRoot: URL, missingCredentialNote: String? = nil) -> ModelCatalogRead {
         do {
-            read = try checkedCache(dataRoot: dataRoot)
-            cacheFailure = nil
-        } catch {
-            read = (nil, nil)
-            cacheFailure = error.localizedDescription
-        }
-        let fetchedAt = read.catalog?.fetchedAt
-        if !refresh {
-            if let cacheFailure { return ModelCatalogRead(models: [], freshness: .unavailable, failure: cacheFailure, fetchedAt: fetchedAt) }
-            let refreshFailure = read.refreshFailure
-            guard let decoded = read.catalog else { return ModelCatalogRead(models: [], freshness: .unavailable, failure: refreshFailure) }
-            return ModelCatalogRead(models: decoded.models, freshness: refreshFailure == nil ? .cached : .staleAfterFailedRefresh,
-                failure: refreshFailure, fetchedAt: fetchedAt,
-                remedy: decoded.isComplete == false ? "I could read only part of the saved model list." : nil)
-        }
+            let (catalog, failure, keyless) = try checkedCache(dataRoot: dataRoot)
+            guard let catalog else {
+                return ModelCatalogRead(models: [], freshness: .unavailable, failure: failure,
+                    remedy: keyless && failure == nil ? missingCredentialNote : nil)
+            }
+            return ModelCatalogRead(models: catalog.models, freshness: failure == nil ? .cached : .staleAfterFailedRefresh,
+                failure: failure, fetchedAt: catalog.fetchedAt,
+                remedy: catalog.isComplete == false ? "I could read only part of the saved model list." : nil, isComplete: catalog.isComplete)
+        } catch { return ModelCatalogRead(models: [], freshness: .unavailable, failure: error.localizedDescription) }
+    }
+
+    func modelsWithFreshness(dataRoot: URL, session: URLSession, refresh: Bool) async -> ModelCatalogRead {
+        let saved = savedRead(dataRoot: dataRoot)
+        if !refresh { return saved }
         switch await self.refresh(dataRoot: dataRoot, session: session) {
         case .success(let live):
             return ModelCatalogRead(
                 models: live.models,
-                freshness: live.isComplete ? .live : .liveIncomplete)
+                freshness: live.isComplete ? .live : .liveIncomplete, isComplete: live.isComplete)
         case .failure(let failure):
             return ModelCatalogRead(
                 models: [], freshness: .unavailable,
-                failure: failure.reason, fetchedAt: fetchedAt)
+                failure: failure.reason, fetchedAt: saved.fetchedAt)
         }
     }
 

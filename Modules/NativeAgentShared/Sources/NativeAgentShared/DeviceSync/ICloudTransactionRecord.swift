@@ -1,4 +1,5 @@
-// Blueprint: | `ICloudTransactionRecord.swift` | Durable request and response identity and state |
+import Foundation
+// Blueprint: | `ICloudTransactionRecord.swift` | Both devices merge a transaction only for the same request, keeping its first date and evidence |
 
 public struct ICloudTransactionRecord: Codable, Identifiable, Sendable {
     public var id: String
@@ -12,30 +13,28 @@ public struct ICloudTransactionRecord: Codable, Identifiable, Sendable {
     public var response: [String: String]?
     public var msgId: String?
     public var actionDigest: String?
+    public var retryAfter: Date?
 
-    public init(
-        id: String,
-        direction: String,
-        action: String,
-        state: String,
-        createdAt: String,
-        updatedAt: String,
-        attempts: Int = 0,
-        lastError: String? = nil,
-        response: [String: String]? = nil,
-        msgId: String? = nil,
-        actionDigest: String? = nil
-    ) {
+    public func matches(action: String, msgId: String?, digest: String?) -> Bool {
+        self.action == action && (msgId == nil || self.msgId == msgId) && (digest == nil || actionDigest == digest)
+    }
+
+    public init?(merging previous: Self?, id: String, action: String, state: String, at now: String,
+                 attempts: Int, error: String?, response: [String: String]?, msgId: String?, actionDigest: String? = nil) {
+        if let previous {
+            guard previous.id == id, previous.direction == "ios_to_mac",
+                  previous.matches(action: action, msgId: msgId, digest: actionDigest) else { return nil }
+        }
         self.id = id
-        self.direction = direction
+        direction = "ios_to_mac"
         self.action = action
         self.state = state
-        self.createdAt = createdAt
-        self.updatedAt = updatedAt
-        self.attempts = attempts
-        self.lastError = lastError
-        self.response = response
-        self.msgId = msgId
-        self.actionDigest = actionDigest
+        createdAt = previous?.createdAt ?? now
+        updatedAt = now
+        self.attempts = max(attempts, previous?.attempts ?? 0)
+        lastError = error ?? previous?.lastError
+        self.response = response ?? previous?.response
+        self.msgId = msgId ?? previous?.msgId
+        self.actionDigest = actionDigest ?? previous?.actionDigest
     }
 }

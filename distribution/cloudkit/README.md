@@ -18,6 +18,8 @@ xcrun cktool validate-schema \
 Import the validated file into development with `cktool import-schema
 --validate`. Apple does not expose production schema promotion through
 `cktool`; deployment changes the live container and must be performed
-deliberately in CloudKit Console. After promotion, point `NATIVEAGENT_PRODUCTION_CLOUDKIT_SCHEMA` at a fresh production export. The iOS preflight checks the four transport types, required string fields, and `payloadAsset` as `ASSET` on chat and notification records.
+deliberately in CloudKit Console. After promotion,
+supply a fresh production export. [Device sync](../../docs/release_setup.md#device-sync)
+defines the comparison both release preflights perform.
 
 CloudKit creates ordinary alerts from Mac-to-phone `NANotification` records. Chat changes wake sync silently. Optional direct APNs can send a background wake. Processing the signed event on the phone does not post a duplicate local alert.

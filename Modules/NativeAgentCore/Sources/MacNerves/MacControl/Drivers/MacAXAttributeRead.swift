@@ -89,7 +89,7 @@ package enum MacAXAttributeRead {
     static func prepareMessage(_ element: AXUIElement, context: MacOperationContext) -> Bool {
         if let targets = context.axTargets {
             var pid: pid_t = 0
-            if AXUIElementGetPid(element, &pid) == .success { targets.note(pid) }
+            if unsafe AXUIElementGetPid(element, &pid) == .success { targets.note(pid) }
         }
         guard !Task.isCancelled else { return false }
         do { try context.evidence?.check() } catch { return false }
@@ -190,7 +190,7 @@ package enum MacAXAttributeRead {
         }
         var pid: pid_t = 0
         let picksWindow = [kAXWindowsAttribute, kAXFocusedWindowAttribute, kAXMainWindowAttribute].contains(attribute)
-        let application = (picksWindow || [kAXFocusedUIElementAttribute, kAXMenuBarAttribute].contains(attribute))
+        let application = unsafe (picksWindow || [kAXFocusedUIElementAttribute, kAXMenuBarAttribute].contains(attribute))
             && AXUIElementGetPid(element, &pid) == .success && pid > 0
             && CFEqual(element, AXUIElementCreateApplication(pid))
         try SystemMacAXElementSource.ensureRenderer(element, refresh: application, context: context)
@@ -235,7 +235,7 @@ package enum MacAXAttributeRead {
         guard prepare(element, context: context) else { return false }
         defer { if context.readDeadline != nil { _ = AXUIElementSetMessagingTimeout(element, 0) } }
         var settable: DarwinBoolean = false
-        return AXUIElementIsAttributeSettable(element, attribute as CFString, &settable) == .success && settable.boolValue
+        return unsafe AXUIElementIsAttributeSettable(element, attribute as CFString, &settable) == .success && settable.boolValue
     }
 
     package static func copyString(_ element: AXUIElement, _ attribute: String, context: MacOperationContext) -> String? {
@@ -285,7 +285,7 @@ package enum MacAXAttributeRead {
         }
         defer { if context.readDeadline != nil { _ = AXUIElementSetMessagingTimeout(element, 0) } }
         var count: CFIndex = 0
-        let status = AXUIElementGetAttributeValueCount(element, attribute as CFString, &count)
+        let status = unsafe AXUIElementGetAttributeValueCount(element, attribute as CFString, &count)
         try Task.checkCancellation()
         if status == .attributeUnsupported { return nil }
         if status == .noValue { throw ElementAttributeFailure(attribute: attribute, status: status) }
@@ -391,7 +391,7 @@ package enum MacAXAttributeRead {
             }
             defer { if context.readDeadline != nil { _ = AXUIElementSetMessagingTimeout(element, 0) } }
             var count: CFIndex = 0
-            if knownCount == nil, AXUIElementGetAttributeValueCount(element, attribute as CFString, &count) == .success, count <= limit {
+            if knownCount == nil, unsafe AXUIElementGetAttributeValueCount(element, attribute as CFString, &count) == .success, count <= limit {
                 return try wholeArray()
             }
             var raw: CFArray?
@@ -506,10 +506,10 @@ package enum MacAXAttributeRead {
         let checkable = role == "AXCheckBox" || role == "AXRadioButton" || role == "AXSwitch"
         let number: Int
         if CFGetTypeID(raw) == CFBooleanGetTypeID() {
-            number = CFBooleanGetValue(raw as! CFBoolean) ? 1 : 0
+            number = CFBooleanGetValue((raw as! CFBoolean)) ? 1 : 0
         } else if checkable, CFGetTypeID(raw) == CFNumberGetTypeID() {
             var value = 0
-            guard CFNumberGetValue(raw as! CFNumber, .intType, &value), (0...2).contains(value) else { return nil }
+            guard unsafe CFNumberGetValue((raw as! CFNumber), .intType, &value), (0...2).contains(value) else { return nil }
             number = value
         } else { return nil }
         if checkable {
@@ -559,7 +559,7 @@ package enum MacAXAttributeRead {
             guard CFGetTypeID(raw) == AXUIElementGetTypeID() else {
                 throw MacAccessibilityReader.NativeReadFailure(detail: "Accessibility caption read of \(attribute) returned a non-element value.")
             }
-            return raw as! AXUIElement
+            return (raw as! AXUIElement)
         }
         func captionText(_ element: AXUIElement) throws -> String? {
             try checkRelated?(element, context)

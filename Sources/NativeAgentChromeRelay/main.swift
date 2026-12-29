@@ -60,14 +60,9 @@ private enum RelayError: Error, LocalizedError {
     }
 }
 
-private final class RelayEndpoint: Sendable {
+private struct RelayEndpoint: Sendable {
     let input: FileHandle
     let output: FileHandle
-
-    init(input: FileHandle, output: FileHandle) {
-        self.input = input
-        self.output = output
-    }
 }
 
 private final class RelayCompletion: Sendable {
@@ -259,20 +254,14 @@ private func run() throws {
     let framer = NativeMessagingFramer()
     let completion = RelayCompletion()
 
-    DispatchQueue.global(qos: .userInitiated).async {
-        do {
-            try pump(from: chrome.input, to: app.output, framer: framer)
-            completion.finish(nil)
-        } catch {
-            completion.finish(error)
-        }
-    }
-    DispatchQueue.global(qos: .userInitiated).async {
-        do {
-            try pump(from: app.input, to: chrome.output, framer: framer)
-            completion.finish(nil)
-        } catch {
-            completion.finish(error)
+    for (source, destination) in [(chrome, app), (app, chrome)] {
+        DispatchQueue.global(qos: .userInitiated).async {
+            do {
+                try pump(from: source.input, to: destination.output, framer: framer)
+                completion.finish(nil)
+            } catch {
+                completion.finish(error)
+            }
         }
     }
 
@@ -321,7 +310,7 @@ private final class ListenerEvents: Sendable {
         let eventFlags = unsafe UnsafeBufferPointer(start: flags, count: count)
         let lost = FSEventStreamEventFlags(kFSEventStreamEventFlagMustScanSubDirs | kFSEventStreamEventFlagRootChanged
             | kFSEventStreamEventFlagUnmount)
-        for (eventPath, eventFlag) in unsafe zip(eventPaths, eventFlags) {
+        for unsafe (eventPath, eventFlag) in unsafe zip(eventPaths, eventFlags) {
             if eventFlag & lost != 0 {
                 failure.withLock { $0 = "Socket file observation lost its events or watched directory." }
                 changed.signal()
@@ -341,26 +330,26 @@ private func awaitSocket(path: String) throws -> (descriptor: Int32, token: Stri
     }
     let events = ListenerEvents(path: URL(fileURLWithPath: directory).appendingPathComponent(socketURL.lastPathComponent).path)
     var context = unsafe FSEventStreamContext(version: 0, info: Unmanaged.passUnretained(events).toOpaque(), retain: { info in
-        guard let info else { return nil }
+        guard let info = unsafe info else { return nil }
         _ = unsafe Unmanaged<ListenerEvents>.fromOpaque(info).retain()
         return unsafe info
     }, release: { info in
-        if let info { unsafe Unmanaged<ListenerEvents>.fromOpaque(info).release() }
+        if let info = unsafe info { unsafe Unmanaged<ListenerEvents>.fromOpaque(info).release() }
     }, copyDescription: nil)
     let options = FSEventStreamCreateFlags(kFSEventStreamCreateFlagFileEvents | kFSEventStreamCreateFlagWatchRoot
         | kFSEventStreamCreateFlagNoDefer)
     guard let stream = unsafe FSEventStreamCreate(nil, { _, info, count, paths, flags, _ in
         let eventPaths: UnsafeMutableRawPointer? = unsafe paths
-        if let info, let eventPaths {
+        if let info = unsafe info, let eventPaths = unsafe eventPaths {
             unsafe Unmanaged<ListenerEvents>.fromOpaque(info).takeUnretainedValue().receive(count: count, paths: eventPaths, flags: flags)
         }
     }, &context, [directory] as CFArray, FSEventStreamEventId(kFSEventStreamEventIdSinceNow), 0, options) else {
         throw RelayError.listenerWatch("Socket file observation could not be created.")
     }
-    FSEventStreamSetDispatchQueue(stream, DispatchQueue.global(qos: .utility))
-    defer { FSEventStreamInvalidate(stream); FSEventStreamRelease(stream) }
-    guard FSEventStreamStart(stream) else { throw RelayError.listenerWatch("Socket file observation could not start.") }
-    defer { FSEventStreamStop(stream) }
+    unsafe FSEventStreamSetDispatchQueue(stream, DispatchQueue.global(qos: .utility))
+    defer { unsafe FSEventStreamInvalidate(stream); unsafe FSEventStreamRelease(stream) }
+    guard unsafe FSEventStreamStart(stream) else { throw RelayError.listenerWatch("Socket file observation could not start.") }
+    defer { unsafe FSEventStreamStop(stream) }
     let browser = DispatchSource.makeProcessSource(identifier: browserPID, eventMask: .exit, queue: .global())
     browser.setEventHandler { events.changed.signal() }
     browser.resume()
@@ -368,7 +357,7 @@ private func awaitSocket(path: String) throws -> (descriptor: Int32, token: Stri
     var waiting = false
     while true {
         guard getppid() == browserPID else { throw RelayError.listenerWatch("The browser parent exited while waiting.") }
-        guard access(directory, F_OK) == 0 else { throw RelayError.listenerWatch("The socket directory is unavailable (errno \(errno)).") }
+        guard unsafe access(directory, F_OK) == 0 else { throw RelayError.listenerWatch("The socket directory is unavailable (errno \(errno)).") }
         if let failure = events.failure.withLock({ $0 }) { throw RelayError.listenerWatch(failure) }
         let token = handshakeToken(socketPath: path)
         do { return (try connectUnixSocket(path: path), token) }

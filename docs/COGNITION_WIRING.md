@@ -1,7 +1,20 @@
 # Cognition wiring
 
-How an exchange or happening reaches the agent's inner life, what enters the next
-turn, and which owners settle the work between turns.
+Start with the owner of the evidence, then follow [judgment](#shared-after-turn-interpretation),
+[attention](#attention-into-circulation) or [night work](#dream-publication).
+
+## Continuity between turns
+
+| Question | Owner |
+|---|---|
+| What ran and under whose authority? | [TurnAdmission and TurnEngine](ANATOMY_OF_A_TURN.md), [Trust](ONE_DOOR.md#authority-and-receipts) and [Stop](STOP.md) |
+| What happened and what remains owed? | [ExperienceStore](EXPERIENCE.md) |
+| What is remembered or held? | [MemoryStore](MEMORY_SYSTEM_MAP.md), including [the self](AGENT_IS_THE_APP.md#the-self) |
+| What moves the agent? | [CognitiveSubstrate](SUBCONSCIOUS.md) for drive, [CognitiveCare and CognitiveSelfKnowledge](BECOMING.md) for cares and relationships, [OrganismKernel](ORGANISM.md) for body state |
+| What comes due? | [MyQueue and OneClock](INTENTIONS.md) |
+
+Context (`NativeContextFlowRuntime`), attention and Face read these owners.
+[Inner life settings](SETTINGS.md#my-inner-life) govern defaults and suspension.
 
 ## Shared after-turn interpretation
 
@@ -44,35 +57,31 @@ outcomes, according to the input's eligibility. `MemoryManagerLane` checks
 fact decisions and validates their evidence against the exchange. The
 [parse contract](MEMORY_SYSTEM_MAP.md#the-memory-manager-lane) owns the fact
 shape and bounds. The [intention contract](INTENTIONS.md#promises-the-agent-makes)
-owns promise admission and outcome evidence. An exchange also answers which of the memories and lived moments
-the turn was shown its reply stood on ([what use teaches](MEMORY_SYSTEM_MAP.md#what-use-teaches)); that
-answer is never owed on its own: it is asked again only beside parts that are. An exchange the user spoke in also says what
-the conversation is about now, when its [title](session-conversations.md#what-a-conversation-is-called) no longer does.
+owns promise admission and outcome evidence. Take `leaned` directly from the model
+answer. Ask about [recall use](MEMORY_SYSTEM_MAP.md#what-use-teaches) only on the first
+judgment. Its write still gates [completion](SUBCONSCIOUS.md#lived-moments).
+A verified user exchange can update its [title](session-conversations.md#what-a-conversation-is-called) even with parts owed.
 
-A malformed or refused section stays owed with its validation detail, and the next drain
-returns that detail to the judge. Unavailable
-memory evidence leaves the memory judgment owed while other eligible parts proceed.
-A promise matcher waiting for its provider or Desk can resume when that dependency
-changes. Local writes and other owed judgments on the same moment can proceed during
-the wait. A promises-only retry still reads the turn's [outcome accounts](EXPERIENCE.md#what-an-act-keeps) for proof.
-The promoter's `mind.why` interpretation detail records the outcome. Quiet sampling of
+Bind provider, model, Think level and service tier before the call. Credit
+the answer, failure or recovery wait to that route. Save one current answer
+ID per route in `moment_route_answers` with a usable interpretation or
+promise match. Pruning its moment removes the ID only if still current.
+Missing evidence never releases a provider wait.
+
+A rejected section gets one correction with its complaint, rules, fields and evidence.
+Keep readable rows. A second rejection settles without effects (`dropped`) and
+`mind.why` names the omissions in `careFaults`. Unavailable evidence still holds its part.
+An empty reply owes no promises. A promises array settles row by row even on the first
+answer. A correction still reads [outcome accounts](EXPERIENCE.md#what-an-act-keeps) for proof.
+Promise matching waits separately on its provider or Desk while other work proceeds. Quiet sampling of
 eligible own-work reflection follows [Surprise](SURPRISE.md#the-law).
 
 ## Attention into circulation
 
-`Attention` commits a `Happening` to `ExperienceStore` and offers the record to
-`NativeCognitionRuntime`. Owed happenings can open a thought directly.
-Unasked happenings reach `TurnWeigh`, which runs the agent's `weigh` entry
-point with a checked felt reading. The runtime accrues drive by subject and
-can admit a thought when it crosses the threshold. Open debt, restored
-drive and thought settlement stay in the [experience record](EXPERIENCE.md#attention-settlement).
-[Attention](SUBCONSCIOUS.md#attention) owns the admission and drive rules.
-
-`CognitiveSubstrate` owns affect, cares and the fitted cue candidates.
-`OrganismKernel` owns the body reading used in that projection.
-[Subconscious](SUBCONSCIOUS.md#what-reaches-the-model) owns the cue and feeling
-presentation, [Organism](ORGANISM.md) owns the body laws, and the
-[personality evidence and controls](personality-ablation.md) map what can be inspected.
+`Attention` hands a committed `Happening` to `NativeCognitionRuntime`.
+[Sound](SUBCONSCIOUS.md#what-reaches-the-model) reads whole replies from `LaidHistory.Speech`
+in delivery order, including posts and returned answers. Follow [admission](SUBCONSCIOUS.md#attention),
+[settlement](EXPERIENCE.md#attention-settlement) and [request evidence](personality-ablation.md).
 
 ## The subconscious loops — times, artifacts, re-entry
 
@@ -84,32 +93,43 @@ The dream's model request keeps the initiating turn's watch when present.
 It uses the dream's provider routing and stays outside the conversation's
 provider cache scope and reply budget.
 
-`DreamCycleRunner` publishes the dream, [held in mind](AGENT_IS_THE_APP.md#dreams-in-mind), from `DreamPendingWork` before trying
-its dependent effects. It visits lessons and reflection, then the goals it judged, care, mood,
-Studio citation and completion effects. The journal retains work that has
-not settled. The night's cares [settle once](BECOMING.md) under the dream's work ID, and a lesson is looked up by its own mark
-before it is written again; both marks are kept until that dream's journal is done, and go with it. Independent steps can proceed when one fails, while Stop or a
-shared journal failure ends that pass. Recovery resumes the same work.
-Diary sections use reserved headings at the start of a line. Validation
-rejects those headings in generated prose, including indented versions.
-Saved prose containing an indented section heading leaves peer provenance
-unknown. See
-[Automated systems](AUTOMATED_SYSTEMS.md) for the clock and
-[Subconscious](SUBCONSCIOUS.md#between-turns) for the projection into later turns.
+### Dream publication
 
-One decision, `DreamMemoryReading.eligible`, says which memories a dream may read: admitted, disclosable, not over and
-steered by no source current Trust withholds. Every read of the night uses it: what changed in memory, the lessons already
-kept on the acts that surprised the agent, and [the goals no turn has touched in weeks](MEMORY_SYSTEM_MAP.md#a-memory-that-is-over), which the dream
-says still hold or not. A memory takes its number in that reading (`dream_memories`)
+1. `DreamCycleRunner` saves the entry and previous diary in `DreamPendingWork`
+   under `dream_diary/work` before publication.
+2. `MemoryStorage.publishDream` commits the [diary](MEMORY_SYSTEM_MAP.md#dreams)
+   and boundary together. An existing identity marks publication. A changed
+   prior diary blocks an overwrite.
+3. When `dreamt` is present, post to [attention](SUBCONSCIOUS.md#attention)
+   under the pass ID. Only then clear pending publication and save.
+   A published row can still owe this post. The report quotes only confirmed sections.
+   Dream health reads the latest diary publication.
+4. Resume dependent effects from the journal. Check lesson marks before
+   writing again. `DreamBackgroundWork` uses `delivery.id` for [care settlement](BECOMING.md)
+   per pass and `delivery.night` for body rest once per night across body resets. See [reset](ORGANISM.md#continuity-and-felt-consequences).
+   Independent effects can proceed past a failure. Stop or a shared journal
+   failure ends the pass.
+
+### Memory evidence
+
+`MemoryRecord.mayDream` checks admission, active recall eligibility, end date, nonblank text and Trust
+for changed memories, correction counts and examples, earlier lessons and
+[quiet goals](MEMORY_SYSTEM_MAP.md#a-memory-that-is-over). A memory takes its number in that reading (`dream_memories`)
 in the transaction in which it can first be read, or changes. They are read in that order, at most 150 entries and 20,000
 characters, each whole, and the dream's boundary (`dream_boundary`) moves only to the last one read: the rest is told as a
-count and stays owed to the next dream. A lesson that
-`replaces` an ID the dream was not shown is dropped and counted before it can claim anything. One that answers a failure a shown lesson already
-answers replaces that lesson too, and every other shown about [the same failure](SURPRISE.md#the-agent-learns-from-surprise). One that `replaces` a line is bound to that line's ID and the
-fingerprint of the text the dream reviewed, for an act the line the lesson cites names. What it replaces is checked
-again when it is replaced, also when that waits for a vector. If the line has changed since, or two lessons claim it, it
-stays as it is and the new lesson is saved beside it. The lesson's receipt says what happened to it: admitted,
-pending, folded into a memory already kept, or refused, and what was not replaced.
+count and stays owed to the next dream.
+
+### Lesson replacement
+
+`DreamPayload` drops a lesson if its citation or any `replaces` ID was not shown.
+Fold lessons about one failure together. Automatically claim shown lessons about
+[the same failure](SURPRISE.md#the-agent-learns-from-surprise).
+Bind each target to the cited act, ID and fingerprint of reviewed text.
+Recheck at write, including after waiting for a vector. A changed or contested
+line stands and the new lesson saves beside it. The receipt distinguishes
+admission, pending work, folding and refusal and names any missed replacement.
+
+### Passes and weight
 
 A long day dreams in several passes of one night. The first read fixes the settled
 exchanges through the start of the night, ordered by settlement time, conversation
@@ -128,8 +148,7 @@ night has left, so a night's weights sum to at most 1; a pass with nothing left 
 does not dream, and a dream by day or a single-pass night weighs 1. A pass's reflection and
 dream tone each nudge the disposition once, with both the homeostatic relaxation and the
 nudge scaled by the pass's weight, and a late or repaired effect uses the weight its journal
-saved. The dream completion signal carries the night's identity, so the body rests once per
-night, and a body-only reset keeps the nights it has rested. A merge cluster a pass of the
+saved. Each nudge commits with its stamped undo. A merge cluster a pass of the
 night already presented is not offered for merging to a later pass unless a member's care
 changed in any way merge validation compares; its members still feed the self reading.
 

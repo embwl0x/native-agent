@@ -25,6 +25,15 @@ final class PhonePages {
     private struct Reading: Sendable {
         var found: [Found] = []
         var gone: Set<String> = []
+        var verified: Set<String> = []
+    }
+
+    private var checkedNames: Set<String> = []
+
+    func checked(_ id: String) -> Bool {
+        guard checkedNames.contains(ZoneName.page(id)) else { return false }
+        guard let found = pages[id]?.found else { return true }
+        return found.seal != nil && found.snapshot.drawnFace != nil
     }
 
     private var pages: [String: Page] = [:]
@@ -40,6 +49,7 @@ final class PhonePages {
     func open(_ next: PhoneHand.Hold?, keptIn file: URL) {
         hold = next
         pages = [:]
+        checkedNames = []
         take()
         if next != nil { showKept(in: file) }
     }
@@ -47,21 +57,27 @@ final class PhonePages {
     func take(_ names: Set<String>? = nil) {
         guard let hold else { return }
         inTurn { [weak self] in
-            guard let self, self.hold?.zone == hold.zone else { return }
+            guard let self, self.hold?.store === hold.store else { return }
             let seals: [String: String] = pages.values.reduce(into: [:]) { $0[$1.found.name] = $1.found.seal }
             do {
-                let reading = try await Self.read(names, besides: seals, in: hold)
-                if self.hold?.zone == hold.zone { adopt(reading) }
-            } catch { NSLog("[PhonePages] the pages on this phone could not be read: %@", error.localizedDescription) }
+                let reading = try await Self.read(names, besides: seals, checked: checkedNames, in: hold)
+                guard self.hold?.store === hold.store else { return }
+                checkedNames = reading.verified
+                adopt(reading)
+            } catch {
+                guard self.hold?.store === hold.store else { return }
+                if let names { checkedNames.subtract(names) } else { checkedNames.removeAll() }
+                NSLog("[PhonePages] the pages on this phone could not be read: %@", error.localizedDescription)
+            }
         }
     }
 
     func showKept(in file: URL) {
-        let zone = hold?.zone
+        let store = hold?.store
         inTurn { [weak self] in
-            guard let self, self.hold?.zone == zone else { return }
+            guard let self, self.hold?.store === store else { return }
             let kept = await Self.kept(in: file, isOver: !pages.isEmpty)
-            if self.hold?.zone == zone { adopt(kept) }
+            if self.hold?.store === store { adopt(kept) }
         }
     }
 
@@ -93,16 +109,26 @@ final class PhonePages {
     }
 
     @concurrent
-    private static func read(_ names: Set<String>?, besides seals: [String: String], in hold: PhoneHand.Hold) async throws -> Reading {
-        let things = try names.map { try $0.compactMap(hold.store.thing) } ?? hold.store.things(.page, pen: .agent)
-        var reading = Reading()
+    private static func read(_ names: Set<String>?, besides seals: [String: String], checked: Set<String>,
+                             in hold: PhoneHand.Hold) async throws -> Reading {
+        let things = try names.map { try $0.compactMap(hold.store.thing) } ?? hold.store.things(.page)
+        var reading = Reading(verified: checked)
         let present = Set(things.map(\.name))
-        if let names { reading.gone = names.subtracting(present) }
-        else if !present.isEmpty { reading.gone = Set(seals.keys).subtracting(present) }
-        for thing in things where seals[thing.name] != thing.seal {
-            guard thing.kind == .page, thing.pen == .agent, thing.isSealed(with: hold.secret) else { continue }
+        let requested = names ?? Set(seals.keys)
+        reading.verified.subtract(requested)
+        reading.verified.subtract(present)
+        if names != nil || !present.isEmpty {
+            reading.gone = requested.subtracting(present)
+            reading.verified.formUnion(reading.gone)
+        }
+        for thing in things {
+            guard thing.kind == .page, thing.pen == .agent else { continue }
+            if seals[thing.name] == thing.seal { reading.verified.insert(thing.name); continue }
+            guard thing.isSealed(with: hold.secret) else { continue }
             do {
                 let page = try thing.read(ZonePage.self)
+                guard ZoneName.page(page.id) == thing.name else { throw CocoaError(.fileReadCorruptFile) }
+                reading.verified.insert(thing.name)
                 let snapshot: PartFaceSnapshot
                 do { snapshot = try page.snapshot() } catch { snapshot = unreadable(page.id, error) }
                 reading.found.append(Found(id: page.id, seal: thing.seal, snapshot: snapshot))
@@ -129,6 +155,6 @@ final class PhonePages {
 
     nonisolated private static func unreadable(_ id: String, _ error: any Error) -> PartFaceSnapshot {
         PartFaceSnapshot(part: id, version: nil, sourceEpoch: 0, status: .failed, face: nil, error: PartCallError(code: "bad_face",
-            message: "This iPhone couldn't read this page: \(error). Update NativeAgent on this iPhone or repair the page on your Mac."), owed: false)
+            message: "This \(PhoneDevice.name) couldn't read this page: \(error). Update NativeAgent on this \(PhoneDevice.name) or repair the page on your Mac."), owed: false)
     }
 }

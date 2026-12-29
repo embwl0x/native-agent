@@ -11,21 +11,25 @@ import Network
 // Blueprint: | `iCloudBridge+ReplyDelivery.swift` | Observed acceptance, retained signed recovery and stable control and reply identities. |
 
 extension iCloudBridge {
-    func publishOwedOutcomes() async {
+    func publishOwedOutcomes() async throws -> Bool {
         do {
             let pending = try await sync.storage.owedOutcomes(dataRoot: sync.dataRoot)
             if !pending.1.isEmpty { syncStatus = "Retained phone publications are unreadable: " + pending.1.joined(separator: "; ") }
             let candidates = (pending.0 + Array(pendingOutcomePublications.values)).sorted { $0.id < $1.id }
-            guard let message = candidates.first(where: { $0.id > outcomePublicationCursor }) ?? candidates.first else { return }
+            guard let message = candidates.first(where: { $0.id > outcomePublicationCursor }) ?? candidates.first else { return !pending.1.isEmpty }
             outcomePublicationCursor = message.id
+            publishingOutcome = message.id
+            defer { publishingOutcome = nil }
             _ = try await sendChatMessage(text: message.text, sessionID: message.sessionID,
                 correlationID: message.correlationID, metadata: message.metadata,
                 attachments: message.attachments ?? [], messageID: message.id, timestamp: message.timestamp)
             if Self.isNoPostPublication(message.metadata) {
                 ChatTurnCompleted.post(sessionID: message.sessionID)
             }
+            return candidates.count > 1 || !pending.1.isEmpty
         } catch {
             syncStatus = "Phone outcome delivery remains owed: \(error.localizedDescription)"
+            throw error
         }
     }
 
@@ -39,11 +43,11 @@ extension iCloudBridge {
     }
 
     nonisolated static func terminalPublicationID(_ requestID: String) -> String {
-        "phone-ending-" + MacSyncSnapshotIntegrity.digest(Data(requestID.utf8))
+        "phone-ending-" + SHA256Hex.of(utf8: requestID)
     }
 
     nonisolated static func noPostPublicationID(_ requestID: String) -> String {
-        "no-post-" + MacSyncSnapshotIntegrity.digest(Data(requestID.utf8))
+        "no-post-" + SHA256Hex.of(utf8: requestID)
     }
 
     nonisolated static func phoneErrorDetail(_ text: String) -> String {
@@ -132,20 +136,36 @@ extension iCloudBridge {
 
     public func recoverReply(_ response: ChatResponse, route: AgentBridgeCompletionRoute, priorVerdict: String? = nil,
                              liveTurn: Bool = false, firstPublication: Bool = false) async throws -> ReplyVerdict {
-        guard let answerSession = response.sessionId else { throw BridgeError.containerUnavailable }
+        guard let answerSession = response.sessionId, !answerSession.isEmpty else {
+            throw PersistenceCoreError.ioFailure("The saved phone answer has no conversation.")
+        }
         guard let sourceKey = route.sourceKey, AgentBridgeCompletionRoute.isValidIOSDeviceRouteKey(sourceKey) else {
             throw ToolFailureError("The phone reply route names no device; nothing was sent.", argumentPath: "route.sourceKey",
                 accepted: "iphone, iphone:<device name>", effects: .none)
         }
-        guard let replyTo = route.replyTo else {
-            throw ToolFailureError("The phone reply route names no client surface; nothing was sent.", argumentPath: "route.replyTo",
+        guard let replyTo = route.replyTo, ICloudPhoneRoute.clientSurfaces.contains(replyTo) else {
+            throw ToolFailureError("The phone reply route has no supported client surface. Nothing was sent.", argumentPath: "route.replyTo",
                 accepted: ICloudPhoneRoute.clientSurfaces.sorted().joined(separator: ", "), effects: .none)
         }
         let session = route.sessionId ?? answerSession
         let liveContinuation = liveTurn || route.correlationId != response.runId
-        let correlation = liveContinuation ? response.runId : route.correlationId ?? response.runId
-        let transportID = "reply-" + MacSyncSnapshotIntegrity.digest(Data("\(answerSession)\n\(response.runId)".utf8))
         let root = sync.dataRoot
+        let run = response.runId
+        let addressed = SHA256Hex.of(utf8: "\(session)\n\(run)")
+        let correlation: String
+        if session != answerSession {
+            guard route.turnSessionId == answerSession else {
+                throw PersistenceCoreError.ioFailure("The phone route belongs to a different conversation.")
+            }
+            let bound = try await sync.storage.perform { try Self.savedChat(run, dataRoot: root)?.assistantSessionId }
+            guard bound == nil || bound == answerSession || bound == session else {
+                throw PersistenceCoreError.ioFailure("The phone receipt belongs to a different conversation.")
+            }
+            correlation = bound == session ? run : "return-" + addressed
+        } else {
+            correlation = run
+        }
+        let transportID = "reply-" + addressed
         let reservation = try await sync.storage.perform {
             try Self.replyReservation(correlation, session: session, sourceKey: sourceKey, dataRoot: root)
         }
@@ -286,6 +306,7 @@ extension iCloudBridge {
                     runId: originalRun) else { return false }
                 response = saved
                 response.runId = message.id
+                response.sessionId = session
             }
             try await Self.bindReplySession(message, sessionID: session, dataRoot: dataRoot,
                 resendRunID: originalRun ?? "", resendSessionID: originalSession)
@@ -347,6 +368,8 @@ extension iCloudBridge {
         let inFlightID = finalReply ? runID : outcomePublication ? messageID : nil
         if let inFlightID, !inFlightReplyIDs.insert(inFlightID).inserted { throw BridgeError.containerUnavailable }
         defer { if let inFlightID { inFlightReplyIDs.remove(inFlightID) } }
+        var delivered = false
+        defer { if outcomePublication && !delivered && publishingOutcome != messageID { Task { await sync.zone.wake("outcomes") } } }
         let retainedPublication = finalReply || outcomePublication
         if metadata?["uncheckpointedEnding"] == "true", let pending = pendingOutcomePublications[messageID],
            try !Self.matchesPublicationBody(signed, saved: pending) {
@@ -361,6 +384,7 @@ extension iCloudBridge {
                                                                secret: secret, dataRoot: root)
                     try await Self.completePublication(saved.id, dataRoot: root)
                     pendingOutcomePublications[messageID] = nil
+                    delivered = true
                     return saved
                 }
                 return signed
@@ -416,6 +440,7 @@ extension iCloudBridge {
             } catch {
                 throw DeviceSyncSendOutcomeUnknown(message: "CloudKit accepted the message, but local settlement failed: " + error.localizedDescription)
             }
+            delivered = true
             lastSyncAt = Date()
             syncStatus = "CloudKit accepted message — waiting for iOS"
             if msg.metadata?["notifyCancellation"] == "true", msg.metadata?["kind"] == "cancelled",
@@ -432,7 +457,7 @@ extension iCloudBridge {
         encoder.outputFormatting = [.sortedKeys]
         let bytes = try encoder.encode(response)
         let unsigned = BridgeMessage.make(
-            id: "action-response-" + MacSyncSnapshotIntegrity.digest(Data(correlationID.utf8) + bytes),
+            id: "action-response-" + SHA256Hex.of(Data(correlationID.utf8) + bytes),
             sender: "mac",
             text: String(decoding: bytes, as: UTF8.self),
             correlationID: correlationID,

@@ -26,7 +26,10 @@ extension ReplyCompletionLedger {
     func write(_ state: State) throws {
         let asked = Asked.at(dataRoot)
         try asked.save(door, state.kept())
-        StoreChangeBus.shared.emit(StoreChange(store: .replyDelivery, path: Asked.url(dataRoot)))
+        if let session = state.sentFrom, state.journalArrival != nil { AgentMessageStanding.Moved.post(session) }
+        if !carrying(state.deliveryId, changed: true) {
+            StoreChangeBus.shared.emit(StoreChange(store: .replyDelivery, path: Asked.url(dataRoot)))
+        }
         try Self.project(state, dataRoot: dataRoot)
     }
 
@@ -43,6 +46,20 @@ extension ReplyCompletionLedger {
         Owed.record(dataRoot, id: state.deliveryId, kind: .message, key: "deliver", to: who, phase: phase,
             evidence: [.init(source: evidence, id: state.deliveryId), .init(source: "run", id: state.response?.runId ?? state.responseRunId)],
             born: born && status != "stopped")
+    }
+
+    static func arrivals(in session: String?, root: URL) throws -> [String: String] {
+        let source = session == nil ? " IS NOT NULL" : " = ?"
+        let arguments: StatementArguments = if let session { [session] } else { [] }
+        let kept = try Asked.at(root).rows([.humanReply], where: """
+            state = 'delivered' AND json_valid(facts) AND json_extract(facts, '$.sentFrom')
+            """ + source, arguments, answers: false)
+        var arrivals: [String: String] = [:]
+        for saved in kept {
+            guard let state = try? State(saved.row), let arrival = state.journalArrival else { continue }
+            arrivals[state.deliveryId] = arrival
+        }
+        return arrivals
     }
 
     static func earlier(_ name: String, _ bytes: Data) throws -> Asked.Kept {
@@ -116,7 +133,7 @@ extension ReplyCompletionLedger.State {
     var status: String? {
         if phase == .stopped { return "stopped" }
         if delivery?.status == "let_go" { return "let_go" }
-        if phase == .failedBeforeAnswer { return "failed_before_answer" }
+        if phase == .failedBeforeAnswer || delivery?.status == "failed_before_answer" { return "failed_before_answer" }
         if delivery?.status == "completed" { return "delivered" }
         let sent = artifacts.values.map(\.phase)
         if delivery?.status == "sent_unconfirmed" || sent.contains(where: { $0 == .dispatchStarted || $0 == .outcomeUnknown }) {
@@ -131,8 +148,18 @@ extension ReplyCompletionLedger.State {
         return response == nil ? nil : "owed"
     }
 
+    var journalArrival: String? {
+        guard sentFrom != nil, deliveryId.hasPrefix("human-reply:"), responseRunId == deliveryId,
+              delivery?.delivery == "route_journal", delivery?.status == "completed",
+              route?.kind == .telegram || route?.kind == .slack,
+              let at = NativeTimestampFormat.parseISO8601FractionalFirst(updatedAt), at <= Date() else { return nil }
+        return "Arrived at the destination · " + NativeTimestampFormat.local(at)
+    }
+
     var routeSettled: Bool {
-        delivery?.delivery == "route_journal" && ["completed", "sent_unconfirmed"].contains(delivery?.status ?? "")
+        guard let delivery else { return false }
+        if delivery.delivery == "route_journal" { return ["completed", "sent_unconfirmed"].contains(delivery.status) }
+        return delivery.status == "completed" && ["shown_inline", "silence"].contains(delivery.delivery)
     }
 
     var permitsDelivery: Bool { phase != .stopped && delivery?.status != "let_go" }
@@ -140,7 +167,7 @@ extension ReplyCompletionLedger.State {
     var isOpen: Bool {
         switch status {
         case nil: phase != .settled
-        case "delivered": response != nil && route?.kind?.hasRedeliveryOwner == true && !routeSettled && delivery?.delivery != "silence"
+        case "delivered": response != nil && route?.kind?.hasRedeliveryOwner == true && !routeSettled
         case "let_go", "stopped": false
         default: true
         }
@@ -162,6 +189,6 @@ extension ReplyCompletionLedger.State {
     func knownPrincipal(dataRoot: URL) throws -> String? {
         if let principal { return principal }
         guard let session = answeredIn ?? sessionId, NativeAgentChatSessionID.normalizedPathComponent(session) == session else { return nil }
-        return try Self.transcriptOrigins.agent(forRun: responseRunId, in: dataRoot.appendingPathComponent("chat/messages/\(session).jsonl"))
+        return try Self.transcriptOrigins.agent(forRun: responseRunId, in: DataRootPaths.liveTranscript(session, in: dataRoot))
     }
 }

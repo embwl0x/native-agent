@@ -173,7 +173,7 @@ public struct MindMemoryJudgment: MemoryManaging {
 
     func judgedText(prompt: String, system: SystemPromptSegments,
                     purpose: String, policyScope: LLMCall.MemoryPolicyScope, route: JudgmentRoute,
-                    call heldCall: LLMCall? = nil) async throws -> String {
+                    call heldCall: LLMCall? = nil, correction: Bool = false) async throws -> String {
         let text: String
         do {
             try Task.checkCancellation()
@@ -185,7 +185,7 @@ public struct MindMemoryJudgment: MemoryManaging {
             call.memoryPolicyScope = policyScope
             let client = makeLLMClient()
             let rules = system.combined
-            if rules.utf8.count >= 8_192, ChatGPTTransport.cachesOnlyWholeEarlierInputs(route.admission.providerId) {
+            if !correction, rules.utf8.count >= 8_192, ChatGPTTransport.cachesOnlyWholeEarlierInputs(route.admission.providerId) {
                 let input = Self.judgmentInput(rules: rules, prompt: prompt)
                 let model = route.model
                 call.systemSegments = nil

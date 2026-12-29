@@ -1,4 +1,4 @@
-@preconcurrency import AVFoundation
+@unsafe @preconcurrency import AVFoundation
 import Darwin
 import Foundation
 import Synchronization
@@ -12,8 +12,8 @@ public final class VoiceSound: Sendable {
         let rate: Double
 
         init?(_ buffer: AVAudioPCMBuffer) {
-            guard let channel = buffer.floatChannelData?[0], buffer.frameLength > 0 else { return nil }
-            samples = Array(UnsafeBufferPointer(start: channel, count: Int(buffer.frameLength)))
+            guard let channel = unsafe buffer.floatChannelData?[0], buffer.frameLength > 0 else { return nil }
+            samples = unsafe Array(UnsafeBufferPointer(start: channel, count: Int(buffer.frameLength)))
             rate = buffer.format.sampleRate
         }
 
@@ -22,11 +22,11 @@ public final class VoiceSound: Sendable {
         func buffer() throws -> AVAudioPCMBuffer {
             guard let format = AVAudioFormat(standardFormatWithSampleRate: rate, channels: 1),
                   let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(samples.count)),
-                  let channel = buffer.floatChannelData?[0] else {
+                  let channel = unsafe buffer.floatChannelData?[0] else {
                 throw SpeechListener.Failure("The sound kept from this press could not be read.")
             }
             buffer.frameLength = AVAudioFrameCount(samples.count)
-            for (index, sample) in samples.enumerated() { channel[index] = sample }
+            for (index, sample) in samples.enumerated() { unsafe channel[index] = sample }
             return buffer
         }
     }

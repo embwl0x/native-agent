@@ -118,15 +118,15 @@ public enum MacKeySyntax {
 
     private static func characterKey(_ glyph: String, command: Bool) -> (UInt16, MacKeyModifiers)? {
         let read = { () -> (Data, UInt8)? in
-            guard let retained = TISCopyCurrentKeyboardLayoutInputSource() else { return nil }
+            guard let retained = unsafe TISCopyCurrentKeyboardLayoutInputSource() else { return nil }
             let source = unsafe retained.takeRetainedValue()
-            guard let raw = TISGetInputSourceProperty(source, kTISPropertyUnicodeKeyLayoutData) else { return nil }
+            guard let raw = unsafe TISGetInputSourceProperty(source, kTISPropertyUnicodeKeyLayoutData) else { return nil }
             return (unsafe Unmanaged<CFData>.fromOpaque(raw).takeUnretainedValue() as Data, LMGetKbdType())
         }
         guard let (data, keyboardType) = Thread.isMainThread ? read() : DispatchQueue.main.sync(execute: read),
               data.count >= MemoryLayout<UCKeyboardLayout>.size else { return nil }
         return unsafe data.withUnsafeBytes { buffer -> (UInt16, MacKeyModifiers)? in
-            guard let base = unsafe buffer.baseAddress else { return nil }
+            guard let base = buffer.baseAddress else { return nil }
             let layout = unsafe base.assumingMemoryBound(to: UCKeyboardLayout.self)
             let variants: [(UInt32, MacKeyModifiers)] = [(0, []), (UInt32(shiftKey), .shift),
                 (UInt32(optionKey), .option), (UInt32(shiftKey | optionKey), [.shift, .option])]

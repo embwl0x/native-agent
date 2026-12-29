@@ -93,6 +93,7 @@ struct MakeReelView: View {
     let takes: ReelTakes
     var holding: SpotHolding?
     @Environment(AppModel.self) private var appModel
+    @Environment(\.faceDrawing) private var drawing
     @State private var play = ReelPlay()
     @State private var chosen: String?
 
@@ -122,6 +123,7 @@ struct MakeReelView: View {
             let mark = reel == arrival.document ? holding?.spot?.at : nil
             await play.show(reel, takes, version: arrival.version, from: mark)
         }
+        .onChange(of: drawing.shown && play.film != nil, initial: true) { _, now in play.listen(now) }
         .onChange(of: arrival, initial: true) { _, now in edits.arrive(now, appModel: appModel) }
         .onChange(of: pointed(in: reel), initial: true) { _, now in edits.pointed = now }
         .onDisappear {

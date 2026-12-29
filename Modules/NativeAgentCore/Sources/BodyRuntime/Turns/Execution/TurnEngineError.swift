@@ -38,10 +38,7 @@ public enum TurnEngineError: Error, LocalizedError {
         case .streamCancelled(_, let underlying):
             return (underlying as? LocalizedError)?.errorDescription ?? String(describing: underlying)
         case .turnPartFailed(let why):
-            return """
-                turn_part_failed: \(why) The shipped turn part also failed. Read app {action:\"trace.recent\"} for the failing step; repair that \
-                cause before starting new work. This turn ended incomplete.
-                """
+            return "turn_part_failed: \(why)"
         }
     }
 }

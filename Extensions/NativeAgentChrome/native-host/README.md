@@ -32,11 +32,10 @@ Neither is a verdict about whether Chrome has ever connected.
 The handshake uses the throwing socket-peer and running-browser signing checks.
 The relay and listener share the greeting and acknowledgment codec in
 `NativeAgentChromeRelayCore`.
-A refusal preserves the failing API/check and its OSStatus or POSIX errno in
-`chrome.status.last_handshake_reason`, rather than diagnosing a signature
-mismatch from an unreadable identity. A reparented relay still needs its
-authenticated launch-time browser evidence; it has no current browser PID for
-reload proof. The accepted handshake's checked PID is passed to the runtime,
+In `chrome.status`, `last_handshake_reason` records the listener's last rejection, including a failed acknowledgment
+write. For a current relay refusal, check `relay_refusal_current`, `relay_refusal_check`, `relay_refusal_reason` and
+`relay_refusal_os_status` when present. The separate `last_relay_refusal_reason` and `last_relay_refusal_at` record history.
+A reparented relay still needs its authenticated launch-time browser evidence. It has no current browser PID for reload proof. The accepted handshake's checked PID is passed to the runtime,
 without a second lossy identity lookup.
 
 If a socket is missing or refuses a connection, the relay waits on socket file events while Chrome remains open. Each dial rereads the listener credential. A changed credential during greeting permits one authenticated redial. If the connected app exits and its listener is gone, the relay restarts the same connection path.

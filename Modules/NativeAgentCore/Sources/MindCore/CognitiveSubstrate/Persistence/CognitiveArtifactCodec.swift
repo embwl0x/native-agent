@@ -14,7 +14,7 @@ enum CognitiveArtifactCodec {
         guard case .object(let object) = payload else { throw FieldFailure(path: family) }
         let required: [String]
         switch family {
-        case "capsule_presentation": required = ["updatedAt", "soundRutTurnsSinceSurfaced", "remindedOfTurnsSinceSurfaced"]
+        case "capsule_presentation": required = ["updatedAt", "remindedOfTurnsSinceSurfaced"]
         case "emotional_consolidation": required = ["ranAt", "reinforced", "calmed"]
         case "affect": required = ["updatedAt", "arousal", "uncertainty", "taskPressure", "socialWarmth"]
         case "disposition": required = ["updatedAt", "valence"]
@@ -66,15 +66,14 @@ enum CognitiveArtifactCodec {
         }
         switch family {
         case "capsule_presentation":
-            for key in ["updatedAt", "remindedOfLastSurfacedAt", "soundRutLastSurfacedAt", "owedSinceGap", "lastSessionBridgeAt"] {
+            for key in ["updatedAt", "remindedOfLastSurfacedAt", "owedSinceGap", "lastSessionBridgeAt"] {
                 try field(key) { $0.numberValue(coercingStrings: false, finiteOnly: true) != nil }
             }
-            for key in ["soundRutTurnsSinceSurfaced", "remindedOfTurnsSinceSurfaced"] {
-                try field(key) { if case .int(let count) = $0 { return count >= 0 && Int(exactly: count) != nil }; return false }
+            try field("remindedOfTurnsSinceSurfaced") {
+                guard case .int(let count) = $0 else { return false }
+                return count >= 0 && Int(exactly: count) != nil
             }
-            try strings("lastSoundEchoNodeIds", uuids: true)
-            try field("soundRutSignature") { $0.stringValue.map { $0.contains(":") } == true }
-            try field("soundRutEarlyRepeatSpent") { if case .bool = $0 { return true }; return false }
+            try strings("shownHabits")
             try field("fingerprintFamily") {
                 guard case .string(let family) = $0 else { return false }
                 return CognitiveSubstrate.feelingFingerprintWords(family) != nil

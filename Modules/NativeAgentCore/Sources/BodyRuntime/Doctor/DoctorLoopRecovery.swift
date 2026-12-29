@@ -8,6 +8,23 @@ import PersistenceCore
 public enum DoctorLoopRecovery {
     public static let checkPrefix = "live.background_loop."
 
+    static func owns(_ id: String) -> Bool { id == DoctorLoopHealth.doctorCheckID || id.hasPrefix(checkPrefix) }
+
+    static func replace(in checks: inout [CheckResult], aggregate: CheckResult, details: [CheckResult]) {
+        let old = checks.filter { owns($0.id) }
+        var fresh = details.map { row in row.carryingReceipt(from: old.first { $0.id == row.id }) }
+        for row in old where row.id.hasPrefix(checkPrefix) && row.repairApplied != nil && !details.contains(where: { $0.id == row.id }) {
+            fresh.append(CheckResult.unread(source: "Background loops", id: row.id, title: row.title,
+                detail: "I couldn't verify this loop after repair. " + aggregate.detail).carryingReceipt(from: row))
+        }
+        let summary = aggregate.carryingReceipt(from: old.first { $0.id == aggregate.id })
+        if let index = checks.firstIndex(where: { $0.id == summary.id }) { checks[index] = summary }
+        else { checks.append(summary) }
+        let first = checks.firstIndex { $0.id.hasPrefix(checkPrefix) } ?? checks.endIndex
+        checks.removeAll { $0.id.hasPrefix(checkPrefix) }
+        checks.insert(contentsOf: fresh, at: first)
+    }
+
     private struct RegistrationReading: Sendable {
         let statuses: [LoopStatus]
         let managerRunning: Bool
@@ -74,7 +91,10 @@ public enum DoctorLoopRecovery {
                 }
                 else { timing = "Runs on change; never periodically overdue" }
             } else { timing = "Configured wake unavailable" }
-            let detail = timing + "; "
+            let elapsed = status?.lastDuration.map {
+                "Last run took " + $0.formatted(.units(allowed: [.hours, .minutes, .seconds, .milliseconds], width: .wide, maximumUnitCount: 2)) + ". "
+            } ?? ""
+            let detail = elapsed + timing + "; "
                 + NativeAppSecretRedactor.redactText(String(state.prefix(700))) + lastFailure + ownerEvidence + "."
             let failure = [status?.lastError, status?.lastResult].compactMap { $0 }.joined(separator: " ")
             let action = MaintenanceBackgroundWork.loopSettingFix(loopId: id, error: failure)

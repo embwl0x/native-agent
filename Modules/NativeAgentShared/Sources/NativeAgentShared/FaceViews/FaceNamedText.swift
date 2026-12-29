@@ -32,7 +32,7 @@ enum FaceNamedWords: AttributedStringKey {
 
     static func places(in storage: NSTextStorage) -> [String: [NSRange]] {
         var places: [String: [NSRange]] = [:]
-        storage.enumerateAttribute(key, in: NSRange(location: 0, length: storage.length)) { value, range, _ in
+        unsafe storage.enumerateAttribute(key, in: NSRange(location: 0, length: storage.length)) { value, range, _ in
             if let name = value as? String { places[name, default: []].append(range) }
         }
         return places
@@ -50,7 +50,7 @@ enum FaceNamedWords: AttributedStringKey {
     static func name(at point: CGPoint, near index: Int, in storage: NSTextStorage, _ layout: NSTextLayoutManager) -> String? {
         for index in [index, index - 1] where index >= 0 && index < storage.length {
             var range = NSRange()
-            guard let name = storage.attribute(key, at: index, effectiveRange: &range) as? String, let content = layout.textContentManager,
+            guard let name = unsafe storage.attribute(key, at: index, effectiveRange: &range) as? String, let content = layout.textContentManager,
                   let start = content.location(layout.documentRange.location, offsetBy: range.location),
                   let end = content.location(start, offsetBy: range.length), let words = NSTextRange(location: start, end: end) else { continue }
             var under = false
@@ -73,21 +73,21 @@ final class FaceNamedTextView: NSTextView {
 
     private func name(_ event: NSEvent) -> String? {
         let point = convert(event.locationInWindow, from: nil)
-        guard !places.isEmpty, bounds.contains(point), let textStorage, let textLayoutManager else { return nil }
+        guard !places.isEmpty, bounds.contains(point), let textStorage = unsafe textStorage, let textLayoutManager else { return nil }
         let origin = textContainerOrigin
         return FaceNamedWords.name(at: CGPoint(x: point.x - origin.x, y: point.y - origin.y), near: characterIndexForInsertion(at: point),
                                    in: textStorage, textLayoutManager)
     }
 
     func took(_ words: NSAttributedString) {
-        guard let textStorage else { return }
+        guard let textStorage = unsafe textStorage else { return }
         textStorage.setAttributedString(words)
         pointed = nil
         places = FaceNamedWords.places(in: textStorage)
     }
 
     func shows(_ name: String?) {
-        guard pointed != name, let textStorage else { return }
+        guard pointed != name, let textStorage = unsafe textStorage else { return }
         FaceNamedWords.ground(from: pointed, to: name, places, in: textStorage, NSColor.labelColor.withAlphaComponent(0.12))
         pointed = name
     }

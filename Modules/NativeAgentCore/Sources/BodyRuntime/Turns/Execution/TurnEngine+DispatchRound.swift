@@ -20,6 +20,7 @@ extension TurnEngine {
     }
 
     func dispatchIterationCalls(
+        stem: TurnStem,
         providerCalls: [ParsedToolCall], invocationIDs: [String], holds: [String?],
         pairedIds: [String],
         providerTools: ProviderToolNameMap,
@@ -34,7 +35,7 @@ extension TurnEngine {
         progress: ToolProgress?,
         cancelFlagPath: URL? = nil,
         turn: Turn, work: ChatTurnWork
-    ) async -> (blocks: [LLMContentBlock], records: [TurnEngineResult.ToolDispatchRecord]) {
+    ) async throws -> (blocks: [LLMContentBlock], records: [TurnEngineResult.ToolDispatchRecord], expected: Set<String>) {
         let turnNotice = turn.notices
         let turn = turn.with(\.runtime, .init(model: modelId, surface: surface, personaID: personaID, providerID: turn.admission?.provider))
             .with(\.cancelFlagPath, cancelFlagPath)
@@ -48,24 +49,29 @@ extension TurnEngine {
         let work = work.with(\.preparedContext, fluidContextTurn)
         let planned = prepareIterationCalls(
             providerCalls: providerCalls, invocationIDs: invocationIDs, holds: holds,
-            pairedIds: pairedIds, providerTools: providerTools, sessionId: sessionId, turn: turn
+            pairedIds: pairedIds, providerTools: providerTools, sessionId: sessionId, turn: turn, previous: priorDispatches.last
         )
         let claimed = claimIterationApprovals(planned, priorDispatches: priorDispatches, turn: turn)
+        let prepared = planned.filter { $0.refusal == nil && claimed[$0.call.pairedId] == nil }.map(\.call)
+        let expected = Set(prepared.map(\.invocationID))
+        stem.part.planReceipts(invocationIDs, expected: expected)
+        try await capture(stem, starting: expected)
         let slots = await dispatchUnclaimedIterationCalls(
-            planned, claimed: claimed, priorDispatches: priorDispatches, arrivalSessionId: arrivalSessionId, surface: surface,
+            prepared, priorDispatches: priorDispatches, arrivalSessionId: arrivalSessionId, surface: surface,
             tools: tools, progress: progress, cancelFlagPath: cancelFlagPath, turn: turn, work: work
         )
-        return await collectIterationResults(
+        let results = await collectIterationResults(
             planned, claimed: claimed, slots: slots, providerTools: providerTools, priorDispatches: priorDispatches,
             tools: tools, surface: surface, cancelFlagPath: cancelFlagPath, turn: turn, work: work
         )
+        return (results.blocks, results.records, expected)
     }
 
     private typealias PlannedToolCall = (call: PreparedToolCall, refusal: JSONValue?)
 
     private func prepareIterationCalls(
         providerCalls: [ParsedToolCall], invocationIDs: [String], holds: [String?], pairedIds: [String], providerTools: ProviderToolNameMap,
-        sessionId: String?, turn: Turn
+        sessionId: String?, turn: Turn, previous: TurnEngineResult.ToolDispatchRecord?
     ) -> [PlannedToolCall] {
         return providerCalls
             .enumerated().compactMap { i, call in
@@ -87,6 +93,10 @@ extension TurnEngine {
                         callInput = folded
                         undeclared = []
                     }
+                }
+                if i == 0, internalName == "app", previous?.name == "app", let previous, turn.personAct == nil,
+                   let correction = DoorCorrection(previous.input, result: previous.result, turn: turn) {
+                    callInput = correction.answering(callInput)
                 }
                 let input = ChatToolSessionInjection.apply(toolName: internalName, input: callInput, sessionId: sessionId)
                 let prepared = PreparedToolCall(
@@ -185,13 +195,12 @@ extension TurnEngine {
     }
 
     private func dispatchUnclaimedIterationCalls(
-        _ planned: [PlannedToolCall], claimed: [String: JSONValue], priorDispatches: [TurnEngineResult.ToolDispatchRecord],
+        _ prepared: [PreparedToolCall], priorDispatches: [TurnEngineResult.ToolDispatchRecord],
         arrivalSessionId: String?,
         surface: String, tools: any ToolDispatchClient, progress: ToolProgress?, cancelFlagPath: URL?,
         turn: Turn, work: ChatTurnWork
     ) async -> [DispatchedSlot] {
-        let prepared = planned.filter { $0.refusal == nil && claimed[$0.call.pairedId] == nil }.map(\.call)
-        return await Self.runIterationDispatchGroups(
+        await Self.runIterationDispatchGroups(
             prepared: prepared,
             priorDispatches: priorDispatches,
             sessionId: arrivalSessionId,
@@ -234,24 +243,24 @@ extension TurnEngine {
         var slotIterator = slots.makeIterator()
         let appDoor = providerTools.providerName(forInternalName: "app") != nil
         var blocks: [LLMContentBlock] = []
-        var records: [TurnEngineResult.ToolDispatchRecord] = []
+        var records = priorDispatches
         var images: [LLMContentBlock] = []
         blocks.reserveCapacity(planned.count)
-        records.reserveCapacity(planned.count)
+        records.reserveCapacity(priorDispatches.count + planned.count)
         for entry in planned {
             var prepared = entry.call
             let result: JSONValue, isError: Bool
             if let refusal = entry.refusal {
                 let traced = await ChatToolDispatchTracer.traceUndispatched(turn: turn, tool: entry.call.internalName,
                     input: entry.call.dispatchInput, surface: surface, result: refusal, dataRoot: remPinsDataRoot ?? defaultDataRoot())
-                let followed = await Self.followingRead(entry.call, result: traced, isError: true, priorDispatches: priorDispatches + records,
+                let followed = await Self.followingRead(entry.call, result: traced, isError: true, priorDispatches: records,
                     tools: tools, surface: surface, cancelFlagPath: cancelFlagPath, turn: turn, work: work)
                 result = followed.0
                 isError = followed.1
             } else if let receipt = claimed[entry.call.pairedId] {
                 let reply = ToolResult(receipt)
                 let followed = await Self.followingRead(entry.call, result: reply.payload, isError: reply.carriesFailureEvidence,
-                    priorDispatches: priorDispatches + records, tools: tools, surface: surface, cancelFlagPath: cancelFlagPath, turn: turn, work: work)
+                    priorDispatches: records, tools: tools, surface: surface, cancelFlagPath: cancelFlagPath, turn: turn, work: work)
                 result = followed.0
                 isError = followed.1
             } else {
@@ -268,13 +277,13 @@ extension TurnEngine {
                 isError = slot.isError
             }
             let out = await Self.makeSlotOutputs(prepared: prepared, result: result, isError: isError,
-                priorDispatches: priorDispatches + records, dataRoot: remPinsDataRoot,
-                appDoor: appDoor, turn: turn)
+                priorDispatches: records, dataRoot: remPinsDataRoot,
+                appDoor: appDoor, turn: turn, canAnswer: entry.call.invocationID == planned.last?.call.invocationID)
             records.append(out.record)
             blocks.append(out.block)
         }
         blocks.append(contentsOf: images)
-        return (blocks, records)
+        return (blocks, Array(records.dropFirst(priorDispatches.count)))
     }
 
     nonisolated static func dispatchCancelSignalled(_ cancelFlagPath: URL?) -> Bool {
@@ -602,15 +611,14 @@ extension TurnEngine {
         isError: Bool,
         priorDispatches: [TurnEngineResult.ToolDispatchRecord],
         dataRoot: URL?,
-        appDoor: Bool, turn: Turn
+        appDoor: Bool, turn: Turn, canAnswer: Bool = false
     ) async -> (record: TurnEngineResult.ToolDispatchRecord, block: LLMContentBlock) {
         let judged = await judgingSay(result, call: prepared, turn: turn)
         let offered = appDoor && !priorDispatches.contains(where: { $0.result.objectValue?[Hand.offered] != nil })
             ? await Hand.offering(judged, input: prepared.dispatchInput, turn: turn, dataRoot: dataRoot) : judged
         let translated = appDoor ? ToolNameAliases.appCallPointers(offered) : offered
         var reply = ToolResult(translated)
-        var presented = repeatedReceipt(reply.payload, name: prepared.internalName, input: prepared.dispatchInput,
-            priorDispatches: priorDispatches, appDoor: appDoor)
+        let presented = reply.payload
         func source(_ receipt: JSONValue) throws -> ProviderToolResultPage.Source {
             var payload = receipt
             if let card = InlineInteractionNeed.interaction(in: presented),
@@ -625,7 +633,12 @@ extension TurnEngine {
         let answer: ProviderToolResultPage.Source
         do {
             let shown = modelReceipt(presented, name: prepared.internalName, input: prepared.dispatchInput, priorDispatches: priorDispatches)
-            let short = try source(shown)
+            let shownCall = canAnswer && prepared.internalName == "app" && turn.personAct == nil
+                ? DoorCorrection(prepared.dispatchInput, result: reply.payload, turn: turn)?.asking(in: shown) ?? shown : shown
+            let saved = prepared.dispatchInput["action"] == .string("ability.save")
+                || prepared.dispatchInput["actions"]?.arrayValue?.contains(where: { $0.objectValue?["action"] == .string("ability.save") }) == true
+            let projected = saved ? await Parts.showingComparison(shownCall, turn: turn) : shownCall
+            let short = try source(projected)
             answer = short.content.utf8.count <= ProviderToolResultPage.defaultMaxUTF8Bytes || shown == presented ? short : try source(presented)
         } catch {
             let failure = ToolFailureError("""
@@ -634,14 +647,8 @@ extension TurnEngine {
                 """,
                 effects: reply.effects ?? .unknown, owner: prepared.ranCall.tool, code: "tool_result_encoding_failed", recovery: .reconcile)
             reply = ToolResult(ChatToolOutcome.failure(error: failure, tool: prepared.internalName))
-            presented = repeatedReceipt(reply.payload, name: prepared.internalName, input: prepared.dispatchInput,
-                priorDispatches: priorDispatches, appDoor: appDoor)
-            if case .int(let count)? = presented.objectValue?["repeat"],
-               let note = presented.objectValue?["repeat_note"]?.stringValue {
-                answer = .init(failure.message + "\nrepeat: \(count)\n" + note)
-            } else { answer = .init(failure.message) }
+            answer = .init(failure.message)
         }
-        traceRepeatedReceipt(presented, original: reply.payload, tool: prepared.internalName, turn: turn)
         let providerResultStr = await ProviderToolResultPage.project(
             toolName: prepared.ranCall.tool,
             source: answer,
@@ -652,14 +659,25 @@ extension TurnEngine {
         )
         let readBack = !isError && BotRunConversation.openedCheck(
             tool: prepared.ranCall.tool, result: reply.payload) != nil && priorDispatches.contains { $0.ranCall.tool == "bot_run_once" }
-            && presented == reply.payload
-        let record = TurnEngineResult.ToolDispatchRecord(id: prepared.pairedId, name: prepared.internalName,
+        var record = TurnEngineResult.ToolDispatchRecord(id: prepared.pairedId, name: prepared.internalName,
             input: prepared.dispatchInput, ranCall: prepared.ranCall, result: reply.payload,
             allowsReadBack: readBack && !providerResultStr.failed && providerResultStr.recovery == nil
                 && providerResultStr.content.utf8.elementsEqual(answer.content.utf8))
+        let failed = isError || reply.carriesFailureEvidence || providerResultStr.failed
+        var content = providerResultStr.content
+        if !failed, !readBack, providerResultStr.recovery == nil {
+            let chrome = ChromeLooks(record, content: content)
+            if chrome != nil || Self.wholeRead(record, shown: answer.parsed) {
+                if let difference = Self.repeatedReceipt(content, call: record, prior: priorDispatches, turn: turn, chrome: chrome) {
+                    content = difference
+                } else {
+                    record.wholeLook = content
+                }
+            }
+        }
         let block = LLMContentBlock.toolResult(
-            toolUseId: prepared.pairedId, content: providerResultStr.content,
-            isError: isError || reply.carriesFailureEvidence || providerResultStr.failed
+            toolUseId: prepared.pairedId, content: content,
+            isError: failed
         )
         return (record, block)
     }

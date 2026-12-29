@@ -1,20 +1,21 @@
 import SwiftUI
-// Blueprint: | `FaceRowView+Exposure.swift` | The finished pieces in full view on an active Today or waiting card, reported on a press or when the reader leaves |
+// Blueprint: | `FaceRowView+Exposure.swift` | Changes on Today and news on the waiting card, reported from full view or VoiceOver focus when the reader leaves or presses a piece |
 
 extension EnvironmentValues {
-    @Entry var pieceExposure: (@MainActor @Sendable (PartFace.Row, Bool) -> Void)? = nil
+    @Entry var pieceExposure: FaceAction<(PartFace.Row, Bool)>? = nil
+    @Entry var readingNews = false
 }
 
 extension View {
     @ViewBuilder
-    func reportingPiece(_ row: PartFace.Row, to report: (@MainActor @Sendable (PartFace.Row, Bool) -> Void)?) -> some View {
-        if row.id.hasPrefix(KnownWord.piecePrefix), let report {
+    func reportingPiece(_ row: PartFace.Row, includingNews: Bool, to report: FaceAction<(PartFace.Row, Bool)>?) -> some View {
+        if let report, row.isTodayChange || includingNews && row.id.hasPrefix("news:") {
             modifier(PieceExposure(row: row, report: report))
         } else { self }
     }
 
-    public func readingPieces(enabled: Bool = true, report: @escaping @MainActor @Sendable ([PartFace.Row]) -> Void) -> some View {
-        modifier(PieceReading(enabled: enabled, report: report))
+    public func readingPieces(enabled: Bool = true, includingNews: Bool = false, report: @escaping @MainActor @Sendable ([PartFace.Row]) -> Void) -> some View {
+        modifier(PieceReading(enabled: enabled, report: report)).environment(\.readingNews, includingNews)
     }
 }
 
@@ -30,14 +31,15 @@ private struct PieceReading: ViewModifier {
     #endif
 
     func body(content: Content) -> some View {
-        content.environment(\.pieceExposure, observer)
+        content.faceAction(\.pieceExposure, observer)
             .onDisappear { leave() }
             .onChange(of: enabled && active) { _, now in if !now { leave() } }
     }
 
-    private var observer: (@MainActor @Sendable (PartFace.Row, Bool) -> Void)? {
+    private var observer: (@MainActor @Sendable ((PartFace.Row, Bool)) -> Void)? {
         guard enabled, active else { return nil }
-        return { row, pressed in
+        return { piece in
+            let (row, pressed) = piece
             seen[row.id] = row
             if pressed { leave() }
         }
@@ -53,7 +55,7 @@ private struct PieceReading: ViewModifier {
 
 private struct PieceExposure: ViewModifier {
     let row: PartFace.Row
-    let report: @MainActor @Sendable (PartFace.Row, Bool) -> Void
+    let report: FaceAction<(PartFace.Row, Bool)>
     @Environment(\.accessibilityVoiceOverEnabled) private var voiceOver
     @AccessibilityFocusState private var entered: Bool
     @State private var visible = false
@@ -62,7 +64,10 @@ private struct PieceExposure: ViewModifier {
         content.accessibilityFocused($entered)
             .onScrollVisibilityChange(threshold: 0.99) { visible = $0 }
             .onChange(of: voiceOver ? entered : visible) { _, shown in
-                if shown { report(row, false) }
+                if shown { report((row, false)) }
+            }
+            .onChange(of: row) { _, next in
+                if voiceOver ? entered : visible { report((next, false)) }
             }
     }
 }

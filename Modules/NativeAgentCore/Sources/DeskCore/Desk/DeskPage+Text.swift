@@ -13,11 +13,8 @@ public enum DeskPage {
 
     public static let blockedOnAliasCap = 3
 
-    public static func render(
-        _ state: DeskState,
-        now: Date = Date()
-    ) -> String {
-        let plan = DeskSequencing.compute(state, now: now)
+    package static func render(_ circulation: DeskCirculation, now: Date = Date()) -> String {
+        let state = circulation.state, plan = circulation.sequencingPlan(at: now)
         var lines: [String] = []
         lines.append("desk · user · rev \(state.generatedTs) · stale ok")
         lines.append("status: " + DeskStatus.allCases.map(\.displayLabel).joined(separator: " · ")
@@ -137,7 +134,7 @@ public enum DeskPage {
         if item.refs.count >= 3 {
             segs.append("refs:\(item.refs.count)")
         }
-        if let stale = staleSegment(item, now: now) {
+        if plan.byHandle[item.handle]?.isDeferred != true, let stale = staleSegment(item, now: now) {
             segs.append(stale)
         }
         if item.cadence.mode == .event {
@@ -165,7 +162,6 @@ public enum DeskPage {
     }
 
     static func staleSegment(_ item: DeskItem, now: Date) -> String? {
-        guard !DeskSequencing.isDeferred(item, now: now) else { return nil }
         guard let lastRaw = item.cadence.lastRefreshAt,
               let last = DeskClock.parseISO(lastRaw),
               let staleAfter = item.cadence.staleAfter,
@@ -178,9 +174,9 @@ public enum DeskPage {
 
     static func humanDuration(_ seconds: TimeInterval) -> String {
         let s = max(0, seconds)
-        if s < 3600 { return String(format: "%.0f", (s / 60).rounded()) + "m" }
-        if s < 86_400 { return String(format: "%.0f", (s / 3600).rounded()) + "h" }
-        return String(format: "%.0f", (s / 86_400).rounded()) + "d"
+        if s < 3600 { return unsafe String(format: "%.0f", (s / 60).rounded()) + "m" }
+        if s < 86_400 { return unsafe String(format: "%.0f", (s / 3600).rounded()) + "h" }
+        return unsafe String(format: "%.0f", (s / 86_400).rounded()) + "d"
     }
 
     static func parseDuration(_ s: String) -> TimeInterval? {

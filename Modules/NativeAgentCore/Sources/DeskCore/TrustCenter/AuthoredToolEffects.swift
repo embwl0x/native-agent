@@ -63,28 +63,16 @@ public enum AuthoredToolEffects {
     public static let removingPrograms: Set<String> = ["rm", "rmdir", "srm", "unlink"]
     public static let irreversiblePrograms = removingPrograms.union(["shred", "dd", "truncate", "tccutil", "diskutil"])
 
-    private static func shellCommand(_ tool: String, input: [String: JSONValue]) -> String? {
-        ["shell", "bash"].contains(ToolNameAliases.canonical(tool)) ? input["cmd"]?.stringValue : nil
-    }
-
-    private static func program(_ command: some StringProtocol) -> String? {
-        command.split(whereSeparator: \.isWhitespace).first.map { URL(fileURLWithPath: String($0)).lastPathComponent }
-    }
-
-    private static func shellProgram(_ tool: String, input: [String: JSONValue]) -> String? {
-        shellCommand(tool, input: input).flatMap { program($0) }
+    private static func shellSteps(_ tool: String, input: [String: JSONValue]) -> [ShellWords.Command] {
+        guard ["shell", "bash"].contains(ToolNameAliases.canonical(tool)), let command = input["cmd"]?.stringValue else { return [] }
+        return ShellWords.commands(in: command)
     }
 
     public static func shellIrreversible(_ tool: String, input: [String: JSONValue]) -> Bool {
-        guard let command = shellCommand(tool, input: input), let first = program(command), irreversiblePrograms.contains(first) else { return false }
-        return !clearsScratch(command)
-    }
-
-    private static func clearsScratch(_ command: String) -> Bool {
-        ShellWords.commands(in: command).allSatisfy { step in
-            guard let program = step.words.first.flatMap(program), irreversiblePrograms.contains(program) else { return true }
-            return removingPrograms.contains(program) && !step.isCut
-                && step.words.dropFirst().allSatisfy { $0.hasPrefix("-") || isScratch($0) }
+        shellSteps(tool, input: input).contains { step in
+            guard let program = step.program, irreversiblePrograms.contains(program) else { return false }
+            return !removingPrograms.contains(program) || step.isCut
+                || step.invocation.dropFirst().contains { !$0.hasPrefix("-") && !isScratch($0) }
         }
     }
 
@@ -96,7 +84,7 @@ public enum AuthoredToolEffects {
     }
 
     static func shellRemoves(_ tool: String, input: [String: JSONValue]) -> Bool {
-        shellProgram(tool, input: input).map(removingPrograms.contains) == true
+        shellSteps(tool, input: input).contains { $0.program.map(removingPrograms.contains) == true }
     }
 
     public static func shellReadOnly(_ tool: String, input: [String: JSONValue]) -> Bool {

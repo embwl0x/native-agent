@@ -50,7 +50,7 @@ extension TurnRunner {
                 ),
                 source: ChatThreadKind.transcriptSource(surface: receipt.turn.arrivalSurface(authorizing: surface)), turn: receipt.turn
             )
-            let kept = await receipt.checkpoint?.receiptWritten(turn: receipt.turn) == true
+            let kept = await receipt.checkpoint?.receiptWritten(receipt.invocationID, turn: receipt.turn) == true
             AgentJobs.received(receipt.turn, invocation: receipt.invocationID, kept: whole && kept && receipt.ok,
                 session: sessionId, surface: surface, dataRoot: dataRoot)
             await HeldSends.received(receipt.turn, invocation: receipt.invocationID, kept: whole && kept && receipt.ok,

@@ -19,6 +19,7 @@ struct CodexThread: DoorThing {
     var lastAskedUnavailable: Bool? = nil
     var latest: String? = nil
     var through: String? = nil
+    var earlierAsk: SessionExchange? = nil
     var exchanges: [SessionExchange]? = nil
     var clipped: Bool? = nil
     var nextCursor: String? = nil
@@ -92,12 +93,13 @@ struct ClaudeSession: DoorThing {
     var question: String? = nil
     var waitingFor: String? = nil
     var needsAction: String? = nil
-    var since: String? = nil
+    var standingSince: String? = nil
     var lastAsked: String? = nil
     var lastAskedAt: String? = nil
     var lastAskedUnavailable: Bool? = nil
     var latest: String? = nil
     var through: String? = nil
+    var earlierAsk: SessionExchange? = nil
     var exchanges: [SessionExchange]? = nil
     var clipped: Bool? = nil
     var nextCursor: String? = nil
@@ -105,6 +107,7 @@ struct ClaudeSession: DoorThing {
     var skippedRows: Int? = nil
     var afterFound: Bool? = nil
     var answered: Bool? = nil
+    var messageFacts: JSONValue?
     var detail: String? = nil
     var unavailableRelayEvidence: Int? = nil
     var standingUnavailable: String? = nil

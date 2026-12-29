@@ -29,14 +29,13 @@ extension ContextPreparedTurn {
         let candidates = picked.agreements + picked.ranked
         let check = await verify(candidates.flatMap { generation.atoms(id: $0.pointer.atomID) })
         var met: [ContextPacketItem] = []
-        var unavailable = ContextSelector.degradedSources(in: generation, readFailures: packet.degradedSources)
-        for item in candidates where !Task.isCancelled {
+        let unavailable = ContextSelector.degradedSources(in: generation, readFailures: packet.degradedSources) + check.unverified
+        let failed = Set(check.unverified.map(\.sourceID))
+        let verified = candidates.filter { !failed.contains($0.pointer.sourceID) }
+        for item in ContextPacket.survivors(verified, excluding: check.atomIDs) where !Task.isCancelled {
             if let closeTo = item.closeTo { guard met.contains(where: { $0.pointer.atomID == closeTo }) else { continue } }
             else if met.lazy.filter({ $0.closeTo == nil }).count >= moment.limit { continue }
-            let notices = check.unverified.filter { $0.sourceID == item.pointer.sourceID }
-            unavailable += notices
-            guard notices.isEmpty else { break }
-            if !check.atomIDs.contains(item.pointer.atomID) { met.append(item) }
+            met.append(item)
         }
         let agreements = Set(picked.agreements.map(\.pointer.atomID)).intersection(met.map(\.pointer.atomID))
         return .success(ContextAmbientRecallResult(items: met, agreements: agreements, unavailable: unavailable))
@@ -66,6 +65,7 @@ extension ContextPreparedTurn {
             .union(heldByReading)
         var selector = ContextSelector(memoryStandout: ContextSelectionConfiguration.ambientStandoutDeviations, excludedMemoryIDs: held)
         selector.standingLines = standingLines
+        selector.isOpening = false
         var standing = self.standing
         for sourceID in Set(held.compactMap { id in table.row(of: id).map { table[$0].atom.draft.sourceID } })
         where ContextSelector.isLived(sourceID, in: generation) {
@@ -93,7 +93,7 @@ extension ContextPreparedTurn {
         }.max()
         run.memoryPicks = run.memoryPicks.filter { row in
             if agreementIDs.contains(run.id(row)) { return true }
-            guard run.cleared.contains(row), let strength = run.touch.relevance[row] else { return false }
+            guard let strength = run.touch.relevance[row] else { return false }
             return familiar.map { strength > $0 } ?? true
         }
         selector.pack(run)

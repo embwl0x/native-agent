@@ -9,9 +9,7 @@ extension AppModel {
 
     func refreshChatFace(_ scope: FaceRefreshScope) async {
         do {
-            guard case .acknowledged = try await chatRefresh(scope).value else {
-                throw chatProtocolFailure("a refresh acknowledgement.")
-            }
+            try await chatRefresh(scope).value.checkedAcknowledgement()
         } catch {
             guard !Task.isCancelled else { return }
             setFailureStatus(error, action: "refresh the conversation")

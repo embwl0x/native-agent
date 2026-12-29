@@ -12,13 +12,13 @@ extension NativeCognitionRuntime {
         LivedMomentDoor(
             dataRoot: dataRoot,
             saveRecovery: { [weak self] id, value, route in
-                guard let store = await self?.cognitiveStore else {
+                guard let store = self?.cognitiveStore else {
                     throw CocoaError(.fileReadUnknown, userInfo: [NSLocalizedDescriptionKey: "The cognition store is unavailable."])
                 }
                 try await store.saveMomentRecovery(id, recovery: value, answered: route)
             },
             routeAnswer: { [weak self] route in
-                guard let store = await self?.cognitiveStore else {
+                guard let store = self?.cognitiveStore else {
                     throw CocoaError(.fileReadUnknown, userInfo: [NSLocalizedDescriptionKey: "The cognition store is unavailable."])
                 }
                 return try await store.momentRouteAnswer(route)
@@ -30,7 +30,7 @@ extension NativeCognitionRuntime {
             },
             meant: { [weak self] id, meaning, route in await self?.markMomentMeant(id, meaning: meaning, answered: route) ?? false },
             settlePart: { [weak self] id, part in
-                guard let store = await self?.cognitiveStore else { throw CognitivePersistenceError.storeUnavailable }
+                guard let store = self?.cognitiveStore else { throw CognitivePersistenceError.storeUnavailable }
                 try await store.settleMomentParts(id, [part])
             },
             stillShown: { [weak self] memories, surface in
@@ -294,7 +294,9 @@ extension NativeCognitionRuntime {
     private func checkedMeaning(_ row: CognitiveLivedMoment) async throws -> CognitiveLivedMoment? {
         guard let raw = row.meaning else { return row }
         guard let interpretation = AdaptiveMemoryPromoter.decodedMeaning(raw),
-              row.partProgress.keys.allSatisfy(interpretation.accepted) else {
+              row.partProgress.allSatisfy({ part, progress in
+                  interpretation.accepted(part) || (progress.settled && progress.sequence == nil && interpretation.dropped?.contains(part) == true)
+              }) else {
             try await cognitiveStore?.refuseUnreadableMoment(row.id, why: "meaning_json: invalid interpretation or part progress")
             return nil
         }

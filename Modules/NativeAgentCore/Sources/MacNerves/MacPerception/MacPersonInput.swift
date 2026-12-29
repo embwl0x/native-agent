@@ -223,7 +223,7 @@ public enum MacPersonInput {
                                     .leftMouseDown, .leftMouseUp, .rightMouseDown, .rightMouseUp,
                                     .otherMouseDown, .otherMouseUp, .mouseMoved,
                                     .leftMouseDragged, .rightMouseDragged, .otherMouseDragged, .scrollWheel]
-        guard let tap = CGEvent.tapCreate(
+        guard let tap = unsafe CGEvent.tapCreate(
             tap: .cgSessionEventTap, place: .tailAppendEventTap, options: .listenOnly,
             eventsOfInterest: types.reduce(CGEventMask(1) << 14) { $0 | CGEventMask(1) << $1.rawValue },
             callback: { _, type, event, _ in

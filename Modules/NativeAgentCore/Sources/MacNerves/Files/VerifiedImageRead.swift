@@ -15,7 +15,7 @@ public enum VerifiedImageRead {
         return kind.type == "image" ? kind.mime : nil
     }
 
-    static func isImagePath(_ url: URL) -> Bool {
+    package static func isImagePath(_ url: URL) -> Bool {
         imageMIME(forExtension: url.pathExtension) != nil
     }
 

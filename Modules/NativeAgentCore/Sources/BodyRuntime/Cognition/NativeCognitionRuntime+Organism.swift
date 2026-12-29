@@ -105,8 +105,10 @@ extension NativeCognitionRuntime {
         "approval.\(record.action.isEmpty ? "unknown" : record.action)"
     }
 
-    func drainFeltResolutionsIntoSubstrate(mindEpoch: UInt64? = nil) async {
-        for felt in await organismKernel.drainResolutionFelt() {
+    @discardableResult
+    func drainFeltResolutionsIntoSubstrate(mindEpoch: UInt64? = nil) async -> Bool {
+        let resolutions = await organismKernel.drainResolutionFelt()
+        for felt in resolutions {
             let isRelief = felt.kind == .relief
             var metadata: [String: JSONValue] = [
                 "feltValence": .double(isRelief
@@ -147,6 +149,7 @@ extension NativeCognitionRuntime {
                 )
             }
         }
+        return !resolutions.isEmpty
     }
 
     public func completeDreamSignal(id: UUID, occurredAt: Date, metadata: [String: JSONValue], epoch: UInt64, parent: Turn) async throws -> Bool {
@@ -156,7 +159,7 @@ extension NativeCognitionRuntime {
         }
         if let bootstrapFailure { throw PersistenceCoreError.ioFailure(bootstrapFailure) }
         guard await substrate.forgettingEpochs().mind == epoch else { throw CognitiveWriteDiscarded() }
-        if !(await organismKernel.snapshot().enabled) {
+        if !(await organismKernel.isEnabled) {
             _ = await runEventDrivenReplay(
                 reason: "replay_event:\(SomaticSignalKind.dreamCompleted.rawValue)", material: nil)
             return false
@@ -248,15 +251,16 @@ extension NativeCognitionRuntime {
     ) async {
         let kind = signal.kind
         do {
-            try await organismKernel.ingest(signal, movesFeelings: CognitiveSomaticSignals.movesFeelings(kind))
-            await drainFeltResolutionsIntoSubstrate()
+            let changed = try await organismKernel.ingest(signal, movesFeelings: CognitiveSomaticSignals.movesFeelings(kind))
+            let felt = await drainFeltResolutionsIntoSubstrate()
+            if kind == .horizonRefresh, !changed, !felt, !organismSaveFailed, !sourceWakes.horizon.settling { return }
             bodyReadOrder.write { cachedBodyRead = nil }
             if persistSynchronously {
                 await persistOrganismContinuity(reason: "somatic:\(kind.rawValue)")
             } else {
                 scheduleOrganismContinuityPersistence(reason: "somatic:\(kind.rawValue)")
             }
-            if !isAdmissionClosed { await rescheduleResidualRepairDeadline() }
+            if !isAdmissionClosed, kind != .horizonRefresh { await rescheduleResidualRepairDeadline() }
             publishRuntimeChange(reason: "somatic:\(kind.rawValue)")
         } catch {
             nativeLog("[organism] %@ field repair failed: %@", kind.rawValue, DreamPart.redact(error.localizedDescription))
@@ -342,6 +346,7 @@ extension NativeCognitionRuntime {
 
     func syncBodyEpoch() async {
         let read = await organismKernel.epochAtRevision()
+        if sourceWakes.horizon.epoch != read.epoch { sourceWakes.horizon.dirty = HorizonSource.all }
         await substrate.adoptBodyEpoch(read.epoch, revision: read.revision)
     }
 

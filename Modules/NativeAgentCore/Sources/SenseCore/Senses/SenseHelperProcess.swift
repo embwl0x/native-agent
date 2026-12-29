@@ -14,13 +14,13 @@ actor SenseHelperProcess {
         var returnedActions: [JSONValue] = []
     }
     let record: SenseRecord
-    private let dataRoot: URL
+    let dataRoot: URL
     private let script: String
-    private let notebook: URL
-    private let selection: String
+    let notebook: URL
+    let selection: String
     private let slot: String
-    private let apps: (@Sendable (JSONValue, [String: String], SenseReadOperation) async throws -> JSONValue)?
-    private let transport: OwnedProgramProcess
+    let apps: (@Sendable (JSONValue, [String: String], SenseReadOperation) async throws -> JSONValue)?
+    let transport: OwnedProgramProcess
     private let onExit: @Sendable (SenseFailure?) async -> Void
     private let onSettled: @Sendable () async -> Void
     let onSourceChange: @Sendable () -> Void
@@ -36,7 +36,7 @@ actor SenseHelperProcess {
     var lastSkippedFileLinks = 0
     var sourceUnavailable = false
     private(set) var sourceAddress: String?
-    private var sourceFile: String?
+    var sourceFile: String?
     private var sourceTab: String?
     var observation: Task<Void, Never>?
     var fileObservationEvents: FileChangeEvents?
@@ -66,7 +66,7 @@ actor SenseHelperProcess {
     }
 
     private var isSite: Bool { if case .site = record.corner { true } else { false } }
-    private var isFile: Bool { if case .fileKind = record.corner { true } else { false } }
+    var isFile: Bool { if case .fileKind = record.corner { true } else { false } }
 
     func fileWatchRefusal(_ cause: SenseFailure, path: String? = nil) -> SenseFailure {
         guard !["file_watch_unavailable", "cancelled"].contains(cause.code) else { return cause }
@@ -239,39 +239,43 @@ actor SenseHelperProcess {
             guard case .object(let fields) = message, case .string(let type)? = fields["type"] else {
                 throw SenseFailure(code: "bad_output", message: "Sense helper sent an invalid message.")
             }
-            if type != "done", type != "entry_failed", type != "progress" {
+            if type != "done", type != "entry_failed", type != SenseWire.progress {
                 guard case .int(let callID)? = fields["callID"], callID > lastCallID else {
                     throw SenseFailure(code: "bad_output", message: "Sense API requires increasing callIDs.")
                 }
                 lastCallID = callID
             }
             switch type {
-            case "progress":
-                let accepted: Bool
-                if let readAddress = fields["readAddress"] {
-                    let expected = entryAddress.map(JSONValue.string) ?? .null
-                    guard wire != .null,
-                          readAddress == expected, fields["n"] == nil else {
-                        throw SenseFailure(code: "bad_output", message: "Sense progress must identify its supplied source read.")
-                    }
-                    accepted = progress.read(address: entryAddress)
-                } else {
-                    let value: Double
-                    switch fields["n"] {
-                    case .int(let n): value = Double(n)
-                    case .double(let n): value = n
-                    default: throw SenseFailure(code: "bad_output", message: "Sense progress requires a finite number.")
-                    }
-                    accepted = try progress.advance(to: value) != nil
+            case SenseWire.progress:
+                try recordProgress(fields, progress: &progress, entryAddress: entryAddress, wire: wire, id: id)
+                continue
+            case SenseWire.log:
+                guard case .string(let text)? = fields["text"], logBytes + text.utf8.count <= SenseWire.logBytes else {
+                    throw SenseFailure(code: "bad_output", message: "Sense logs exceed 2 KiB or are malformed.")
                 }
-                if accepted { try transport.renewProgress(id) }
-            case "source_copy":
+                logBytes += text.utf8.count
+                continue
+            case "entry_failed":
+                let failure = try JSONDecoder().decode(SenseFailure.self, from: JSONEncoder().encode(fields["failure"] ?? .null))
+                try transport.claimCompletion(id)
+                return .failed(HelperSenseRunner.failure(failure, provenance: SenseProvenance(record: record)))
+            case "done":
+                try transport.claimCompletion(id)
+                return try await completed(request, page: page, presented: presented, view: view, source: source, isEvent: isEvent,
+                                           address: address, wire: wire, changed: changed, acted: acted, actFailure: actFailure)
+            default: break
+            }
+            guard let callback = SenseWire.Callback(rawValue: type) else {
+                throw SenseFailure(code: "bad_output", message: "Unknown sense helper message: \(type)")
+            }
+            switch callback.reply {
+            case .source where callback == .sourceCopy:
                 guard let attachment else { throw SenseFailure(code: "bad_input", message: "No file snapshot is bound.") }
-                try reply(fields, type: "source_reply", value: wire, field: "material", attachment: attachment)
-            case "publish":
+                try reply(fields, type: callback.reply, value: wire, field: "material", attachment: attachment)
+            case .publish:
                 guard changed == nil else {
                     try transport.renewProgress(id)
-                    try reply(fields, type: "publish_reply", value: .null)
+                    try reply(fields, type: callback.reply, value: .null)
                     continue
                 }
                 let decoded: NativePage
@@ -283,42 +287,25 @@ actor SenseHelperProcess {
                     try SenseWire.validatePage(decoded,
                         textError: "Sense page requires an address and at most 40,000 text bytes.")
                 } catch {
-                    try reject(fields, type: "publish_reply", error: error)
+                    try reject(fields, type: callback.reply, error: error)
                     continue
                 }
                 page = try boundPage(decoded, material: wire)
                 try transport.renewProgress(id)
-                try reply(fields, type: "publish_reply", value: .null)
-            case "present":
+                try reply(fields, type: callback.reply, value: .null)
+            case .present:
                 do { view = try SenseWire.view(fields["view"], senseID: record.id, version: record.version) }
-                catch { try reject(fields, type: "present_reply", error: error); continue }
+                catch { try reject(fields, type: callback.reply, error: error); continue }
                 presented = true
-                try reply(fields, type: "present_reply", value: .null)
-            case "notify":
-                var news: SenseNews
-                do {
-                    news = try SenseWire.news(fields["news"], senseID: record.id, version: record.version,
-                        error: "Sense news requires address and summary (at most 4,000 bytes).")
-                    news.address = ContextSecretContentPolicy.redactedFragment(news.address)
-                    news.summary = ContextSecretContentPolicy.redactedFragment(news.summary)
-                } catch { try reject(fields, type: "notify_reply", error: error); continue }
-                guard news.summary.utf8.count <= SenseWire.newsBytes else {
-                    throw SenseFailure(code: "bad_output", message: "Sense news requires an address and summary.")
-                }
-                try transport.renewProgress(id)
-                do { try await postNews(news, fromEntry: true) }
-                catch {
-                    let failure = HelperSenseRunner.failure(error, provenance: SenseProvenance(record: record))
-                    try reply(fields, type: "notify_reply", value: JSONValue.fromEncodable(failure), field: "failure")
-                    continue
-                }
-                try reply(fields, type: "notify_reply", value: .null)
-            case "source_read", "source_watch", "state_get", "state_set", "state_delete", "state_list", "state_cas", "app_read":
+                try reply(fields, type: callback.reply, value: .null)
+            case .notify:
+                try await notify(fields, id: id, type: callback.reply)
+            case .source, .state, .app:
                 let waitStarted = try transport.suspend(id)
                 do {
-                    try await service(fields, source: source, operation: operation, address: isEvent ? address : sourceAddress,
+                    try await service(callback, fields, source: source, operation: operation, address: isEvent ? address : sourceAddress,
                                       siteViewEvent: siteViewEvent, watching: request == .watch)
-                    if type == "source_read" {
+                    if callback == .sourceRead {
                         let readAddress = if case .string(let a)? = fields["address"] { a } else { entryAddress }
                         if progress.read(address: readAddress) {
                             try transport.renewProgress(id)
@@ -327,20 +314,13 @@ actor SenseHelperProcess {
                 }
                 catch {
                     var failure = HelperSenseRunner.failure(error, provenance: SenseProvenance(record: record))
-                    if isFile, type == "source_watch" { failure = fileWatchRefusal(failure) }
-                    let replyType = type == "app_read" ? "app_reply" : type.hasPrefix("state_") ? "state_reply" : "source_reply"
-                    try send(.object(["type": .string(replyType), "id": fields["id"] ?? .null,
-                        "callID": fields["callID"] ?? .null, "failure": try JSONValue.fromEncodable(failure)]))
+                    if isFile, callback == .sourceWatch { failure = fileWatchRefusal(failure) }
+                    try reply(fields, type: callback.reply, value: JSONValue.fromEncodable(failure), field: "failure")
                 }
                 try transport.resume(id, since: waitStarted)
-            case "log":
-                guard case .string(let text)? = fields["text"], logBytes + text.utf8.count <= 2_048 else {
-                    throw SenseFailure(code: "bad_output", message: "Sense logs exceed 2 KiB or are malformed.")
-                }
-                logBytes += text.utf8.count
-            case "act":
+            case .act:
                 guard case .string(let verb)? = fields["verb"], case .string(let address)? = fields["address"] else {
-                    try reject(fields, type: "act_reply", error: SenseFailure(code: "bad_output",
+                    try reject(fields, type: callback.reply, error: SenseFailure(code: "bad_output",
                         message: "Sense actions are allowed only while answering an act request."))
                     continue
                 }
@@ -352,61 +332,58 @@ actor SenseHelperProcess {
                     acted = try await perform(verb, address, fields["args"] ?? .object([:]))
                     if let acted { pending?.returnedActions.append(acted) }
                     try Task.checkCancellation()
-                    try jsonReply(fields, type: "act_reply", value: acted ?? .null)
+                    try jsonReply(fields, type: callback.reply, value: acted ?? .null)
                 } catch {
                     let failure = HelperSenseRunner.failure(error, provenance: SenseProvenance(record: record))
                     actFailure = failure
-                    try send(.object(["type": .string("act_reply"), "id": fields["id"] ?? .null,
-                        "callID": fields["callID"] ?? .null, "failure": try JSONValue.fromEncodable(failure)]))
+                    try reply(fields, type: callback.reply, value: JSONValue.fromEncodable(failure), field: "failure")
                 }
                 try transport.resume(id, since: waitStarted)
-            case "entry_failed":
-                let failure = try JSONDecoder().decode(SenseFailure.self, from: JSONEncoder().encode(fields["failure"] ?? .null))
-                try transport.claimCompletion(id)
-                return .failed(HelperSenseRunner.failure(failure, provenance: SenseProvenance(record: record)))
-            case "done":
-                try transport.claimCompletion(id)
-                if case .read = request, page == nil {
-                    throw SenseFailure(code: "bad_output", message: "Sense read finished without a page.")
-                }
-                do {
-                    if presented, record.status == .on, let registry = SensesHub.shared.registry,
-                       let current = try await registry.sense(for: record.corner), current.status == .on,
-                       current.id == record.id, current.version == record.version,
-                       try registry.helperSelection(current) == selection {
-                        try Task.checkCancellation()
-                        var siteSource = isSite ? source as? DoorSource : nil
-                        var place = isEvent ? address : sourceFile ?? sourceAddress
-                        if isSite, let tab = wire.objectValue?["snapshot"]?.objectValue?["tabId"]?.strictInt64 {
-                            var input: [String: JSONValue] = [:]
-                            if let place, place.hasPrefix("{"), case .object(let retained)? = try? JSONValue.parse(Data(place.utf8)) {
-                                input = retained
-                            }
-                            input["tab_id"] = .int(tab)
-                            place = try JSONValue.object(input).serialize(pretty: false)
-                            siteSource = nil
-                        }
-                        await SenseNewsBoard.shared.present(view,
-                            route: .init(selection: selection, slot: slot, address: place, siteSource: siteSource))
-                    }
-                } catch { return .failed(HelperSenseRunner.failure(error, provenance: SenseProvenance(record: record))) }
-                if case .read = request {
-                    guard let page else { throw SenseFailure(code: "bad_output", message: "Sense read finished without a page.") }
-                    return .page(page, SenseProvenance(record: record))
-                } else {
-                    if changed == nil, case .act = request {
-                        if let actFailure { return .failed(actFailure) }
-                        guard let acted else {
-                            return .failed(SenseFailure(code: "no_action", message: "The sense performed no door action; no success receipt exists."))
-                        }
-                        return .acted(acted, SenseProvenance(record: record))
-                    }
-                    return .acted(.null, SenseProvenance(record: record))
-                }
-            default: throw SenseFailure(code: "bad_output", message: "Unknown sense helper message: \(type)")
             }
         }
         throw CancellationError()
+    }
+
+    private func completed(_ request: SenseRequest, page: NativePage?, presented: Bool, view: SenseInteractiveView?,
+                           source: any SenseSourceProvider, isEvent: Bool, address: String?, wire: JSONValue,
+                           changed: SenseMaterial?, acted: JSONValue?, actFailure: SenseFailure?) async throws -> SenseOutcome {
+        if case .read = request, page == nil {
+            throw SenseFailure(code: "bad_output", message: "Sense read finished without a page.")
+        }
+        do {
+            if presented, record.status == .on, let registry = SensesHub.shared.registry,
+               let current = try await registry.sense(for: record.corner), current.status == .on,
+               current.id == record.id, current.version == record.version,
+               try registry.helperSelection(current) == selection {
+                try Task.checkCancellation()
+                var siteSource = isSite ? source as? DoorSource : nil
+                var place = isEvent ? address : sourceFile ?? sourceAddress
+                if isSite, let tab = wire.objectValue?["snapshot"]?.objectValue?["tabId"]?.strictInt64 {
+                    var input: [String: JSONValue] = [:]
+                    if let place, place.hasPrefix("{"), case .object(let retained)? = try? JSONValue.parse(Data(place.utf8)) {
+                        input = retained
+                    }
+                    input["tab_id"] = .int(tab)
+                    place = try JSONValue.object(input).serialize(pretty: false)
+                    siteSource = nil
+                }
+                await SenseNewsBoard.shared.present(view,
+                    route: .init(selection: selection, slot: slot, address: place, siteSource: siteSource))
+            }
+        } catch { return .failed(HelperSenseRunner.failure(error, provenance: SenseProvenance(record: record))) }
+        if case .read = request {
+            guard let page else { throw SenseFailure(code: "bad_output", message: "Sense read finished without a page.") }
+            return .page(page, SenseProvenance(record: record))
+        } else {
+            if changed == nil, case .act = request {
+                if let actFailure { return .failed(actFailure) }
+                guard let acted else {
+                    return .failed(SenseFailure(code: "no_action", message: "The sense performed no door action; no success receipt exists."))
+                }
+                return .acted(acted, SenseProvenance(record: record))
+            }
+            return .acted(.null, SenseProvenance(record: record))
+        }
     }
 
     private func cancel(_ id: Int) async {
@@ -457,9 +434,14 @@ actor SenseHelperProcess {
         case .acted(let result, _): receipt = result == .null ? .object(["status": .string("ok")]) : result
         case .page: receipt = .object(["status": .string("ok"), "read": .bool(true)])
         }
-        do { try AbilityStore(dataRoot: dataRoot).recordRun(id: record.id, version: record.candidateDigest ?? String(record.version), receipt: receipt,
-            nativeSense: record.status == .on && record.origin == .builtIn ? JSONValue.fromEncodable(record) : nil, turn: turn) }
-        catch {
+        do {
+            let uses = try AbilityStore(dataRoot: dataRoot).recordRun(id: record.id, version: record.candidateDigest ?? String(record.version),
+                receipt: receipt, nativeSense: record.status == .on && record.origin == .builtIn ? JSONValue.fromEncodable(record) : nil, turn: turn)
+            if case .page(let page, var provenance) = outcome {
+                provenance.counted(uses)
+                outcome = .page(page, provenance)
+            }
+        } catch {
             switch outcome {
             case .acted(let result, let provenance):
                 var fields: [String: JSONValue] = if case .object(let fields) = receipt { fields } else { ["result": result] }
@@ -469,7 +451,7 @@ actor SenseHelperProcess {
                 failure.message += " Accounting failed: " + error.localizedDescription
                 outcome = .failed(failure)
             case .page(let page, var provenance):
-                provenance.useCountUnconfirmed = true
+                provenance.counted(nil)
                 outcome = .page(page, provenance)
             }
         }
@@ -544,13 +526,12 @@ actor SenseHelperProcess {
                         guard case .object(var fields) = try JSONValue.parse(frame.header) else {
                             throw SenseFailure(code: "bad_output", message: "Sense helper sent a non-object message.")
                         }
-                        let needsPayload = ["app_read", "act", "state_get", "state_set", "state_delete", "state_list", "state_cas",
-                                            "publish", "present", "notify"].contains(fields["type"]?.stringValue ?? "")
+                        let needsPayload = fields["type"]?.stringValue.flatMap(SenseWire.Callback.init(rawValue:))?.needsPayload == true
                         guard frame.flags == (needsPayload ? 2 : 0) else {
                             throw SenseFailure(code: "bad_frame", message: "Unexpected sense attachment.")
                         }
                         if needsPayload {
-                            guard fields["id"] != nil, fields["callID"] != nil, frame.payload.count <= 2 * 1024 * 1024,
+                            guard fields["id"] != nil, fields["callID"] != nil, frame.payload.count <= SenseWire.callbackBytes,
                                   case .object(let body) = try JSONValue.parse(frame.payload),
                                   Set(fields.keys).isDisjoint(with: body.keys) else {
                                 throw SenseFailure(code: "bad_frame", message: "Invalid sense call payload.")
@@ -584,158 +565,6 @@ actor SenseHelperProcess {
         }
     }
 
-    private func service(_ fields: [String: JSONValue], source: any SenseSourceProvider, operation: SenseReadOperation,
-                         address boundAddress: String?, siteViewEvent: Bool, watching: Bool) async throws {
-        switch fields["type"] {
-        case .string("app_read"):
-            guard let apps else { throw SenseFailure(code: "unavailable", message: "App reading is not connected.") }
-            let targets = Dictionary((record.reach.apps ?? []).map { ($0, "read") }, uniquingKeysWith: { first, _ in first })
-            let value = try await apps(fields["args"] ?? .null, targets, operation)
-            try jsonReply(fields, type: "app_reply", value: value)
-        case .string("source_read"):
-            let corner = record.corner
-            guard fields["corner"] == .string(corner.key) else {
-                throw SenseFailure(code: "source_denied", message: "Sense source must stay in its declared corner.")
-            }
-            switch fields["address"] {
-            case nil, .null, .string: break
-            default: throw SenseFailure(code: "bad_output", message: "Sense source address must be a string or null.")
-            }
-            let address: String? = if !siteViewEvent, case .string(let value)? = fields["address"] { value } else { boundAddress }
-            if case .fileKind = record.corner, let address,
-               address != boundAddress, address != sourceFile,
-               address != sourceFile.map({ URL(fileURLWithPath: $0).absoluteString }) {
-                let path = URL(string: address).flatMap { $0.isFileURL ? $0.path : nil } ?? address
-                let candidate = URL(fileURLWithPath: path).standardizedFileURL.resolvingSymlinksInPath().path
-                guard path.hasPrefix("/"), record.reach.readPaths.contains(where: {
-                    let root = URL(fileURLWithPath: $0).standardizedFileURL.resolvingSymlinksInPath().path
-                    return NativeAgentWorkspaceRoot.relativePath(candidate, under: root) != nil
-                }) else {
-                    throw SenseFailure(code: "source_denied", message: "Sense source must stay at its requested file or declared read reach.")
-                }
-            }
-            let material = try await source.material(for: corner, address: address, operation: operation)
-            if watching, address == boundAddress, let requested = (source as? DoorSource)?.fileWatchAddress(dataRoot: dataRoot),
-               case .file(let path, _, _) = material, URL(fileURLWithPath: path).standardizedFileURL.path != requested {
-                throw SenseFailure(code: "source_denied", message: "The watched path must retain its requested address.")
-            }
-            let (wire, attachment) = try await Self.materialWire(material, dataRoot: dataRoot, source: source, watch: watching)
-            try Task.checkCancellation()
-            if let attachment { try reply(fields, type: "source_reply", value: wire, field: "material", attachment: attachment) }
-            else { try jsonReply(fields, type: "source_reply", value: wire) }
-        case .string(let type) where ["state_get", "state_set", "state_delete", "state_list", "state_cas"].contains(type):
-            let args: [JSONValue]
-            if type == "state_list" {
-                args = fields["prefix"].map { [$0] } ?? []
-            } else {
-                guard let key = fields["key"] else { throw SenseFailure(code: "bad_state", message: "Sense state requires a key.") }
-                if type == "state_cas" || type == "state_set" {
-                    guard let value = fields["value"] else { throw SenseFailure(code: "bad_state", message: "Sense state requires a JSON value.") }
-                    let options = fields["options"].map { [$0] } ?? []
-                    if type == "state_cas" {
-                        guard let expected = fields["expected"] else { throw SenseFailure(code: "bad_state", message: "Compare-and-swap requires an expected value.") }
-                        args = [key, expected, value] + options
-                    } else { args = [key, value] + options }
-                } else { args = [key] }
-            }
-            let call = try AbilityStore.NotebookCall(String(type.dropFirst("state_".count)), args, allowsDefaultEntry: false)
-            _ = try call.checkedWriteValue()
-            let value = try AbilityStore.withLock {
-                if call.writes, record.status != .draft {
-                    let registry = FileSenseRegistry(dataRoot: dataRoot)
-                    guard let current = try registry.presentationRecords().first(where: { $0.id == record.id }),
-                          current.status == .on, (try? registry.helperSelection(current)) == selection else {
-                        throw SenseFailure(code: "state_changed", message: "The notebook's sense was stopped or replaced.")
-                    }
-                }
-                return try AbilityStore.notebook(notebook, call: call)
-            }
-            try jsonReply(fields, type: "state_reply", value: value)
-        case .string("source_watch"):
-            guard record.mode == .live, fields["corner"] == .string(record.corner.key) else {
-                throw SenseFailure(code: "source_denied", message: "Only a live sense may subscribe to its declared corner.")
-            }
-            if observation == nil {
-                guard let provider = source as? any SenseSourceWatchingProvider else {
-                    throw SenseFailure(code: "unsupported", message: "Sense source does not provide live change events.")
-                }
-                let watchAddress = (source as? DoorSource)?.fileWatchAddress(dataRoot: dataRoot) ?? boundAddress
-                let changes = try await provider.changes(for: record.corner, address: watchAddress, operation: operation.observing())
-                let initialFileChange: SenseSourceChange?
-                if isFile {
-                    var iterator = changes.makeAsyncIterator()
-                    let first = await iterator.next(isolation: self)
-                    try Task.checkCancellation()
-                    guard let first else {
-                        throw fileWatchRefusal(.init(code: "source_unavailable", message: "The file observation ended before its first reading."),
-                            path: watchAddress)
-                    }
-                    switch first {
-                    case .unavailable(let failure): throw fileWatchRefusal(failure, path: watchAddress)
-                    case .changed(.file(let path, _, _), let reading?, _):
-                        sourceFile = path
-                        fileObservationEvents = reading.events
-                    case .absent(_, let events):
-                        sourceFile = watchAddress
-                        fileObservationEvents = events
-                    case .changed:
-                        throw fileWatchRefusal(.init(code: "source_unavailable", message: "The source supplied no checked file reading."),
-                            path: watchAddress)
-                    }
-                    initialFileChange = first
-                } else { initialFileChange = nil }
-                try Task.checkCancellation()
-                guard !stopped else { throw CancellationError() }
-                let appObservation: JSONValue?
-                if case .app = record.corner {
-                    appObservation = Self.appObservation(try await source.material(for: record.corner, address: sourceAddress,
-                        operation: operation.observing()))
-                } else { appObservation = nil }
-                try Task.checkCancellation()
-                guard !stopped else { throw CancellationError() }
-                if case .app = record.corner { lastAppObservation = appObservation }
-                observedSource = source
-                let generation = UUID()
-                observationGeneration = generation
-                observation = Task.detached(priority: .utility) { [weak self] in
-                    if let initialFileChange { await self?.receiveChange(initialFileChange, generation: generation, initial: true) }
-                    for await change in changes {
-                        guard !Task.isCancelled else { break }
-                        await self?.receiveChange(change, generation: generation)
-                    }
-                    await self?.observationEnded(generation)
-                }
-            }
-            try reply(fields, type: "source_reply", value: .bool(true), field: "subscribed")
-        default: break
-        }
-    }
-
-    private func boundPage(_ input: NativePage, material: JSONValue) throws -> NativePage {
-        var page = input
-        if record.status == .on && !record.verbsEnabled { for i in page.things.indices { page.things[i].verbs = [] } }
-        if let more = page.more, case .fileKind = record.corner, case .object(let material) = material,
-           case .string(let version)? = material["version"] {
-            let parts = more.split(separator: "?", maxSplits: 1, omittingEmptySubsequences: false)
-            guard var query = URLComponents(string: "?" + (parts.count == 2 ? String(parts[1]) : "")) else {
-                throw SenseFailure(code: "bad_output", message: "Sense file continuation has an invalid query.")
-            }
-            query.queryItems = (query.queryItems ?? []).filter { $0.name != "version" } + [URLQueryItem(name: "version", value: version)]
-            page.more = String(parts[0]) + "?" + (query.percentEncodedQuery ?? "")
-        }
-        return page
-    }
-
-    private func jsonReply(_ fields: [String: JSONValue], type: String, value: JSONValue) throws {
-        guard !stopped else { throw SenseFailure(code: "crashed", message: "Sense helper has stopped.") }
-        try transport.send(.object(["type": .string(type), "id": fields["id"] ?? .null, "callID": fields["callID"] ?? .null]),
-            flags: 2, payload: PlugFrame.json(value))
-    }
-
-    private func reject(_ fields: [String: JSONValue], type: String, error: Error) throws {
-        try reply(fields, type: type, value: .fromEncodable(SenseFailure(error, code: "bad_output")), field: "failure")
-    }
-
     func postNews(_ news: SenseNews, fromEntry: Bool = false) async throws {
         guard let registry = SensesHub.shared.registry else {
             throw SenseFailure(code: "source_unavailable", message: "Sense news registry is not installed.")
@@ -753,15 +582,9 @@ actor SenseHelperProcess {
         }
     }
 
-    private func send(_ message: JSONValue, attachment: Data? = nil) throws {
+    func send(_ message: JSONValue, attachment: Data? = nil) throws {
         guard !stopped else { throw SenseFailure(code: "crashed", message: "Sense helper has stopped.") }
         try transport.send(message, flags: attachment == nil ? 0 : 1, payload: attachment ?? Data())
-    }
-
-    private func reply(_ fields: [String: JSONValue], type: String, value: JSONValue, field: String = "value", attachment: Data? = nil) throws {
-        var response: [String: JSONValue] = ["type": .string(type), "id": fields["id"] ?? .null, field: value]
-        if let callID = fields["callID"] { response["callID"] = callID }
-        try send(.object(response), attachment: attachment)
     }
 
     private static func requestWire(_ request: SenseRequest) -> JSONValue {

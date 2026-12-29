@@ -7,7 +7,7 @@ extension iCloudSyncEngine {
 
     func checkMadePairing(_ pairing: String) throws {
         guard pairingFingerprint == pairing else {
-            throw SyncError.persistence("This iPhone was paired again while this was coming over. Open it again.")
+            throw SyncError.persistence("This \(PhoneDevice.name) was paired again while this was coming over. Open it again.")
         }
     }
 

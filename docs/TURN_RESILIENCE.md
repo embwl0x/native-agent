@@ -5,13 +5,22 @@ provider, the fitted request and the checkpoint.
 
 ## Turn-program failure
 
-`TurnProgram` tells program faults, helper faults, Stop and storage failures apart. Program and helper
-faults enter the [North Star recovery exception](NORTHSTAR.md#clause-2--no-theater-alive-means-real):
-recovery checks the selected source under the store lock, commits any replacement before use and rebuilds
-the turn from its log. A usable source selected meanwhile can win. Before stepping, a resume checks the
-saved log's opening message, row shapes and the event fields replay needs. Invalid replay rows, missing or
-unreadable required storage, failed recovery writes and exhausted sources stay failures. Optional hearing
-keeps its [boundary read](ANATOMY_OF_A_TURN.md#an-arrival-joins-a-running-turn).
+For a step or helper fault, `TurnProgram` applies the
+[recovery exception](NORTHSTAR.md#clause-2--no-theater-alive-means-real) under the store lock.
+
+1. Compare the installed digest with the failing source. A concurrent selection wins
+   if it has not failed this turn. A concurrent selection that already failed ends recovery.
+2. With the same source, a helper fault permits one fresh lease per source per turn.
+3. On a program fault or another helper failure, use the previous version if unfailed.
+   Otherwise choose the shipped seed if unfailed. Commit a replacement before replaying the log.
+
+`TurnProgram.Effect` binds a selection to its round and call. On journal replay a recorded model
+outcome consumes its request even if the replacement changed the note.
+
+Stop still cancels. Missing or unreadable required storage, failed writes and exhausted
+sources remain failures. Resume checks the saved opening, rows and required replay fields
+before stepping. [Optional hearing](ANATOMY_OF_A_TURN.md#an-arrival-joins-a-running-turn)
+has its own failure path.
 
 <a id="3-tool-dispatch-deadline"></a>
 
@@ -22,10 +31,14 @@ and a declared human wait pauses it. After 60 seconds of silence it asks the dep
 live. A human wait or a live dependency keeps the call open; confirmed death ends it when nothing reports
 life; no answer leaves it open with a notice and Stop.
 
-A declared time is a separate wall-clock bound: the admitted `timeout_seconds`, `timeout` or `wait_seconds`
-plus 30 seconds to settle. Its expiry, or confirmed death, cancels work under the [Stop law](STOP.md) and
-returns `execution: attempted`, `effects: unknown`. `TurnEngine` keeps the separate settlement task, and
-`TurnSettle` records a late result under the original dispatch identity: read it from the
+Each caller supplies its own input. `TurnEngine` and `AppDoorReentry` pass the resolved
+call, `ToolHost` the operation arguments. `CallBound.declaredSeconds` reads the first finite top-level `timeout_seconds` or `timeout`,
+clamped to 30–3,600 seconds. Otherwise it reads a finite `wait_seconds` clamped to 0–3,600.
+It adds 30 seconds for settlement. A timeout of 5 thus gives a 60-second outer bound,
+independent of the operation's own wait. Without a declaration it adds only the liveness
+watch. Expiry of a declared bound or confirmed death cancels work under the [Stop law](STOP.md) and
+returns `execution: attempted`, `effects: unknown`. `TurnEngine` keeps the settlement task.
+`TurnSettle` records late results under the original dispatch identity. Read them from the
 [record](EXPERIENCE.md#reading-the-agents-own-record) and reconcile an uncertain effect with its owner.
 
 <a id="4-provider-liveness"></a>
@@ -45,7 +58,7 @@ with each unanswered ask up to a minute, or the time the provider asked for when
 goes out before this Mac has a network. Before each remote attempt, including the first,
 `ProviderRecovery` waits for a path before the adapter prepares credentials or the request body.
 After a connection or retry wait, the request passes the current account’s holds again.
-That account receives the answer or refusal.
+Before sending, the admission identity applies. The answer or refusal belongs to the credential actually sent and its account.
 Loopback servers work offline. A one-shot check reports a missing path immediately.
 A network or proxy sign-in response (511 or 407) or a web page in place of a successful remote
 model response or token renewal gets connection advice and the same pacing. A page proves
@@ -94,7 +107,8 @@ reply has arrived. Once words or calls have, their owner decides what stands and
 helper's run keep the prose, a stem also runs its complete proposals, and a caller that wants one whole reply
 starts it over.
 
-Each ask writes its own `llm.call` receipt before the next one, a pre-decode failure and a cancellation included.
+Each ask records `llm.call` before the next, even on cancellation or decode failure.
+Failures give the redacted reason or say which provider and model gave none.
 A request that never left this Mac (the host could not be found or connected to, or this Mac was not connected)
 writes none and counts as no attempt against a token budget; one the provider answered with a redirect was sent.
 Each wait is in the trace as `provider.reconnecting` with the cause and the number of the ask that follows, and the
@@ -112,7 +126,8 @@ terminal read the same count. Emptiness is judged on the provider's raw text: on
 
 **A malformed reply.** Non-empty text with no answer or call in it, a placeholder or tool-call markup alone, is
 malformed whatever silence the call admits: the first such round is a format correction, a repeat fails as a malformed
-response, and it teaches no closing outcome.
+response, and it teaches no closing outcome. Across restart or provider change the journal preserves
+the answer request and correction streak. Saved starts or receipts establish earlier tool work.
 
 **A draft too large.** An unfinished structured tool input or open text call past the
 [draft budget](ANATOMY_OF_A_TURN.md#5-the-model-answers-or-requests-a-tool) ends that round before dispatch. The first
@@ -130,11 +145,8 @@ calls from that attempt.
 
 ## Conversation tail and result pointers
 
-Two limits hold a request. The input budget is the smaller of 200,000 tokens and the physical allowance (model window
-minus response allowance). [History fitting](conversation-context-history.md#the-conversation-is-held) measures used
-result replacements first. If history must move, each checkpoint gets the whole results first.
-A warm append keeps both when reading the prefix costs less than rebuilding what would survive.
-The physical allowance decides refusal. When the exact
+[History fitting](conversation-context-history.md#the-conversation-is-held) owns both budgets
+and the decision to release history. Only the physical limit decides refusal. When the exact
 [prepared request](ANATOMY_OF_A_TURN.md#measuring-the-work-before-the-model) would pass it, `TurnToolResultPointers` lets
 the model's kept thoughts go, then puts handles in place of kept results (`ProviderToolResultPage`), oldest first, then
 releases the oldest pictures. A request that still does not fit fails visibly.
@@ -143,10 +155,12 @@ releases the oldest pictures. A request that still does not fit fails visibly.
 
 ## Process continuation
 
-`TurnCheckpointWriter` saves accepted work, the admitted model route, current conversation state, started effect
-identities, the [job IDs still outstanding](EXPERIENCE.md#a-result-notice-is-for-a-result) and the turn-program journal.
-A thought of the agent's own that had no delivery route resumes with none;
-every other turn resumes as saved.
+A successful `TurnCheckpointWriter` save preserves accepted work, route, journal, planned receipt
+identities and [outstanding jobs](EXPERIENCE.md#a-result-notice-is-for-a-result). A failed save
+records `turn.checkpoint_failed` with its redacted cause. Ordinary work continues, but that progress
+may be missing on disk. A live provider change carries it in memory.
+[Joined arrivals](ANATOMY_OF_A_TURN.md#an-arrival-joins-a-running-turn) require confirmed capture.
+A thought without a delivery route resumes with none.
 
 **Which turns resume.** `AbandonedTurnReconciler` looks at every kept checkpoint and every accepted turn without a terminal:
 
@@ -166,9 +180,9 @@ A cut-off turn whose checkpoint is still held is [a fault](EXPERIENCE.md#a-fault
 `turn.reconcile` as its remedy. Orphaned session state expires only after a checked scan finds no remaining checkpoints.
 
 **How one resumes.** `TurnContinuationRuntime` enters `TurnAdmission` and hands replay to `TurnRunner`; a helper's turn
-enters through `BotRunner`. A saved reply can satisfy recovery without another provider call. The checkpoint's provider,
-model, Think level and service tier are used, through the same routing check a live turn passes, and an inadmissible route
-fails with the routing reason. Google and DeepSeek also check the request's API key at dispatch. Replaying the program's
+enters through `BotRunner`. A saved reply can satisfy recovery without another provider call.
+Recovery keeps the recorded `TerminalReason`. An older wait without one stays unspecified. The saved provider,
+model, Think level and tier pass the live routing check or fail with its reason. Google and DeepSeek also check the request's API key at dispatch. Replaying the program's
 events rebuilds its state; a regeneration keeps its saved question and answer row IDs, and a thought its recorded care wakes.
 `TurnEngine` requires the execution-time `ranCall` identity on a saved tool receipt.
 The receipt keeps the tool name even if the redacted arguments exceed 4,000 characters or their encoded form still
@@ -178,10 +192,11 @@ A saved reply selection is restored in its place when its kept copy still matche
 made, when the file is still among the generated images. Any other goes through the attachment fence again and carries no
 turn-image provenance.
 
-**What the agent is told.** The resumed conversation shows saved calls and their results in order, in the serving
-provider's live format. The program gets a `resumed` event and can decide about work that never started. The restart
-observation names landed actions from the catalog, those inside a batch or script included (an unverifiable name reads
-"an unlisted action"), then up to three unresolved calls since the last resume, newest first, each with the tool and up to
+**What the agent is told.** In the serving provider’s format, matched calls and results return at their
+starts, readings at arrival and speech at its logged cuts. Unmatched receipts lead in transcript order.
+The program gets `resumed` to decide unstarted work. The final restart observation names landed
+catalog actions, including those in batches and scripts (an unverifiable name reads
+"an unlisted action"), then up to three unresolved calls across restarts, newest first, each with the tool and up to
 400 characters of redacted input. Start times come from the `tool.dispatch` begin, or from the checkpoint and are then
 labeled as logged; elapsed time names its endpoint. An interruption receipt can leave a step's effect unknown, and a
 missing receipt proves neither continued execution nor a cause: inspect the affected state before repeating the call.
@@ -204,7 +219,7 @@ readers ahead of their offers. A journal entry alone still needs delivery. An ol
 visibility field binds by run when the conversation holds the input.
 
 **When a checkpoint goes.** Structured settlement retires it after the reply is settled and the terminal is durable; one
-with prose goes only when that reply is confirmed saved. `TurnRunner` saves `deliveryPending` before writing a completed or
+with prose goes only when that reply is confirmed saved. `TurnRunner` attempts to save `deliveryPending` before writing a completed or
 waiting terminal whose reply Telegram, Slack or iOS can deliver again; that delivery owner retires it at a settled route
 verdict, an unconfirmed send it has given up included, and iOS on CloudKit transport acceptance. When the verdict settles an
 [Experience obligation](EXPERIENCE.md#delivery-and-face), retirement waits for that commit. `turn.checkpoint_retired` is

@@ -15,6 +15,7 @@ struct ContactReadingSource: Equatable, Sendable {
     var issue: String?
     var working: Set<String>
     var heldAnswers: Set<String>
+    var jobs: [AgentContactThreadLine] = []
     var row: MobileAgentRow? = nil
 }
 

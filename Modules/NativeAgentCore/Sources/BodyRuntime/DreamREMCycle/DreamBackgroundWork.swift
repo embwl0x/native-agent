@@ -358,18 +358,20 @@ public enum DreamBackgroundWork {
                 throw PersistenceCoreError.ioFailure("\(kind) receipt has no saved identity")
             }
             let substrate = await runtime.substrateForIntegration()
+            let failures: Int64?
             if kind == DreamPendingWork.lessonReceiptKind {
                 guard case .int(let failed)? = payload.objectValue?["failed"], failed >= 0 else {
                     throw PersistenceCoreError.ioFailure("dream lesson receipt has no valid failed count")
                 }
-                try await substrate.recordReceiptChecked(kind: kind, payload: payload, id: id, mindEpoch: epoch)
+                failures = failed
+            } else { failures = nil }
+            try await substrate.recordReceiptChecked(kind: kind, payload: payload, id: id, mindEpoch: epoch)
+            if let failed = failures {
                 let traceID = id.uuidString.lowercased()
                 try await TurnTraceBus.shared.deliverOnce(TurnTraceEvent(
                     kind: kind, title: "Learned from surprise", status: failed == 0 ? "ok" : "failed",
                     payload: payload, id: traceID, createdAt: NativeTimestampFormat.fractionalZulu(Date()), turn: nil),
                     transitionId: kind + ":" + traceID)
-            } else {
-                try await substrate.recordReceiptChecked(kind: kind, payload: payload, id: id)
             }
         }
     }

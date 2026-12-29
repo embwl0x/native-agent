@@ -22,9 +22,9 @@ enum TranscriptMetrics {
 
 enum TranscriptInk {
     static var userBubble: NSColor { NSColor(NativeAgentShell.softFill) }
-    static var codeFill: NSColor { QuietCard.nsFill }
+    static let codeFill = QuietCard.nsFill
     static var trouble: NSColor { TranscriptLook.Mac.troubleInk }
-    static var hairline: NSColor { NSColor(NativeAgentShell.hairline) }
+    static let hairline = NSColor(NativeAgentShell.hairline).unblended
     private static var increasedContrast: Bool { NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast }
     static var contrastRim: NSColor? { increasedContrast ? rim : nil }
     static var rim: NSColor { QuietCard.nsRim(increasedContrast: increasedContrast) }

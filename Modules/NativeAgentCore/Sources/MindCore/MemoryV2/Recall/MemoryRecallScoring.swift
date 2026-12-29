@@ -46,10 +46,6 @@ public enum MemoryRecallScoring {
         metadata?.objectValue?["kind"]?.nonemptyString
     }
 
-    static func isExplicitCorrection(_ metadata: JSONValue?) -> Bool {
-        kind(of: metadata) == "correction"
-    }
-
     public static func isCorrection(_ record: MemoryRecord, tags: [String]) -> Bool {
         if record.memoryKind?.lowercased() == "correction" || tags.contains("correction") { return true }
         let metadata: [String: JSONValue]
@@ -89,7 +85,7 @@ public enum MemoryRecallScoring {
         init(_ memory: StoredMemory) {
             let heard = MemoryRecallScoring.heard(in: memory.evidence)
             let person = MemoryPersonNames(MemoryPersonNames.read(metadata: memory.metadata, evidence: memory.evidence, text: memory.content))
-            let tokens = memoryTokens(memory.content)
+            let tokens = memoryTokens(memory.wording)
             var counts = Dictionary(uniqueKeysWithValues: lexicalContentTerms(heard).map { ($0, 0) })
             for token in tokens { counts[token, default: 0] += 1 }
             for name in person.terms { counts[name] = 1 }

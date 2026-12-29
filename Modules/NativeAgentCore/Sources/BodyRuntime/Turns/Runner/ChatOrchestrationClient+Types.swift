@@ -51,6 +51,11 @@ public struct ChatResponse: Sendable, Codable, Equatable {
             && attachments?.isEmpty != false
     }
 
+    var hasCompletedReport: Bool {
+        terminalState == .completed && (attachments?.isEmpty == false ||
+            Self.answerOnly(output, workingCommentaryCharacters: workingCommentaryCharacters).contains { !$0.isWhitespace })
+    }
+
     public static func answerOnly(_ reply: String, workingCommentaryCharacters: Int?) -> String {
         guard let cut = workingCommentaryCharacters else { return reply }
         guard cut >= 0, cut <= reply.count else { return "" }

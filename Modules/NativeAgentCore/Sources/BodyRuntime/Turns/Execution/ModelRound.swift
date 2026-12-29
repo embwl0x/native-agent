@@ -11,6 +11,7 @@ final class ModelRound: ModelRoundKernel.Stream {
     var toolBoundaryReason: LLMToolBoundaryReason?
     var arrivalCut = false
     var readings: [ResultReading] = []
+    var sheetsShown: Set<String> = []
     var workShown: [AgentScreen.WorkRow] = []
     var expansionPageReceipts: Set<String> = []
     var deliveredReminders: [TurnStem.Reminder] = []

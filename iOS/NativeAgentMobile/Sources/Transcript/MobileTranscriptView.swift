@@ -3,7 +3,7 @@ import Observation
 import SwiftUI
 import UIKit
 
-// Blueprint: | `MobileTranscriptView.swift` | The phone's conversation as one selectable document: the text view, its host handle and actions, the Inbox rows its cards show, and the bar below it, given what it draws once |
+// Blueprint: | `MobileTranscriptView.swift` | The phone's conversation as one selectable document: the text view, drawn half a screen above what shows, its host handle and actions, the Inbox rows its cards show, and the bar below it, given what it draws once |
 
 struct MobileTranscriptView: UIViewRepresentable {
     let input: MobileTranscriptInput
@@ -21,8 +21,10 @@ struct MobileTranscriptView: UIViewRepresentable {
     }
 
     func updateUIView(_ view: MobileTranscriptTextView, context: Context) {
-        context.coordinator.update(input, width: width, bottomInset: bottomInset, environment: context.environment, actions: actions,
-                                   handle: handle)
+        context.coordinator.together {
+            context.coordinator.update(input, width: width, bottomInset: bottomInset, environment: context.environment, actions: actions,
+                                       handle: handle)
+        }
     }
 
     static func dismantleUIView(_ view: MobileTranscriptTextView, coordinator: MobileTranscriptController) {
@@ -66,7 +68,18 @@ struct MobileTranscriptBottomBar<Content: View>: UIViewControllerRepresentable {
 
 @MainActor @Observable
 final class MobileTranscriptHandle {
+    @ObservationIgnored var shownOperation: (session: String, act: MessageViewpoint.Operation)?
     var isAtEnd = true
+
+    var viewpoint: MessageViewpoint? {
+        guard uncovered, let reader = controller, reader.isPainted, let session = reader.sessionKey,
+              session == ChatStore.shared.shownConversation else { return nil }
+        let open = shownOperation?.session == session ? shownOperation?.act : nil
+        return reader.viewpoint(in: session, operation: open) { id in
+            guard let row = reader.messages[id], row.role == .assistant, row.isWhole else { return nil }
+            return row.savedID.map { ($0, row.text) }
+        }
+    }
     var sharedWords: String?
     var uncovered: Bool { sharedWords == nil && PhoneRoom.shared.covering == nil && !PhoneRoom.shared.isDrawerOpen }
     var roomHeight: CGFloat = 0
@@ -185,6 +198,7 @@ final class MobileTranscriptHandle {
     }
 
     func endSeek() {
+        controller?.cancelDestination()
         if owesStanding, let missing, let session = stood?.session {
             ConversationShelf.shared.stopLooking(for: missing.message, in: session)
         }
@@ -244,6 +258,15 @@ struct MobileTranscriptActions {
 
 final class MobileTranscriptTextView: UITextView {
     weak var controller: MobileTranscriptController?
+    var drawnAbove: CGFloat { bounds.height / 2 }
+
+    @available(iOS 27.0, *)
+    override func viewportBounds(for textViewportLayoutController: NSTextViewportLayoutController) -> CGRect {
+        var seen = super.viewportBounds(for: textViewportLayoutController)
+        seen.origin.y -= drawnAbove
+        seen.size.height += drawnAbove
+        return seen
+    }
 
     override func layoutSubviews() {
         super.layoutSubviews()
@@ -262,8 +285,9 @@ final class MobileTranscriptTextView: UITextView {
     }
 
     override func copy(_ sender: Any?) {
-        guard let controller, controller.hasPendingDocumentCommand else { copySelection(); return }
-        controller.withWholeDocument { [weak self] in self?.copySelection() }
+        controller?.rowWindow.copy = nil
+        guard let controller, controller.rowWindow.selection != nil else { copySelection(); return }
+        controller.rowWindow.copy = { [weak self] in self?.copySelection() }
     }
 
     private func copySelection() {
@@ -273,7 +297,11 @@ final class MobileTranscriptTextView: UITextView {
 
     override func selectAll(_ sender: Any?) {
         guard let controller else { super.selectAll(sender); return }
-        controller.withWholeDocument { [weak self] in self?.selectEverything() }
+        controller.readerTookOver()
+        controller.rowWindow.cancelSelection()
+        if controller.documentComplete { return selectEverything() }
+        controller.rowWindow.selection = { [weak self] in self?.selectEverything() }
+        controller.withWholeDocument()
     }
 
     private func selectEverything() { super.selectAll(nil) }

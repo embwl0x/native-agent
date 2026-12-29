@@ -1,3 +1,4 @@
+// Blueprint: | `xml.js` | XML parsing and entity decoding |
 // Small namespace-aware-enough reader for OOXML / EPUB, not a browser DOM.
 var SenseXML = (() => {
     const fail = NativeKit.fail;

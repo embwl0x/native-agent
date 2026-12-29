@@ -33,7 +33,7 @@ extension TurnEngine {
     }
 }
 
-private enum ModelReceipt {
+enum ModelReceipt {
     static func settled(_ fields: [String: JSONValue]) -> Bool {
         let receipt = JSONValue.object(fields), reply = ToolResult(receipt), body = fields["result"]?.objectValue ?? [:]
         guard reply.outcome == .succeeded, !reply.isOpen,
@@ -184,6 +184,10 @@ private enum ModelReceipt {
         let clean = settled(receipt)
         let rows = Rows(calls, changed: receipt["changed"], said: [returned, receipt["log"] ?? .null], numbered: !clean)
         var fields = receipt
+        if var sheet = returned.objectValue, (sheet["read_mode"] ?? sheet["result"]?.objectValue?["read_mode"]) == .string("sheet") {
+            FileActions.present(&sheet, action: "files.read")
+            fields["returned"] = .object(sheet)
+        }
         for key in ToolResult.answeredReceiptFields.union(["calls", "landed", "observations", "side_effects_not_observed"]) { fields[key] = nil }
         if clean {
             for key in ToolResult.doorReceiptFields.union(["status", "effects"]) { fields[key] = nil }

@@ -9,7 +9,7 @@ enum ShellArgs: DoorArgs {
     static let cmdField = DoorFieldDescriptor.string("cmd", "Command line passed with -c.")
     static let cwdField = DoorFieldDescriptor.string("cwd", "Folder or project://Name. Relative paths start in the workspace. Protected paths stay denied.")
     static let timeoutSecondsField = DoorFieldDescriptor.int("timeout_seconds", "Chat waits up to \(BodyCommands.chatWait)s. Scripts wait 1–600s (default 120). Work continues.")
-    static let runField = DoorFieldDescriptor.string("run_id", "Read live output in this conversation.")
+    static let runField = DoorFieldDescriptor.string("run_id", "Live output or recent ending here.")
     static let stopField = DoorFieldDescriptor.bool("stop", "Stop this run.")
     static let doorFields = [cmdField, cwdField, timeoutSecondsField, runField, stopField]
     static let parameters: [DoorActionArguments.Field] = [

@@ -16,8 +16,7 @@ extension ApprovalInbox {
               !sessionID.contains("/"), !sessionID.contains("\\") else {
             throw ApprovalInboxError.malformedResponse("invalid receipt session")
         }
-        let path = root.appendingPathComponent("chat/messages")
-            .appendingPathComponent("\(sessionID).jsonl")
+        let path = DataRootPaths.liveTranscript(sessionID, in: root)
         try await ContactThread.upsertApprovalReceipt(at: path, approvalID: approvalID, recoveredAt: recoveredAt) { priorObject in
             let now = NativeTimestampFormat.plainZulu(Date())
             let inputJSON = try JSONValue.object([

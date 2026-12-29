@@ -26,17 +26,19 @@ extension NativeAgentNotificationActions.Response {
 final class BannerReplies {
     static let shared = BannerReplies()
     private static let key = "notificationReplies"
-    private var handing: Task<[UUID: any Error], Never>?
+    private var handing: Task<[UUID: any Error], Error>?
 
-    func take(_ reply: BannerReply, once ready: @MainActor () async throws -> Void = {}) async {
-        keep(reply)
-        await go(reply, once: ready)
+    @discardableResult
+    func take(_ reply: BannerReply, from action: NativeAgentNotificationActions.Response) throws -> Task<Void, Never> {
+        try store(reply, at: reply.id)
+        return Task { await go(reply, from: action) }
     }
 
-    func go(_ reply: BannerReply, once ready: @MainActor () async throws -> Void) async {
+    private func go(_ reply: BannerReply, from action: NativeAgentNotificationActions.Response) async {
+        await NativeAgentNotificationActions.noteOpened(action)
         do {
-            try await ready()
-            if let failure = await hand()[reply.id] { throw failure }
+            try await ApplicationLifetime.shared.prepare(quietly: true)
+            if let failure = try await hand()[reply.id] { throw failure }
         } catch {
             let reason = error is CancellationError ? "" : error.localizedDescription + " "
             NativeAgentNotifications.post(title: "Your reply is waiting", body: reason + "I kept it, and it goes as soon as our chat is up.",
@@ -45,33 +47,33 @@ final class BannerReplies {
     }
 
     @discardableResult
-    func hand() async -> [UUID: any Error] {
+    func hand() async throws -> [UUID: any Error] {
         let earlier = handing
         let now = Task {
-            _ = await earlier?.value
+            _ = await earlier?.result
             var failures: [UUID: any Error] = [:]
-            for reply in kept() {
+            for reply in try kept() {
                 do { try await land(reply) } catch { failures[reply.id] = error }
             }
             return failures
         }
         handing = now
-        return await now.value
+        return try await now.value
     }
 
     private func land(_ kept: BannerReply) async throws {
         guard let engine = ApplicationLifetime.shared.appModel?.engine else { throw CancellationError() }
         var reply = kept
         guard NativeAgentChatSessionID.normalizedPathComponent(reply.session) == reply.session else {
-            return refuse(reply, because: "I couldn’t identify the conversation this came from.")
+            return try refuse(reply, because: "I couldn’t identify the conversation this came from.")
         }
         let place = try await engine.transcripts.readSessionIdentity(reply.session)
         if place != nil, try await engine.transcripts.savedMessage(reply.id.uuidString, in: reply.session) != nil {
-            return letGo(reply.id)
+            return try letGo(reply.id)
         }
         let startsChat = reply.alert.session == nil && reply.alert.message.isEmpty && reply.session == reply.id.uuidString
         guard place?.archived != true, place != nil || startsChat else {
-            return refuse(reply, because: "The conversation this came from is archived or gone.")
+            return try refuse(reply, because: "The conversation this came from is archived or gone.")
         }
         try await AppDelegate.windowStands()
         if place == nil {
@@ -80,39 +82,58 @@ final class BannerReplies {
         }
         if let refusal = try await AppDelegate.carry(reply) {
             reply.refused = refusal.message
-            keep(reply)
+            try store(reply, at: reply.id)
             NativeAgentNotifications.post(title: "Your reply didn't go",
                 body: refusal.message + " It's in the conversation, where you can send it again.",
                 userInfo: [NativeAgentNotificationActions.sessionKey: reply.session])
-        } else if reply.refused == nil { letGo(reply.id) }
+        } else if reply.refused == nil { try letGo(reply.id) }
     }
 
-    private func refuse(_ kept: BannerReply, because reason: String) {
+    private func refuse(_ kept: BannerReply, because reason: String) throws {
         guard kept.refused != reason else { return }
         var reply = kept
         reply.refused = reason
-        keep(reply)
+        try store(reply, at: reply.id)
         NativeAgentNotifications.post(title: "Your reply didn’t go", body: reason + " I kept your reply unsent on this Mac.")
     }
 
-    func letGo(_ id: UUID) { saved[id.uuidString] = nil }
+    func letGo(_ id: UUID) throws { try store(nil, at: id) }
 
-    private var saved: [String: Data] {
-        get { UserDefaults.standard.dictionary(forKey: Self.key) as? [String: Data] ?? [:] }
-        set { UserDefaults.standard.set(newValue, forKey: Self.key) }
+    private func store(_ reply: BannerReply?, at id: UUID) throws {
+        let key = id.uuidString, defaults = UserDefaults.standard
+        var rows = try saved()
+        var next = reply
+        if let reply, let prior = rows[key] {
+            let held = try decode(prior, at: key)
+            guard held.session == reply.session, held.text == reply.text, held.alert == reply.alert else { throw CocoaError(.fileReadCorruptFile) }
+            if reply.refused == nil { next = held }
+        } else if reply?.refused != nil { return }
+        let data = try next.map { try JSONEncoder().encode($0) }
+        rows[key] = data
+        defaults.set(rows, forKey: Self.key)
+        guard defaults.synchronize(), let written = defaults.dictionary(forKey: Self.key),
+              data == nil ? written[key] == nil : written[key] as? Data == data else { throw CocoaError(.fileWriteUnknown) }
     }
 
-    private func kept() -> [BannerReply] {
-        saved.compactMap { id, row in
-            do { return try JSONDecoder().decode(BannerReply.self, from: row) } catch {
+    private func saved() throws -> [String: Any] {
+        guard let raw = UserDefaults.standard.object(forKey: Self.key) else { return [:] }
+        guard let rows = raw as? [String: Any] else { throw CocoaError(.fileReadCorruptFile) }
+        return rows
+    }
+
+    private func decode(_ row: Any, at key: String) throws -> BannerReply {
+        guard let data = row as? Data else { throw CocoaError(.fileReadCorruptFile) }
+        let reply = try JSONDecoder().decode(BannerReply.self, from: data)
+        guard key == reply.id.uuidString else { throw CocoaError(.fileReadCorruptFile) }
+        return reply
+    }
+
+    private func kept() throws -> [BannerReply] {
+        try saved().compactMap { id, row -> BannerReply? in
+            do { return try decode(row, at: id) } catch {
                 ModuleLog.app("[notification] a kept reply could not be read: %@ %@", id, error.localizedDescription)
                 return nil
             }
         }.sorted { $0.at < $1.at }
-    }
-
-    func keep(_ reply: BannerReply) {
-        do { saved[reply.id.uuidString] = try JSONEncoder().encode(reply) }
-        catch { ModuleLog.app("[notification] a reply could not be written: %@", error.localizedDescription) }
     }
 }

@@ -148,12 +148,13 @@ public final class AnthropicOAuthTransport: HTTPProviderProfile {
         }
         req.setValue("text/event-stream", forHTTPHeaderField: "Accept")
 
+        let descriptor = FirstPartyModelCatalog.descriptor(for: model, providerID: providerId, dataRoot: catalogRoot)
         let (made, thread) = try Self.makeMessagesRequestBody(
             messages: messages,
             system: system,
             coercedModel: model,
-            maxTokens: try requestOutputTokens(model: model, call: call),
-            call: call, dataRoot: catalogRoot
+            maxTokens: try FirstPartyExecutionControls.maxOutputTokens(model: model, providerID: providerId, descriptor: descriptor),
+            call: call, descriptor: descriptor
         )
         var body = made
         try Self.markStandingMemories(&body, call: call)
@@ -163,7 +164,7 @@ public final class AnthropicOAuthTransport: HTTPProviderProfile {
 
         return AnthropicMessagesWire(request: req, profile: self, model: model, call: call,
             payload: .markers(substitutedFrom: substitutedFrom, endsCalls: system?.contains(Self.textToolProtocolHeader) == true),
-            thread: thread, cacheMarkers: Self.cacheMarkers(in: body))
+            thread: thread, cacheMarkers: Self.cacheMarkers(in: body), owner: requestAccount.owner)
     }
 
 

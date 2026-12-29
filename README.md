@@ -14,8 +14,8 @@ between conversations.
   and brings up what matters.
 - **It is where you are.** The same agent and the same conversation, on your Mac, your iPhone,
   Telegram and Slack.
-- **It is yours.** Its memory is kept on your Mac. What it thinks about goes to the
-  account you choose, and nowhere else unless you connect it. [Privacy](PRIVACY.md)
+- **It is yours.** Your agent keeps memories on your Mac. You choose the provider
+  that receives requests. [Privacy](PRIVACY.md)
 
 ## Get started
 
@@ -26,16 +26,14 @@ to a Chat model. Provider charges can apply, including for work while you’re a
 1. [Download NativeAgent for Mac](https://github.com/embwl0x/native-agent/releases/latest).
    Open the disk image, open NativeAgent and choose **Move to Applications**.
 2. Sign in, check the names and choose **Start**. You can also sign in later in Chat.
-3. To add an [iPhone or iPad](https://apps.apple.com/app/id6795542051), use **0.6.31 on both devices**.
-   You need iOS 26 or iPadOS 26 or later and the same Apple Account in iCloud.
+3. To add an [iPhone or iPad](https://apps.apple.com/app/id6795542051), you need
+   iOS 26 or iPadOS 26 or later and the same Apple Account in iCloud.
    Keep the Mac awake and online with NativeAgent open for replies and actions.
 
-**Coming from 0.6.30?** Choose **NativeAgent → Check for updates…** on the Mac
-and update the companion separately in the App Store. [What’s new in 0.6.31](docs/release-notes/0.6.31.md)
+With iCloud Drive on, your Mac saves [a backup each month](PRIVACY.md#monthly-copies-in-icloud-drive) there.
+[Chat sync can start before you choose Pair](docs/ios-device-pairing.md#connect).
 
-The agent keeps chats and memories on your Mac. Requests go to your chosen provider.
-With iCloud Drive on, daily copies go there. Pairing also shares conversations through iCloud.
-
+[What’s new and how to update](docs/release-notes/0.6.35.md) ·
 [Getting started](docs/GETTING_STARTED.md) · [Pair with the Mac](docs/ios-device-pairing.md) ·
 [Privacy](PRIVACY.md) · [Support](SUPPORT.md)
 

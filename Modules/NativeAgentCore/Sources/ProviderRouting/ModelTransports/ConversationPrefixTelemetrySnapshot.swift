@@ -2,7 +2,7 @@ import Foundation
 import NativeAgentCore
 import PersistenceCore
 import SenseCore
-// Blueprint: | `ConversationPrefixTelemetrySnapshot.swift` | Conversation prefix measurements and the message digests Doctor compares |
+// Blueprint: | `ConversationPrefixTelemetrySnapshot.swift` | Conversation prefix measurements, with the message digests the sent request is fingerprinted from |
 
 public struct ConversationPrefixTelemetrySnapshot: Sendable, Equatable {
     public let shapeVersion: String
@@ -55,7 +55,6 @@ public struct ConversationPrefixTelemetrySnapshot: Sendable, Equatable {
             "volatileDelivery": .string(volatileDelivery),
             "historyContextWindow": .string(historyContextWindow),
             "messageCount": .int(Int64(messageCount)),
-            "prefixMessageDigests": .array(prefixMessageDigests.map { .string($0) }),
         ]
         if !stablePrefixFingerprintSHA256.isEmpty {
             out["component.stablePrefixSHA256"] = .string(stablePrefixFingerprintSHA256)

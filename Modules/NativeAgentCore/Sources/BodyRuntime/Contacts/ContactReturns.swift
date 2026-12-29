@@ -16,6 +16,9 @@ actor ContactReturns {
         var happening = happening
         let conversations = try SessionConversation(dataRoot: dataRoot, includingArchived: true)
         if conversations.isHelper(happening.route) { happening.route = nil }
+        if happening.route == nil || WorkConversation.handle(happening.route) != nil || conversations.kind(happening.route) == .agent {
+            happening.reply = nil
+        }
         if deliveryReceipt {
             let kind = conversations.kind(happening.route)
             if kind == nil || kind == .agent { happening.route = nil }

@@ -10,7 +10,7 @@ public struct SystemActivityClock: Sendable {
 
     public func monotonicNow() -> Double {
         var timebase = mach_timebase_info_data_t()
-        mach_timebase_info(&timebase)
+        unsafe mach_timebase_info(&timebase)
         let ticks = mach_absolute_time()
         return Double(ticks) * Double(timebase.numer) / Double(timebase.denom) / 1_000_000_000.0
     }

@@ -67,10 +67,7 @@ extension TurnRunner {
             dataRoot: dataRoot,
             turn: turn
         )
-        let path = dataRoot
-            .appendingPathComponent("chat", isDirectory: true)
-            .appendingPathComponent("messages", isDirectory: true)
-            .appendingPathComponent("\(safeSessionId).jsonl")
+        let path = DataRootPaths.liveTranscript(safeSessionId, in: dataRoot)
         let messageId = UUID().uuidString
         let persistedAt = clock()
         let createdAt = NativeTimestampFormat.fractionalZulu(persistedAt)
@@ -103,24 +100,13 @@ extension TurnRunner {
                         : askTakenBack ? ChatTranscriptToolMessageKind.approvalTakenBack : ChatTranscriptToolMessageKind.approvalPending
             ),
             "toolName": .string(toolName),
-            "toolInvocationId": .string(invocationID),
+            CrossedMessage.invocation: .string(invocationID),
             "inputJSON": .string(safeInputJSON),
             "resultSummary": .string(safeResultSummary),
             "ok": .bool(ok),
             "envelope": origin.persistedMetadata(),
         ]
-        let ranInput = ChatSecretRedactor.redactValue(
-            MacInjectionArgRedaction.redactedPayload(tool: ranTool, payload: .object(ranCall.input), turn: turn))
-        let encodedInput = try ranInput.serialize(pretty: false)
-        let savedInput: JSONValue
-        if encodedInput.count > Self.persistedToolInputMaximumCharacters {
-            savedInput = .object(["_transcript_input": .string("Tool input truncated in transcript.")])
-        } else if ChatSecretRedactor.redactText(encodedInput) != encodedInput {
-            savedInput = .object(["_transcript_input": .string("Tool input redacted in transcript.")])
-        } else {
-            savedInput = ranInput
-        }
-        metadata["ranCall"] = .object(["tool": .string(ranTool), "input": savedInput])
+        metadata["ranCall"] = try savedCall(ranTool, input: ranCall.input, turn: turn)
         let generated = ChatGeneratedImageArtifacts.generatedImages(ranTool, ranCall.input, originalResult)
         if !generated.isEmpty { metadata["generatedImages"] = .array(generated) }
         let shown = StepSights.shown(turn: turn, step: invocationID, tool: ranTool, input: ranCall.input,
@@ -147,26 +133,14 @@ extension TurnRunner {
             evidence = .object(ChatTranscriptEvidenceRendering.restoringReceiptBoundaries(fields))
         }
         metadata["receiptEvidence"] = evidence
+        metadata[CrossedMessage.trace] = .string(turn.id)
+        let crossed = ReceiptSteps.crossed(tool: toolName, input: redactedInput.objectValue ?? [:], result: safeResult.objectValue ?? [:],
+                                           steps: steps, invocation: invocationID, turn: turn)
+        metadata[CrossedMessage.act] = try crossed.map { try JSONValue.fromEncodable($0) }
         if let raisedInteraction {
-            metadata["choiceSubject"] = try requestedInteraction.flatMap { try Self.choiceSubject($0) }
-            var stamped = raisedInteraction
-            if stamped.continuation == nil {
-                let inputJSON = try input.serialize(pretty: false)
-                let exactArguments = safeInputJSON == inputJSON ? inputJSON : nil
-                stamped.continuation = try InlineInteraction.Continuation.stamped(
-                    for: stamped, sessionID: sessionId, originRunId: runId,
-                    toolName: toolName,
-                    toolArgumentsJSON: ranTool == InlineInteractionWire.toolName
-                        ? nil
-                        : exactArguments,
-                    mode: ranTool == InlineInteractionWire.toolName
-                        ? .continueTurn
-                        : .retryBlockedTool,
-                    peerSurface: messageSurface, originEnvelope: origin, dataRoot: dataRoot,
-                 turn: turn)
-            }
-            metadata[InlineInteractionWire.metadataKey] = try Self.encoded(stamped)
-            metadata["interactionId"] = .string(stamped.id)
+            try stampInteraction(raisedInteraction, requested: requestedInteraction, in: &metadata,
+                sessionId: sessionId, runId: runId, toolName: toolName, ranTool: ranTool, input: input,
+                safeInputJSON: safeInputJSON, messageSurface: messageSurface, origin: origin, turn: turn)
         }
         if let pendingApprovalID {
             metadata["approvalId"] = .string(pendingApprovalID)
@@ -215,6 +189,46 @@ extension TurnRunner {
             messageId: messageId
         )
         return safeResultJSON.count <= Self.persistedToolResultMaximumCharacters
+    }
+
+    private func savedCall(_ ranTool: String, input: [String: JSONValue], turn: Turn) throws -> JSONValue {
+        let ranInput = ChatSecretRedactor.redactValue(
+            MacInjectionArgRedaction.redactedPayload(tool: ranTool, payload: .object(input), turn: turn))
+        let encodedInput = try ranInput.serialize(pretty: false)
+        let savedInput: JSONValue
+        if encodedInput.count > Self.persistedToolInputMaximumCharacters {
+            savedInput = .object(["_transcript_input": .string("Tool input truncated in transcript.")])
+        } else if ChatSecretRedactor.redactText(encodedInput) != encodedInput {
+            savedInput = .object(["_transcript_input": .string("Tool input redacted in transcript.")])
+        } else {
+            savedInput = ranInput
+        }
+        return .object(["tool": .string(ranTool), "input": savedInput])
+    }
+
+    private func stampInteraction(_ raisedInteraction: InlineInteraction, requested requestedInteraction: InlineInteraction?,
+                                  in metadata: inout [String: JSONValue], sessionId: String, runId: String?, toolName: String,
+                                  ranTool: String, input: JSONValue, safeInputJSON: String, messageSurface: String,
+                                  origin: TurnEnvelope, turn: Turn) throws {
+        metadata["choiceSubject"] = try requestedInteraction.flatMap { try Self.choiceSubject($0) }
+        var stamped = raisedInteraction
+        if stamped.continuation == nil {
+            let inputJSON = try input.serialize(pretty: false)
+            let exactArguments = safeInputJSON == inputJSON ? inputJSON : nil
+            stamped.continuation = try InlineInteraction.Continuation.stamped(
+                for: stamped, sessionID: sessionId, originRunId: runId,
+                toolName: toolName,
+                toolArgumentsJSON: ranTool == InlineInteractionWire.toolName
+                    ? nil
+                    : exactArguments,
+                mode: ranTool == InlineInteractionWire.toolName
+                    ? .continueTurn
+                    : .retryBlockedTool,
+                peerSurface: messageSurface, originEnvelope: origin, dataRoot: dataRoot,
+                turn: turn)
+        }
+        metadata[InlineInteractionWire.metadataKey] = try Self.encoded(stamped)
+        metadata["interactionId"] = .string(stamped.id)
     }
 
     private static func mayHold(_ row: String, at path: URL) async -> Bool {
@@ -387,7 +401,7 @@ extension TurnRunner {
             "runId": .string(stamped.continuation?.resumeRunId ?? stamped.id),
             "metadata": .object(metadata),
         ])
-        let path = dataRoot.appendingPathComponent("chat/messages/\(safeSession).jsonl")
+        let path = DataRootPaths.liveTranscript(safeSession, in: dataRoot)
         let filed = try await appendTranscriptRow(row, raisedBy: turn.act, to: path)
         guard let retained = filed.card else {
             throw ChatOrchestrationError.underlying("The interaction append returned no card.")

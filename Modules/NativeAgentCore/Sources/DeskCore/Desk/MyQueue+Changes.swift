@@ -17,18 +17,60 @@ extension MyQueue {
         return signal == pattern || signal.hasPrefix(pattern + ":")
     }
 
+    package static func readSignals(_ item: DeskItem, at now: Date) -> [String] {
+        guard let round = item.round, !round.reads.isEmpty, carries(item), item.nextMove == .event(.change),
+              item.step?.ends.endsAt.map({ now >= $0 }) != true else { return [] }
+        return round.reads.compactMap { thing in
+            if let session = thing.session { return "session.changed:" + session }
+            guard thing.name.hasPrefix("/"), !thing.isScratch, thing.revision != nil else { return nil }
+            return "file.changed:" + thing.name
+        }
+    }
+
+    private static func deskTarget(_ signal: String) -> String? {
+        let prefix = "desk.changed:"
+        return signal.hasPrefix(prefix) ? String(signal.dropFirst(prefix.count)) : nil
+    }
+
+    package static func deskWatchTargets(_ item: DeskItem, at now: Date) -> [String] {
+        guard let entry = entry(item), entry.step.watch != nil else { return [] }
+        return signals(entry.step, at: now).compactMap(deskTarget)
+    }
+
+    private static func upstream(of signal: String, in state: DeskState, at now: Date) -> Set<String> {
+        guard let source = deskTarget(signal) else { return [] }
+        let items = Dictionary(state.items.map { ($0.handle, $0) }, uniquingKeysWith: { first, _ in first })
+        var pending = [source], seen = Set<String>()
+        while let handle = pending.popLast() {
+            guard seen.insert(handle).inserted, let item = items[handle] else { continue }
+            pending += deskWatchTargets(item, at: now)
+        }
+        return seen
+    }
+
     public static func releaseSignal(
-        _ signal: String, summary: String, peers: [String] = [], watchOnly: Bool = false,
+        _ signal: String, summary: String, peers: [String] = [], watchOnly: Bool = false, readsOnly: Bool = false,
+        elevated: [String] = [], access: ICloudChatFileAccessPolicy.Ceiling? = nil,
         canReleaseTainted: @Sendable (DeskStep) -> Bool = { $0.action == nil && $0.say == nil },
         store: DeskStore, at now: Date
     ) async throws -> Bool {
         guard !signal.hasPrefix("schedule:"), !["held", "resumed"].contains(signal) else { return false }
-        @Sendable func waiting(in state: DeskState) -> [Entry] {
-            entries(state).filter { entry in
-                guard case .signal(let pattern)? = entry.item.nextMove.when else { return false }
-                if watchOnly && (entry.step.watch == nil || pattern != signal) { return false }
-                return entry.step.canRun && !isOver(entry, at: now)
-                    && signalMatches(signal, pattern: pattern, dataRoot: store.dataRoot)
+        @Sendable func waiting(in state: DeskState) -> [DeskItem] {
+            let sources = upstream(of: signal, in: state, at: now)
+            return state.items.filter { item in
+                guard !sources.contains(item.handle) else { return false }
+                if readSignals(item, at: now).contains(signal) { return true }
+                guard !readsOnly, let entry = MyQueue.entry(item) ?? MyQueue.causalEntry(item) else { return false }
+                if let wait = entry.step.causalWait, !watchOnly || entry.step.watch != nil, !item.waitsOnParty, !isOver(entry, at: now) {
+                    return wait.trigger.signals.contains { watchOnly ? signal == $0 : signalMatches(signal, pattern: $0, dataRoot: store.dataRoot) }
+                }
+                switch item.nextMove.when {
+                case .signal?, .every?: break
+                default: return false
+                }
+                let patterns = signals(entry.step, at: now)
+                if watchOnly { return entry.step.watch != nil && patterns.contains(signal) }
+                return patterns.contains { signalMatches(signal, pattern: $0, dataRoot: store.dataRoot) }
             }
         }
         guard try await !waiting(in: store.now).isEmpty else { return false }
@@ -37,20 +79,34 @@ extension MyQueue {
             let untrusted = peers.filter { !CapabilityLifecycle.ownerTrusts(store.dataRoot, $0) }
             let safeSummary = untrusted.isEmpty ? summary : ""
             var ops: [DeskOp] = []
-            for entry in try await waiting(in: store.now) {
-                guard case .signal(let pattern)? = entry.item.nextMove.when else { continue }
-                if !untrusted.isEmpty {
-                    guard canReleaseTainted(entry.step) else { continue }
-                    let merged = Array(Set(entry.step.peers + untrusted)).sorted()
-                    if merged != entry.step.peers {
-                        var updated = entry.step
-                        updated.peers = merged
-                        ops.append(DeskOp(handle: entry.item.handle, body: .addRef(ref: DeskRef(kind: .step(updated)))))
+            for item in try await waiting(in: store.now) {
+                let read = readSignals(item, at: now).contains(signal), question = item.step?.question != nil
+                let condition: When
+                if read {
+                    condition = .signal(signal)
+                    if signal.hasPrefix("file.changed:") {
+                        let path = String(signal.dropFirst("file.changed:".count))
+                        guard let before = item.round?.reads.first(where: { $0.name == path }),
+                              let after = try? DeskThing.standing(path, in: store.dataRoot),
+                              after.absent || after.revision != nil && before.revision != after.revision else { continue }
+                    }
+                } else if let pattern = item.step?.causalWait?.trigger.signals.first(where: { signalMatches(signal, pattern: $0, dataRoot: store.dataRoot) }) {
+                    condition = .signal(pattern)
+                } else if let filed = item.nextMove.when { condition = question ? .signal(signal) : filed }
+                else { continue }
+                if !untrusted.isEmpty || !elevated.isEmpty || access?.modes.isEmpty == false {
+                    var updated = item.step ?? DeskStep(words: "", when: When.ownTurn.stored, origin: "self")
+                    guard canReleaseTainted(updated) else { continue }
+                    updated.narrow(peers: untrusted, elevated: elevated, access: access)
+                    if updated != item.step {
+                        if item.step == nil { updated.lifeID = try DataRootLife.current(in: store.dataRoot) }
+                        ops.append(DeskOp(handle: item.handle, body: .addRef(ref: DeskRef(kind: .step(updated)))))
                     }
                 }
-                ops.append(DeskOp(handle: entry.item.handle,
-                    body: .appendNote(text: "Released: " + signal + (safeSummary.isEmpty ? "" : " " + safeSummary), author: "system",
-                                      releaseCondition: When.signal(pattern).stored)))
+                let detail = question || safeSummary.isEmpty ? "" : " " + safeSummary
+                let text = read ? "Something I read changed." : "Released: " + signal + detail
+                ops.append(DeskOp(handle: item.handle,
+                    body: .appendNote(text: text, author: "system", releaseCondition: condition.stored)))
             }
             guard !ops.isEmpty else { return false }
             try await store.commitUnlocked(ops, feed: feed)
@@ -58,18 +114,21 @@ extension MyQueue {
         }
     }
 
+    package static func releaseRecord(_ id: String) -> String { "Record: " + id + "." }
+
     package static func releaseNews(
-        _ expected: Entry, quote: String, door: String, record: String, peers: [String], elevated: [String],
+        _ expected: Entry, topic: String, quote: String, door: String, record: String, peers: [String], elevated: [String],
         access: ICloudChatFileAccessPolicy.Ceiling?,
         canReleaseTainted: @Sendable (DeskStep) -> Bool, store: DeskStore, at now: Date
     ) async throws -> Bool {
         try await DurableFiles.withFileLock(store.opsPath) {
             let feed = try await store.readFeedUnlocked()
             let state = try await store.now
-            let cited = "Record: " + record + "."
-            guard let item = state.items.first(where: { $0.handle == expected.item.handle }), let entry = Self.entry(item),
+            let cited = releaseRecord(record)
+            guard let item = state.items.first(where: { $0.handle == expected.item.handle }), let entry = Self.entry(item) ?? Self.causalEntry(item),
                   entry.step.when == expected.step.when, entry.step.filedAt == expected.step.filedAt,
-                  case .news(let topic)? = entry.item.nextMove.when, entry.step.canRun, !isOver(entry, at: now),
+                  entry.step.causalWait == expected.step.causalWait, entry.step.canRun, !isOver(entry, at: now),
+                  entry.item.nextMove.when == .news(topic) || entry.step.causalWait?.trigger.topics.contains(topic) == true,
                   !item.notes.contains(where: { $0.author == "system" && $0.text.hasSuffix(cited) }) else { return false }
             let untrusted = { (sources: [String]) in sources.filter { !CapabilityLifecycle.ownerTrusts(store.dataRoot, $0) } }
             let written = untrusted(peers), steering = untrusted(elevated)
@@ -90,6 +149,50 @@ extension MyQueue {
     }
 
     public enum Change: String, Sendable { case added, reused, updated }
+
+    public struct Filing: Sendable {
+        public let entry: Entry
+        public let change: Change
+        package let move: DeskNextMove
+        let choice: (previous: DeskChoice?, saved: DeskChoice?)?
+        package private(set) var makeMarkFailure: String?
+
+        init(_ entry: Entry, _ change: Change, in state: DeskState, root: URL, previous: DeskChoice? = nil) {
+            self.entry = entry
+            self.change = change
+            move = state.move(for: entry.item, dataRoot: root)
+            let saved = entry.step.best
+            choice = change != .reused && saved != previous ? (previous, saved) : nil
+        }
+
+        func markingChoice(in root: URL) -> Self {
+            guard let choice else { return self }
+            let oldRef: String? = if case .made(let ref, _)? = choice.previous { ref } else { nil }
+            let newRef: String? = if case .made(let ref, _)? = choice.saved { ref } else { nil }
+            guard oldRef != nil || newRef != nil else { return self }
+            let studio = MakeStudio(dataRoot: root)
+            do {
+                try CredentialFileLock.withLock(studio.root) {
+                    if case .made(let ref, let version)? = choice.saved {
+                        guard try studio.readMeta(ref)?.made(version) != nil else {
+                            throw PersistenceCoreError.ioFailure("\(ref) no longer has version \(version).")
+                        }
+                        try studio.choose(ref, version)
+                    }
+                    if case .made(let ref, let version)? = choice.previous, ref != newRef, try studio.readMeta(ref)?.chosen == version {
+                        try studio.choose(ref, nil)
+                    }
+                }
+                return self
+            } catch {
+                nativeLog("The version chosen for a piece in Make was not marked on it: %@", error.localizedDescription)
+                var result = self
+                result.makeMarkFailure = "The step was saved, but Make could not finish marking the choice: "
+                    + NativeAppSecretRedactor.redactText(error.localizedDescription)
+                return result
+            }
+        }
+    }
 
     public struct PromiseFiling: Sendable {
         public let target: String?
@@ -122,7 +225,7 @@ extension MyQueue {
                     if let target = filing.target {
                         guard let item = current.first(where: { $0.handle == target }),
                               item.updatedAt == filing.expectedUpdatedAt else { throw Superseded() }
-                        let existing = entry(item), handingBack = filing.step.aim != nil && item.handsBack(directed: filing.directed)
+                        let existing = entry(item)
                         var step = filing.step
                         let addition: String? = item.step.flatMap { previous in
                             previous.words.trimmedNonEmpty == nil || previous.words == filing.step.words || item.notes.contains(where: { $0.text == filing.step.words })
@@ -136,6 +239,7 @@ extension MyQueue {
                                 step.proofOf = filing.step.proofOf
                             } else {
                                 step.when = filing.step.when
+                                step.rhythm = filing.step.rhythm
                                 step.sourceTime = filing.step.sourceTime
                                 step.card = filing.step.card
                             }
@@ -151,12 +255,17 @@ extension MyQueue {
                                 step.replyRoute = filing.step.replyRoute
                             }
                         }
+                        if !filing.step.prove { step.declaredWait = filing.step.declaredWait }
+                        let echo = item.hasHeard(step, saidIn: filing.step.turn)
+                        let handingBack = !echo && filing.step.aim != nil && item.handsBack(directed: filing.directed)
+                        step.filedAt = filing.step.filedAt
+                        if filing.step.filedAt != nil { step.filedRow = filing.step.filedRow }
                         if let entry = existing {
                             let updated = try await store.addQueueStep(step, replacing: entry, capturing: true, addition: addition,
-                                handingBack: handingBack).entry
-                            landing = PromiseLanding(id: updated.name, change: updated.item.updatedAt == item.updatedAt ? .reused : .updated)
+                                handingBack: handingBack, echo: echo)
+                            landing = PromiseLanding(id: updated.entry.name, change: updated.change)
                         } else {
-                            try await store.attachCapturedStepUnlocked(step, to: item, addition: addition, handingBack: handingBack)
+                            try await store.attachCapturedStepUnlocked(step, to: item, addition: addition, handingBack: handingBack, echo: echo)
                             landing = PromiseLanding(id: "desk." + item.alias, change: .updated)
                         }
                         landing.leftStopped = filing.step.aim != nil && item.isStopped && !handingBack
@@ -173,7 +282,7 @@ extension MyQueue {
         }
     }
 
-    public static func add(_ step: DeskStep, blockedOn: [String] = [], store: DeskStore) async throws -> (entry: Entry, change: Change) {
+    public static func add(_ step: DeskStep, blockedOn: [String] = [], store: DeskStore) async throws -> Filing {
         try await store.addQueueStep(step, blockedOn: blockedOn)
     }
 
@@ -181,8 +290,8 @@ extension MyQueue {
         _ = try await store.addQueueStep(step, resumeRun: run)
     }
 
-    public static func update(_ entry: Entry, step: DeskStep, store: DeskStore) async throws -> Entry {
-        try await store.addQueueStep(step, replacing: entry).entry
+    public static func update(_ entry: Entry, step: DeskStep, store: DeskStore) async throws -> Filing {
+        try await store.addQueueStep(step, replacing: entry)
     }
 
     public struct Superseded: Error, LocalizedError, Sendable {
@@ -200,13 +309,18 @@ extension MyQueue {
         return result.closure
     }
 
-    package static func finishCommitted(_ entry: Entry, dropped: Bool, why: String, store: DeskStore, sources: [String])
+    static func settleDelivered(_ entry: Entry, why: String, store: DeskStore) async throws {
+        let result = try await finishCommitted(entry, dropped: false, why: why, store: store, sources: [], settling: true)
+        try result.settlement.get()
+    }
+
+    package static func finishCommitted(_ entry: Entry, dropped: Bool, why: String, store: DeskStore, sources: [String], settling: Bool = false)
         async throws -> (closure: Closure, op: DeskOp, settlement: Result<Void, any Error>) {
         try await DurableFiles.withFileLock(store.opsPath) {
             guard let current = try await Self.entry(entry.item.handle, store: store),
                   current.item.updatedAt == entry.item.updatedAt else { throw Superseded() }
             guard let result = try await store.finishItem(current.item.handle, expectedUpdatedAt: current.item.updatedAt,
-                outcomeSummary: why, canceled: dropped, sources: sources) else { throw Superseded() }
+                outcomeSummary: why, canceled: dropped, sources: sources, settling: settling) else { throw Superseded() }
             return (result.finishedHabit ? .finishedHabit : .requested, result.op, result.settlement)
         }
     }
@@ -230,7 +344,7 @@ extension MyQueue {
         await settle {
             let store = DeskStore(dataRoot: dataRoot)
             for entry in entries {
-                do { try await finish(entry, dropped: false, why: "Taken by the card's continued turn.", store: store) }
+                do { try await settleDelivered(entry, why: "Taken by the card's continued turn.", store: store) }
                 catch is Superseded { continue }
                 catch {
                     nativeLog("[queue] %@ was taken by its card's turn but could not be closed; it stays open on the queue: %@", entry.item.handle,
@@ -241,8 +355,7 @@ extension MyQueue {
     }
 
     static func finish(
-        _ requested: [DeskOp], items: [DeskItem], feed: DeskFeed, store: DeskStore,
-        atomicBatch: Bool = false
+        _ requested: [DeskOp], items: [DeskItem], feed: DeskFeed, store: DeskStore
     ) async throws -> (ops: [DeskOp], finishedHabit: Bool, settlement: Result<Void, any Error>) {
         let handles = Set(items.compactMap { entry($0)?.item.handle })
         let debts = handles.isEmpty ? [] : try await MyQueueCarried.owedSettlements(dataRoot: store.dataRoot).filter {
@@ -275,7 +388,7 @@ extension MyQueue {
         let checkpointClose = checkpointEntry.flatMap { entry in ops.first { $0.handle == entry.item.handle } }
         let dropped = if case .closeItem(_, .canceled)? = checkpointClose?.body { true } else { false }
         let abandonment = try (dropped ? run : nil).map { try PartRunStore.ClaimOwnership($0, root: store.dataRoot) }
-        let committed = try await store.commitUnlocked(ops, feed: latest, atomicBatch: atomicBatch).ops
+        let committed = try await store.commitUnlocked(ops, feed: latest).ops
         guard run != nil || !debts.isEmpty else { return (committed, !endings.isEmpty, .success(())) }
         let settlement: Result<Void, any Error> = await settle {
             var cleanupFailure: RunCleanupFailure?

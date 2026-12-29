@@ -280,6 +280,10 @@ public final class ContactThreadReadouts {
                 tick.yield()
             }
         }
+        let receipts = NotificationCenter.default.addObserver(for: AgentMessageStanding.Moved.self) { _ in
+            pending.withLock { $0.full = true }
+            tick.yield()
+        }
         let moved = NotificationCenter.default.observeSynchronously(for: AgentConversationLives.DidChange.self) {
             pending.withLock { $0.live = true }
             tick.yield()
@@ -369,6 +373,7 @@ public final class ContactThreadReadouts {
         await events.cancel()
         await talkEvents.cancel()
         experienceChanges.cancel()
+        NotificationCenter.default.removeObserver(receipts)
         NotificationCenter.default.removeObserver(moved)
         NotificationCenter.default.removeObserver(ended)
         NotificationCenter.default.removeObserver(helpersChanged)

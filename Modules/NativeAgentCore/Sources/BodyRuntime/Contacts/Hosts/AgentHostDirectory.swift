@@ -137,7 +137,7 @@ public struct AgentHostRow: Sendable, Equatable, Codable {
         return paths.sorted { $0.path < $1.path }.map { url in
             if let look = looked[url] { return look }
             var info = stat()
-            _ = stat(url.path, &info)
+            _ = unsafe stat(url.path, &info)
             let directory = info.st_mode & S_IFMT == S_IFDIR
             let look = InstallationInput(path: url.path, resolved: url.resolvingSymlinksInPath().path,
                 device: info.st_dev, inode: info.st_ino, mode: info.st_mode,
@@ -209,12 +209,12 @@ public struct AgentHostRow: Sendable, Equatable, Codable {
     private static func isInstalledProgram(_ path: String) -> Bool {
         let url = URL(fileURLWithPath: path).resolvingSymlinksInPath()
         var info = stat()
-        guard stat(url.path, &info) == 0 else { return false }
+        guard unsafe stat(url.path, &info) == 0 else { return false }
         if info.st_mode & S_IFMT == S_IFREG { return FileManager.default.isExecutableFile(atPath: url.path) }
         guard info.st_mode & S_IFMT == S_IFDIR, url.pathExtension == "app",
               let bundle = Bundle(url: url), bundle.infoDictionary?["CFBundlePackageType"] as? String == "APPL",
               let program = bundle.executableURL else { return false }
-        return stat(program.path, &info) == 0 && info.st_mode & S_IFMT == S_IFREG
+        return unsafe stat(program.path, &info) == 0 && info.st_mode & S_IFMT == S_IFREG
             && FileManager.default.isExecutableFile(atPath: program.path)
     }
 
@@ -441,7 +441,7 @@ public enum AgentHostDirectory {
         guard let executable = Bundle.main.executableURL?.deletingLastPathComponent() else { return nil }
         let candidate = executable.appendingPathComponent("nativeagent-link").path
         var info = stat()
-        guard stat(candidate, &info) == 0, info.st_mode & S_IFMT == S_IFREG else { return nil }
+        guard unsafe stat(candidate, &info) == 0, info.st_mode & S_IFMT == S_IFREG else { return nil }
         return candidate
     }
 }

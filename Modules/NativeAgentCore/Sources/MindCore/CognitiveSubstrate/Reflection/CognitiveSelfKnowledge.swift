@@ -424,7 +424,7 @@ extension CognitiveSubstrate {
             let movements = held.flatMap(\.story).filter { $0.by.current == .them && $0.who == person && $0.moved != 0 }
             let toward = movements.filter { $0.moved > 0 }.count
             let away = movements.count - toward
-            let predictability = movements.isEmpty ? "unknown (no attributed movements)"
+            let predictability = unsafe movements.isEmpty ? "unknown (no attributed movements)"
                 : String(format: "%.3f", Double(max(toward, away)) / Double(movements.count))
             let name = person == CognitiveCare.ownerKey ? (checkedUserName() ?? "saved name unavailable") : person
             let shown = Array(held.prefix(8))

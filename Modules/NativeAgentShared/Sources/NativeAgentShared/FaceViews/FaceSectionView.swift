@@ -269,7 +269,7 @@ struct FaceSectionView: View, Equatable {
             FaceCanvasView(canvas: canvas, ask: asks ? { call in
                 session.submit(item, row: block.key, action: PartFace.Ask.action, value: nil, call: call, door: host.door)
             } : nil, asking: asks && session.held(item), controls: controls)
-            if canvas.asking, !asks { Text("Runs on your Mac").font(style.detail).foregroundStyle(.secondary).padding(style.insets) }
+            if canvas.asking, !asks { Text("Do this on your Mac").font(style.detail).foregroundStyle(.secondary).padding(style.insets) }
             issues(items)
         }
     }
@@ -370,7 +370,7 @@ struct FaceSectionView: View, Equatable {
         let fits = section.rows.allSatisfy { row in
             row.control == nil && row.group.isEmpty && !row.unfolds && row.ask == nil
                 && (row.actions ?? []).count <= 1 && (row.open != nil || (row.actions ?? []).count == 1)
-                && (row.actions ?? []).allSatisfy { $0.role != .destructive && $0.confirm == nil } && FaceFence.capsule(row, row.actions ?? [])
+                && (row.actions ?? []).allSatisfy { !$0.needsConfirmation } && FaceFence.capsule(row, row.actions ?? [])
         }
         return fits ? section.rows.map(tool) : nil
     }

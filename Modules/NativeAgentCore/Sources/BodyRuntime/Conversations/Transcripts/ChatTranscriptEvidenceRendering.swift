@@ -49,12 +49,14 @@ package enum ChatTranscriptEvidenceRendering {
         for (key, source) in [(ActDid.key, ActDid.key), ("status", "resultStatus"), ("effects", "resultEffects")] {
             if let value = metadata?[source] { answer[key] = value }
         }
+        let sources = recordedWords(metadata ?? [:]).map(JSONValue.string)
+        answer[WhoseWords.key] = .array(sources)
         let work = Work(call: call, given: given, answer: answer, steps: steps, halted: halted)
         if fields == nil, steps != nil { fields = ["action": .string(call)] }
         if var evidence = fields {
             evidence.merge(asked(name, input: input)) { _, asked in asked }
             if let sources = metadata?["receiptEvidence"]?.objectValue?["peer_sources"] { evidence["peer_sources"] = sources }
-            evidence[WhoseWords.key] = .array(recordedWords(metadata ?? [:]).map(JSONValue.string))
+            evidence[WhoseWords.key] = .array(sources)
             if let status = metadata?["resultStatus"]?.stringValue ?? recordedStatus { evidence["status"] = .string(status) }
             else if evidence["status"] == nil { evidence["status"] = .string(fallbackStatus) }
             if let steps {
@@ -262,24 +264,6 @@ package enum ChatTranscriptEvidenceRendering {
             }
         }
         return fields
-    }
-
-    static let lastTurnReach = 20_000
-
-    static func lastTurnWhole(_ calls: [HistoryChatMessage]) throws -> String? {
-        guard let first = calls.first, let run = SessionStrand.run(first) else { return nil }
-        var kept: [String] = [], left = lastTurnReach
-        for call in calls.reversed() {
-            guard let receipt = try SessionHistoryPromptRenderer.renderable(call)?.replayed else { continue }
-            guard kept.isEmpty || receipt.count < left else { break }
-            kept.append(receipt)
-            left -= receipt.count
-        }
-        guard !kept.isEmpty else { return nil }
-        let place = first.session.map { "history:" + $0 + "/" } ?? "history:"
-        let cut = kept.count == calls.count ? "" : " Its first \(calls.count - kept.count) are at [context.expand \(place)\(SettledMoment.messageID(run: run))]."
-        return "The calls of my turn just before this one, whole. They are records of then, not the state of things now.\(cut)\n"
-            + kept.reversed().joined(separator: "\n")
     }
 
     package static func returnedIdentifier(_ result: JSONValue) -> String? {

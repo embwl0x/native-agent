@@ -27,6 +27,7 @@ struct TelegramAssistantDeliveryState: Sendable, Equatable, Codable {
     var outcomeUnknown = false
     var imagePaths: [String]? = nil
     var runs: [String]? = nil
+    var noticeFiles: [Int]? = nil
     var confirmedImageCount: Int? = nil
     var endings: [CarriedFile?]? = nil
     struct SmallerCopy: Sendable, Equatable, Codable {
@@ -40,7 +41,15 @@ struct TelegramAssistantDeliveryState: Sendable, Equatable, Codable {
     var previewMessageIds: [Int]? = nil
     var previewPending: Bool? = nil
 
-    var packets: [[TelegramInputRichMessage]] { (runs ?? [reply]).map(TelegramRichMessageRenderer.render) }
+    private func notice(_ index: Int) -> String? {
+        guard let paths = imagePaths, paths.indices.contains(index) else { return nil }
+        return ending(index)?.note((paths[index] as NSString).lastPathComponent, door: "Telegram")
+    }
+
+    private var words: [String] { (runs ?? [reply]) + (noticeFiles ?? []).compactMap(notice) }
+    func packets(after count: Int = 0) -> [[TelegramInputRichMessage]] {
+        words.dropFirst(count).map(TelegramRichMessageRenderer.render)
+    }
 
     var rejectionReason: String? {
         lastRejection?.reply == reply && lastRejection?.imagePaths == imagePaths ? lastRejection?.reason : nil
@@ -54,15 +63,28 @@ struct TelegramAssistantDeliveryState: Sendable, Equatable, Codable {
         guard let paths = imagePaths, paths.indices.contains(index) else { return }
         endings = paths.indices.map { $0 == index ? ending : self.ending($0) }
         confirmedImageCount = nil
-        guard let note = ending.note((paths[index] as NSString).lastPathComponent, door: "Telegram") else { return }
-        var words = runs ?? [reply]
-        while words.count <= paths.count { words.append("") }
-        runs = words + [note]
+        guard notice(index) != nil else { return }
+        var runs = self.runs ?? [reply]
+        while runs.count <= paths.count { runs.append("") }
+        self.runs = runs
+        noticeFiles = (noticeFiles ?? []) + [index]
     }
 
     mutating func sendAgain() {
         outcomeUnknown = false
         lastRejection = nil
+        guard let paths = imagePaths, hasUnconfirmedFile else { return }
+        let all = words
+        var spoken = 0, kept = min(all.count, paths.count + 1)
+        for (index, run) in packets().enumerated() {
+            if spoken < confirmedMessageIds.count { kept = max(kept, index + 1) }
+            spoken += run.count
+        }
+        let indexed = noticeFiles ?? []
+        let older = paths.indices.filter { !indexed.contains($0) && notice($0) != nil }
+        let pending = (older + indexed).suffix(all.count - kept)
+        runs = Array(all.prefix(kept))
+        noticeFiles = pending.filter { ending($0)?.isUnconfirmed != true }
         endings = endings?.map { $0?.isUnconfirmed == true ? nil : $0 }
     }
 
@@ -73,15 +95,20 @@ struct TelegramAssistantDeliveryState: Sendable, Equatable, Codable {
 
     var hasUnconfirmedFile: Bool { (imagePaths ?? []).indices.contains { ending($0)?.isUnconfirmed == true } }
 
-    private var isOver: Bool {
-        previewPending != true && (previewMessageIds?.isEmpty ?? true)
-            && confirmedMessageIds.count == packets.joined().count
-            && (imagePaths ?? []).indices.allSatisfy { ending($0) != nil } && !outcomeUnknown
+    enum Status: Equatable { case preview, uncertainPreview, pending, unconfirmed, delivered }
+
+    var status: Status {
+        if isPreview { return outcomeUnknown ? .uncertainPreview : .preview }
+        if outcomeUnknown { return .unconfirmed }
+        guard previewMessageIds?.isEmpty ?? true, confirmedMessageIds.count == packets().joined().count,
+              (imagePaths ?? []).indices.allSatisfy({ ending($0) != nil }) else { return .pending }
+        return hasUnconfirmedFile ? .unconfirmed : .delivered
     }
 
-    var isDelivered: Bool { isOver && !hasUnconfirmedFile }
-
-    var isUnconfirmed: Bool { outcomeUnknown || isOver && hasUnconfirmedFile }
+    var isPreview: Bool { previewPending == true }
+    var canResend: Bool { [.pending, .unconfirmed].contains(status) }
+    var isDelivered: Bool { status == .delivered }
+    var settled: Bool { [.delivered, .unconfirmed].contains(status) }
 }
 
 extension TelegramAssistantDeliveryState {
@@ -149,7 +176,7 @@ actor TelegramAssistantDeliveryDriver {
     }
 
     private func sendRichFinal(_ destination: TelegramDestination, _ richMessage: TelegramInputRichMessage) async throws -> Int {
-        try await (silent ? TelegramPollLoop.defaultSendSilentRichMessage : TelegramPollLoop.defaultSendRichMessage)(token, destination, richMessage)
+        try await TelegramPollLoop.sendRichMessage(token, destination, richMessage, silent: silent)
     }
 
     func onDelta(_ chunk: String) async {
@@ -263,9 +290,9 @@ actor TelegramAssistantDeliveryDriver {
         }
         terminal = true
         await finishRichDrafts()
-        if savedDelivery?.previewPending == true { return .held }
+        if savedDelivery?.isPreview == true { return .held }
         let answer = savedDelivery ?? TelegramAssistantDeliveryState(answer: reply, files: files)
-        var packets = answer.packets
+        var packets = answer.packets()
         let packetCount = packets.joined().count
         guard packetCount > 0 || answer.imagePaths?.isEmpty == false else {
             return .failed(reason: "reply contained no safe user-visible content")
@@ -290,6 +317,7 @@ actor TelegramAssistantDeliveryDriver {
             }
             if resendUnknown {
                 delivery.sendAgain()
+                packets = delivery.packets()
                 try await persistDelivery(delivery)
             }
             if try await holdDelivery() { return .held }
@@ -305,9 +333,7 @@ actor TelegramAssistantDeliveryDriver {
                 if stretch == 0 { try await closePreviews(past: messages.count, &delivery) }
                 guard let paths = delivery.imagePaths, paths.indices.contains(stretch), delivery.ending(stretch) == nil else { continue }
                 guard try await deliverFile(stretch, at: paths[stretch], &delivery) else { return .held }
-                if let runs = delivery.runs, runs.count > packets.count {
-                    packets += runs.dropFirst(packets.count).map(TelegramRichMessageRenderer.render)
-                }
+                packets += delivery.packets(after: packets.count)
             }
             guard !delivery.hasUnconfirmedFile else {
                 return .outcomeUnknown(reason: "Telegram didn't confirm a file; use /retry resend to send it again; it may arrive twice")
@@ -364,20 +390,32 @@ actor TelegramAssistantDeliveryDriver {
         }
     }
 
-    private static let largestFile = 50_000_000
+    static let largestFile = 50_000_000
 
     private func deliverFile(_ index: Int, at path: String, _ delivery: inout TelegramAssistantDeliveryState) async throws -> Bool {
         if try await holdDelivery() { return false }
-        let whole = URL(fileURLWithPath: path), going = await KeptCopy.fitting(whole, within: Self.largestFile)
+        let whole = URL(fileURLWithPath: path)
+        let file: (url: URL, bytes: Data, digest: String)?
+        do {
+            let going = try await KeptCopy.fitting(whole, within: Self.largestFile)
+            file = try going.map { url in
+                let (bytes, digest) = try KeptCopy.verified(url)
+                return (url, bytes, digest)
+            }
+        } catch {
+            await reportFailure(step: "file", error: error)
+            delivery.end(index, .unavailable(error))
+            try await persistDelivery(delivery)
+            return true
+        }
         var smaller: TelegramAssistantDeliveryState.SmallerCopy?
-        var ending = going == whole ? CarriedFile.went : .smaller, sentAs: Int?
-        if going == nil {
-            ending = .withheld("it is over \(Self.largestFile / 1_000_000) MB, more than Telegram takes from me, and it has no smaller form")
-        } else if let going, let bytes = KeptCopy.sendable(going) {
+        var ending: CarriedFile, sentAs: Int?
+        if let (going, bytes, digest) = file {
+            ending = going == whole ? .went : .smaller
             var sending = delivery
             sending.end(index, .unconfirmed("no answer came back"))
             try await persistDelivery(sending)
-            if ending == .smaller { smaller = .init(path: going.path, digest: SHA256Hex.of(bytes)) }
+            if ending == .smaller { smaller = .init(path: going.path, digest: digest) }
             do { sentAs = try await sendFile(going.path, bytes) }
             catch {
                 await reportFailure(step: "file", error: error)
@@ -390,7 +428,9 @@ actor TelegramAssistantDeliveryDriver {
                 let reason = TurnPresentationReducer.sanitized(String(describing: error)) ?? "delivery failed"
                 ending = failure?.refusesFile == true ? .withheld(reason) : .unconfirmed(reason)
             }
-        } else { ending = .changed }
+        } else {
+            ending = .withheld("it is over \(Self.largestFile / 1_000_000) MB, more than Telegram takes from me, and it has no smaller form")
+        }
         var over = delivery
         over.end(index, ending)
         if let sentAs {

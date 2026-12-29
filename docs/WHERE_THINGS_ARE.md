@@ -108,9 +108,11 @@ The conversation is the whole screen. For the drawer, swipe right or tap the top
 With a right-to-left device language, swipe left or tap the top right key. The drawer holds
 **Table** with Today and the Inbox, **Recent things**, **Conversations**, and the agent with
 **Settings**. Search is at its foot. What waits on you sits above the composer. On an iPad the
-drawer stays open and what you open stands beside the conversation; ⌘K searches, ⌘1 to ⌘5 go to the
-conversation, the table, Memories, Trust and Diagnostics, and ⌘N, ⌘L, ⌘I, ⌘., ⌘R and ⌘, do what they
-do on the Mac. For setup and connection repair, see [Mobile companion](mobile_companion.md).
+drawer stays open when there’s room beside the conversation.
+
+With a keyboard, ⌘K and ⌘F both search the drawer. ⌘1 through ⌘5 open the conversation,
+Table, Memories, Trust and Diagnostics. ⌘N starts a chat, ⌘L focuses the composer, ⌘I attaches
+a file, ⌘. stops, ⌘R refreshes and ⌘, opens Settings. For setup and connection repair, see [Mobile companion](mobile_companion.md).
 
 Tap **Chat actions** (•••) for **Copy last reply**. With **Speak chat replies** on, the same menu
 offers **Read last reply aloud** or **Stop reading**. To find or copy words in a text file,

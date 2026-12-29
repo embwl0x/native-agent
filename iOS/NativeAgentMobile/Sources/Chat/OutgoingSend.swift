@@ -1,10 +1,10 @@
 import Foundation
 import Observation
 import NativeAgentShared
-// Blueprint: | `OutgoingSend.swift` | What the user wrote here, its local save receipt kept only in memory, and what waits until the Mac has it: the pairing and conversation it was made for, what they held, the exact envelope that may already be in iCloud, how far it got, why it stopped and whether they took it back; one that was taken back goes again under a new id |
+// Blueprint: | `OutgoingSend.swift` | What the user wrote here, its local save receipt kept only in memory, and what waits until the Mac has it: the pairing and conversation it was made for, what they held, the exact envelope that may already be in iCloud, how far it got, why it stopped and whether they took it back; only a confirmed withdrawal of an existing message releases its id |
 
 struct OutgoingSend: Identifiable, Sendable {
-    enum Reached: String, Codable, Sendable { case waiting, leaving, accepted, taken }
+    enum Reached: String, Codable, Sendable { case waiting, leaving, accepted, taken, marked }
 
     enum Pull: String, Codable, Sendable { case aside, away, again }
 
@@ -13,12 +13,21 @@ struct OutgoingSend: Identifiable, Sendable {
         nonisolated init() {}
     }
 
+    enum Withdrawal { case saving, failed }
+    var withdrawal: Withdrawal?
+    var missingFile = false
+    var preparing = false
+    var withdrawn = false
+    var stopFiled = false
+    var removingHere: Bool { pull == .away && !mayBeInCloud }
+
     private(set) var receipt = Receipt()
     private(set) var id: UUID
     var sessionID: String?
     let text: String
     var handed: String? = nil
     var inHand: InHand? = nil
+    var viewpoint: MessageViewpoint? = nil
     let controls: ChatRuntimeControls
     var attachments: [MultimodalAttachment]
     let createdAt: Date
@@ -34,7 +43,7 @@ struct OutgoingSend: Identifiable, Sendable {
     var isBehind = false
     var pull: Pull? = nil
 
-    @MainActor var isKept: Bool { receipt.saved && !lacksBytes }
+    @MainActor var isKept: Bool { receipt.saved && !missingFile }
 
     var preview: String {
         let clean = text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -49,6 +58,8 @@ struct OutgoingSend: Identifiable, Sendable {
         return first.type == "image" ? "the photo" : first.type == "audio" ? "the recording" : "the file"
     }
 
+    var waitsItsTurn: Bool { isBehind && reached != .taken }
+
     var isSetDown: Bool { stopped?.cause == .user }
 
     var isHeldBack: Bool { pull == .aside || pull == .away }
@@ -57,7 +68,16 @@ struct OutgoingSend: Identifiable, Sendable {
 
     var deliveryUnconfirmed: Bool { reached == .leaving && stopped?.mayHaveArrived == true }
 
-    var lacksBytes: Bool { (attachments + (preparedMessage?.attachments ?? [])).contains { $0.base64.isEmpty } }
+    mutating func savingWithdrawal() {
+        receipt = Receipt()
+        withdrawal = .saving
+        awaitingContact = false
+    }
+
+    mutating func releaseBytes() {
+        attachments = attachments.map(\.withoutBytes)
+        preparedMessage = preparedMessage.map { $0.carrying($0.attachments?.map(\.withoutBytes)) }
+    }
 
     mutating func stop(_ stop: OutgoingStop) {
         if stopped?.cause != .user { stopped = stop }
@@ -68,6 +88,8 @@ struct OutgoingSend: Identifiable, Sendable {
         row.id = UUID()
         row.receipt = Receipt()
         row.preparedMessage = nil
+        row.withdrawn = false
+        row.stopFiled = false
         row.reached = .waiting
         row.pull = nil
         row.awaitingContact = false
@@ -77,8 +99,8 @@ struct OutgoingSend: Identifiable, Sendable {
 
 extension OutgoingSend: Codable {
     private enum CodingKeys: String, CodingKey {
-        case id, sessionID, text, handed, inHand, controls, attachments, createdAt, preparedMessage, pairingFingerprint,
-             suppressRemoteUserAppend, replacementAssistantMessageID, reached, stopped, retryAfter, awaitingContact, duringReply, isBehind, pull
+        case id, sessionID, text, handed, inHand, viewpoint, controls, attachments, createdAt, preparedMessage, pairingFingerprint,
+             suppressRemoteUserAppend, replacementAssistantMessageID, reached, stopped, retryAfter, awaitingContact, duringReply, isBehind, pull, withdrawn, stopFiled
     }
 
     init(from decoder: Decoder) throws {
@@ -87,6 +109,7 @@ extension OutgoingSend: Codable {
         sessionID = try c.decodeIfPresent(String.self, forKey: .sessionID)
         text = try c.decode(String.self, forKey: .text)
         handed = try c.decodeIfPresent(String.self, forKey: .handed)
+        viewpoint = try? c.decodeIfPresent(MessageViewpoint.self, forKey: .viewpoint)
         inHand = try c.decodeIfPresent(InHand.self, forKey: .inHand)
         controls = try c.decode(ChatRuntimeControls.self, forKey: .controls)
         attachments = try c.decodeIfPresent([MultimodalAttachment].self, forKey: .attachments) ?? []
@@ -97,6 +120,8 @@ extension OutgoingSend: Codable {
         replacementAssistantMessageID = try c.decodeIfPresent(UUID.self, forKey: .replacementAssistantMessageID)
         duringReply = try c.decodeIfPresent(ZoneMessage.During.self, forKey: .duringReply) ?? .waits
         isBehind = try c.decodeIfPresent(Bool.self, forKey: .isBehind) ?? false
+        stopFiled = try c.decodeIfPresent(Bool.self, forKey: .stopFiled) ?? false
+        withdrawn = try c.decodeIfPresent(Bool.self, forKey: .withdrawn) ?? false
         pull = try c.decodeIfPresent(Pull.self, forKey: .pull)
         reached = try c.decodeIfPresent(Reached.self, forKey: .reached) ?? .waiting
         if pull != nil, reached == .waiting { reached = .leaving }
@@ -112,6 +137,7 @@ extension OutgoingSend: Codable {
         try c.encode(text, forKey: .text)
         try c.encodeIfPresent(handed, forKey: .handed)
         try c.encodeIfPresent(inHand, forKey: .inHand)
+        try c.encodeIfPresent(viewpoint, forKey: .viewpoint)
         try c.encode(controls, forKey: .controls)
         try c.encode(attachments.map(\.withoutBytes), forKey: .attachments)
         try c.encode(createdAt, forKey: .createdAt)
@@ -125,6 +151,8 @@ extension OutgoingSend: Codable {
         if awaitingContact { try c.encode(true, forKey: .awaitingContact) }
         try c.encode(duringReply, forKey: .duringReply)
         try c.encode(isBehind, forKey: .isBehind)
+        if stopFiled { try c.encode(true, forKey: .stopFiled) }
+        if withdrawn { try c.encode(true, forKey: .withdrawn) }
         try c.encodeIfPresent(pull, forKey: .pull)
     }
 }

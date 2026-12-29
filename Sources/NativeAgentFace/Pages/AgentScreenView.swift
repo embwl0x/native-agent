@@ -10,17 +10,12 @@ struct AgentScreenView: View {
     @Environment(\.quietOffscreenRead) private var quietOffscreenRead
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Binding var room: String
-    @State private var activityTarget: ActivityTarget?
+    @State private var activityTarget: WorkDetailTarget?
     @Namespace private var roomBar
     @FocusState private var roomsFocused: Bool
 
     private static let homeWidth: CGFloat = 1040
     private static let roomsWidth: CGFloat = 200
-
-    private struct ActivityTarget: Identifiable {
-        let reference: WorkOverviewReference
-        var id: String { reference.kind.rawValue + ":" + reference.id }
-    }
 
     var body: some View {
         let scope = appModel.activeChatSessionId
@@ -137,7 +132,7 @@ struct AgentScreenView: View {
                     guard page == "home", let item else { return false }
                     room = item
                     return true
-                }) { activityTarget = ActivityTarget(reference: $0) }
+                }) { activityTarget = WorkDetailTarget(reference: $0) }
             } catch { session.refuse(touched, error) }
         }
     }

@@ -1,3 +1,4 @@
+import NativeAgentShared
 import UIKit
 // Blueprint: | `PhoneAsk.swift` | The line said before iOS's own dialog for notifications, the microphone and the camera: what the permission is for and that iOS asks next, one button, once a launch, over whatever is on screen |
 
@@ -9,7 +10,7 @@ enum PhoneAsk {
     private var line: (title: String, words: String) {
         switch self {
         case .notifications: ("So I can reach you", "I'll let you know when I've answered, or when I need your yes. iOS asks you next.")
-        case .voice: ("So we can talk", "I listen while you hold the voice key or keep the line open, and turn your words into text on this phone. iOS asks you next.")
+        case .voice: ("So we can talk", "I listen while the voice key is on and turn your words into text on this \(PhoneDevice.name). iOS asks you next.")
         case .camera: ("So you can show me", "I get only the photo you take and send. iOS asks you next.")
         }
     }

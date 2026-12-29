@@ -10,14 +10,14 @@ public enum DoctorReadout {
     private static let launchID = UUID().uuidString
 
     public static func persistDoctorSnapshot(
-        _ rows: [CheckResult], to path: URL, runAt: String, measuredAt: String
+        _ rows: [CheckResult], to path: URL, runAt: String, measuredAt: String, interrupted: Bool = false
     ) async throws {
         try await DurableFiles.withFileLock(path) {
             let enc = JSONEncoder()
             enc.outputFormatting = [.sortedKeys]
             try await DurableFiles.writeJSON(.object([
                 "checks": try JSONValue.parse(try enc.encode(rows)), "runAt": .string(runAt), "measuredAt": .string(measuredAt),
-                "launchID": .string(launchID),
+                "launchID": .string(launchID), "interrupted": .bool(interrupted),
             ]), to: path)
         }
     }

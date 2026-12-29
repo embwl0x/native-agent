@@ -26,7 +26,7 @@ public enum UserDisplayFormatters {
 
     public static func humanizeDuration(_ seconds: Double) -> String {
         guard seconds.isFinite, seconds >= 0 else { return "" }
-        if seconds < 10 { return String(format: "%.1fs", seconds) }
+        if seconds < 10 { return unsafe String(format: "%.1fs", seconds) }
         guard let total = Int(exactly: seconds.rounded()) else { return "" }
         if total < 60 { return "\(total)s" }
         if total < 3600 {

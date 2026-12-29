@@ -82,16 +82,21 @@ extension MemoryStorage {
     private func searchableMemories() async throws -> [(entry: MemorySearchable.Entry, shown: [String?])] {
         try await dbPool.read { db in
             try Row.fetchAll(db, sql: """
-                SELECT id, content, lifecycle, updated_at, valid_from, json_extract(metadata_json, '$.pinned') = 1 AS pinned,
+                SELECT id, content, lifecycle, updated_at, valid_from,
+                       CASE WHEN json_type(metadata_json, '$.\(MemoryLimit.key)') = 'object'
+                            THEN json_extract(metadata_json, '$.\(MemoryLimit.key)') END AS concession,
+                       json_extract(metadata_json, '$.pinned') = 1 AS pinned,
                        COALESCE(julianday(updated_at), julianday(created_at), 0) AS at
                 FROM memories WHERE status = 'active'
                   AND (lifecycle NOT IN \(MemoryLifecycle.recallExcludedSQL) OR lifecycle = '\(MemoryLifecycle.graduated)')
                 """).map { row -> (entry: MemorySearchable.Entry, shown: [String?]) in
                     let content: String = try row.decode(forColumn: "content")
+                    let limit = try Self.decodeMetadata(row.decode(forColumn: "concession"))
+                    let words = MemoryLimit.wording(content, limit: limit)
                     let pinned: Bool? = try row.decode(forColumn: "pinned")
-                    return (.init(kind: .kept, id: try row.decode(forColumn: "id"), words: MemorySearchable.folded(content),
+                    return (.init(kind: .kept, id: try row.decode(forColumn: "id"), words: MemorySearchable.folded(words),
                                   at: try row.decode(forColumn: "at"), pinned: pinned == true, starts: try row.decode(forColumn: "valid_from")),
-                            [content, try row.decode(forColumn: "lifecycle"), try row.decode(forColumn: "updated_at")])
+                            [words, try row.decode(forColumn: "lifecycle"), try row.decode(forColumn: "updated_at")])
                 }
         }
     }
@@ -105,9 +110,11 @@ extension MemoryStorage {
                     let content: String = try row.decode(forColumn: "content")
                     let status: String = try row.decode(forColumn: "status")
                     let waits = status == "pending"
-                    if waits, !MemoryStore.awaitsReview(content: content, metadata: try Self.decodeMetadata(row.decode(forColumn: "metadata_json"))) { return nil }
-                    return (.init(kind: waits ? .waiting : .letGo, id: try row.decode(forColumn: "id"), words: MemorySearchable.folded(content),
-                                  at: try row.decode(forColumn: "at"), pinned: false, starts: nil), [content])
+                    let metadata = try Self.decodeMetadata(row.decode(forColumn: "metadata_json"))
+                    if waits, !MemoryStore.awaitsReview(content: content, metadata: metadata) { return nil }
+                    let words = MemoryLimit.wording(content, metadata: metadata)
+                    return (.init(kind: waits ? .waiting : .letGo, id: try row.decode(forColumn: "id"), words: MemorySearchable.folded(words),
+                                  at: try row.decode(forColumn: "at"), pinned: false, starts: nil), [words])
                 }
         }
     }

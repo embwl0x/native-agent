@@ -25,10 +25,6 @@ enum PersistedToolReceipt {
         return reason == .string("turn_nerve")
     }
 
-    static func asksJudgment(_ value: JSONValue?) -> Bool {
-        judgmentRequest(value) != nil
-    }
-
     static func judgmentRequest(_ value: JSONValue?) -> JSONValue? {
         let fields = value?.objectValue
         let returned = fields?["returned"]?.objectValue ?? fields?["result"]?.objectValue?["returned"]?.objectValue

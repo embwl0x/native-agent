@@ -61,13 +61,15 @@ extension ZoneHand {
         case "final" where metadata["readBy"] != nil: joined = metadata["readBy"]
         case "final" where metadata["silence"] != nil: ending = .init(state: "silent", words: "")
         case "reply", "final":
-            guard let session = message.sessionID, ["", id].contains(metadata["canonicalAnswerRunId"] ?? ""),
-                  try await TurnRunner.savedReply(dataRoot: sync.dataRoot, sessionId: session, runId: id) == nil else { return true }
-            ending = .init(state: "incomplete", words: message.text)
+            guard let session = message.sessionID, ["", id].contains(metadata["canonicalAnswerRunId"] ?? "") else { return true }
+            if try await TurnRunner.savedReply(dataRoot: sync.dataRoot, sessionId: session, runId: id) == nil {
+                ending = .init(state: "incomplete", words: message.text)
+            }
         default: return true
         }
         guard let known = try road.store.laid(message: id), let session = known.session else { return false }
         var laid = known.laid, extra = laid.extra ?? ZoneMessage()
+        if ending == nil, joined == nil, extra.times.finished != nil || live[id] != nil { return true }
         if var ended = ending {
             let (start, whole) = try PhoneRow.kept(ended.words, of: laid.name, in: wholeWords)
             if let whole { try attach(whole, to: &extra, of: laid.name, road) }

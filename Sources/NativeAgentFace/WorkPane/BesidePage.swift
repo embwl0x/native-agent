@@ -3,6 +3,7 @@ import SwiftUI
 // Blueprint: | `BesidePage.swift` | The page the agent works on, drawn beside the talk by the Work pane: a Desk item or a memory as its own reading, taken without opening it on the user's page and read again when that page changes; any other place as its page, brought to the item where the page draws it; Open goes to the place itself |
 
 struct BesidePage: View {
+    @State private var activityTarget: WorkDetailTarget?
     let place: BesidePlace
     @Environment(AppModel.self) private var appModel
     @Environment(\.quietOffscreenRead) private var quietOffscreenRead
@@ -49,6 +50,7 @@ struct BesidePage: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .workDetail($activityTarget)
     }
 
     private static func opened(in face: PartFace) -> PartFace {
@@ -56,5 +58,5 @@ struct BesidePage: View {
         return FacePageView.takeOpen(from: &board)?.face ?? face
     }
 
-    private func open(_ link: String) { MacFaceLinks.open(link, appModel) }
+    private func open(_ link: String) { MacFaceLinks.open(link, appModel, card: $activityTarget) }
 }

@@ -1,23 +1,22 @@
 import Foundation
 import NativeAgentShared
-// Blueprint: | `HeldPicture+Conversations.swift` | The conversations this window holds (`HeldConversation`): the one asked for from memory or its file, the nearest read ahead, those lately open kept in memory until the Mac asks for it back, the rest on disk, a listed one's file kept and an emptied one's removed |
+// Blueprint: | `HeldPicture+Conversations.swift` | The conversations this window holds (`HeldConversation`): the chosen one and the nearest sharing one concurrent read per missing conversation, those lately open kept in memory until the Mac asks for it back, the rest on disk, a listed one's file kept and an emptied one's removed |
 
 extension HeldPicture {
     private static let inMind = 12
 
+    @discardableResult
     func conversation(_ session: String) -> HeldConversation {
         if let held = conversations[session] { return held }
-        let file = listed.contains(session) ? files.flatMap { $0.read(HeldConversation.Kept.self, at: $0.paths.conversation(session)) } : nil
-        return hold(session, file)
+        let held = hold(session, nil)
+        if hasPicture(session), let files { held.read(from: files) }
+        return held
     }
 
     func readAhead(_ sessions: [String]) async {
-        guard let files else { return }
-        for session in sessions where conversations[session] == nil {
+        for session in sessions where conversations[session] == nil && listed.contains(session) {
             guard !MemoryPressureSense.isShort else { return }
-            guard let file = await files.reading(HeldConversation.Kept.self, at: files.paths.conversation(session)),
-                  !MemoryPressureSense.isShort, listed.contains(session), conversations[session] == nil else { continue }
-            hold(session, file)
+            await conversation(session).reading?.value
         }
     }
 
@@ -48,9 +47,8 @@ extension HeldPicture {
         Task { await press.forgetSessions(except: held) }
     }
 
-    @discardableResult
-    private func hold(_ session: String, _ file: HeldConversation.Kept?) -> HeldConversation {
-        let held = HeldConversation(session, kept: file?.conversation == session ? file : nil, in: self)
+    func hold(_ session: String, _ file: HeldConversation.Kept?) -> HeldConversation {
+        let held = HeldConversation(session, kept: file, in: self)
         conversations[session] = held
         return held
     }

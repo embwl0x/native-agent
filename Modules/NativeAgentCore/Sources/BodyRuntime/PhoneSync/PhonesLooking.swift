@@ -9,12 +9,12 @@ final class PhonesLooking: Sendable {
 
     private struct Word {
         let at: Date
-        let heard: ContinuousClock.Instant
+        let until: ContinuousClock.Instant
         let isLooking: Bool
         let conversation: String?
         let session: String?
 
-        var isRecent: Bool { heard.duration(to: .now) < .seconds(NAPhoneForegroundPresence.window) }
+        var isRecent: Bool { .now < until }
     }
 
     private struct State {
@@ -43,12 +43,18 @@ final class PhonesLooking: Sendable {
 
     func isLooking(_ device: String) -> Bool { state.withLock { $0.isLooking(device) } }
 
+    func isLatest(_ device: String, at: Date) -> Bool { state.withLock { $0.words[device]?.at == at } }
+
     func openSession(_ device: String) -> String? {
         state.withLock { $0.isLooking(device) ? $0.words[device]?.session : nil }
     }
 
     func isShowing(_ conversation: String) -> Bool {
         state.withLock { $0.shown.contains(conversation) }
+    }
+
+    func isShowing(_ conversation: String, on device: String) -> Bool {
+        state.withLock { $0.isLooking(device) && $0.words[device]?.conversation == conversation }
     }
 
     var returned: Date? { state.withLock { $0.returned } }
@@ -61,13 +67,14 @@ final class PhonesLooking: Sendable {
             if isPress || last.map({ $0.isLooking != isLooking || $0.conversation != conversation }) == true {
                 state.touched = max(state.touched ?? at, at)
             }
-            let isFresh = last?.isRecent == true || Date().timeIntervalSince(at) < NAPhoneForegroundPresence.window
-            state.words[device] = Word(at: at, heard: .now, isLooking: isLooking && isFresh, conversation: conversation, session: session)
+            let remaining = max(0, NAPhoneForegroundPresence.window - max(0, Date().timeIntervalSince(at)))
+            let until = ContinuousClock.now.advanced(by: .seconds(remaining))
+            state.words[device] = Word(at: at, until: until, isLooking: isLooking, conversation: conversation, session: session)
             state.ends.removeValue(forKey: device)?.cancel()
             if state.isLooking(device) {
                 if !wasLooking { state.returned = max(state.returned ?? at, at) }
                 state.ends[device] = Task { [weak self] in
-                    do { try await Task.sleep(for: .seconds(NAPhoneForegroundPresence.window)) } catch { return }
+                    do { try await Task.sleep(until: until, clock: .continuous) } catch { return }
                     self?.tell()
                 }
             }

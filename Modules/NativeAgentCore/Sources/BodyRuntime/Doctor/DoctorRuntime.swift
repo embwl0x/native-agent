@@ -65,77 +65,88 @@ public struct DoctorRuntime<Port: EngineDoctorPlatformPort>: Sendable {
                 liveRepairs[check.id] = action
             }
         }
-        var attempts: [String: DoctorRepairAttempt] = [:]
-        if ownsRepair {
-            try Task.checkCancellation()
-            for id in DoctorSafeRepairPolicy.checkIDs(for: checks, executableLiveIDs: Set(liveRepairs.keys), scope: repairScope)
-                where checkID == nil || checkID == id {
+        defer {
+            for row in checks where row.receipt != nil && row.repairApplied != nil && row.id != "status.desk_attention" {
+                nativeLog("[Doctor repair] %@: %@; recheck=%@", row.id, row.receipt ?? "", row.status)
+            }
+        }
+        do {
+            if ownsRepair {
+                let ids = DoctorSafeRepairPolicy.checkIDs(for: checks, executableLiveIDs: Set(liveRepairs.keys), scope: repairScope)
+                try await repairChecks(ids.filter { checkID == nil || checkID == $0 }, in: &checks, live: liveRepairs, core: impl, scope: repairScope)
+            }
+            let executable = DoctorSafeRepairPolicy.executableCoreIDs(for: checks)
+            for index in checks.indices {
                 try Task.checkCancellation()
-                guard let index = checks.firstIndex(where: { $0.id == id }) else { continue }
-                if let action = liveRepairs[id] {
-                    do { attempts[id] = try await action.run() }
-                    catch is CancellationError { throw CancellationError() }
-                    catch { attempts[id] = .unverified("Repair failed: \(error.localizedDescription)") }
-                    if id == "icloud_bridge_state" {
-                        if let verified = await impl.runCheck(id: id, repair: false, scope: repairScope) { checks[index] = verified }
-                    } else if let verified = await liveDoctorCheck(id: id) { checks[index] = verified }
-                } else if let result = await impl.runCheck(id: id, repair: true, scope: repairScope) {
-                    let receipt = result.receipt ?? (id == "oauth_token_expiry"
-                        ? result.detail : result.repair ?? "Repair attempted; no completion receipt returned.")
-                    attempts[id] = result.repairApplied == true ? .completed(receipt) : .unverified(receipt)
-                    if id == "oauth_token_expiry" {
-                        checks[index] = result
+                let row = checks[index]
+                var liveAvailable = false
+                if row.id.hasPrefix("live.") || row.id == "icloud_bridge_state", DoctorSafeRepairPolicy.isAdverse(row.status) {
+                    if ownsRepair {
+                        liveAvailable = await self.doctorLiveRepair(for: row, scope: .button)?.checkID == row.id
                     } else {
-                        checks[index] = await impl.runCheck(id: id, repair: false, scope: repairScope) ?? result
+                        liveAvailable = liveRepairs[row.id] != nil || row.repair_available == true
                     }
                 }
+                checks[index] = row.settled(liveAvailable: liveAvailable, coreAvailable: executable.contains(row.id))
             }
-            let prefix = DoctorLoopRecovery.checkPrefix
-            if attempts.keys.contains(where: { $0 == DoctorLoopHealth.doctorCheckID || $0.hasPrefix(prefix) }) {
-                let reading = await doctorBackgroundLoopReadings()
-                if let index = checks.firstIndex(where: { $0.id == DoctorLoopHealth.doctorCheckID }) { checks[index] = reading.aggregate }
-                var fresh = reading.details
-                let first = checks.firstIndex { $0.id.hasPrefix(prefix) } ?? checks.endIndex
-                for row in checks where row.id.hasPrefix(prefix) && attempts[row.id] != nil && !fresh.contains(where: { $0.id == row.id }) {
-                    fresh.append(.unread(source: "Background loops", id: row.id, title: row.title,
-                        detail: "I couldn't verify this loop after repair. " + reading.aggregate.detail))
-                }
-                checks.removeAll { $0.id.hasPrefix(prefix) }
-                checks.insert(contentsOf: fresh, at: first)
-            }
-        }
-        let executable = DoctorSafeRepairPolicy.executableCoreIDs(for: checks)
-        for index in checks.indices {
-            var row = checks[index]
-            if let attempt = attempts[row.id] {
-                let text = safeDoctorDetail(attempt.detail)
-                nativeLog("[Doctor repair] %@: %@; recheck=%@", row.id, text, row.status)
-                row.receipt = text
-                row.repairApplied = attempt.completed
-            }
-            var liveAvailable = false
-            if row.id.hasPrefix("live.") || row.id == "icloud_bridge_state", DoctorSafeRepairPolicy.isAdverse(row.status) {
-                if ownsRepair {
-                    liveAvailable = await self.doctorLiveRepair(for: row, scope: .button)?.checkID == row.id
-                } else {
-                    liveAvailable = liveRepairs[row.id] != nil || row.repair_available == true
-                }
-            }
-            checks[index] = row.settled(liveAvailable: liveAvailable, coreAvailable: executable.contains(row.id))
-        }
-        try Task.checkCancellation()
-        let status = try await DoctorFacade.statusChecks(dataRoot: dataRoot,
-            repairDesk: ownsRepair && repairScope == .button && (checkID == nil || checkID == "status.desk_attention"),
-            stuckReason: DeskPageContent.stuckReason, safeDetail: Self.safeDetail)
-        checks += status.checks
-        let repaired = status.repaired || attempts.values.contains(where: \.completed)
-        do {
+            try Task.checkCancellation()
+            let status = try await DoctorFacade.statusChecks(dataRoot: dataRoot,
+                repairDesk: ownsRepair && repairScope == .button && (checkID == nil || checkID == "status.desk_attention"),
+                stuckReason: DeskPageContent.stuckReason, safeDetail: Self.safeDetail)
+            checks += status.checks
             try Task.checkCancellation()
             _ = await MaintenanceBackgroundWork(port: EngineBackgroundWorkPort()).fileDoctorAsk(dataRoot: dataRoot, rows: checks)
             try Task.checkCancellation()
-            return DoctorReport(status: DoctorReadout.doctorRollup(checks.map(\.status)), repaired: repaired, checks: checks)
-        } catch is CancellationError where status.repaired {
-            return DoctorReport(status: "unmeasured", repaired: true, checks: checks)
+            return DoctorReport(status: DoctorReadout.doctorRollup(checks.map(\.status)),
+                repaired: checks.contains { $0.repairApplied == true }, checks: checks)
+        } catch is CancellationError where checks.contains(where: { $0.repairApplied == true }) {
+            return DoctorReport(status: "unmeasured", repaired: true, checks: checks, interrupted: true)
+        }
+    }
+
+    private func repairChecks(_ ids: [String], in checks: inout [CheckResult], live: [String: DoctorExecutableRepair],
+                              core: DoctorChecks, scope: DoctorRepairScope) async throws {
+        var loops = false
+        for id in ids {
+            try Task.checkCancellation()
+            guard let index = checks.firstIndex(where: { $0.id == id }) else { continue }
+            let attempt: DoctorRepairAttempt
+            var verified: CheckResult?
+            if let action = live[id] {
+                do { attempt = try await action.run() }
+                catch is CancellationError { throw CancellationError() }
+                catch { attempt = .unverified("Repair failed: \(error.localizedDescription)") }
+            } else if let result = await core.runCheck(id: id, repair: true, scope: scope) {
+                let receipt = result.receipt ?? (id == "oauth_token_expiry"
+                    ? result.detail : result.repair ?? "Repair attempted; no completion receipt returned.")
+                attempt = result.repairApplied == true ? .completed(receipt) : .unverified(receipt)
+                if id == "oauth_token_expiry" { verified = result }
+            } else { continue }
+
+            let old = checks[index]
+            var row = verified ?? .unread(source: old.source ?? old.title, id: id, title: old.title,
+                detail: "Verification after repair is incomplete.")
+            row.receipt = safeDoctorDetail(attempt.detail)
+            row.repairApplied = attempt.completed
+            checks[index] = row
+            try Task.checkCancellation()
+            if DoctorLoopRecovery.owns(id) {
+                loops = true
+            } else if verified == nil {
+                if live[id] != nil && id != "icloud_bridge_state" {
+                    verified = await liveDoctorCheck(id: id)
+                } else {
+                    verified = await core.runCheck(id: id, repair: false, scope: scope)
+                }
+                try Task.checkCancellation()
+                if let verified { checks[index] = verified.carryingReceipt(from: row) }
+            }
+        }
+        if loops {
+            try Task.checkCancellation()
+            let reading = await doctorBackgroundLoopReadings()
+            try Task.checkCancellation()
+            DoctorLoopRecovery.replace(in: &checks, aggregate: reading.aggregate, details: reading.details)
         }
     }
 

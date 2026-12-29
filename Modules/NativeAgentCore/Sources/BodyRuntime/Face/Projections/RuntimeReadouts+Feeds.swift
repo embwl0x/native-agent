@@ -54,11 +54,11 @@ extension RuntimeReadouts {
 
     public static func tailJSONL<T: Decodable>(path: URL, limit: Int) async ->
         (rows: [T], malformedRows: Int, blankRows: Int, truncated: Bool, readFailed: Bool, failure: String?) {
-        let read: (lines: [Data], bytesRead: Int, truncatedToByteWindow: Bool, leadingFragment: Bool)
-        do { read = try DurableFiles.tailPhysicalLines(path, limit: limit, maxBytes: 1_048_576) ?? ([], 0, false, false) }
+        let read: (lines: [Data], bytesRead: Int, truncatedToByteWindow: Bool)
+        do { read = try DurableFiles.tailPhysicalLines(path, limit: limit, maxBytes: 1_048_576) ?? ([], 0, false) }
         catch { return ([], 0, 0, false, true, "Could not read \(path.lastPathComponent): \(error.localizedDescription)") }
         let decoder = JSONDecoder.nativeAgent
-        let tail = read.lines.dropFirst(read.leadingFragment ? 1 : 0)
+        let tail = read.lines
         var out: [T] = []
         var malformed = 0
         var blank = 0

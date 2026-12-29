@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+// Blueprint: | `script/chatgpt_dot_ipc.js` | Bundled helper for ChatGPT Dot conversations over local IPC |
 "use strict";
 
 const fs = require("node:fs");
@@ -307,15 +308,19 @@ class Follower {
 function roomMessages(follower) {
   const seen = new Set();
   const messages = [];
+  function timed(message) {
+    const time = string(message.at) && Date.parse(message.at);
+    if (!Number.isFinite(time)) fail("reply_shape_changed");
+    return { time, message };
+  }
   for (const turn of follower.turns()) for (const item of turn.items) {
     if (item.type === "userMessage" || item.type === "steeringUserMessage" && item.serverUserMessageId != null) {
       const text = (item.content ?? item.input).filter(part => part.type === "text").map(part => part.text).join("\n");
       const roomTime = text.match(/<external_event\b[^>]*\btimestamp="([^"]+)"/)?.[1];
       const started = item.restoreMessage?.createdAt ?? turn.turnStartedAtMs;
       const at = roomTime ?? (Number.isFinite(started) ? new Date(started).toISOString() : null);
-      if (!at || !Number.isFinite(Date.parse(at))) fail("reply_shape_changed");
-      messages.push({ id: item.serverUserMessageId ?? item.id, kind: "user",
-        client_id: item.serverClientUserMessageId ?? item.clientId, text, at });
+      messages.push(timed({ id: item.serverUserMessageId ?? item.id, kind: "user",
+        client_id: item.serverClientUserMessageId ?? item.clientId, text, at }));
       continue;
     }
     if (item.type !== "mcpToolCall" || item.server !== "codex_apps" || item.tool !== "user_message.send_message"
@@ -325,14 +330,13 @@ function roomMessages(follower) {
     let args = item.arguments;
     try { if (typeof args === "string") args = JSON.parse(args); } catch { fail("reply_shape_changed"); }
     if (args?.channel !== "chatgpt") continue;
-    if (!string(args.text) || post.channel !== "chatgpt" || post.status !== "accepted"
-      || !string(post.message_id) || !string(post.created_at) || !Number.isFinite(Date.parse(post.created_at))) fail("reply_shape_changed");
+    if (!string(args.text) || post.channel !== "chatgpt" || post.status !== "accepted" || !string(post.message_id)) fail("reply_shape_changed");
+    const entry = timed({ id: post.message_id, kind: "dot", text: args.text, at: post.created_at, done: turn.status !== "inProgress" });
     if (seen.has(post.message_id)) continue;
     seen.add(post.message_id);
-    // done: the turn has finished, so this is not a progress note mid-research.
-    messages.push({ id: post.message_id, kind: "dot", text: args.text, at: post.created_at, done: turn.status !== "inProgress" });
+    messages.push(entry);
   }
-  return messages.sort((a, b) => Date.parse(a.at) - Date.parse(b.at));
+  return messages.sort((a, b) => a.time - b.time).map(entry => entry.message);
 }
 
 async function main(input) {

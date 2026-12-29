@@ -16,6 +16,10 @@ extension AgentJob {
         let digest: String?
         var after: String? = nil
         var sent: Date? = nil
+        var arrivedAt: Date?
+        var answeringAt: Date?
+        var refusedAt: Date?
+        var withdrawnAt: Date?
         var called: String? = nil
         var stop: Date? = nil
         var stopBy: Asker? = nil
@@ -24,6 +28,8 @@ extension AgentJob {
         var ending: Ending? = nil
         var unkept: Bool? = nil
         var unclosed: String? = nil
+        var background: Background? = nil
+        var sightTold: Bool? = nil
         var sight: Sight? = nil
         var ran: Ran? = nil
         var words: String? = nil
@@ -93,9 +99,10 @@ extension AgentJob {
         return codexThread == nil ? nil : attempt?.called
     }
 
-    mutating func sawCodexTurn(_ turn: String, thread: String?) {
+    mutating func sawCodexTurn(_ turn: String, thread: String?, at date: Date?) {
         if send == nil, codexThread == nil { codexThread = thread }
         if attempt?.called == nil { attempt?.called = turn }
+        if let date { received(at: date, answering: true) }
     }
 
     func isTheirs(_ words: Words) -> Bool {

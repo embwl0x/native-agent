@@ -233,9 +233,9 @@ public final class NativeAgentEngine: Sendable {
             bindWaiting()
             if hasBody { out.start(self) }
             bindCountStatusSources()
-            await trust.bindSettingsFeed(settingsFeed)
-            await persona.bindSettingsFeed(settingsFeed)
-            await connectors.bindSettingsFeed(settingsFeed)
+            trust.bindSettingsFeed(settingsFeed)
+            persona.bindSettingsFeed(settingsFeed)
+            connectors.bindSettingsFeed(settingsFeed)
         }
     }
 
@@ -330,10 +330,7 @@ public final class NativeAgentEngine: Sendable {
             cognitiveRuntime: mind,
             providerLifecycleObserver: mind,
             modelCallObserver: modelCallObserver,
-            contextFlow: contextFlow,
-            memoryAtomTranslator: contextFlow.map { runtime in { @Sendable recordID in
-                runtime.memoryRecordAtomID(forRecordID: recordID)
-            } }
+            contextFlow: contextFlow
         )
     }
 

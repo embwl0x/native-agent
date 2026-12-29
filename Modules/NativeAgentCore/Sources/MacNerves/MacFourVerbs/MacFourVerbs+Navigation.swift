@@ -49,7 +49,9 @@ extension MacFourVerbs {
             guard reply.ok, !elsewhere, let pid = destination.landingPid,
                   NSRunningApplication(processIdentifier: pid)?.isTerminated == false,
                   let bundle = Self.string(output["bundle_identifier"]) else { return (reply: reply, landed: nil) }
-            return (reply: reply, landed: (bundle: bundle, launched: output["launched"] == .bool(true)))
+            let launched = output["launched"] == .bool(true)
+            if launched { context.windowsBeforeAct?.landed(pid, context: context) }
+            return (reply: reply, landed: (bundle: bundle, launched: launched))
         }
     }
 
@@ -286,10 +288,10 @@ extension MacFourVerbs {
                 detail["verification"] = .string(MotorVerificationState.unverified.rawValue)
                 detail["verified"] = .bool(false)
             }
-            detail["landing_read"] = .string("not read: this app's own window is never read; app (desk.read, mind.inner_state) shows its state")
-            detail = Self.unlanded(detail, "This app's own window is never read, so the landing was not seen.")
+            detail["landing_read"] = .string("not read: mac.look app:\"NativeAgent\" shows my own windows")
+            detail = Self.unlanded(detail, "My own window is not read after an open, so the landing was not seen.")
             return MacFourVerbsReply(ok: result.ok,
-                text: moved + " My own window is not read here; app (desk.read, mind.inner_state, agent.introspect) shows my own state.",
+                text: moved + " mac.look app:\"NativeAgent\" shows my own windows; app (desk.read, mind.inner_state, agent.introspect) my own state.",
                 detail: detail)
         }
         if !front, landingApp == nil {
@@ -299,57 +301,65 @@ extension MacFourVerbs {
         return nil
     }
 
+    static var unconfirmedFile: MacFourVerbsReply {
+        .init(ok: false, text: "I couldn’t confirm the file in the window I read.", detail: ["error": .string("unconfirmed_file")])
+    }
+
     private func observeGoLanding(
         _ destination: GoDestination, signals landingSignals: MacWaitSignals, turn: Turn, context: MacOperationContext
     ) async -> Sighted {
         let landingApp = destination.landingApp
-        var landing = await sight(part: nil, app: landingApp, pid: destination.boundPid, turn: turn, context: context)
-        await readArrival(destination, context: context)
-        destination.readWindowless(landing, context: context)
-        let needsSettlement: Bool
-        switch landing {
-        case .seen(let first): needsSettlement = destination.landed(on: first) != true
-        case .blind(let reply):
-            needsSettlement = destination.isWindowless ? !destination.wasOnlyRunning
-                : landingApp != nil || Self.windowlessApp(reply.detail) || reply.detail["error"] == .string("no_frontmost_window")
+        var landing = Sighted.blind(destination.address?.isFileURL == true ? Self.unconfirmedFile
+            : .init(ok: false, text: "I couldn’t confirm the destination.", detail: [:]))
+        if destination.address == nil {
+            landing = await sight(part: nil, app: landingApp, pid: destination.boundPid, turn: turn, context: context)
+            destination.readWindowless(landing, context: context)
+            switch landing {
+            case .seen(let first): if destination.landed(on: first) == true { return landing }
+            case .blind(let reply):
+                if destination.isWindowless ? destination.wasOnlyRunning
+                    : landingApp == nil && !Self.windowlessApp(reply.detail) && reply.detail["error"] != .string("no_frontmost_window") { return landing }
+            }
         }
-        if needsSettlement, destination.arrival != .unreadable {
-            let pid = destination.boundPid
-            let signals = landingSignals.isObserving ? landingSignals
-                : MacWaitSignals(effects: effectObserverSource, activation: appActivationSource, pid: pid)
-            defer { signals.stop() }
-            let app = pid.flatMap { NSRunningApplication(processIdentifier: $0) }
-            let heard = signals.collector
-            let launched = app?.observe(\.isFinishedLaunching) { _, _ in heard.record(.init(kind: "finished_launching", at: Date())) }
-            let ended = app?.observe(\.isTerminated) { _, _ in heard.signal() }
-            defer {
-                launched?.invalidate()
-                ended?.invalidate()
-            }
-            _ = await macSettle("go_landing", signals: signals, patience: 0.5, quiet: destination.isWindowless ? MacThingWatch.quiet : nil) {
-                guard !Task.isCancelled else { return false }
-                if app?.isTerminated == true { return true }
-                if destination.address != nil {
-                    await readArrival(destination, context: context)
-                    return destination.arrival == .arrived || destination.arrival == .unreadable
+        let pid = destination.boundPid
+        let signals = landingSignals.isObserving ? landingSignals
+            : MacWaitSignals(effects: effectObserverSource, activation: appActivationSource, pid: pid)
+        defer { signals.stop() }
+        let app = pid.flatMap { NSRunningApplication(processIdentifier: $0) }
+        let heard = signals.collector
+        let launched = app?.observe(\.isFinishedLaunching) { _, _ in heard.record(.init(kind: "finished_launching", at: Date())) }
+        let ended = app?.observe(\.isTerminated) { _, _ in heard.signal() }
+        defer {
+            launched?.invalidate()
+            ended?.invalidate()
+        }
+        _ = await macSettle("go_landing", signals: signals, patience: 0.5, quiet: destination.isWindowless ? MacThingWatch.quiet : nil) {
+            guard !Task.isCancelled else { return false }
+            if app?.isTerminated == true { return true }
+            if let address = destination.address {
+                let (arrival, file) = await documentArrival(of: address, pid: pid, since: destination.askedAt,
+                    windowsBefore: destination.windowsBefore, context: context)
+                guard let file else {
+                    destination.arrival = arrival
+                    return arrival == .arrived || arrival == .unreadable
                 }
-                landing = await sight(part: nil, app: landingApp, pid: pid, turn: turn, context: context)
-                destination.readWindowless(landing, context: context)
-                guard case .seen(let hit) = landing else { return false }
-                return destination.landed(on: hit) == true
+                let binding = MacSightCaptureBinding(frameID: UUID().uuidString, file: file)
+                landing = await sight(part: nil, app: landingApp, pid: pid, observed: binding, turn: turn, context: context)
+                guard case .seen = landing else { destination.arrival = .awaiting; return false }
+                destination.arrival = .arrived
+                return true
             }
-            if destination.address != nil, !Task.isCancelled {
-                landing = await sight(part: nil, app: landingApp, pid: pid, turn: turn, context: context)
-                await readArrival(destination, context: context)
-            }
+            landing = await sight(part: nil, app: landingApp, pid: pid, turn: turn, context: context)
+            destination.readWindowless(landing, context: context)
+            guard case .seen(let hit) = landing else { return false }
+            return destination.landed(on: hit) == true
+        }
+        if let address = destination.address, !address.isFileURL, !Task.isCancelled {
+            landing = await sight(part: nil, app: landingApp, pid: pid, turn: turn, context: context)
+            destination.arrival = await documentArrival(of: address, pid: pid, since: destination.askedAt,
+                windowsBefore: destination.windowsBefore, context: context).0
         }
         return landing
-    }
-
-    private func readArrival(_ destination: GoDestination, context: MacOperationContext) async {
-        guard let address = destination.address else { return }
-        destination.arrival = await documentArrival(of: address, pid: destination.receiverPid, since: destination.askedAt,
-            windowsBefore: destination.windowsBefore, context: context)
     }
 
     private func goLandingReply(_ landing: Sighted, destination: GoDestination, trimmed: String, front: Bool) -> MacFourVerbsReply {

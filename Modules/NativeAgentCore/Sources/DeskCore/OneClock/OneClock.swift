@@ -4,7 +4,7 @@ import Foundation
 import NativeAgentCore
 import NativeAgentShared
 import PersistenceCore
-// Blueprint: | `OneClock.swift` | Held deadlines, occurrences consumed and owed to their own declaration in one save and offered (a marked declaration's one at a time) until their owner accepts; a scheduled read keeps on its own row that its last read failed, since when and why |
+// Blueprint: | `OneClock.swift` | Saved declarations, held deadlines and arming the next occurrence with delivery debt recorded before dispatch |
 
 public actor OneClock {
     public struct Time: Codable, Sendable, Equatable {
@@ -16,7 +16,7 @@ public actor OneClock {
         package var isSourceDriven: Bool { sourceDriven == true }
         package var sourceDeadline: Date?
         var deliveryDate: Date? { isSourceDriven ? sourceDeadline : next }
-        fileprivate var sourceDeclaredAt: ContinuousClock.Instant?
+        var sourceDeclaredAt: ContinuousClock.Instant?
         var delivered: Date?
         var acceptances: [Acceptance]?
         var retired: [Settlement]?
@@ -155,7 +155,7 @@ public actor OneClock {
 
     public typealias Deliver = @Sendable (_ time: Time, _ occurrence: Date) async throws -> Void
     public typealias Wake = @Sendable (_ id: String, _ at: Date) async -> Void
-    private typealias Handler = (deliver: Deliver, attached: ContinuousClock.Instant, spacing: (@Sendable () throws -> TimeInterval)?)
+    typealias Handler = (id: UUID, deliver: Deliver, attached: ContinuousClock.Instant, spacing: (@Sendable () throws -> TimeInterval)?)
 
     private static let clocks = Mutex([String: OneClock]())
 
@@ -170,18 +170,18 @@ public actor OneClock {
     }
 
     private let dataRoot: URL
-    private var loaded: [String: Time]?
+    var loaded: [String: Time]?
     private var loadedZone: TimeZone?
     private var queueWake: (@Sendable () async -> Void)?
-    private var handlers: [String: Handler] = [:]
+    var handlers: [String: Handler] = [:]
     private var held: [String: (at: Date, wake: Wake)] = [:]
     private var heldOrder: [String: UInt64] = [:]
-    private var deliveries: [UUID: Task<Void, Never>]? = [:]
-    private var offers: [String: Task<Void, Never>] = [:]
-    private var owedTails: [String: (token: UUID, task: Task<Void, Never>)] = [:]
-    private var sourceTails: [String: UUID] = [:]
-    private var withdrawingIDs: Set<String> = []
-    private var droppedSignals: [String: ContinuousClock.Instant] = [:]
+    var deliveries: [UUID: Task<Void, Never>]? = [:]
+    var offers: [Offer: (attachment: UUID, task: Task<Void, Never>)] = [:]
+    var owedTails: [String: (token: UUID, task: Task<Void, Never>)] = [:]
+    var sourceTails: [String: UUID] = [:]
+    var withdrawingIDs: Set<String> = []
+    var droppedSignals: [String: ContinuousClock.Instant] = [:]
     private var deadline: Task<Void, Never>?
     private var heldDeadline: Task<Void, Never>?
     private var observers: [NSObjectProtocol] = []
@@ -200,7 +200,7 @@ public actor OneClock {
 
     package func handle(_ owner: String, attached: ContinuousClock.Instant, spacing: (@Sendable () throws -> TimeInterval)? = nil,
                         _ deliver: @escaping Deliver) async {
-        handlers[owner] = (deliver, attached, spacing)
+        handlers[owner] = (UUID(), deliver, attached, spacing)
         if observers.isEmpty { observeClockChanges() }
         await fire()
         if let loaded { offer(loaded) }
@@ -230,7 +230,7 @@ public actor OneClock {
     public func release(_ owner: String) async {
         if owner == MyQueue.clockOwner { queueWake = nil }
         handlers[owner] = nil
-        for (key, task) in offers where key.hasPrefix(owner + ":") { task.cancel() }
+        for (key, offer) in offers where key.owner == owner { offer.task.cancel() }
         let tasks = sourceTails.filter { $0.key.hasPrefix(owner + ":") }.values.compactMap { deliveries?[$0] }
         for task in tasks { task.cancel() }
         for task in tasks { await task.value }
@@ -282,85 +282,13 @@ public actor OneClock {
         deliveries = nil
         deadline?.cancel()
         heldDeadline?.cancel()
-        for task in offers.values { task.cancel() }
+        for offer in offers.values { offer.task.cancel() }
         for task in admitted.values { task.cancel() }
         for task in admitted.values { await task.value }
     }
 
-    private func delivered(_ id: UUID) {
+    func delivered(_ id: UUID) {
         deliveries?[id] = nil
-    }
-
-    private static func offerKey(_ time: Time, _ instant: Date) -> String {
-        time.id + "@" + String(instant.timeIntervalSince1970) + "#" + (time.declarationStamp ?? "")
-    }
-
-    private func offer(_ times: [String: Time]) {
-        guard deliveries != nil else { return }
-        for time in times.values where !withdrawingIDs.contains(time.id) {
-            guard let owed = time.owed, let handler = handlers[time.owner] else { continue }
-            for instant in owed where offers[Self.offerKey(time, instant)] == nil {
-                offers[Self.offerKey(time, instant)] = time.isSourceDriven
-                    ? enqueueSource(time, wake: "clock", handler: handler, owed: instant)
-                    : enqueueOwed(time, instant, handler: handler)
-            }
-        }
-    }
-
-    private static func tailKey(_ time: Time) -> String? {
-        time.declarationStamp.map { time.id + "#" + $0 }
-    }
-
-    private func tail(_ time: Time, token: UUID, _ task: Task<Void, Never>) {
-        if let key = Self.tailKey(time) { owedTails[key] = (token, task) }
-    }
-
-    private func untail(_ time: Time, token: UUID) {
-        if let key = Self.tailKey(time), owedTails[key]?.token == token { owedTails[key] = nil }
-    }
-
-    private func enqueueOwed(_ time: Time, _ instant: Date, handler: Handler) -> Task<Void, Never> {
-        let id = time.id, stamp = time.declarationStamp, key = Self.offerKey(time, instant)
-        let previous = Self.tailKey(time).flatMap { owedTails[$0]?.task }
-        let token = UUID()
-        let task = Task {
-            await previous?.value
-            if !Task.isCancelled, let current = try? read()[id], current.declarationStamp == stamp,
-               current.owed?.contains(instant) == true {
-                do {
-                    try await handler.deliver(current, instant)
-                    accepted(current, instant)
-                } catch {
-                    unaccepted(current, instant, error)
-                }
-            } else {
-                offers[key] = nil
-            }
-            untail(time, token: token)
-        }
-        tail(time, token: token, task)
-        return task
-    }
-
-    private func unaccepted(_ time: Time, _ instant: Date, _ error: any Error) {
-        offers[Self.offerKey(time, instant)] = nil
-        guard !(error is CancellationError) else { return }
-        ModuleLog.app("[clock] %@ at %@ stays owed: %@", time.id, NativeTimestampFormat.fractionalUTCOffset(instant), error.localizedDescription)
-    }
-
-    private func accepted(_ delivered: Time, _ instant: Date) {
-        offers[Self.offerKey(delivered, instant)] = nil
-        let id = delivered.id
-        do {
-            var times = try read()
-            guard var time = times[id], time.declarationStamp == delivered.declarationStamp,
-                  let owed = time.owed, owed.contains(instant) else { return }
-            time.accept(instant)
-            times[id] = time
-            try save(times)
-        } catch {
-            ModuleLog.app("[clock] could not record that %@'s owner took its occurrence; it stays owed: %@", id, error.localizedDescription)
-        }
     }
 
     @discardableResult
@@ -435,98 +363,6 @@ public actor OneClock {
         return (time, true, damaged)
     }
 
-    public func deliverNow(_ id: String) async throws -> Bool {
-        try await deliverNow(id, when: { _ in true })
-    }
-
-    func deliverSource(_ id: String, signalledAt: ContinuousClock.Instant) async throws {
-        _ = try await deliverNow(id, signalledAt: signalledAt, when: { $0.isSourceDriven })
-    }
-
-    func deliverNow(_ id: String, signalledAt: ContinuousClock.Instant? = nil,
-                    when eligible: @escaping @Sendable (Time) -> Bool) async throws -> Bool {
-        guard !Task.isCancelled, deliveries != nil, let time = try read()[id], time.isPending, eligible(time),
-              let handler = handlers[time.owner] else { return false }
-        guard time.isSourceDriven else {
-            guard Self.tailKey(time) != nil else {
-                try await handler.deliver(time, Date())
-                return true
-            }
-            guard !withdrawingIDs.contains(id) else { return false }
-            let previous = Self.tailKey(time).flatMap { owedTails[$0]?.task }
-            let token = UUID()
-            let run = Task { () -> Result<Bool, any Error> in
-                await previous?.value
-                let outcome: Result<Bool, any Error>
-                if Task.isCancelled {
-                    outcome = .failure(CancellationError())
-                } else if let current = try? read()[id], current.isPending, current.declarationStamp == time.declarationStamp {
-                    do { try await handler.deliver(current, Date()); outcome = .success(true) } catch { outcome = .failure(error) }
-                } else {
-                    outcome = .success(false)
-                }
-                untail(time, token: token)
-                return outcome
-            }
-            tail(time, token: token, Task { _ = await withTaskCancellationHandler { await run.value } onCancel: { run.cancel() } })
-            let outcome = await withTaskCancellationHandler { await run.value } onCancel: { run.cancel() }
-            return try outcome.get()
-        }
-        if withdrawingIDs.contains(id) { droppedSignals[id] = signalledAt ?? .now }
-        guard !withdrawingIDs.contains(id),
-              signalledAt.map({ $0 >= max(handler.attached, time.sourceDeclaredAt ?? handler.attached) }) ?? true else { return false }
-        let wake = signalledAt.map { $0 > handler.attached } == true ? "change" : nil
-        await enqueueSource(time, wake: wake, handler: handler).value
-        return true
-    }
-
-    static func fireEvidence(at: Date, wake: String) -> JSONValue {
-        .object(["at": .string(NativeTimestampFormat.fractionalUTCOffset(at)), "wake": .string(wake)])
-    }
-
-    private func enqueueSource(_ time: Time, wake: String?, handler: Handler, owed: Date? = nil) -> Task<Void, Never> {
-        let id = time.id
-        let made = time.payload?.objectValue?["made"]
-        let previous = sourceTails[id].flatMap { deliveries?[$0] }
-        let deliveryID = UUID()
-        let task = Task {
-            await withTaskCancellationHandler {
-                if let previous { await previous.value }
-            } onCancel: {
-                previous?.cancel()
-            }
-            var outcome: Result<Void, any Error> = .failure(CancellationError())
-            if !Task.isCancelled, var times = loaded, var current = times[id], current.isPending, current.isSourceDriven,
-               current.payload?.objectValue?["made"] == made, handlers[current.owner]?.attached == handler.attached {
-                let at = Date()
-                if let wake {
-                    current.lastSourceFire = Self.fireEvidence(at: at, wake: wake)
-                    times[id] = current
-                    do { try save(times) }
-                    catch {
-                        ModuleLog.app("[clock] could not record watch fire %@: %@", id, error.localizedDescription)
-                    }
-                }
-                do { try await handler.deliver(current, owed ?? at); outcome = .success(()) }
-                catch { outcome = .failure(error) }
-            } else if !Task.isCancelled, let times = loaded,
-                      times[id].map({ !$0.isPending || !$0.isSourceDriven || $0.payload?.objectValue?["made"] != made }) ?? true {
-                outcome = .success(())
-            }
-            if let owed {
-                switch outcome {
-                case .success: accepted(time, owed)
-                case .failure(let error): unaccepted(time, owed, error)
-                }
-            }
-            if sourceTails[id] == deliveryID { sourceTails[id] = nil }
-            delivered(deliveryID)
-        }
-        sourceTails[id] = deliveryID
-        deliveries?[deliveryID] = task
-        return task
-    }
-
     package func answered(_ delivered: Time, failing words: String?) throws {
         var times = try read()
         guard var time = times[delivered.id], time.declarationStamp == delivered.declarationStamp, time.failure?.words != words else { return }
@@ -597,8 +433,7 @@ public actor OneClock {
             guard let current = times[id], current.isPending, eligible(current) else { return false }
             time = current
         } else if joining, let key = Self.tailKey(time), let tail = owedTails[key]?.task {
-            let suffix = "#" + (time.declarationStamp ?? "")
-            for (offer, task) in offers where offer.hasPrefix(id + "@") && offer.hasSuffix(suffix) { task.cancel() }
+            for (key, offer) in offers where key.id == id && key.stamp == time.declarationStamp { offer.task.cancel() }
             tail.cancel()
             await tail.value
             times = try read()
@@ -615,6 +450,13 @@ public actor OneClock {
 
     public func times(owner: String) throws -> [Time] {
         try read().values.filter { $0.owner == owner && $0.isPending }.sorted { $0.next < $1.next }
+    }
+
+    package func scheduled(owners: [String]) throws -> [Time] {
+        try read().values.filter { $0.isPending && !$0.isSourceDriven && owners.contains($0.owner) }.sorted {
+            if $0.next != $1.next { return $0.next < $1.next }
+            return owners.firstIndex(of: $0.owner)! < owners.firstIndex(of: $1.owner)!
+        }
     }
 
     func occupied(owners: Set<String>, ids: [String]? = nil) throws -> [Time] {
@@ -677,54 +519,57 @@ public actor OneClock {
             return
         }
         let unconsumed = times
-        var due: [Time] = []
-        var stopped: Set<String> = []
-        for var time in times.values.sorted(by: { ($0.deliveryDate ?? .distantFuture) < ($1.deliveryDate ?? .distantFuture) }) {
+        let due = times.values.compactMap { time -> (Time, Date)? in
             guard time.isPending, let at = time.deliveryDate, at <= now, !withdrawingIDs.contains(time.id),
-                  handles(time.owner) else { continue }
-            let pending = time
+                  handles(time.owner) else { return nil }
+            return (time, at)
+        }.sorted { $0.1 < $1.1 }
+        var delivered: [String] = [], stopped: Set<String> = []
+        var wake = false
+        for (pending, at) in due {
+            var time = pending
             if time.isSourceDriven {
                 time.sourceDeadline = nil
-                time.owe(at)
-                times[time.id] = time
-                due.append(pending)
-                continue
-            }
-            do {
-                if let rhythm = time.rhythm {
-                    time.advance(to: try nextOccurrence(rhythm, for: time, after: now, zone: zone, spacing: handlers[time.owner]?.spacing), in: zone)
-                } else {
-                    time.ended = true
+            } else {
+                do {
+                    if let rhythm = time.rhythm {
+                        time.advance(to: try nextOccurrence(rhythm, for: time, after: now, zone: zone, spacing: handlers[time.owner]?.spacing), in: zone)
+                    } else {
+                        time.ended = true
+                    }
+                } catch {
+                    ModuleLog.app("[clock] %@'s next occurrence cannot be calculated: %@", time.id, error.localizedDescription)
+                    stopped.insert(time.id)
+                    continue
                 }
-            } catch {
-                ModuleLog.app("[clock] %@'s next occurrence cannot be calculated: %@", time.id, error.localizedDescription)
-                stopped.insert(time.id)
-                continue
+                time.delivered = at
             }
-            due.append(pending)
-            time.delivered = pending.next
-            time.owe(pending.next)
+            time.owe(at)
             times[time.id] = time
+            delivered.append(pending.id)
+            if pending.owner == MyQueue.clockOwner { wake = true }
         }
-        if !due.isEmpty {
+        if !delivered.isEmpty {
             do { try save(times) } catch {
-                arm(unconsumed, excluding: stopped.union(due.map(\.id)), retry: now.addingTimeInterval(60))
+                arm(unconsumed, excluding: stopped.union(delivered), retry: now.addingTimeInterval(60))
                 ModuleLog.app("[clock] the due times could not be saved: %@", error.localizedDescription)
                 return
             }
         }
         arm(times, excluding: stopped)
-        if due.contains(where: { $0.owner == MyQueue.clockOwner }) { await queueWake?() }
+        if wake { await queueWake?() }
     }
 
     private static let redeclare = "Use schedule.create to redeclare the watch or scan. Use queue.add for a new intention, check-in or reminder."
 
     private func arm(_ times: [String: Time], excluding failed: Set<String>, retry: Date? = nil) {
         deadline?.cancel()
-        guard let earliest = (times.values.filter({
-            $0.isPending && handles($0.owner) && !failed.contains($0.id) && !withdrawingIDs.contains($0.id)
-        }).compactMap(\.deliveryDate) + [retry].compactMap { $0 }).min()
-        else { deadline = nil; return }
+        var next = retry
+        for time in times.values where time.isPending && !failed.contains(time.id) && !withdrawingIDs.contains(time.id) {
+            guard let date = time.deliveryDate, handles(time.owner) else { continue }
+            next = min(next ?? date, date)
+        }
+        guard let earliest = next else { deadline = nil; return }
         let delay = min(max(0, earliest.timeIntervalSinceNow), 31_536_000)
         deadline = Task { [weak self] in
             do { if delay > 0 { try await Task.sleep(for: .seconds(delay)) } }
@@ -748,7 +593,7 @@ public actor OneClock {
         }
     }
 
-    private func read(in zone: TimeZone = .current) throws -> [String: Time] {
+    func read(in zone: TimeZone = .current) throws -> [String: Time] {
         if let loaded {
             if loadedZone == zone { return loaded }
             return try resolveZone(loaded, in: zone)
@@ -804,7 +649,7 @@ public actor OneClock {
         return times
     }
 
-    private func save(_ times: [String: Time], replacingDamaged: Bool = false) throws {
+    func save(_ times: [String: Time], replacingDamaged: Bool = false) throws {
         try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]

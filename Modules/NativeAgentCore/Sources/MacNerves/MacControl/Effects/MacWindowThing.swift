@@ -201,7 +201,7 @@ struct MacWindowThing: Sendable {
         var offset = 0
         while offset < text.length {
             var run = NSRange()
-            guard let font = text.attribute(NSAttributedString.Key("AXFont"), at: offset, effectiveRange: &run) as? [String: Any],
+            guard let font = unsafe text.attribute(NSAttributedString.Key("AXFont"), at: offset, effectiveRange: &run) as? [String: Any],
                   let name = font["AXFontName"] as? String, NSMaxRange(run) > offset else { return nil }
             let face = CTFontCreateWithName(name as CFString, 0, nil)
             guard CTFontCopyPostScriptName(face) as String == name else { return nil }

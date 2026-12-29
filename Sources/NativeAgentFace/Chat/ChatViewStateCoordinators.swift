@@ -86,6 +86,7 @@ struct ChatClearConfirmationState: Equatable {
 }
 
 struct ChatTurnStepsFace: View {
+    @State private var activityTarget: WorkDetailTarget?
     private struct TurnReading: Equatable {
         let id: String
         let isLive: Bool
@@ -141,6 +142,7 @@ struct ChatTurnStepsFace: View {
         .onChange(of: turn) { _, next in update(live, turn: next) }
         .onChange(of: session.interactsWithText) { _, _ in update(live, turn: turn) }
         .onChange(of: holdsDissolution) { _, _ in update(live, turn: turn) }
+        .workDetail($activityTarget)
     }
 
     private var holdsDissolution: Bool { footerFocus != nil || session.holdsDissolution }
@@ -163,8 +165,8 @@ struct ChatTurnStepsFace: View {
             }
         }
         let door: any FaceDoor = if active || operation != nil {
-            appModel.pageDoor(page: PageFaceKey.turnSteps(sessionID), open: { MacFaceLinks.open($0, appModel) })
-        } else { ReadOnlyFaceDoor { MacFaceLinks.open($0, appModel) } }
+            appModel.pageDoor(page: PageFaceKey.turnSteps(sessionID), open: { MacFaceLinks.open($0, appModel, card: $activityTarget) })
+        } else { ReadOnlyFaceDoor { MacFaceLinks.open($0, appModel, card: $activityTarget) } }
         let contents = FaceView(face: face, door: door, session: held, inline: true)
         let pinLabel = held.isPinned ? (active ? "Follow live" : "Release") : "Keep open"
         return VStack(alignment: .leading, spacing: NativeAgentSpacing.xs) {

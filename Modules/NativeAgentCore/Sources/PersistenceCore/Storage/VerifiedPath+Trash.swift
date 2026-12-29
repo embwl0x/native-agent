@@ -20,7 +20,7 @@ extension VerifiedPath {
     package static func trash(_ entry: URL) throws -> Trashed {
         guard let item = try identity(at: entry) else { throw Failure.notFound }
         var destination: NSURL?
-        try FileManager.default.trashItem(at: entry, resultingItemURL: &destination)
+        try unsafe FileManager.default.trashItem(at: entry, resultingItemURL: &destination)
         guard let path = destination?.path, (try? identity(at: URL(fileURLWithPath: path))) == item else {
             return Trashed(path: destination?.path, identity: nil)
         }

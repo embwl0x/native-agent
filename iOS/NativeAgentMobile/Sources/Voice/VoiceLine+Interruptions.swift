@@ -2,9 +2,15 @@ import AVFoundation
 import Foundation
 import NativeAgentShared
 import UIKit
-// Blueprint: | `VoiceLine+Interruptions.swift` | What takes the voice line from the user: a call or another app, iOS restarting its audio, headphones going, the screen left during a hold. The words so far are kept, and on iOS 27 an open line a call ended opens again when the system says it may |
+// Blueprint: | `VoiceLine+Interruptions.swift` | What takes the voice line from the user: a call or another app, iOS restarting its audio, headphones going, the screen left during a hold. The words so far are kept, and only the same paused line with a surviving control can return after a call on iOS 27 |
 
 extension VoiceLine {
+    struct Paused {
+        let take: UUID
+        let place: ReadingPlace
+        let generation: UInt64
+    }
+
     func watchInterruptions() {
         let center = NotificationCenter.default
         if #available(iOS 27.0, *) {
@@ -37,29 +43,36 @@ extension VoiceLine {
         pauses = [
             center.addObserver(of: session, for: .didBecomeInactive) { [weak self] message in
                 guard case .systemInterruption = message.deactivationResult, let self else { return }
-                if phase == .open, let conversation, let take {
-                    returnsTo = (conversation, take.pairing, take.requiredActivity != nil)
-                }
-                interrupted()
+                interrupted(canResume: true)
             },
             center.addObserver(of: session, for: .resumptionRecommendation) { [weak self] message in
-                guard let self, let resume = returnsTo else { return }
-                returnsTo = nil
+                guard let self, let paused = self.paused else { return }
                 let store = ChatStore.shared
-                guard message.recommendation == .shouldResume, take == nil, VoicePermission.isGiven,
-                      resume.pairing == store.currentPairing, resume.place == store.queueSessionKey(store.selectedSessionID) else { return }
-                listen(as: .open, fromOutside: resume.outside)
+                guard message.recommendation == .shouldResume, phase == .closed, paused.take == lastTake,
+                      paused.generation == store.sessionSwitchGeneration, !store.isSwitchingSession,
+                      paused.place.pairing == store.currentPairing, paused.place.session == store.queueSessionKey(store.selectedSessionID),
+                      VoicePermission.isGiven, AVAudioSession.sharedInstance().isInputAvailable,
+                      activity?.isPresent == true, listen(as: .open, fromOutside: true) != nil else {
+                    return leave("Listening paused. Press again to talk.")
+                }
             },
         ]
     }
 
     func lostRoute(_ reason: String, canResume: Bool = false) {
-        if !canResume { returnsTo = nil }
+        var pause: Paused?
         if phase == .open, let take {
-            interruptedPlace = ReadingPlace(pairing: take.pairing, session: take.session ?? ChatStore.shared.speechDestination)
+            let store = ChatStore.shared
+            let place = ReadingPlace(pairing: take.pairing, session: take.session ?? store.speechDestination)
+            interruptedPlace = place
+            if canResume, !holdingAnswer, activity?.isPresent == true, conversation == place.session {
+                pause = Paused(take: take.first, place: place, generation: store.sessionSwitchGeneration)
+            }
         }
-        leave(reason)
+        leave(reason, pause: pause)
     }
 
-    private func interrupted() { lostRoute("Something else took the microphone before these words were sent.", canResume: true) }
+    private func interrupted(canResume: Bool = false) {
+        lostRoute("Something else took the microphone before these words were sent.", canResume: canResume)
+    }
 }

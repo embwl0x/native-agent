@@ -42,7 +42,7 @@ public enum WorkStatusPublication {
         if let waiting, waiting > 0 {
             status = "Waiting on you"
         } else if waiting != nil, board.deskState != nil, case .rows(let jobs) = board.agentJobs {
-            lazy var evidence = DeskMovementPresentation.evidence(jobs, on: board.deskState)
+            let evidence = board.movement.evidence
             lazy var activities = board.items.map { ($0, DeskMovementPresentation.activity($0, evidence: evidence[$0.handle], now: now)) }
             let work = jobs.lazy.filter({
                 DeskActivityState.execution(DeskMovementPresentation.evidence(of: $0), now: now) == .working

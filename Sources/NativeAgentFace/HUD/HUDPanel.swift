@@ -1,4 +1,4 @@
-// Blueprint: | `HUDPanel.swift` | `HUDPanel`: one clear-glass panel per HUD pane, the agent's own panes each one by its key; the panes typed in (chat, page, Work, the agent's panes, the command palette) are app windows a click activates, Presence is non-activating; drawn at the presence (opacity and scale of glass and content) and on the still stage `HUDMotion` steps it through; its first look at a press: an edge resizes (`HUDPanel+Resize.swift`), the grip under it takes a drag (`HUDDrag`), and the hand's end (`endHand` keeps what it did, `cancelHand` puts it back, `dropHand` lets go as the window leaves); a press or key brings it forward in the user's order; keeps its pane's real bounds on screen (`paneBounds`, read once per real change of its frame or stage) and `HUDTouch`'s cached hit area for it (`touchRect`, cleared with them); tells its glass (`HUDGlassFeel`) the pointer in the pane's own coordinates once per display frame while the pointer is within reach or its glass is still lit, except while an edge is held, whether it is shown, and when it is set down; marks itself handled once the user's hand has moved or resized it or acted in its pane; it holds the drawing its pane last reported (`Drawing`: its natural glass height, the presentation revision and the width it was measured at), the revision it cannot draw and why, and whoever awaits a show's settled height (`drawn`: settled once that revision's drawing at the pane's own width has been hugged, or at once with the plain reason it cannot be: replaced by a newer show, already known undrawable, folded, its height fixed, closed or cancelled); its root draws the pane or, folded, its orb (`HUDLift`), the pane's content kept and told it is out of sight; keeps the field that had the keyboard and its selection while it is put aside (`keepFocus`, `returnFocus`); moves onto its still stage and off it without its pane changing size, being sized for as long as it stands there, by the user's edge or a glide (`isSizing`), and tells its views once as it steps off (`HUDSized`), however the sizing ended; and puts the knob (`HUDScroller`) on the scroll views of a subview added to it |
+// Blueprint: | `HUDPanel.swift` | `HUDPanel`: one clear-glass panel per HUD pane, the agent's own panes each one by its key; the panes typed in (chat, page, Work, the agent's panes, the command palette) are app windows a click activates, Presence is non-activating; drawn at the presence (opacity and scale of glass and content) and on the still stage `HUDMotion` steps it through; its first look at a press: an edge resizes (`HUDPanel+Resize.swift`), the grip under it takes a drag (`HUDDrag`), and the hand's end (`endHand` keeps what it did, `cancelHand` puts it back, `dropHand` lets go as the window leaves); a press or key brings it forward in the user's order; keeps its pane's real bounds on screen (`paneBounds`, read once per real change of its frame or stage) and `HUDTouch`'s cached hit area for it (`touchRect`, cleared with them); tells its glass (`HUDGlassFeel`) whether it is shown and when it is set down; marks itself handled once the user's hand has moved or resized it or acted in its pane; it holds the drawing its pane last reported (`Drawing`: its natural glass height, the presentation revision and the width it was measured at), the revision it cannot draw and why, and whoever awaits a show's settled height (`drawn`: settled once that revision's drawing at the pane's own width has been hugged, or at once with the plain reason it cannot be: replaced by a newer show, already known undrawable, folded, its height fixed, closed or cancelled); its root draws the pane or, folded, its orb (`HUDLift`), the pane's content kept and told it is out of sight, its motion resting once the fold lands or the window is covered; keeps the field that had the keyboard and its selection while it is put aside (`keepFocus`, `returnFocus`); moves onto its still stage and off it without its pane changing size, being sized for as long as it stands there, by the user's edge or a glide (`isSizing`), and tells its views once as it steps off (`HUDSized`), however the sizing ended; and puts the knob (`HUDScroller`) on the scroll views of a subview added to it |
 
 import AppKit
 import NativeAgentShared
@@ -22,7 +22,7 @@ enum HUDPane: Hashable, Sendable {
 }
 
 final class HUDPanel: NSPanel, FaceEscapeWindow {
-    static let margin: CGFloat = 16
+    nonisolated static let margin: CGFloat = 16
     static let chatGlass = NSSize(width: 420, height: 620)
     static let smallest: CGFloat = 100
     static let orbGlass: CGFloat = 56
@@ -57,7 +57,9 @@ final class HUDPanel: NSPanel, FaceEscapeWindow {
     var drawing: Drawing?
     private(set) var undrawable: (revision: String?, why: String)?
     var issue: String? { undrawable?.why }
-    private var waits: [Wait] = []
+    private var waits: [Wait] = [] {
+        didSet { feel.measuring = !waits.isEmpty }
+    }
     private var presented: String?
     private var displaced: Set<String> = []
     private(set) var presence: CGFloat = 1
@@ -68,15 +70,6 @@ final class HUDPanel: NSPanel, FaceEscapeWindow {
         presence = amount
         alphaValue = amount
         if lift.scale != scale { lift.scale = scale }
-    }
-
-    func sense(_ point: NSPoint, pane: NSRect) {
-        guard !isResizing else { return }
-        let glass = pane.insetBy(dx: Self.margin, dy: Self.margin)
-        let near = glass.insetBy(dx: -HUDGlass.approach, dy: -HUDGlass.approach).contains(point)
-        let local = convertPoint(fromScreen: point)
-        let root = host.convert(host.bounds, to: nil)
-        feel.follow(CGPoint(x: local.x - root.minX, y: root.maxY - local.y), near: near)
     }
 
     struct Opening {
@@ -186,20 +179,25 @@ final class HUDPanel: NSPanel, FaceEscapeWindow {
         paneMoved()
     }
 
+    func showGlass() {
+        lift.show(isVisible && occlusionState.contains(.visible) && !HUDController.shared.asleep)
+    }
+
     override func orderFrontRegardless() {
         super.orderFrontRegardless()
-        feel.show(isVisible)
+        showGlass()
         HUDTouch.shared.reordered()
     }
 
     override func orderOut(_ sender: Any?) {
         super.orderOut(sender)
-        feel.show(false)
+        lift.show(false)
         HUDTouch.shared.reordered()
     }
 
     override func order(_ place: NSWindow.OrderingMode, relativeTo otherWin: Int) {
         super.order(place, relativeTo: otherWin)
+        showGlass()
         HUDTouch.shared.reordered()
     }
 
@@ -318,10 +316,6 @@ final class HUDPanel: NSPanel, FaceEscapeWindow {
         return now
     }
 
-    func holdScrollers() {
-        host.needsLayout = true
-    }
-
     func stage(on visible: NSRect) {
         guard let container = contentView as? HUDPaneContainer, visible != .infinite else { return }
         let pane = frame
@@ -420,11 +414,6 @@ final class HUDPanel: NSPanel, FaceEscapeWindow {
 private final class HUDHostingView<Content: View>: NSHostingView<Content> {
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
-    override func layout() {
-        super.layout()
-        HUDScroller.settle(in: window)
-    }
-
     override func didAddSubview(_ subview: NSView) {
         super.didAddSubview(subview)
         HUDScroller.hold(in: subview)
@@ -439,9 +428,27 @@ final class HUDLift {
     var anchor: UnitPoint?
     var fold: CGFloat = 0
     var away = false
-    var folded = false
+    let pane = FaceStage(shown: false)
+    let orb = FaceStage(shown: false)
+    var folded = false { didSet { show(orb.shown) } }
+
+    func show(_ shown: Bool) {
+        if orb.shown != shown { orb.shown = shown }
+        if pane.shown != (shown && !folded) { pane.shown = shown && !folded }
+    }
+
     var held: CGSize?
-    var corner = UnitPoint.topLeading
+    private(set) var corner = UnitPoint.topLeading
+    private var shift = CGSize.zero
+    var orbOffset: CGSize { folded ? .zero : shift }
+
+    func aim(at orb: NSRect, in whole: NSRect) {
+        corner = UnitPoint(x: orb.midX < whole.midX ? 0 : 1, y: orb.midY < whole.midY ? 1 : 0)
+        let at = WindowFrame.fit(orb, in: whole)
+        shift = CGSize(width: corner.x == 0 ? at.minX - whole.minX : at.maxX - whole.maxX,
+                       height: corner.y == 0 ? whole.maxY - at.maxY : whole.minY - at.minY)
+    }
+
     private let feel: HUDGlassFeel
 
     init(feel: HUDGlassFeel) {
@@ -465,6 +472,7 @@ final class HUDPaneContainer: NSView {
 
     var stage: NSRect? {
         didSet {
+            guard stage != oldValue else { return }
             place()
             (window as? HUDPanel)?.paneMoved()
         }
@@ -483,6 +491,7 @@ final class HUDPaneContainer: NSView {
     private func hover(_ event: NSEvent) {
         guard let panel = window as? HUDPanel, !panel.inHand, !HUDMotion.locked else { return }
         let sides = panel.sides(at: event.locationInWindow)
+        guard sides != hovered || event.type == .cursorUpdate else { return }
         if !sides.isEmpty {
             sides.cursor.set()
         } else if !hovered.isEmpty {
@@ -514,6 +523,7 @@ private struct HUDPaneRoot<Content: View>: View {
         let least = reduceMotion ? 1 : NativeAgentMotion.hudCardScale
         ZStack(alignment: Alignment(horizontal: lift.corner.x == 0 ? .leading : .trailing, vertical: lift.corner.y == 0 ? .top : .bottom)) {
             sized
+                .environment(\.faceDrawing, lift.pane)
                 .environment(\.layoutDirection, TranscriptDirection.layout)
                 .frame(width: lift.held?.width, height: lift.held?.height)
                 .scaleEffect(least + (1 - least) * grown, anchor: lift.corner)
@@ -523,10 +533,12 @@ private struct HUDPaneRoot<Content: View>: View {
                 .faceStage(\.facePageStage, shown: !lift.away, folded: lift.away)
             if lift.fold > 0 {
                 HUDOrb(pane: pane)
+                    .environment(\.faceDrawing, lift.orb)
                     .environment(\.layoutDirection, TranscriptDirection.layout)
                     .frame(width: HUDPanel.orbGlass, height: HUDPanel.orbGlass)
                     .scaleEffect(least + (1 - least) * min(lift.fold, 1))
                     .opacity(Double(min(lift.fold, 1)))
+                    .offset(lift.orbOffset)
                     .allowsHitTesting(lift.away)
                     .accessibilityHidden(!lift.away)
             }

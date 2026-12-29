@@ -28,8 +28,9 @@ struct ChromeConnectionFacts: Codable {
 
 final class ChromeBrowserLaunchObserver: Sendable {
     private let observation: MacWorkspaceObservation
+    private let termination: MacWorkspaceObservation
 
-    @MainActor init(onLaunch: @escaping @Sendable (pid_t) -> Void) {
+    @MainActor init(onLaunch: @escaping @Sendable (pid_t) -> Void, onExit: @escaping @Sendable (pid_t) -> Void) {
         let center = NSWorkspace.shared.notificationCenter
         let token = center.addObserver(
             forName: NSWorkspace.didLaunchApplicationNotification, object: nil, queue: .main
@@ -39,9 +40,17 @@ final class ChromeBrowserLaunchObserver: Sendable {
             onLaunch(app.pid)
         }
         observation = MacWorkspaceObservation(center: center, token: token)
+        let exit = center.addObserver(
+            forName: NSWorkspace.didTerminateApplicationNotification, object: nil, queue: .main
+        ) { notification in
+            guard let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+                  app.bundleIdentifier == "com.google.Chrome" else { return }
+            onExit(app.processIdentifier)
+        }
+        termination = MacWorkspaceObservation(center: center, token: exit)
     }
 
-    func cancel() { observation.stop() }
+    func cancel() { observation.stop(); termination.stop() }
 }
 
 extension ChromeControlRuntime {
@@ -110,7 +119,8 @@ extension ChromeControlRuntime {
         return false
     }
 
-    public func recordCaptureError(_ reason: String, tabID: Int64, at: Date = Date()) {
+    public func recordCaptureError(_ reason: String, tabID: Int64, at: Date = Date(), installation: UUID? = nil) {
+        if let installation, channel?.installation != installation { return }
         captureErrors[tabID] = .object([
             "error": .string(ContextSecretContentPolicy.redactedFragment(reason)), "at": Self.dateJSON(at),
             "provenance": .string("raw view · Chrome capture failure; no page news was produced"),
@@ -223,12 +233,23 @@ extension ChromeControlRuntime {
         browserObservationID = id
         let observer = await ChromeBrowserLaunchObserver { [weak self] pid in
             Task { await self?.checkBrowserSignature(pid, observation: id) }
+        } onExit: { [weak self] pid in
+            Task { await self?.browserEnded(pid, observation: id) }
         }
         guard !runtimeStopped, browserObservationID == id else { observer.cancel(); return }
         browserLaunchObserver = observer
         let processes = await Self.runningChromeProcesses()
         guard !runtimeStopped, browserObservationID == id else { return }
         for pid in processes { await checkBrowserSignature(pid, observation: id) }
+    }
+
+    private func browserEnded(_ pid: pid_t, observation: UUID) async {
+        let browsers = await Self.runningChromeProcesses()
+        guard browserObservationID == observation, !browsers.contains(pid) else { return }
+        reconcileReloadBrowser(browsers)
+        if connectedBrowserPID == pid {
+            pages.end(error: ChromeControlRuntimeError.conversationContext("Chrome closed."))
+        }
     }
 
     private func checkBrowserSignature(_ pid: pid_t, observation: UUID) async {
@@ -294,6 +315,27 @@ extension ChromeControlRuntime {
         let refusal = currentRefusal(relayRefusal().record, browsers: browsers)
         readExtensionFiles(context: context)
         return disconnection(chromeRunning: !browsers.isEmpty, refusal: refusal)
+    }
+
+    func attachedChannel(acting: Bool = false, context: MacOperationContext) async throws -> ChromeControlChannel {
+        while true {
+            try Task.checkCancellation()
+            guard !context.expired else { throw context.cancellationError }
+            guard !runtimeStopped else { throw ChromeControlRuntimeError.stopped }
+            if attaching {
+                await linkChanged.park(budget: context.waitBudget)
+                continue
+            }
+            if let active = acting ? actingChannel : readyChannel, active.tabs() != nil { return active }
+            if channel == nil, let transportAuthorityFailure { throw transportAuthorityFailure }
+            let failure = await connectionFailure(context: context)
+            try Task.checkCancellation()
+            guard !context.expired else { throw context.cancellationError }
+            guard !runtimeStopped else { throw ChromeControlRuntimeError.stopped }
+            if attaching { continue }
+            if let active = acting ? actingChannel : readyChannel, active.tabs() != nil { return active }
+            throw failure
+        }
     }
 
     func connectionFailure( context: MacOperationContext) async -> ToolFailureError {

@@ -46,9 +46,7 @@ public enum ConversationAnchor {
         guard !cleanSource.isEmpty else { return .refused(.emptySource) }
         guard conversationKind == .direct else { return .refused(.notADirectConversation) }
 
-        let sessionsPath = dataRoot
-            .appendingPathComponent("chat", isDirectory: true)
-            .appendingPathComponent("sessions.json")
+        let sessionsPath = DataRootPaths.chatSessionIndex(in: dataRoot)
         let anchorPath = path(dataRoot: dataRoot)
 
         return try await DurableFiles.withFileLock(sessionsPath) { () async throws -> PublishOutcome in

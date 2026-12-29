@@ -15,7 +15,7 @@ everything the phone acts on is read from the letter.
 | Event | Record | Renderer |
 | --- | --- | --- |
 | Alerts, requested results included | `NANotification`, beside the letter | CloudKit's creation-only visible subscription (`direction == mac2ios`) |
-| Everything else | The conversation's zone | Read after its place, woken by the zone's `bell` ([transport](mobile_companion.md#transport-architecture)) |
+| Everything else | The conversation's zone | Read after its place, woken by the zone's `bell` ([transport](device-sync.md#transport-architecture)) |
 
 The creation subscription shows the alert even when iOS cannot run the app or the extension.
 `PhoneAlert` renders the agent's name and the kind of news, count or reminder time before a
@@ -26,9 +26,9 @@ an older Mac. The visible record and `NotificationService` each render independe
 letter's title, subtitle and text.
 
 The extension keeps the destination, pairing and send time together when it reads the letter.
-A message can show the sender and conversation
-when the pairing matches. If routing fails or time runs out before the destination is known,
-the alert says it only opens the app. An approval opens its Inbox card. A single answer's signed
+If routing fails or time runs out, a tap keeps the event ID until the phone can check
+the signed letter in the current pairing. A single Inbox item gets opening credit when its row
+appears. An approval opens its Inbox card. A single answer's signed
 letter names the saved message in its conversation. Several answers at once are one
 alert with their number and lead to Inbox. A grouped alert keeps its delivery event ID and
 omits the individual item ID. Its signed receipt confirms delivery of every linked update.
@@ -38,8 +38,9 @@ to an item, including when an older phone reports opening a digest. Phone notifi
 and Focus govern the rest.
 
 In the foreground, `NativeAgentNotificationDelegate` silences an alert for the conversation in
-front or for the exact ask showing above the composer. A drawer or page covering Chat lets the
-alert through. The phone handles each alert once. It is marked
+front or for the exact ask showing above the composer. Signed presence uses the same visible conversation.
+A drawer covering Chat lets the alert through. A column beside Chat leaves it visible.
+The phone handles each alert once. It is marked
 handled when its signed receipt is accepted or its possible sending is saved, and one that failed is
 tried at the next read under the same identity. [Notification actions](siri-notification-actions.md)
 
@@ -69,6 +70,10 @@ wakes off and is no error; an unreadable one or an invalid key reports its cause
 background priority 5 and a content-available payload. A missing HTTP response leaves its outcome
 unknown.
 
+The sender reads and tries to save `apns_provider_token.json` beside the `.p8` key.
+It needs read access to the key and write access to that directory to persist the token.
+Keep both files private and out of reports.
+
 A provider token is reused for 50 minutes. When APNS answers `TooManyProviderTokenUpdates`, the
 sender saves a hold with that token and its signing identity, and reuses it up to 58 minutes after
 issue, across a restart too.
@@ -79,9 +84,9 @@ issue, across a restart too.
 - `PhoneAlerts` keeps three separate dated facts on the phone: this iPhone's permission to show
   alerts, and iCloud's registration for new messages and for visible alerts. Pages have none: they
   come while the app is open. **Settings → Connection → Alerts** shows each, and names the one that is missing with its remedy.
-  All are read again when the app opens; a registration that failed is asked for again when the
-  connection or the iCloud account returns. They say an alert can reach the phone, never that one
-  was shown or seen.
+  One foreground opening per pairing checks all three. The first online path means ready.
+  A returning connection or account retries failed registrations. These facts show whether
+  an alert can reach the phone, never whether it was shown or seen.
 - `MobileNotificationDeliveryReceipt` records the queued publication, the event and message IDs, the
   route, and any direct wake's outcome.
 - A signed phone receipt confirms that the phone took the record, not that a banner was shown.

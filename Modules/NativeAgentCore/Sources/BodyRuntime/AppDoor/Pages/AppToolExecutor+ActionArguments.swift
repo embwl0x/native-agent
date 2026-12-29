@@ -29,7 +29,11 @@ extension AppToolExecutor {
             if action.id == "ability.save" {
                 for key in ["params", "reach", "face"] { normalized[key] = given[key] }
             }
-            if action.id == "queue.add" { normalized["wait_for"] = given["wait_for"] }
+            if ["queue.add", "queue.update"].contains(action.id) { normalized["needs"] = given["needs"] }
+            if action.id == "queue.add" {
+                for key in ["when", "until", "wait_for"] { normalized[key] = given[key] }
+            }
+            if action.id == "desk.wait" { normalized["on"] = given["on"] }
             if action.id == "queue.update" {
                 for key in ["action", "say", "until", "when", "wait_for"] { normalized[key] = given[key] }
                 for key in ["aim", "best"] where given[key] == .null { normalized[key] = .null }
@@ -38,9 +42,12 @@ extension AppToolExecutor {
             if action.id == "desk.defer" { normalized["until"] = given["until"] }
             let now = Date()
             for (key, property) in schema.objectValue?["properties"]?.objectValue ?? [:] {
-                guard let format = property.objectValue?["format"]?.stringValue, format == "date" || format == "date-time",
-                      let text = normalized[key]?.stringValue, let period = NativeTimestampFormat.dateWordWindow(text, now: now) else { continue }
-                normalized[key] = .string(format == "date" ? NativeTimestampFormat.calendarDay(period.start) : NativeTimestampFormat.plainZulu(period.start))
+                guard let text = normalized[key]?.stringValue, let field = property.objectValue else { continue }
+                let format = field["format"]?.stringValue, dated = format == "date" || format == "date-time"
+                let back = key == "since" && field["enum"] == nil && !action.authored ? Self.lookBack(text) : nil
+                guard let start = back.map({ Date(timeIntervalSince1970: ((now.timeIntervalSince1970 - $0) / 60).rounded(.down) * 60) })
+                        ?? (dated ? NativeTimestampFormat.dateWordWindow(text, now: now)?.start : nil) else { continue }
+                normalized[key] = .string(format == "date" ? NativeTimestampFormat.calendarDay(start) : NativeTimestampFormat.plainZulu(start))
             }
             if action.id == "permissions.request", let raw = normalized["capability"]?.stringValue,
                let target = SystemPermissionPreflight.grantTarget(raw) { normalized["capability"] = .string(target) }
@@ -52,13 +59,48 @@ extension AppToolExecutor {
         return normalize(given, shims: recordShims)
     }
 
-    static func resolvingConversationPrefix(_ args: [String: JSONValue], dataRoot: URL) throws -> [String: JSONValue] {
-        guard case .string(let given)? = args["session_id"], !given.isEmpty, given.count < 36 else { return args }
-        let rows = try ChatSessionIndexFile.loadObjectRowsForMutation(at: DataRootPaths.chatSessionIndex(in: dataRoot))
-        let archived = try Array(ChatSessionRetention.archivedTranscripts(dataRoot: dataRoot).keys)
-        let ids = Array(Set(rows.compactMap { $0["id"]?.stringValue } + archived).filter { $0.lowercased().hasPrefix(given.lowercased()) })
-        let named = rows.contains { $0["id"]?.stringValue == given || $0["title"]?.stringValue?.compare(given, options: .caseInsensitive) == .orderedSame }
-        guard ids.count <= 1 || named || archived.contains(given) else {
+    static func resolvingConversation(_ args: [String: JSONValue], action: AppAction, properties: [String: JSONValue],
+                                      dataRoot: URL) throws -> [String: JSONValue] {
+        var resolved = args
+        for (key, value) in args {
+            guard case .string(let given) = value, !given.isEmpty else { continue }
+            let acceptsTitle = properties[key].flatMap(ThingArgument.kind) == ConversationEntry.kind
+            guard acceptsTitle || key == "session_id" else { continue }
+            if action.id == "chat.stop", given.lowercased() == "others" { continue }
+            let id = try conversationID(given, key: key, acceptsTitle: acceptsTitle, action: action, dataRoot: dataRoot)
+            resolved[key] = .string(id)
+        }
+        return resolved
+    }
+
+    private static func conversationID(_ given: String, key: String, acceptsTitle: Bool, action: AppAction, dataRoot: URL) throws -> String {
+        let acceptsPrefix = key == "session_id" && given.count < 36
+        guard acceptsTitle || acceptsPrefix else { return given }
+        let index = try ChatSessionIndexFile.snapshot(at: DataRootPaths.chatSessionIndex(in: dataRoot))
+        let activeOnly = action.id != "chat.export" && (["chat_session", "chat_post", "chat_reply"].contains(action.tool)
+            || ["chat.send", "chat.draft", "chat.scratch"].contains(action.id))
+        func resolved(_ id: String) throws -> String {
+            if activeOnly, index.byID[id] == nil || index.byID[id]?["archived"] == .bool(true) {
+                throw ToolFailureError(ChatSessionCommands.archivedDetail, argumentPath: "args." + key, effects: .none, code: "archived_session")
+            }
+            return id
+        }
+        if index.byID[given] != nil { return try resolved(given) }
+        let titles = SessionConversation.titled(given, in: index.rows)
+        guard acceptsPrefix || activeOnly || !titles.isEmpty else { return given }
+        let archive = try ArchivedConversations.now(dataRoot: dataRoot)
+        if archive.latest[given] != nil { return try resolved(given) }
+        if acceptsTitle, let match = titles.first {
+            guard titles.count == 1 else {
+                throw ToolFailureError(SessionConversation.ambiguousTitle(titles.count), argumentPath: "args." + key, effects: .none, code: "ambiguous_title")
+            }
+            guard let id = match["id"]?.stringValue, NativeAgentChatSessionID.normalizedPathComponent(id) == id else { throw CocoaError(.fileReadCorruptFile) }
+            return id
+        }
+        guard acceptsPrefix else { return given }
+        let ids = Set(index.byID.keys).union(archive.transcripts.files.keys).filter { $0.lowercased().hasPrefix(given.lowercased()) }
+        let named = !titles.isEmpty
+        guard ids.count <= 1 || named else {
             throw ToolFailureError("\(given) begins \(ids.count) conversation ids\(ids.count <= 6 ? ": " + ids.sorted().joined(separator: ", ") : ""). Give more of the id. Nothing ran.",
                 argumentPath: "args.session_id", effects: .none)
         }
@@ -67,8 +109,8 @@ extension AppToolExecutor {
             throw ToolFailureError("No conversation id begins \(given). chat.list lists them with their ids. Nothing ran.",
                 argumentPath: "args.session_id", effects: .none)
         }
-        guard ids.count == 1, !named || idShaped else { return args }
-        return args.merging(["session_id": .string(ids[0])]) { $1 }
+        guard ids.count == 1, let id = ids.first, !named || idShaped else { return given }
+        return try resolved(id)
     }
 
     static func projectArgumentPaths(_ receipt: inout [String: JSONValue], action: AppAction) {

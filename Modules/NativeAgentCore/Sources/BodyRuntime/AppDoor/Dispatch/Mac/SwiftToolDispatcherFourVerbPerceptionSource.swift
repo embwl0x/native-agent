@@ -269,53 +269,7 @@ struct SwiftToolDispatcherFourVerbPerceptionSource: MacFourVerbsSupplementalPerc
             func elapsedMilliseconds(from start: UInt64, to end: UInt64) -> Int64 {
                 Int64((end &- start) / 1_000_000)
             }
-            var visionValues = vision.values
-            let visionTargets = vision.targets.compactMap { target -> MacFourVerbsSupplementalTarget? in
-                if target.regionOnly {
-                    return MacFourVerbsSupplementalTarget(label: target.label, aliases: target.aliases,
-                        kind: target.kind, secret: target.secret, frame: target.frame, observedFrame: target.observedFrame,
-                        excludedFrames: obstructions.map(\.frame), provenance: target.provenance,
-                        viewId: target.viewId, mark: target.mark, ordinal: target.ordinal,
-                        regionOnly: true, physicalOnly: target.physicalOnly,
-                        motionUncertain: target.motionUncertain, sourceAXPath: target.sourceAXPath,
-                        enabled: target.enabled)
-                }
-                return obstructions.contains { $0.covers(target.frame) } ? nil : target
-            }
-            if let pixels, let part = pixels.part,
-               let region = FourVerbPixelAttachment.region(named: part, in: vision.targets) {
-                pixels.focus(name: region.name, frame: region.frame)
-            }
-            let blockedPhysicalLabels = Set(vision.targets.filter { target in
-                target.physicalOnly && obstructions.contains { $0.covers(target.frame) }
-            }.compactMap { $0.label?.display })
-            let visionContents = vision.contents.map { content in
-                MacScreenRender.Content(
-                    kind: content.kind,
-                    rows: content.rows.map { row in
-                        guard row.physicalOnly, let label = row.label?.display,
-                              blockedPhysicalLabels.contains(label) else { return row }
-                        return MacScreenRender.Row(
-                            label: row.label, detail: row.detail, provenance: row.provenance,
-                            abstain: "projected target covered by foreground window; observe again",
-                            sourceAXPath: row.sourceAXPath
-                        )
-                    },
-                    canvas: content.canvas
-                )
-            }
-            for obstruction in obstructions.prefix(3).reversed() {
-                let coverage = Int((obstruction.coverage * 100).rounded())
-                let coverageText = coverage == 0 ? "<1%" : "\(coverage)%"
-                let text = """
-                    visual world covered in part by \(obstruction.ownerName) foreground window (\(coverageText) coverage); covered pixels \
-                    excluded, only clear targets remain available
-                    """
-                visionValues.insert(MacScreenRender.Value(
-                    text: MacScreenText(text, redacted: .string(text)),
-                    provenance: .vision(1)
-                ), at: 0)
-            }
+            let (visionTargets, visionContents, visionValues) = visibleVision(vision, obstructions: obstructions)
             let obstruction = obstructions.max { $0.coverage < $1.coverage }
             let timings: [String: JSONValue] = [
                 "vision_capture_ms": .int(elapsedMilliseconds(from: observationStartedNs, to: captureFinishedNs)),
@@ -367,6 +321,58 @@ struct SwiftToolDispatcherFourVerbPerceptionSource: MacFourVerbsSupplementalPerc
         } catch {
             return unavailable("visual_observation_failed", "The requested visual observation could not be interpreted: \(error.localizedDescription)", app: requestedApp)
         }
+    }
+
+    private func visibleVision(_ vision: MacFourVerbsSupplement, obstructions: [MacVisualObstruction])
+        -> ([MacFourVerbsSupplementalTarget], [MacScreenRender.Content], [MacScreenRender.Value]) {
+        var visionValues = vision.values
+        let visionTargets = vision.targets.compactMap { target -> MacFourVerbsSupplementalTarget? in
+            if target.regionOnly {
+                return MacFourVerbsSupplementalTarget(label: target.label, aliases: target.aliases,
+                    kind: target.kind, secret: target.secret, frame: target.frame, observedFrame: target.observedFrame,
+                    excludedFrames: obstructions.map(\.frame), provenance: target.provenance,
+                    viewId: target.viewId, mark: target.mark, ordinal: target.ordinal,
+                    regionOnly: true, physicalOnly: target.physicalOnly,
+                    motionUncertain: target.motionUncertain, sourceAXPath: target.sourceAXPath,
+                    enabled: target.enabled)
+            }
+            return obstructions.contains { $0.covers(target.frame) } ? nil : target
+        }
+        if let pixels, let part = pixels.part,
+           let region = FourVerbPixelAttachment.region(named: part, in: vision.targets) {
+            pixels.focus(name: region.name, frame: region.frame)
+        }
+        let blockedPhysicalLabels = Set(vision.targets.filter { target in
+            target.physicalOnly && obstructions.contains { $0.covers(target.frame) }
+        }.compactMap { $0.label?.display })
+        let visionContents = vision.contents.map { content in
+            MacScreenRender.Content(
+                kind: content.kind,
+                rows: content.rows.map { row in
+                    guard row.physicalOnly, let label = row.label?.display,
+                          blockedPhysicalLabels.contains(label) else { return row }
+                    return MacScreenRender.Row(
+                        label: row.label, detail: row.detail, provenance: row.provenance,
+                        abstain: "projected target covered by foreground window; observe again",
+                        sourceAXPath: row.sourceAXPath
+                    )
+                },
+                canvas: content.canvas
+            )
+        }
+        for obstruction in obstructions.prefix(3).reversed() {
+            let coverage = Int((obstruction.coverage * 100).rounded())
+            let coverageText = coverage == 0 ? "<1%" : "\(coverage)%"
+            let text = """
+                visual world covered in part by \(obstruction.ownerName) foreground window (\(coverageText) coverage); covered pixels \
+                excluded, only clear targets remain available
+                """
+            visionValues.insert(MacScreenRender.Value(
+                text: MacScreenText(text, redacted: .string(text)),
+                provenance: .vision(1)
+            ), at: 0)
+        }
+        return (visionTargets, visionContents, visionValues)
     }
 
     static func captureDate(from output: [String: JSONValue]) throws -> Date {

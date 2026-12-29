@@ -8,6 +8,7 @@ final class NotificationService: UNNotificationServiceExtension, @unchecked Send
     private let lock = Mutex(())
     private var handler: ((UNNotificationContent) -> Void)?
     private var prepared: UNNotificationContent?
+    private var preparing: Task<Void, Never>?
 
     override func didReceive(_ request: UNNotificationRequest,
                             withContentHandler contentHandler: @escaping (UNNotificationContent) -> Void) {
@@ -16,7 +17,7 @@ final class NotificationService: UNNotificationServiceExtension, @unchecked Send
             handler = contentHandler
             prepared = Self.unrouted(content)
         }
-        Task {
+        let task = Task {
             var alert: UNNotificationContent
             var pairing: String?
             do {
@@ -37,16 +38,20 @@ final class NotificationService: UNNotificationServiceExtension, @unchecked Send
             if let pairing {
                 retainForExpiry(alert)
                 do { try await ConversationHold.readForAlert(pairing: pairing) }
+                catch is CancellationError {}
                 catch { ModuleLog(category: "NativeAgentMobile")("[NativeAgentMobile] The alert's conversation was not read: %@", error.localizedDescription) }
-                do { try await KnownAlerts.withdraw(in: ConversationHold.store(ZoneName.zone(fingerprint: pairing))) }
-                catch { ModuleLog(category: "NativeAgentMobile")("[NativeAgentMobile] Alerts already known were not taken back: %@", error.localizedDescription) }
             }
             finish(alert)
+        }
+        lock.withLock { _ in
+            if handler != nil { preparing = task }
+            else { task.cancel() }
         }
     }
 
     override func serviceExtensionTimeWillExpire() {
         ModuleLog(category: "NativeAgentMobile")("[NativeAgentMobile] Communication notification service deadline expired")
+        lock.withLock { _ in preparing }?.cancel()
         finish(nil)
     }
 
@@ -73,6 +78,7 @@ final class NotificationService: UNNotificationServiceExtension, @unchecked Send
             result = content ?? prepared
             handler = nil
             prepared = nil
+            preparing = nil
         }
         if let callback, let result {
             callback(result)

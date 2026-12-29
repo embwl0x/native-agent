@@ -34,10 +34,9 @@ request, with a transcript's revision and a settings value's composers, and its 
 `hitch` lines (one-renderer.md); the body
 writes failed and refused acts and each disconnect with its whole cause. Payloads and search text
 never enter it, and names and failures are redacted where they do. Up to 256 lines wait for the
-writer, which counts what it had to drop. Past 32 MiB the record is cloned to
-`FaceLink.previous.log` and truncated under an exclusive lock, so both processes go on appending at
-the new end. The window opens the record before its pipes; a line that cannot be written shows in
-the window and does not end a working link.
+writer, which counts what it had to drop. At [turnover](../../docs/runtime-storage-limits.md#rotating-feeds-and-captures)
+the writer records `previous_not_kept` and the cause if it cannot preserve `FaceLink.previous.log`.
+The window opens the record before its pipes. A failed write appears in the window and leaves the link open.
 
 ## Acts and calls
 
@@ -107,7 +106,8 @@ window lapses what it held. Its reply (`named(NamedThingFace?)`) is the one thin
 it stands now (`NamedThing`): an agent, a made piece, an open Desk item or a file open in a view, by
 its own name said whole; two, or none, is `nil`. The window keeps it for the Presence card while the
 draft still says that name. Nothing waits for the reply. A send carries the line the card showed
-then (`SendRequest.cardShown`).
+then (`SendRequest.cardShown`). Its optional `viewpoint` names the newest answer in sight and
+any open action shown at the press.
 
 ## Before the body joins
 
@@ -129,12 +129,11 @@ its way first. The files of the pages the user was last on, and of the conversat
 hand, are read back off the main thread as the window opens, so going to one finds its picture in
 mind. When the Mac asks for memory, those advance reads stop, cached pictures and parsed tables
 are released and the window can let go of closed pages and idle conversations after saving.
-The open conversation, readers, unfinished replies and drafts stay. A page missing from memory
-is read as the page opens. Drawing a page never reads a file, and
-a picture read after the body's own page came is not used. A conversation is its rows
-(`HeldConversation`): the window presses them itself, draws them in the frame of the click, and then
-asks the body what differs, the reader's place held. A page of Trust or the Inbox is never kept. A
-file that cannot be read is not drawn.
+The open conversation, readers, unfinished replies and drafts stay. Choosing a page or conversation
+missing from memory starts or joins its read off main. Drawing reads no picture file. A late picture
+never replaces a live page, newer rows or a newer place. The window presses held rows
+(`HeldConversation`) in the frame of the click, then asks the body what differs, keeping the reader’s
+place. It never keeps Trust or the Inbox or draws a file it cannot read.
 
 Unsent words have their own files, apart from the picture: drafts, files, what the user holds, and
 messages not known to have gone. Each write is outstanding until it has landed and they land in
@@ -202,7 +201,8 @@ when that window had been asked to open.
 The body keeps a notification's reply until the conversation holds it (`BannerReplies`) and hands it
 again when a window connects. A refused reply stands unsent with its reason. If the conversation
 is gone or archived, the body keeps the reply unsent. Only an unaddressed notice starts a chat.
-The window releases a kept reply with `letGoReply` when the user edits or removes it. A reply this window heard itself stays in
+The window releases a refused reply with `letGoReply` after successful resend, removal or a saved
+replacement draft. The draft keeps the alert and follows the ordinary send path. A reply this window heard itself stays in
 its own preferences until the body has it (`NotificationAnswers`).
 
 ## Conversations
@@ -214,6 +214,18 @@ answers with each stretch's order, how many rows are missing before it and the r
 window doesn't hold. This is the opening read. The window makes no separate request for the whole
 transcript. Restoring the selected chat needs its identity in the index. Trust and provider readings
 for the composer proceed independently. Only a contact session can require a Dot pull.
+
+`HeldRowMaker` builds the row from the message, its surroundings and its files.
+Grants identify files by their own identity so a body change alone does not change the digest.
+Step inputs, results and before/after evidence stay in the body. A contact thread uses the
+same protocol. `readSittings` returns positions, opening words, dates and selected pictures
+without loading a stretch into the window.
+
+`BodyFaceTranscripts+Reading.swift` shows **Waiting** on a row marked `awaitingConsumption`
+while the conversation is busy. Otherwise **Stopped partway** requires a cancelled reply
+for the receiving run (`receivingRun` when present, else `runId`). A pending approval or
+inline card needing attention in the newest stretch sets `waitingForPerson`. With neither,
+a complete read gives `false` and a partial read `nil`.
 
 The conversation watch adds open work as the Desk and contacts are read. A step remembers each
 title it looked up, including a missing one. Only those titles and the open items for the turns in
@@ -234,17 +246,17 @@ isn't the one it was last answered with. The Mac HUD keeps its reader as the con
 ready. The window presses the rows it holds (`HeldPicture.press`), so text size, width, copying,
 folding and finding a place ask the body nothing. It asks its press for the rest of the opening page
 once that is painted; a reader whose window is not drawn asks at once, since no paint will come.
-Restoring a place reads the 64 rows either side of the saved message. The HUD holds reading
+Restoration requests a stretch around the saved message. The HUD holds reading
 positions for the lifetime of the chat pane. Switching conversations preserves the visible line and
 its offset while the composer changes with the conversation. Leaving at the end clears the position
-so the next visit follows new messages. The HUD's small chat opens at the newest turn, so opening it
-clears that conversation's saved and pending position. A chat put away there releases its reader.
+so the next visit follows new messages. The HUD keeps its reader while away. Opening the orb
+resumes the paragraph. A fresh Small chat opens at the newest turn.
 
 The window asks one question at a time for a conversation: as it is opened, when a notice carries
 another revision, for more rows at either end of a stretch and to reach a message or a place in the
 talk; what is needed meanwhile waits and is one question. A conversation is asked for and answered
-as stretches: scrolling asks for 64 rows more at the end it nears, a place asked for brings 64
-either side of it, Select All asks for the whole. The row being written stays in its last form until
+as stretches. `HeldConversation.page` is 64 rows. Scrolling asks for another page at the
+near end, a requested place brings a page on either side and Select All asks for the whole. The row being written stays in its last form until
 the answer brings the saved one. A question that failed says why over the rows held, with Try again.
 The transcript owner remembers the reach of the newest stretch while a window shows the
 conversation; the stretches away from it are read as they are asked for.
@@ -272,8 +284,9 @@ entries through new arrivals and reconnection.
 
 `RendererProtection` reports the whole window process's protected windows as one value
 (`reportProtectedWindows`), keyed by its connection: one report is on its way at a time, and any
-number of moves meanwhile owe one more, read as it goes. A credential's window draws nothing until
-its own report has been acknowledged (protected
+number of moves meanwhile owe one more, read as it goes. Each window comes with what it is in the
+HUD, if it is there, and whether a credential is entered in it, which keeps it out of the agent's look at
+NativeAgent. A credential's window draws nothing until its own report has been acknowledged (protected
 entry). A disconnect releases that connection's
 exclusions and no other's. How the agent's pointer and keys pass these windows is the pointer and
 the keyboard.

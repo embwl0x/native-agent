@@ -5,10 +5,12 @@ import Observation
 import ProviderRouting
 import PersistenceCore
 import SenseCore
-// Blueprint: | `ReadAloud.swift` | What this Mac reads aloud, each reading held by its operation from the first moment and shown to the window: an answer as it grows, once, in the conversation the user has open and only when they asked for it, taken up again when their words join its turn, or one message they chose; and where they cut in on it, kept for their next words there; one heard to its end is known (`ForPerson`) |
+// Blueprint: | `ReadAloud.swift` | What this Mac reads aloud, each reading held by its operation from the first moment and shown to the window: an answer as it grows, once, in the conversation the user has open and only when they asked for it, taken up again when their words join its turn, or one message they chose; and where they cut in, held for their next words and resumed only by the saved answer to that question; one heard to its end is known (`ForPerson`) |
 
 @MainActor
 public final class ReadAloud {
+    enum Interruption: TurnPart { static let unset: TalkPlayback.Pause? = nil }
+
     @MainActor
     final class Timing: TurnPart {
         nonisolated static let unset: Timing? = nil
@@ -67,10 +69,10 @@ public final class ReadAloud {
     private let engine: NativeAgentEngine
     private var begun: Set<String> = []
     private var answer: Answer?
+    private weak var pending: TalkPlayback.Pause?
     private var cutShort: [String: HeardTo] = [:]
-    private var speech: [UUID: Task<Void, Never>] = [:]
-    private var lastSpoken: UUID?
-    private var asked: UUID?
+    private var speech: Task<Void, Never>?
+    private var operation: UUID?
     private var automatic: String?
     private var preference: NotificationCenter.ObservationToken?
     private var voice: VoiceOutputController { .sharedMessagePlayback }
@@ -83,24 +85,23 @@ public final class ReadAloud {
     }
 
     private func preferenceChanged() {
-        guard !UserDefaults.standard.bool(forKey: "voiceAutoRead"), let automatic else { return }
-        answer = nil
-        if voice.isSpeaking(ownerID: automatic) || voice.isFollowing(ownerID: automatic) { voice.stop() }
+        guard !UserDefaults.standard.bool(forKey: "voiceAutoRead") || VoicePreference.quiet() else { return }
+        leavingConversation()
     }
 
     func isOn(in session: String) -> Bool {
         UserDefaults.standard.bool(forKey: "voiceAutoRead") && !VoicePreference.quiet() && session == engine.selectedConversationID
     }
 
-    func grow(_ id: String, in session: String, text: String, kept: String? = nil, finished: Bool = false, timing: Timing? = nil) {
+    func grow(_ id: String, in session: String, text: String, kept: String? = nil, finished: Bool = false, timing: Timing? = nil, returning pause: TalkPlayback.Pause? = nil) {
         timing?.received(text)
         if answer?.id != id {
             guard !text.isEmpty || kept?.isEmpty == false, isOn(in: session), begun.insert(id).inserted else { return }
-            begin(Answer(id: id, session: session, operation: UUID(uuidString: id) ?? UUID()), timing: timing)
+            begin(Answer(id: id, session: session, operation: UUID()), timing: timing)
         }
         guard let answer else { return }
-        voice.grow(ownerID: answer.owner, answer: id, text: text, kept: kept, finished: finished)
-        if voice.isSpeaking(ownerID: answer.owner), speech[answer.operation] == nil { watch(answer.face, tellsFailure: true) }
+        voice.grow(ownerID: answer.owner, answer: id, text: text, kept: kept, finished: finished, returning: pause)
+        if voice.isSpeaking(ownerID: answer.owner), speech == nil { watch(answer.face, tellsFailure: true) }
         if finished { self.answer = nil }
     }
 
@@ -128,6 +129,40 @@ public final class ReadAloud {
 
     func heardTo(in session: String) -> HeardTo? { cutShort[session] }
 
+    func leavingConversation() {
+        answer = nil
+        _ = interruption(nil, clip: nil)
+        if let automatic, voice.isSpeaking(ownerID: automatic) || voice.isFollowing(ownerID: automatic) { voice.stop() }
+    }
+
+    func interruption(_ cut: HeardTo?, clip: String?) -> TalkPlayback.Pause? {
+        let pause = voice.takeInterruption(clip: clip, cut: cut)
+        pending = pause
+        return pause
+    }
+
+    func resuming(_ turn: Turn, after reply: String, id: String, in session: String) async -> TalkPlayback.Pause? {
+        guard let pause = turn[Interruption.self], pause === pending, let question = turn.rows.pinnedUserMessageID,
+              isOn(in: session), !Task.isCancelled else { return nil }
+        defer { if pending === pause { pending = nil } }
+        do {
+            let rows = try await engine.transcripts.savedMessages(in: session) {
+                $0.savedMessageID == id || $0.savedMessageID == pause.cut.answer
+            }
+            guard let saved = rows.first(where: { $0.id == id }), let choice = saved.metadata?.readOn,
+                  choice.question == question, choice.answer == pause.cut.answer, choice.matches(reply), saved.content == reply else { return nil }
+            guard let source = rows.first(where: { $0.id == choice.answer }), source.metadata?.terminalState == "completed",
+                  pause.matches(source.content) else {
+                SystemToastCenter.shared.push(info: "I couldn’t match where I stopped reading.")
+                return nil
+            }
+            return pending === pause && isOn(in: session) && !Task.isCancelled ? pause : nil
+        } catch {
+            SystemToastCenter.shared.push(info: "I couldn’t check where I stopped reading. \(error.localizedDescription)")
+            return nil
+        }
+    }
+
     func told(_ cut: HeardTo, in session: String) {
         if cutShort[session] == cut { cutShort[session] = nil }
     }
@@ -136,35 +171,26 @@ public final class ReadAloud {
         answer = next
         automatic = next.owner
         cutShort[next.session] = nil
-        asked = next.operation
-        let earlier = lastSpoken
-        lastSpoken = next.operation
         voice.follow(ownerID: next.owner, dataRoot: engine.dataRoot, onCut: { [weak self] in self?.cutShort[next.session] = $0 },
-                     onHeard: { [weak self] in self?.heard(next.id) },
+                     onHeard: { [weak self] in self?.heard($0) },
                      progress: { timing?.heard($0) },
                      policy: { [engine] in try await Self.policy(engine) })
-        watch(next.face, after: earlier, tellsFailure: true)
+        watch(next.face, tellsFailure: true)
     }
 
     public func speak(_ supplied: String, id: UUID, session: String?, message: String?) async -> VoiceFace {
-        asked = id
-        if let lastSpoken, lastSpoken != id { await endSpeech(lastSpoken) }
-        guard asked == id else {
-            return VoiceFace(operation: id, session: session, message: message, phase: .cancelled, text: nil, attachment: nil, state: .ready)
-        }
-        lastSpoken = id
+        pending = nil
         voice.speak(ownerID: id.uuidString, answer: message, dataRoot: engine.dataRoot, onCut: { [weak self] cut in
             guard cut.cutIn, message != nil, let session, !session.hasPrefix("contact:") else { return }
             self?.cutShort[session] = cut
-        }, onHeard: { [weak self] in
-            if let message { self?.heard(message) }
+        }, onHeard: { [weak self] answer in
+            if message != nil { self?.heard(answer) }
         }, policy: { [engine] in
             try await Self.policy(engine)
         }, text: { [engine] in
             try await Self.words(supplied, message: message, session: session, engine: engine)
         })
         let value = VoiceFace(operation: id, session: session, message: message, phase: .speaking, text: nil, attachment: nil, state: .ready)
-        await engine.face.post(reading(value), at: .voice(id))
         watch(value)
         await voice.untilSounding(ownerID: id.uuidString)
         return reading(value)
@@ -179,17 +205,20 @@ public final class ReadAloud {
     }
 
     public func stop(_ id: UUID) async {
-        if asked == id { asked = nil }
-        if voice.speechOwnerID == id.uuidString { voice.stop() }
-        await endSpeech(id)
+        guard operation == id else { return }
+        pending = nil
+        operation = nil
+        let watch = speech
+        speech = nil
+        watch?.cancel()
+        if voice.isSpeaking(ownerID: id.uuidString) || voice.isFollowing(ownerID: id.uuidString) { voice.stop() }
+        await engine.face.remove(.readAloud)
+        await watch?.value
     }
 
     public func close() async {
-        let spoken = speech
-        speech.removeAll()
-        for task in spoken.values { task.cancel() }
-        if let owner = voice.speechOwnerID, spoken.keys.contains(where: { $0.uuidString == owner }) { voice.stop() }
-        for task in spoken.values { await task.value }
+        pending = nil
+        if let operation { await stop(operation) }
     }
 
     private static func policy(_ engine: NativeAgentEngine) async throws -> TrustPolicy {
@@ -213,18 +242,19 @@ public final class ReadAloud {
         let owner = value.operation.uuidString
         var value = value
         value.phase = voice.isSpeaking(ownerID: owner) ? .speaking : .finished
+        if value.phase == .speaking, value.message != nil, let active = voice.speakingAnswer { value.message = active }
         value.state = voice.failure(ownerID: owner).map { .unavailable(FaceActRouter.failure("speech_failed", $0)) } ?? .ready
         return value
     }
 
-    private func watch(_ value: VoiceFace, after earlier: UUID? = nil, tellsFailure: Bool = false) {
-        speech[value.operation]?.cancel()
-        speech[value.operation] = Task { [weak self] in
+    private func watch(_ value: VoiceFace, tellsFailure: Bool = false) {
+        operation = value.operation
+        speech?.cancel()
+        speech = Task { [weak self] in
             guard let self else { return }
-            if let earlier, earlier != value.operation { await endSpeech(earlier) }
             let last = await post(value)
             guard !Task.isCancelled else { return }
-            speech.removeValue(forKey: value.operation)
+            speech = nil
             if tellsFailure, case .unavailable(let failure)? = last?.state {
                 SystemToastCenter.shared.push(info: failure.localizedDescription)
             }
@@ -234,17 +264,10 @@ public final class ReadAloud {
     private func post(_ initial: VoiceFace) async -> VoiceFace? {
         for await value in Observations({ self.reading(initial) }) {
             guard !Task.isCancelled else { return nil }
-            await engine.face.post(value, at: .voice(value.operation))
+            await engine.face.post(value, at: .readAloud)
             guard value.phase == .speaking else { return value }
         }
         return nil
-    }
-
-    private func endSpeech(_ id: UUID) async {
-        let watch = speech.removeValue(forKey: id)
-        watch?.cancel()
-        await watch?.value
-        await engine.face.remove(.voice(id))
     }
 }
 

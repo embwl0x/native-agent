@@ -1,4 +1,5 @@
 import { PAGE_CHANGE_STORAGE_KEY, snapshotRoutes, activeSnapshotReads, activeNavigations, pageChangeStreams, pageChangeGenerations, pageSnapshotViews, readyPageFrames, pageLoads, workspace, sendEvent } from "./background.js";
+import { validateSnapshotView } from "./protocol.js";
 import { beginSnapshotCapture, publishCurrentSnapshotCapture, requireCurrentSnapshotCapture, snapshotCaptureMoved, readStructuredSnapshotForCapture } from "./background+snapshots.js";
 // Blueprint: | `background+page-changes.js` | Passive page-change capture and publication |
 
@@ -12,17 +13,42 @@ export async function queueSiteChange(message, sender) {
     });
   } catch { return; }
   if (ownedTab.tabId !== sender.tab.id) return;
-  let stream = pageChangeStreams.get(ownedTab.tabId);
-  if (!stream || stream.tabId !== ownedTab.tabId) {
-    stream = { tabId: ownedTab.tabId, pending: false, draining: false, frameId: sender.frameId };
-    pageChangeStreams.set(ownedTab.tabId, stream);
+  queueCapture(ownedTab.tabId, sender.frameId);
+}
+
+export function restorePageChanges(pages) {
+  for (const page of pages) {
+    const { tabId, userSequence, view } = page ?? {};
+    const tab = workspace.tabForId(tabId);
+    if (!tab || tab.userSequence !== userSequence) continue;
+    const previous = pageSnapshotViews.get(tabId);
+    const { scope, maxNodes, maxTextChars } = view ?? previous ?? {};
+    const restored = { scope, maxNodes, maxTextChars };
+    try {
+      validateSnapshotView(restored);
+    } catch (error) {
+      sendEvent("page.change_unavailable", { tabId, userSequence, error: { code: error.code, message: error.message } });
+      continue;
+    }
+    if (!previous) pageSnapshotViews.set(tabId, restored);
+    else if (previous.readCursor) restored.readCursor = previous.readCursor;
+    queueCapture(tabId, 0, restored);
   }
-  stream.frameId = sender.frameId;
+}
+
+function queueCapture(tabId, frameId, restoration) {
+  let stream = pageChangeStreams.get(tabId);
+  if (!stream || stream.tabId !== tabId) {
+    stream = { tabId, pending: false, draining: false, frameId };
+    pageChangeStreams.set(tabId, stream);
+  }
+  if (restoration) stream.restoration = restoration;
+  stream.frameId = frameId;
   // The newest change notice defines what to capture; a frame that was
   // loading before may since have been removed, so its wait ends here.
   stream.waitingFrameId = undefined;
   stream.pending = true;
-  void drainSiteChanges(ownedTab.tabId);
+  void drainSiteChanges(tabId);
 }
 
 // A passive capture walks the whole page. Captures are spaced by their own cost,
@@ -39,33 +65,45 @@ function siteChangesResting(tabId, stream) {
   return true;
 }
 
+function canCapture(tabId, stream) {
+  const frames = readyPageFrames.get(tabId);
+  return pageChangeStreams.get(tabId) === stream && !activeSnapshotReads.has(tabId) && !activeNavigations.has(tabId)
+    && pageHasArrived(tabId) && frames?.has(stream.frameId)
+    && (stream.waitingFrameId === undefined || frames.has(stream.waitingFrameId));
+}
+
 export async function drainSiteChanges(tabId) {
   const stream = pageChangeStreams.get(tabId);
-  if (stream?.pending && !stream.draining && siteChangesResting(tabId, stream)) return;
-  if (!stream?.pending || stream.draining || activeSnapshotReads.has(tabId) || activeNavigations.has(tabId)
-    || !pageHasArrived(tabId) || !readyPageFrames.get(tabId)?.has(stream.frameId)
-    || (stream.waitingFrameId !== undefined && !readyPageFrames.get(tabId)?.has(stream.waitingFrameId))) return;
-  stream.waitingFrameId = undefined;
+  if (!stream?.pending || stream.draining) return;
   stream.draining = true;
   try {
-    while (stream.pending && pageChangeStreams.get(tabId) === stream && !activeSnapshotReads.has(tabId) && !activeNavigations.has(tabId)
-      && pageHasArrived(tabId) && readyPageFrames.get(tabId)?.has(stream.frameId)) {
+    while (stream.pending && canCapture(tabId, stream)) {
       if (siteChangesResting(tabId, stream)) break;
+      stream.waitingFrameId = undefined;
       stream.pending = false;
+      const restoration = stream.restoration;
       let ownedTab;
-      try { ownedTab = await workspace.requireTab(stream.tabId); } catch { break; }
+      try { ownedTab = await workspace.requireTab(tabId); } catch { continue; }
+      if (restoration !== stream.restoration) continue;
+      if (!canCapture(tabId, stream)) {
+        stream.pending = true;
+        break;
+      }
       const captureStarted = performance.now();
-      const view = pageSnapshotViews.get(ownedTab.tabId) ?? { scope: "page" };
+      const view = restoration ?? pageSnapshotViews.get(ownedTab.tabId) ?? { scope: "page" };
       const payload = { tabId: ownedTab.tabId, expectedUserSequence: ownedTab.userSequence, ...view };
       const capture = beginSnapshotCapture(tabId, { passive: true });
-      // Replace only prior news routes. A page event must preserve the explicit
-      // reader's still-valid navigation proofs and never changes ownership.
+      // A passive read must leave the explicit reader’s control proofs intact.
       for (const [id, route] of snapshotRoutes) {
         if (route.tabId === tabId && route.passive === true) snapshotRoutes.delete(id);
       }
       try {
         const snapshot = await readStructuredSnapshotForCapture(payload, ownedTab, capture);
         await requireCurrentSnapshotCapture(ownedTab, capture);
+        if (!pageHasArrived(tabId)) {
+          stream.pending = true;
+          continue;
+        }
         const changeGeneration = (pageChangeGenerations.get(ownedTab.tabId) ?? 0) + 1;
         pageChangeGenerations.set(ownedTab.tabId, changeGeneration);
         generationWrites = generationWrites.catch(() => {}).then(() => chrome.storage.session.set({
@@ -75,11 +113,13 @@ export async function drainSiteChanges(tabId) {
         await generationWrites;
         await requireCurrentSnapshotCapture(ownedTab, capture);
         publishCurrentSnapshotCapture(ownedTab, capture, () => {
+          if (pageChangeStreams.get(tabId) !== stream || restoration !== stream.restoration) return;
+          if (!pageHasArrived(tabId)) { stream.pending = true; return; }
           snapshot.reading.pageMoved ||= snapshotCaptureMoved(capture);
-          sendEvent("page.changed", {
+          if (sendEvent("page.changed", {
             tabId, userSequence: ownedTab.userSequence,
             changeGeneration, changedFrameId: stream.frameId, snapshot,
-          });
+          })) stream.restoration = undefined;
         });
       } catch (error) {
         if (error.code === "snapshot_superseded") stream.pending = true;
@@ -110,7 +150,7 @@ export async function drainSiteChanges(tabId) {
 
 function pageHasArrived(tabId) {
   const top = readyPageFrames.get(tabId)?.get(0);
-  if (!top?.documentId) return false;
+  if (!top?.documentId || pageLoads.leaving({ id: tabId })) return false;
   const arrival = pageLoads.arrival(tabId, top.documentId, top.url);
   return Boolean(arrival?.by);
 }

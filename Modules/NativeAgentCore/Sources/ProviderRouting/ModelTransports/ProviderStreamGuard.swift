@@ -20,6 +20,7 @@ public enum ProviderStreamGuard {
                 do {
                     var waited = false
                     while true {
+                        call.sentCredential?.reset()
                         if waited { try await readmit() }
                         do { try await budget?.beginRequest() }
                         catch let spent as TurnTokenBudget.Spent { throw recovery.refused(by: spent) }

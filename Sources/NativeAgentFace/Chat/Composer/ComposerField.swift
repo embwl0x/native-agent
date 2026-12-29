@@ -56,7 +56,7 @@ struct ComposerField: View {
             .focused($focused)
             .shellComposerKeyboardTarget(
                 draft, isFocused: active && focused, focus: { focused = true }, tabInto: tabInto,
-                suggestionKey: suggestionKey, onPaste: takes
+                suggestionKey: suggestionKey, onPaste: takes?.callAsFunction
             )
             .onSubmit(onSend)
             .onPasteCommand(of: [.fileURL, .image]) { takes?($0) }

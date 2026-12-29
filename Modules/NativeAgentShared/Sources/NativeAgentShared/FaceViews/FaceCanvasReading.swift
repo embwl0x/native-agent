@@ -3,7 +3,7 @@ import SwiftUI
 
 #if os(iOS)
 extension EnvironmentValues {
-    @Entry public var drawingQuestion: (@MainActor @Sendable (String) -> Void)? = nil
+    @Entry public var drawingQuestion: FaceAction<String>? = nil
     @Entry public var drawingAttachment: InHand? = nil
 }
 #endif

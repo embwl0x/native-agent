@@ -32,7 +32,7 @@ public enum DoctorProviderPathReading {
                 id: "live.providers", title: "Providers and OAuth", status: "warn",
                 detail: "Saved provider configuration retained; credentials unavailable",
                 harm: "The agent cannot answer through the affected saved provider configuration.",
-                human_action: controls.joined(separator: "; "), ask: .signIn
+                human_action: controls.joined(separator: "; "), ask: .signIn, affectedAccounts: needsSignIn
             )), providers)
         }
         if let notice = routing.unusablePickNotice(for: surface) {

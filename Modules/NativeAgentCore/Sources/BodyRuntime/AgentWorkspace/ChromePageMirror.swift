@@ -1,7 +1,7 @@
 import Foundation
 import Synchronization
 import MacNerves
-// Blueprint: | `ChromePageMirror.swift` | Retain mirrored Chrome tabs, whether a tab is still open only to be read (`openToRead`, `claimToClose`: any use of it in between keeps it), and resolve exact page rows |
+// Blueprint: | `ChromePageMirror.swift` | Retain mirrored Chrome tabs, whether a tab is still open only to be read (`openToRead`, `claimToClose`: any use of it in between keeps it), and resolve rows by number, name, role and nearby words |
 
 public enum ChromePageMirror {
     public struct Place: Sendable, Equatable {
@@ -16,15 +16,20 @@ public enum ChromePageMirror {
     public struct Row: Sendable, Equatable {
         public let node: String, role: String, label: String
         public let number: String?
+        let renderedNumber: String?
         public let acts: Set<String>
         public let actionBlock: ActionBlock?
         public let names: [String]
+        public let nearby: String?, accountContext: String?
         public let element: String?
         public let place: Place?
-        public init(node: String, role: String, label: String, acts: Set<String>, number: String? = nil,
-                    actionBlock: ActionBlock? = nil, names: [String] = [], element: String? = nil, place: Place? = nil) {
+        public init(node: String, role: String, label: String, acts: Set<String>, number: String? = nil, renderedNumber: String? = nil,
+                    actionBlock: ActionBlock? = nil, names: [String] = [], nearby: String? = nil, accountContext: String? = nil,
+                    element: String? = nil, place: Place? = nil) {
             self.node = node; self.role = role; self.label = label; self.acts = acts; self.number = number
-            self.actionBlock = actionBlock; self.names = names; self.element = element; self.place = place
+            self.renderedNumber = renderedNumber ?? number
+            self.actionBlock = actionBlock; self.names = names; self.nearby = nearby; self.accountContext = accountContext
+            self.element = element; self.place = place
         }
         var identity: String? { element.map { (place?.document ?? "") + "/" + $0 } }
     }
@@ -38,12 +43,13 @@ public enum ChromePageMirror {
         public let tab: Int64
         public let title: String, url: String, snapshotID: String, text: String
         public let rows: [Row]
-        let scope: String?, sequence: Int64?
+        let scope: String?, document: String?, sequence: Int64?
         public let at: Date
-        public init(tab: Int64, title: String, url: String, snapshotID: String, text: String, rows: [Row], scope: String? = nil, sequence: Int64? = nil, at: Date = Date()) {
+        public init(tab: Int64, title: String, url: String, snapshotID: String, text: String, rows: [Row],
+                    scope: String? = nil, document: String? = nil, sequence: Int64? = nil, at: Date = Date()) {
             self.tab = tab; self.title = title; self.url = url; self.snapshotID = snapshotID
             self.text = text; self.rows = rows; self.at = at
-            self.scope = scope; self.sequence = sequence
+            self.scope = scope; self.document = document; self.sequence = sequence
         }
     }
 
@@ -74,9 +80,11 @@ public enum ChromePageMirror {
         return state.withLock { $0.pages[who]?[id] }
     }
 
-    public static func forget(tab: Int64) {
+    public static func forget(tab: Int64, snapshotID: String? = nil) {
         state.withLock { state in
-            for who in Array(state.pages.keys) { state.pages[who]?[tab] = nil }
+            for who in Array(state.pages.keys) where snapshotID == nil || state.pages[who]?[tab]?.snapshotID == snapshotID {
+                state.pages[who]?[tab] = nil
+            }
         }
     }
 
@@ -106,13 +114,14 @@ public enum ChromePageMirror {
         public var row: Row? { if case .row(let row) = self { row } else { nil } }
     }
 
-    public static func find(_ target: String, wants: Set<String>, in page: Page) -> Match {
-        let (exact, near) = matches(target, wants: wants, in: page, seen: page)
+    public static func find(_ target: String, wants: Set<String>, in page: Page, role: String? = nil, nearby: String? = nil) -> Match {
+        let (exact, near) = matches(target, wants: wants, in: page, seen: page, role: role, nearby: nearby)
         if let only = exact.first { return exact.count == 1 ? .row(only) : .ambiguous(exact) }
         return near.isEmpty ? .none : .near(near)
     }
 
-    static func matches(_ target: String, wants: Set<String>, in page: Page, seen: Page, admitsDisabled: Bool = false) -> (exact: [Row], near: [Row]) {
+    static func matches(_ target: String, wants: Set<String>, in page: Page, seen: Page, admitsDisabled: Bool = false,
+                        role: String? = nil, nearby: String? = nil) -> (exact: [Row], near: [Row]) {
         func accepts(_ row: Row) -> Bool {
             wants.isEmpty || !wants.isDisjoint(with: row.acts) || (admitsDisabled && row.role == "button" && row.actionBlock?.code == "node_disabled")
         }
@@ -125,8 +134,21 @@ public enum ChromePageMirror {
         guard !wanted.isEmpty else { return ([], []) }
         let able = page.rows.filter(accepts)
         let exact = able.filter { row in ([row.label] + row.names).contains { norm($0) == wanted } }
-        guard exact.isEmpty else { return (exact, []) }
-        return ([], able.filter { row in ([row.label] + row.names).contains { norm($0).contains(wanted) } })
+        let qualified = exact.filter { row in
+            if let role, row.role.lowercased() != role { return false }
+            if let nearby, row.nearby?.lowercased().contains(nearby) != true { return false }
+            return true
+        }
+        if !qualified.isEmpty { return (qualified, []) }
+        if !exact.isEmpty { return ([], exact) }
+        let words = Set(wanted.split(separator: " "))
+        let close = able.filter { row in
+            ([row.label] + row.names).contains {
+                let label = norm($0)
+                return label.contains(wanted) || !words.isDisjoint(with: label.split(separator: " "))
+            }
+        }
+        return ([], close)
     }
 
     static func again(_ old: Row, from read: Page, in page: Page) -> [Row] {
@@ -170,10 +192,12 @@ public enum ChromePageMirror {
     public static func named(_ rows: [Row]) -> String {
         rows.prefix(6).map { row -> String in
             var place: [String] = []
+            if let nearby = row.nearby, !nearby.isEmpty { place.append(String(nearby.prefix(100))) }
             if let form = row.place?.name, !form.isEmpty { place.append("form \"\(form.prefix(40))\"") }
-            if let section = row.place?.section, !section.isEmpty, section != row.place?.name { place.append("under \"\(section.prefix(40))\"") }
-            return (row.number.map { "row " + $0 + " " } ?? "") + "\"" + row.label.prefix(40) + "\""
-                + (place.isEmpty ? "" : " (" + place.joined(separator: ", ") + ")")
+            if let section = row.place?.section, !section.isEmpty, section != row.place?.name, row.nearby?.contains(section) != true { place.append("under \"\(section.prefix(40))\"") }
+            let number = row.number.map { "row " + $0 + " " } ?? ""
+            let name = number + row.role + " \"" + String(row.label.prefix(60)) + "\""
+            return place.isEmpty ? name : name + " (" + place.joined(separator: ", ") + ")"
         }.joined(separator: ", ") + (rows.count > 6 ? " and \(rows.count - 6) more" : "")
     }
 

@@ -46,7 +46,10 @@ extension AgentPeerStore {
             var peers = try read()
             guard let index = peers.firstIndex(where: { $0.id == peerID }) else { return false }
             if inbound {
-                peers[index].provenInboundAt = stamp
+                let previous = peers[index].provenInboundAt.flatMap(NativeTimestampFormat.parseISO8601FractionalFirst)
+                if previous.map({ $0 < contactAt || $0 > Date() }) ?? true {
+                    peers[index].provenInboundAt = stamp
+                }
                 if peers[index].transport != .acp && peers[index].transport != .desktop,
                    peers[index].credentialKey == AgentPeerContact.credentialKey(for: peerID),
                    let unavailable = peers[index].unavailableAt {

@@ -25,12 +25,7 @@ extension TurnEngine {
                 let text = ([message] + deskWork).joined(separator: "\n")
                 let named = Set(summaries.filter { $0.isNamed(in: text) }.map(\.id))
                 let standing = named.isEmpty ? [:] : await Presences.at(turn.dataRoot).lines(named, turn: turn, now: Date())
-                var rows = summaries.map { summary in
-                    named.contains(summary.id) ? summary.full + (standing[summary.id].map { ". Sessions: " + $0 } ?? "") : summary.name
-                }
-                if let last = rows.indices.last, named.count < summaries.count {
-                    rows[last] += #". All reach and Trust: app {action:"agent.contacts",args:{details:true}}"#
-                }
+                let rows = summaries.filter { named.contains($0.id) }.map { $0.full + (standing[$0.id].map { ". Sessions: " + $0 } ?? "") }
                 return .object(["status": .string("available"), "rows": .array(rows.map(JSONValue.string))])
             }
         }
@@ -121,6 +116,20 @@ extension TurnEngine {
                    facts.place, facts.glance?.rendered(without: context.partsInMind.named, matching: context.partsInMind.ranked)].compactMap { $0 }
         var withFacts = all.reduce(context) { Self.contextByAppendingRuntimeContext($0, runtimeContext: $1) }
         withFacts.accountReading = plans
+        if speaker == nil, turn.answerIsHeard, let sessionID, let cut = turn.rows.heardTo, cut.cutIn,
+           let question = cut.question, question == turn.rows.pinnedUserMessageID, let mark = cut.position, let total = mark.total {
+            let matches = history.filter {
+                $0.session == sessionID && $0.role == "assistant" && ($0.savedMessageID == cut.answer || $0.savedRunID == cut.answer)
+            }
+            if matches.count == 1, let source = matches.first, let identity = source.historyIdentity(),
+               context.historyReplaySpec?.historySnapshot?.holdsAnswer(identity, words: source.content) == true,
+               let metadata = try? source.opened()["metadata"]?.objectValue, metadata["terminalState"] == .string("completed"),
+               metadata["partial"] != .bool(true), mark.count < total, mark.matches(SpokenReading(source.content).phrases) {
+                let line = "I stopped at sentence \(mark.count + 1) of \(total). Only for an aside, I can resume with an app script "
+                    + "return {say:'…', readOn:true}. A unique remaining sentence said exactly counts too. A stop or new subject ends the reading."
+                withFacts.interruption = (identity, line)
+            }
+        }
         withFacts.innerStream = [facts.body?.line].compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
         if turn.modelSurface == NativeCognitionRuntime.studioWanderSurface, turn.envelope?.agent == "self",
            !turn.untrustedSteering, PeerDataTaint.abilityWriteCheck(turn: turn) == nil,
@@ -131,13 +140,15 @@ extension TurnEngine {
         withFacts.bodyFelt = facts.body
         trace.setCount("body.feltOrgans", facts.body?.organs.count ?? 0)
         if let body = facts.body { trace.setLabel("body.felt", body.organs.joined(separator: ",")) }
+        let crossing = speaker == nil ? await CrossedMessage.take(turn, in: sessionID) : nil
         guard let runtimeContext = await renderRuntimeContext(
             surface: turn.origin?.surface ?? turn.envelope?.surface ?? surface,
+            phone: turn[ICloudPhoneRoute.Sender.self],
             modelId: withFacts.modelId,
             providerId: withFacts.providerId,
             factIndex: withFacts.turnReach.facts.count,
             contacts: await facts.contacts.rendered(message: context.userMessage, deskWork: context.activeDeskWork, turn: turn),
-            beside: speaker == nil ? turn.saidBeside : []
+            beside: speaker == nil ? turn.saidBeside + [crossing].compactMap { $0 } : []
         ) else {
             return withFacts
         }
@@ -188,6 +199,7 @@ extension TurnEngine {
 
     private func renderRuntimeContext(
         surface: String,
+        phone: String?,
         modelId: String,
         providerId: String?,
         factIndex: Int,
@@ -211,7 +223,7 @@ extension TurnEngine {
             .compactMap { $0 }.joined(separator: " ")
         var report = Self.renderRuntimeContext(surface: surfaceName, provider: providerName, model: model, app: app)
         if surfaceName == "ios", let dataRoot = remPinsDataRoot {
-            report += "\n" + PhoneSenseHistory.inHand(dataRoot)
+            report += "\n" + PhoneSenseHistory.inHand(dataRoot, device: phone)
         }
         report += beside.map { "\n" + $0 }.joined()
         return (report,

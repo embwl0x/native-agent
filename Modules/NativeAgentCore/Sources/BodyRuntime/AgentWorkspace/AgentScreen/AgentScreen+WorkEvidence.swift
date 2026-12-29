@@ -76,14 +76,14 @@ extension AgentScreen.WorkReading {
                 let here = ask.here
                 if opening && (ask.group || ask.priority == .observed || (here.known != .chat && !PeerTrust.ownerTrusts(here.agent, dataRoot: root))) { continue }
                 let identity = ask.identity, detail = ask.detail
-                let facts = [here.ask, here.exchange.reply, ask.lead, identity, detail].compactMap { $0 }
+                let lead = opening ? AgentScreen.clip(ask.lead, 88) : ask.lead
+                let facts: [String] = opening ? [lead] : ["progress", here.ask, here.exchange.reply, lead, identity, detail].compactMap { $0 }
                 let mark = AgentScreen.Mark(fp: SHA256Hex.of(utf8: facts.joined(separator: "\u{0}")), line: ask.move,
                                             at: ask.at.timeIntervalSince1970)
-                let lead = opening ? AgentScreen.clip(ask.lead, 88) : ask.lead
                 if !world.includeDesk { linked.related.formUnion(ask.related) }
-                if add("session:" + ask.key, mark, ask.priority, lead, here.read, detail: detail, identity: identity,
+                if add((opening ? "headline:" : "session:") + ask.key, mark, ask.priority, lead, here.read, detail: detail, identity: identity,
                        peerSource: here.known == .chat ? nil : here.agent, program: ask.group,
-                       moving: here.standing == .working && !ask.group ? underway(here.name, ask.title, since: here.since) : nil), let handle = ask.represented {
+                       moving: here.standing == .working && !ask.group ? underway(here.name, ask.title, at: here.agent + "/" + here.session, since: here.since, doing: here.doing) : nil), let handle = ask.represented {
                     linked.represented.insert(handle)
                 }
             }

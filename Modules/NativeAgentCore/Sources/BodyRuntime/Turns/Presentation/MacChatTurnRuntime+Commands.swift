@@ -8,10 +8,21 @@ import SenseCore
 
 
 public extension MacChatTurnRuntime {
-    @concurrent nonisolated func storeMacChatMemoryFact(_ text: String) async throws {
-        _ = try await MemoryStore.resolvedOwner(dataRoot: dataRoot)
-            .store(content: text, source: "mac.slash-remember", metadata: nil,
-                   context: MemoryWriteContext(turn: nil, senseReads: nil, telling: MemoryDataProvenance.toldByPerson(dataRoot: dataRoot)))
+    @concurrent nonisolated func storeMacChatMemoryFact(_ text: String, reply: Bool?) async throws -> String {
+        let telling: MemoryRoot.Telling = switch reply {
+        case true?: .init(how: .keptReply, quoted: true)
+        case false?: MemoryDataProvenance.toldByPerson(dataRoot: dataRoot)
+        case nil: .init(how: .kept)
+        }
+        let saved = try await MemoryStore.resolvedOwner(dataRoot: dataRoot).storeWithOutcome(
+            content: text, source: reply == false ? "mac.slash-remember" : "mac.remember", metadata: nil,
+            supersedes: [], corrects: nil, correctionReason: nil,
+            context: MemoryWriteContext(turn: nil, senseReads: nil, telling: telling))
+        return switch saved.disposition {
+        case .saved: "Memory saved"
+        case .pendingVector: "I saved it, but I can’t find it in memory search yet."
+        case .archived: "I saved it in the archive."
+        }
     }
 
     @concurrent nonisolated func storeMacChatNote(_ text: String) async throws {

@@ -139,36 +139,31 @@ extension NativeAgentEngine {
     private static func dreamTheNight(
         dataRoot root: URL, parent: Turn, beganAt: Date, evidence: SurpriseReading.Capture?
     ) async {
-        var dreams: [[String: Any]] = []
+        var dreams: [DreamReport] = []
         var detail: String?
         var share = DreamNightShare(id: UUID())
         do {
-            var response: [String: Any]
+            var report: DreamReport
             repeat {
                 guard DreamREMGatePolicy.innerLifeEnabled else { break }
-                response = try await runDream(
-                    dataRoot: root, parent: parent, beganAt: beganAt, surface: false, evidence: evidence, night: share
-                )
-                dreams.append(response)
-                if share.total == nil { share.total = response["nightTotal"] as? Int }
-                share.covered += response["nightCovered"] as? Int ?? 0
-            } while response["status"] as? String != "stopped" && response["remedy"] == nil
-                && response["moreMessagesRemain"] as? Bool == true && response["entriesWritten"] as? Int ?? 0 > 0
-            if let last = dreams.last, last["remedy"] == nil, (last["skipReason"] as? String) == "already_running" {
+                report = try await dreamReport(dataRoot: root, parent: parent, beganAt: beganAt, evidence: evidence, night: share)
+                dreams.append(report)
+                if share.total == nil { share.total = report.nightTotal }
+                share.covered += report.nightCovered ?? 0
+            } while report.errors.isEmpty && report.moreMessagesRemain && report.advanced
+            if let last = dreams.last, last.errors.isEmpty, last.skipReason == "already_running" {
                 detail = "another dream run held the reservation while the night began"
             }
         } catch DreamREMCycleError.cycleDisabled(_, _) {
-        } catch DreamREMCycleError.afterDreaming(let failure, _) {
-            detail = failure
         } catch is CancellationError {
         } catch {
             detail = JSONValue.describe(error)
         }
-        if var night = dreams.last(where: { $0["skipReason"] as? String != "already_running" }) ?? dreams.last {
-            night["entriesWritten"] = dreams.reduce(0) { $0 + ($1["entriesWritten"] as? Int ?? 0) }
-            night["sessionsProcessed"] = dreams.map { $0["sessionsProcessed"] as? Int ?? 0 }.max() ?? 0
-            night["errors"] = dreams.flatMap { $0["errors"] as? [String] ?? [] }
-            do { _ = try await surfaceDream(night, dataRoot: root) } catch { detail = detail ?? JSONValue.describe(error) }
+        if var night = dreams.last(where: { $0.skipReason != "already_running" }) ?? dreams.last {
+            night.sections = dreams.flatMap(\.sections)
+            night.errors = dreams.flatMap(\.errors)
+            do { _ = try await surfaceDream(night, date: DreamREMSchedule.todayKey(now: beganAt), dataRoot: root) }
+            catch { detail = detail ?? JSONValue.describe(error) }
         }
         guard let detail else { return }
         ModuleLog.app("[night] the dream did not finish: %@", detail)
@@ -191,18 +186,15 @@ extension NativeAgentEngine {
         let payload = time.payload?.objectValue ?? [:]
         let name = payload["name"]?.stringValue ?? time.id
         do {
-            guard let action = payload["actionId"]?.stringValue else {
+            if time.isSourceDriven { try Task.checkCancellation() }
+            let checked = try ScheduledReads.checkedPayload(time)
+            guard case .string(let action)? = checked.fields["actionId"], case .object(let input)? = checked.fields["input"] else {
                 throw PersistenceCoreError.ioFailure("The watch \(time.id) names no action to read.")
             }
-            if time.isSourceDriven {
-                try Task.checkCancellation()
-                _ = try ScheduledReads.checkedPayload(time)
-            }
-            let (output, next, complete) = try await read(action: action, input: payload["input"]?.objectValue ?? [:],
-                sourceDriven: time.isSourceDriven, dataRoot: root)
-            let seen = payload["seen"]?.arrayValue?.compactMap(\.stringValue)
+            let (output, next, complete) = try await read(action: action, input: input, sourceDriven: time.isSourceDriven, dataRoot: root)
             try await ScheduledReads.checkCurrent(time, dataRoot: root)
-            let read = try await ClockWork.watch(id: time.id, name: name, actionId: action, seen: seen, output: output, complete: complete, dataRoot: root)
+            let read = try await ClockWork.watch(id: time.id, name: name, actionId: action, seen: checked.seen, output: output,
+                complete: complete, sourceDriven: time.isSourceDriven, dataRoot: root)
             if time.isSourceDriven, action == ScheduledReads.calendarAction {
                 try Task.checkCancellation()
                 try await ScheduledReads.remember(seen: read.seen, read: time, sourceDeadline: next, dataRoot: root)
@@ -232,12 +224,13 @@ extension NativeAgentEngine {
 
     private static func scan(_ time: OneClock.Time, at instant: Date, dataRoot root: URL) async throws {
         do {
-            var payload = try ScheduledReads.checkedPayload(time)
-            let seen = payload.removeValue(forKey: "seen")?.arrayValue?.compactMap(\.stringValue) ?? []
+            let checked = try ScheduledReads.checkedPayload(time)
+            var payload = checked.fields
+            payload["seen"] = nil
             payload["name"] = nil
             payload["made"] = nil
             try await ScheduledReads.checkCurrent(time, dataRoot: root)
-            let posted = try await clockWork(dataRoot: root).scan(id: time.id, payload: payload, seen: seen)
+            let posted = try await clockWork(dataRoot: root).scan(id: time.id, payload: payload, seen: checked.seen ?? [])
             try await ScheduledReads.remember(seen: posted, read: time, dataRoot: root)
             try await OneClock.at(root).answered(time, failing: nil)
         } catch {
@@ -279,7 +272,13 @@ extension NativeAgentEngine {
                     throw PartCallError(code: "watch_read_incomplete", message: "Studio supplied no complete journal reading for this watch.")
                 }
             }
-            guard sourceDriven else { return (reply.payload, nil, false) }
+            guard sourceDriven else {
+                let result = ToolResult.stepAnswer(reply.payload)
+                let complete = ChatToolOutcome.hasReadEvidence(result, completeOnly: true)
+                    && result.objectValue?["next_offset"]?.exactIntegerValue == nil
+                    && (result.objectValue?["offset"] ?? .int(0)) == .int(0)
+                return (reply.payload, nil, complete)
+            }
             guard answer?["status"] == .string("completed"),
                   case .array(let rows)? = answer?[calendar ? "events" : "reminders"],
                   rows.allSatisfy({ $0.objectValue?["id"]?.stringValue?.isEmpty == false }) else {

@@ -189,6 +189,7 @@ public actor BackgroundLoopLifetimes {
                     ? nil
                     : (physiologyListenerHealth[state.loopId] ?? LoopEventListenerHealth()),
                 lastOutcome: state.lastOutcome,
+                lastDuration: state.lastDuration,
                 lastSuccessfulWorkAt: state.lastCompletedAt,
                 firstSeenAt: state.firstSeenAt
             ))
@@ -250,13 +251,13 @@ public actor BackgroundLoopLifetimes {
         )
     }
 
-    public func recordOutOfBandOutcome(loopId: String, outcome: LoopTickOutcome, startedAt: Date? = nil) async {
+    public func recordOutOfBandOutcome(loopId: String, outcome: LoopTickOutcome, startedAt: Date? = nil, duration: Duration? = nil) async {
         switch outcome {
         case .completed, .skipped:
             guard !outcome.isHealthNeutralSkip else { return }
-            await scheduler.recordResult(loopId: loopId, outcome: outcome, startedAt: startedAt)
+            await scheduler.recordResult(loopId: loopId, outcome: outcome, startedAt: startedAt, duration: duration)
         case .failed(let error):
-            await scheduler.recordFailure(loopId: loopId, error: error)
+            await scheduler.recordFailure(loopId: loopId, error: error, duration: duration)
         }
     }
 
@@ -272,8 +273,8 @@ public actor BackgroundLoopLifetimes {
             guard let self else { return false }
             return await self.registrationIsCurrent(loopId: loopId, gate: gate, lifecycle: lifecycle)
         }
-        return await runner.tickOutcome(ifRegistered: stillRegistered) { outcome, startedAt in
-            await self.recordOutOfBandOutcome(loopId: loopId, outcome: outcome, startedAt: startedAt)
+        return await runner.tickOutcome(ifRegistered: stillRegistered) { outcome, startedAt, duration in
+            await self.recordOutOfBandOutcome(loopId: loopId, outcome: outcome, startedAt: startedAt, duration: duration)
         }
     }
 

@@ -15,7 +15,7 @@ extension TurnRunner {
               !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, text.count <= 16000 else {
             throw AutonomyGateError.toolDenied(reason: "The conversation changed or its destination is unavailable. Reopen it before replying.")
         }
-        try await holding(turn.with(\.envelope, envelope.withDeliveryRoute(envelope.replyRoute))) { turn in
+        _ = try await holding(turn.with(\.envelope, envelope.withDeliveryRoute(envelope.replyRoute))) { turn in
             try await appendMessage(sessionId: sessionID, role: "assistant", content: text,
                                     runId: runID, attachments: [], source: ChatThreadKind.transcriptSource(surface: envelope.surface),
                                     expectedLastMessageID: expectedLastMessageID,

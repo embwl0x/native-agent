@@ -2,7 +2,8 @@ import Foundation
 // Blueprint: | `UserPen.swift` | The one way the user's own message is written into the conversation's zone, by the phone app and its share sheet alike: whole with its files under its own name, words too long for its record in a file beside it, changed or taken back only until the Mac has taken it, and what stands there now handed back |
 
 public struct UserPen: Sendable {
-    public enum Wish: Sendable, Equatable { case during(ZoneMessage.During), takenBack }
+    public enum Wish: Sendable { case during(ZoneMessage.During), takeBack(BridgeMessage?) }
+    public enum Outcome: Sendable { case moved, withdrawn, marked, taken, absent }
 
     private let secret: Data
     private let zone: String
@@ -46,7 +47,7 @@ public struct UserPen: Sendable {
                                              times: .init(pressed: pressed)), at: pressed).sealed(with: secret)
         do {
             said.saved = try await transport.saveZone(things + [said], in: zone, unlessChanged: true, outlivesApp: true, rings: true,
-                                                      progress: progress)[name]
+                                                      returning: name, progress: progress)
             return said
         } catch ZoneFailure.changed {
             guard let there = try await transport.zoneThing(name, in: zone), there.isSealed(with: secret) else { throw ZoneFailure.changed }
@@ -56,48 +57,47 @@ public struct UserPen: Sendable {
     }
 
     @concurrent
-    public func change(_ name: String, to wish: Wish, known: ZoneThing?) async throws -> ZoneThing? {
+    public func change(_ name: String, to wish: Wish, known: ZoneThing?) async throws -> (thing: ZoneThing?, outcome: Outcome) {
         var there = known
         if there?.saved == nil { there = try await transport.zoneThing(name, in: zone) }
-        while let now = there {
-            guard now.isSealed(with: secret) else { throw ZoneFailure.changed }
-            guard now.pen == .user else { return now }
-            guard var body = try? now.read(ZoneMessage.self) else { throw ZoneFailure.changed }
-            guard body.withdrawn != true else { return now }
+        while true {
+            var next: ZoneThing
+            let outcome: Outcome
             var files: [String] = []
-            switch wish {
-            case .during(let during):
-                guard body.during != during else { return now }
-                body.during = during
-            case .takenBack:
-                files = (body.files ?? []).indices.map { ZoneName.file($0, of: name) }
-                body.files = nil
+            if let now = there {
+                guard now.isSealed(with: secret) else { throw ZoneFailure.changed }
+                guard now.pen == .user else { return (now, .taken) }
+                guard var body = try? now.read(ZoneMessage.self) else { throw ZoneFailure.changed }
+                guard body.withdrawn != true else { return (now, .marked) }
+                switch wish {
+                case .during(let during):
+                    guard body.during != during else { return (now, .moved) }
+                    body.during = during
+                    outcome = .moved
+                case .takeBack:
+                    guard let sent = body.sent, let session = now.session, sent.sessionID == session,
+                          ZoneName.message(sent.id, in: session) == name else { throw ZoneFailure.changed }
+                    files = (body.files ?? []).indices.map { ZoneName.file($0, of: name) }
+                    body.files = nil
+                    body.withdrawn = true
+                    outcome = .withdrawn
+                }
+                next = try ZoneThing(name: name, kind: .message, pen: .user, session: now.session, body, at: now.at, saved: now.saved)
+            } else {
+                guard case .takeBack(let sent?) = wish, let session = sent.sessionID else { return (nil, .absent) }
+                var body = ZoneMessage(sent: Self.start(of: Self.withoutBytes(sent)), times: .init(pressed: sent.timestamp))
                 body.withdrawn = true
+                next = try ZoneThing(name: name, kind: .message, pen: .user, session: session, body, at: sent.timestamp)
+                outcome = .marked
             }
-            var next = try ZoneThing(name: name, kind: .message, pen: .user, session: now.session, body, at: now.at, saved: now.saved)
-                .sealed(with: secret)
+            next = next.sealed(with: secret)
             do {
-                next.saved = try await transport.saveZone([next], removing: files, in: zone, unlessChanged: true, rings: true)[name]
-                return next
+                next.saved = try await transport.saveZone([next], removing: files, in: zone, unlessChanged: true, rings: true, returning: name)
+                return (next, outcome)
             } catch let failure as ZoneFailure where failure == .changed || failure == .gone {
                 there = try await transport.zoneThing(name, in: zone)
+                if there == nil, outcome == .marked { throw failure }
             }
-        }
-        return nil
-    }
-
-    @concurrent
-    public func takeBack(_ name: String, sent: BridgeMessage?, known: ZoneThing?) async throws -> ZoneThing? {
-        if let now = try await change(name, to: .takenBack, known: known) { return now }
-        guard let sent, let session = sent.sessionID else { return nil }
-        var body = ZoneMessage(sent: Self.start(of: Self.withoutBytes(sent)), times: .init(pressed: sent.timestamp))
-        body.withdrawn = true
-        var mark = try ZoneThing(name: name, kind: .message, pen: .user, session: session, body, at: sent.timestamp).sealed(with: secret)
-        do {
-            mark.saved = try await transport.saveZone([mark], in: zone, unlessChanged: true)[name]
-            return mark
-        } catch ZoneFailure.changed {
-            return try await takeBack(name, sent: sent, known: nil)
         }
     }
 

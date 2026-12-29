@@ -1,3 +1,4 @@
+// Blueprint: | `epub.js` | EPUB spine and chapter reader |
 var read = (() => {
     const K = NativeKit, X = SenseXML, addTable = SenseDocuments.addTable;
     function epub(zip, base) {

@@ -110,6 +110,7 @@ public struct Experience: Codable, Sendable, Equatable {
         }
         public var by: Evidence
         public var reach: Reach?
+        public var onToday: Bool?
         public init(at: String, by: Evidence) {
             self.at = at
             self.by = by
@@ -149,6 +150,7 @@ public struct Experience: Codable, Sendable, Equatable {
     public var outcome: Outcome?
     public var face: Face?
     public var attribution: MessageAttribution?
+    public var heardAccess: ICloudChatFileAccessPolicy.Ceiling?
     public static func addressSpellings(_ address: String) -> (current: String, earlier: String) {
         switch address {
         case "her", "self": ("self", "her")
@@ -189,7 +191,7 @@ public struct Experience: Codable, Sendable, Equatable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case id, kind, at, updatedAt, sequence, progress, known, cause, evidence, outcome, face, attribution
+        case id, kind, at, updatedAt, sequence, progress, known, cause, evidence, outcome, face, attribution, heardAccess
         case notice, addressedTo, owes, claims, steeredBy, happening, thought
     }
 
@@ -208,6 +210,7 @@ public struct Experience: Codable, Sendable, Equatable {
         outcome = try fields.decodeIfPresent(Outcome.self, forKey: .outcome)?.checked(for: kind)
         face = try fields.decodeIfPresent(Face.self, forKey: .face)
         attribution = try? fields.decodeIfPresent(MessageAttribution.self, forKey: .attribution)
+        heardAccess = try fields.decodeIfPresent(ICloudChatFileAccessPolicy.Ceiling.self, forKey: .heardAccess)
         notice = try fields.decodeIfPresent(Notice.self, forKey: .notice)
         addressedTo = try fields.decode([String].self, forKey: .addressedTo)
         owes = try fields.decode([String: Obligation].self, forKey: .owes)

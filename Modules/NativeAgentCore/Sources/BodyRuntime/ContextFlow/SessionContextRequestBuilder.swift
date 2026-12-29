@@ -46,6 +46,14 @@ enum SessionRequestFit {
         var records: [ToolDispatchRecord] = []
         var warm: Warm?
         var encode: @Sendable ([LLMMessage]) throws -> [LLMMessage] = { $0 }
+
+        func prepare(_ context: TurnContext, _ messages: [LLMMessage], codec: ToolCallCodec) throws -> Fitted {
+            var additional = self.additional
+            additional.messages = messages
+            let request = try ConversationPrefixSeeding.request(context, codec: codec)
+            let conversation = request.seed.following(additional)
+            return .init(context: context, request: request, conversation: conversation, wire: try encode(conversation))
+        }
     }
 
     struct Fitted: Sendable {
@@ -53,6 +61,26 @@ enum SessionRequestFit {
         let request: ConversationPrefixSeeding.Request
         let conversation: [LLMMessage]
         let wire: [LLMMessage]
+
+        func recordHistory(_ measurement: SessionContextMeasurement, budget: Int, usage: LLMCallTraceRecorder.RouteUsage,
+                           sessionId: String, surface: String, turn: Turn, keptWarm: Bool = false) {
+            guard let tail = context.historyReplaySpec?.historySnapshot else { return }
+            var fields: [String: JSONValue] = [
+                "history.heldRows": .int(Int64(context.historyIdentities.count)),
+                "history.reachedRows": .int(Int64(tail.rowCount - context.historyIdentities.count)),
+                "history.strandConversations": .int(Int64(context.historyReplaySpec?.strand?.conversations.count ?? (tail.rowCount > 0 ? 1 : 0))),
+                "historyContextWindow": .string(context.historyContextWindow),
+                "inputTokens": .int(Int64(measurement.tokens)),
+                "pictureTokens": .int(Int64(measurement.pictureTokens)),
+                "charactersPerToken": .double(measurement.charactersPerToken),
+                "placeFrom": usage.place?.source ?? .null,
+                "densityFrom": usage.density?.source ?? .null,
+                "inputBudgetTokens": .int(Int64(budget))
+            ]
+            if keptWarm { fields["keptWarmResults"] = .bool(true) }
+            TurnTraceBus.fireFromContext(kind: "context.history.fit", sessionId: sessionId, surface: surface,
+                payload: .object(fields), turn: turn)
+        }
     }
 
     typealias Handler = @Sendable (TurnContext, ToolCallCodec, Round, Int) async throws -> Fitted
@@ -115,13 +143,6 @@ extension TurnRunner {
         let usage = try SessionRequestFit.usage(context.historyReplaySpec, sessionId: sessionId, model: context.modelId,
             provider: context.providerId, dataRoot: dataRoot)
         let messages = round.additional.messages
-        func prepare(_ context: TurnContext, _ messages: [LLMMessage]) throws -> SessionRequestFit.Fitted {
-            var additional = round.additional
-            additional.messages = messages
-            let request = try ConversationPrefixSeeding.request(context, codec: codec)
-            let conversation = request.seed.following(additional)
-            return .init(context: context, request: request, conversation: conversation, wire: try round.encode(conversation))
-        }
         func measure(_ prepared: SessionRequestFit.Fitted) async throws -> SessionContextMeasurement {
             let layout = try prepared.request.measurement(of: prepared.wire.map(\.withoutReasoning))
             return try await SessionContextMeasurement.measure(layout, usage: usage,
@@ -132,35 +153,11 @@ extension TurnRunner {
         }
         let snapshot = context.historyReplaySpec?.historySnapshot
         let held = SessionRequestFit.held(context, usage: usage)
-        var next = held.context
         let anchor = held.anchor
-        let original = try prepare(next, messages)
+        let original = try round.prepare(held.context, messages, codec: codec)
         let before = try await measure(original)
-        func recordHistory(_ fitted: TurnContext, measurement: SessionContextMeasurement, keptWarm: Bool = false) {
-            guard let tail = fitted.historyReplaySpec?.historySnapshot else { return }
-            var fields: [String: JSONValue] = [
-                "history.heldRows": .int(Int64(fitted.historyIdentities.count)),
-                "history.reachedRows": .int(Int64(tail.rowCount - fitted.historyIdentities.count)),
-                "history.strandConversations": .int(Int64(fitted.historyReplaySpec?.strand?.conversations.count ?? (tail.rowCount > 0 ? 1 : 0))),
-                "historyContextWindow": .string(fitted.historyContextWindow),
-                "inputTokens": .int(Int64(measurement.tokens)),
-                "pictureTokens": .int(Int64(measurement.pictureTokens)),
-                "charactersPerToken": .double(measurement.charactersPerToken),
-                "placeFrom": usage.place?.source ?? .null,
-                "densityFrom": usage.density?.source ?? .null,
-                "inputBudgetTokens": .int(Int64(budget(measurement)))
-            ]
-            if keptWarm { fields["keptWarmResults"] = .bool(true) }
-            if let totals = fitted.historyReplaySpec?.historyLeads?.totals {
-                fields["history.leadRenders"] = .int(totals.renders)
-                fields["history.leadReuses"] = .int(totals.reuses)
-                fields["history.leadRenderUs"] = .int(totals.renderUs)
-            }
-            TurnTraceBus.fireFromContext(kind: "context.history.fit", sessionId: sessionId, surface: surface,
-                payload: .object(fields), turn: turn)
-        }
         guard before.tokens > budget(before) else {
-            recordHistory(next, measurement: before)
+            original.recordHistory(before, budget: budget(before), usage: usage, sessionId: sessionId, surface: surface, turn: turn)
             return original
         }
         func target(_ size: SessionContextMeasurement) throws -> Int {
@@ -183,29 +180,28 @@ extension TurnRunner {
                 * size.charactersPerToken - Double(size.requestCharacters - size.renderedCharacters)
             return (half, tail.fittingCheckpoints(halfBudgetCharacters: half, maximumRetainedCharacters: maximum, after: anchor))
         }
-        let priorWindow = next.historyContextWindow
+        let priorWindow = held.context.historyContextWindow
         let release = try target(before)
         var available = TurnToolResultPointers.UsedResults(original: messages)
         while true {
             available = try await TurnToolResultPointers.usedResults(in: available, releasing: release, dataRoot: dataRoot,
                                                                 records: round.records, turn: turn)
             var plan = available, candidate = original
-            next = held.context
             var intact = before, fitted = before
             var halfBudget = 0
             var candidates: ArraySlice<SessionHistoryTail.Checkpoint> = []
             var selected: SessionHistoryTail.Checkpoint?
             if !plan.replacements.isEmpty {
-                candidate = try prepare(next, plan.messages)
+                candidate = try round.prepare(held.context, plan.messages, codec: codec)
                 fitted = try await measure(candidate)
             }
             if fitted.tokens > budget(fitted) {
                 (halfBudget, candidates) = try checkpoints(for: fitted)
                 if let tail = snapshot {
                     for checkpoint in candidates {
-                        next = SessionRequestFit.holding(held.context, tail, from: checkpoint.row)
+                        let next = SessionRequestFit.holding(held.context, tail, from: checkpoint.row)
                         selected = checkpoint
-                        candidate = try prepare(next, messages)
+                        candidate = try round.prepare(next, messages, codec: codec)
                         intact = try await measure(candidate)
                         fitted = intact
                         if intact.tokens <= budget(intact) {
@@ -214,7 +210,7 @@ extension TurnRunner {
                         }
                         plan = try available.limited(to: target(intact))
                         if !plan.replacements.isEmpty {
-                            candidate = try prepare(next, plan.messages)
+                            candidate = try round.prepare(next, plan.messages, codec: codec)
                             fitted = try await measure(candidate)
                             if fitted.tokens <= budget(fitted) { break }
                         }
@@ -226,7 +222,7 @@ extension TurnRunner {
                 if warm.cheaperToKeep(original, than: candidate) {
                     TurnToolResultPointers.record(replaced: 0, unsaved: available.unsaved, before: before, after: before, window: window,
                         sessionID: sessionId, surface: surface, turn: turn)
-                    recordHistory(held.context, measurement: before, keptWarm: true)
+                    original.recordHistory(before, budget: budget(before), usage: usage, sessionId: sessionId, surface: surface, turn: turn, keptWarm: true)
                     return original
                 }
             }
@@ -243,7 +239,7 @@ extension TurnRunner {
                 if !round.additional.opening.isEmpty {
                     work.insert(LLMMessage(role: .user, content: round.additional.opening), at: 0)
                 }
-                context.historyReplaySpec?.hold.moved(in: tail, from: (anchor, priorWindow), to: (selected.row, next.historyContextWindow),
+                context.historyReplaySpec?.hold.moved(in: tail, from: (anchor, priorWindow), to: (selected.row, candidate.context.historyContextWindow),
                     cause: "over_budget", fields: [
                         "inputTokensBefore": .int(Int64(before.tokens)), "inputTokensAfter": .int(Int64(fitted.tokens)),
                         "inputBudgetTokens": .int(Int64(budget(before))),
@@ -258,7 +254,7 @@ extension TurnRunner {
                         "source": .string(fitted.source)
                     ])
             }
-            recordHistory(next, measurement: fitted)
+            candidate.recordHistory(fitted, budget: budget(fitted), usage: usage, sessionId: sessionId, surface: surface, turn: turn)
             return candidate
         }
     }

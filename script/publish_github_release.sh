@@ -7,6 +7,7 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 source "$ROOT/script/lib/sparkle_tools.sh"
+source "$ROOT/script/lib/public_identity.sh"
 
 fail() {
   echo "ERROR: $*" >&2
@@ -113,22 +114,13 @@ TARGET="${TARGET:-$HEAD}"
 [[ "$TARGET" == "$HEAD" ]] \
   || fail "release target $TARGET does not match the source/artifact commit $HEAD."
 
-DMG_SHA256="$(shasum -a 256 "$DMG" | awk '{print $1}')"
+source "$ROOT/script/lib/release_receipt.sh"
+nativeagent_verify_release_receipt "$DMG" "$TEST_RECEIPT" "$TARGET"
 TEST_RECEIPT_SHA256="$(shasum -a 256 "$TEST_RECEIPT" | awk '{print $1}')"
-DMG_BYTES="$(wc -c < "$DMG" | tr -d '[:space:]')"
-jq -e --arg target "$TARGET" \
-  --arg name "$DMG_NAME" --arg sha256 "$DMG_SHA256" --argjson bytes "$DMG_BYTES" \
-  '.schema_version == 1
-   and .source_revision == $target
-   and .source_dirty == false
-   and (.canonical_gate == "script/release.sh --artifact-only" and .ios_required == false and .ios_result == "not_run")
-   and (.completed_at | type == "string" and length > 0)
-   and .artifact.name == $name and .artifact.sha256 == $sha256 and .artifact.byte_length == $bytes' \
-  "$TEST_RECEIPT" >/dev/null \
-  || fail "release receipt does not prove the exact clean source and artifact gate."
 jq -e \
   --arg version "$VERSION" \
   --arg target "$TARGET" \
+  --arg gate "$NATIVEAGENT_RECEIPT_GATE" \
   --arg dmg_name "$DMG_NAME" \
   --arg dmg_sha256 "$DMG_SHA256" \
   --arg receipt_sha256 "$TEST_RECEIPT_SHA256" \
@@ -139,7 +131,7 @@ jq -e \
    and .internal_build == false
    and .source_revision == $target
    and .test_receipt.source_dirty == false
-   and (.test_receipt.canonical_gate == "script/release.sh --artifact-only" and .test_receipt.ios_required == false and .test_receipt.ios_result == "not_run")
+   and (.test_receipt.canonical_gate == $gate and .test_receipt.ios_required == false and .test_receipt.ios_result == "not_run")
    and .test_receipt.sha256 == $receipt_sha256
    and .dmg.name == $dmg_name
    and .dmg.sha256 == $dmg_sha256
@@ -212,14 +204,14 @@ if EXISTING_TAG_COMMIT="$(git -C "$ROOT" rev-list -n 1 "$TAG" 2>/dev/null)"; the
   echo "==> Tag $TAG already exists locally at $TARGET"
 else
   echo "==> Creating release tag $TAG at $TARGET"
-  GIT_COMMITTER_NAME=embw_l0x \
-  GIT_COMMITTER_EMAIL=262193448+embwl0x@users.noreply.github.com \
+  GIT_COMMITTER_NAME="$APPROVED_PUBLIC_COMMIT_NAME" \
+  GIT_COMMITTER_EMAIL="$APPROVED_PUBLIC_COMMIT_EMAIL" \
     git -C "$ROOT" tag -a "$TAG" -m "NativeAgent $VERSION" "$TARGET" \
     || fail "could not create the release tag $TAG."
 fi
 
 TAG_METADATA="$(git -C "$ROOT" for-each-ref --format='%(objecttype) %(taggername) %(taggeremail)' "refs/tags/$TAG")"
-[[ "$TAG_METADATA" == 'tag embw_l0x <262193448+embwl0x@users.noreply.github.com>' ]] \
+[[ "$TAG_METADATA" == "tag $APPROVED_PUBLIC_COMMIT_NAME <$APPROVED_PUBLIC_COMMIT_EMAIL>" ]] \
   || fail "release tag $TAG must be annotated with the approved GitHub noreply identity."
 LOCAL_TAG_OBJECT="$(git -C "$ROOT" rev-parse "refs/tags/$TAG")"
 REMOTE_TAG_OBJECT="$(git -C "$ROOT" ls-remote --tags "$GIT_REMOTE" "refs/tags/$TAG" | awk '{print $1}')"

@@ -66,7 +66,7 @@ public final class XAIOAuthTransport: HTTPProviderProfile {
             dataRoot: self.tokenPath.deletingLastPathComponent().deletingLastPathComponent()
         )
         req.httpBody = try WireBody.encode(body)
-        return ChatCompletionsWire(request: req, label: "xAI", model: effectiveModel, profile: self, call: call)
+        return ChatCompletionsWire(request: req, label: "xAI", model: effectiveModel, profile: self, call: call, owner: requestAccount.owner)
     }
 
 

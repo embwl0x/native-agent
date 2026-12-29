@@ -60,7 +60,7 @@ extension NativeAgentEngine {
     }
 
     private func nameable() async -> [NamedThing] {
-        let agents = ((try? AgentPeerStore(dataRoot: dataRoot).list()) ?? []).map { NamedThing(.agent($0.id), $0.name, also: [$0.id] + ($0.handles ?? [])) }
+        let agents = ((try? AgentPeerStore(dataRoot: dataRoot).list()) ?? []).map { NamedThing(.agent($0.id), $0.name, also: [$0.id] + $0.names.dropFirst()) }
         let files = await panes.openFiles().map { NamedThing(.file($0), ($0 as NSString).lastPathComponent) }
         try? await make.prepareCapture()
         return await MainActor.run {

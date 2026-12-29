@@ -7,6 +7,10 @@ struct ChromePage: DoorAnswer {
     let url: String?
     let title: String?
     let tabId: Int64?
+    let documentId: String?
+    let scope: String?
+    let viewportId: String?
+    let navigationEnded: String?
     let userSequence: Int64?
     let snapshotId: String?
     let capturedAt: String?
@@ -54,6 +58,10 @@ struct ChromePage: DoorAnswer {
         url = told.text("url")
         title = told.text("title")
         tabId = told.whole("tab_id")
+        documentId = told.text("document_id")
+        scope = told.text("scope")
+        viewportId = told.text("viewport_id")
+        navigationEnded = told.text("navigation_ended")
         userSequence = told.whole("user_sequence")
         snapshotId = told.text("snapshot_id")
         capturedAt = told.text("captured_at")

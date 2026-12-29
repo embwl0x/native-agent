@@ -127,7 +127,7 @@ extension LocalPIMConnectorActions {
             return LocalPIMStore.withEvents(
                 start: start, end: end, calendarIDs: calendarIDs, calendarMatches: nil) { events, observedCalendarIDs -> [FreeBusyAnswer.Calendar] in
                 let byCalendar = Dictionary(
-                    grouping: events.filter { $0.status != .canceled && $0.availability != .free }, by: { $0.calendar.calendarIdentifier })
+                    grouping: events.filter(countsForAvailability), by: { $0.calendar.calendarIdentifier })
                 return calendarIDs.map { calendarID in
                     let intervals = byCalendar[calendarID] ?? []
                     let unknown = !observedCalendarIDs.contains(calendarID)
@@ -145,6 +145,10 @@ extension LocalPIMConnectorActions {
             try await settle { try await read.value }
         } onCancel: { read.cancel() }
         return try FreeBusyAnswer(calendars: rows, rangeStart: iso(start), rangeEnd: iso(end)).answer()
+    }
+
+    nonisolated static func countsForAvailability(_ event: EKEvent) -> Bool {
+        event.status != .canceled && event.availability != .free
     }
 
     nonisolated static func eventAvailability(_ availability: EKEventAvailability) -> String {

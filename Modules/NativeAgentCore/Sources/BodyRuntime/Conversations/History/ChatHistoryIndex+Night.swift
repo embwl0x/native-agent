@@ -18,6 +18,7 @@ extension ChatHistoryIndex {
         }
 
         let room: String
+        let address: String
         let at: Date
         let position: Int
         let source: String
@@ -39,7 +40,7 @@ extension ChatHistoryIndex {
             let (current, failed) = try manifests(of: files.map(\.1), &held)
             return try using(held.pool) { pool in
                 try pool.read { db in
-                    try Self.nightRows(files, current: current, failed: failed, since: since, through: through, read: read, in: db)
+                    try Self.nightRows(files, sessions: sessions, current: current, failed: failed, since: since, through: through, read: read, in: db)
                 }
             }
         }
@@ -47,7 +48,7 @@ extension ChatHistoryIndex {
         return result
     }
 
-    private static func nightRows(_ files: [(String, URL)], current: [URL: Manifest], failed: [URL: any Error],
+    private static func nightRows(_ files: [(String, URL)], sessions: SessionConversation, current: [URL: Manifest], failed: [URL: any Error],
                                   since: Double, through: Date, read: [String: String], in db: Database) throws -> NightReading {
         let damage = try db.cachedStatement(sql: """
             SELECT 1 FROM held h JOIN line l ON l.number = h.line WHERE h.file = ?
@@ -56,7 +57,7 @@ extension ChatHistoryIndex {
             """)
         let members = try db.cachedStatement(sql: """
             SELECT q.question, q.settled, q.ending AS position, h.clean, h.line, l.role, l.message_id,
-                   l.room, l.run_id, l.revision, l.instant, l.mechanical
+                   l.room, l.run_id, l.revision, l.instant, l.mechanical, l.author, l.peer
             FROM held q JOIN held h ON h.file = q.file AND h.opening = q.ending JOIN line l ON l.number = h.line
             WHERE q.file = ? AND q.settled > ? AND q.settled <= ? AND l.role IN ('user','assistant')
             ORDER BY q.ending, h.ending
@@ -95,7 +96,11 @@ extension ChatHistoryIndex {
                     }
                 }
                 guard !messages.isEmpty else { continue }
-                result.exchanges.append(.init(room: room, at: Date(timeIntervalSince1970: first["settled"]),
+                let kind = sessions.kind(room)
+                let peer = kind?.isPeerConversation == true || (first["peer"] as String?) != nil
+                let user = !peer && (first["author"] as String?) == ChatHistorySearchRow.ownerAuthor
+                let address = SessionStrand.address(room, kind: peer ? .agent : kind, user: user)
+                result.exchanges.append(.init(room: room, address: address, at: Date(timeIntervalSince1970: first["settled"]),
                                               position: position, source: source, revision: revision, messages: messages))
             }
         }

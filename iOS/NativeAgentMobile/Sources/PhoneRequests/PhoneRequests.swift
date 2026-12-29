@@ -1,4 +1,5 @@
 import CryptoKit
+import AVFoundation
 import CoreGraphics
 import CoreLocation
 import Foundation
@@ -30,6 +31,22 @@ final class PhoneRequests: NSObject, @preconcurrency CLLocationManagerDelegate {
         return request
     }
     var errorMessage: String?
+    enum Permission: String {
+        case camera = "Camera"
+        case location = "Location"
+    }
+    var denied: Permission?
+
+    func refreshPermission() {
+        switch denied {
+        case .camera:
+            if AVCaptureDevice.authorizationStatus(for: .video) == .authorized { denied = nil }
+        case .location:
+            let status = CLLocationManager().authorizationStatus
+            if status == .authorizedAlways || status == .authorizedWhenInUse { denied = nil }
+        case nil: break
+        }
+    }
     var opened: PhoneRequest?
     var troubles: [String: String] = [:]
     var answering: Set<String> = []
@@ -71,7 +88,7 @@ final class PhoneRequests: NSObject, @preconcurrency CLLocationManagerDelegate {
 
     override private init() {
         super.init()
-        connectivity = NetworkPathObserver.shared.onRestoration { [weak self] in
+        connectivity = NetworkPathObserver.shared.onConnection { [weak self] _ in
             self?.syncDidSucceed()
         }
         NotificationCenter.default.addObserver(self, selector: #selector(endSession),
@@ -382,7 +399,10 @@ final class PhoneRequests: NSObject, @preconcurrency CLLocationManagerDelegate {
             guard locating[id]?.asksWhere == false else { return }
             locating[id]?.asksWhere = true
             manager.requestLocation()
-        case .denied, .restricted: Task { await complete(id, status: .denied, message: "Location permission is off on this phone.") }
+        case .denied, .restricted:
+            denied = .location
+            stopLocating(id)
+            Task { await complete(id, status: .denied, message: "Location permission is off on this \(PhoneDevice.name).") }
         default: break
         }
     }
@@ -429,7 +449,8 @@ final class PhoneRequests: NSObject, @preconcurrency CLLocationManagerDelegate {
         }
         let allowed = await PhoneCamera.allowed()
         guard allowed else {
-            await complete(request.id, status: .denied, message: "Camera permission is off on this phone.")
+            denied = .camera
+            await complete(request.id, status: .denied, message: "Camera permission is off on this \(PhoneDevice.name).")
             return false
         }
         return isHeld(request)

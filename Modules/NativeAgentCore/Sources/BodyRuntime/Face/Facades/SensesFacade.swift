@@ -19,7 +19,7 @@ public final class SensesFacade {
     public nonisolated init() {}
 
     public func refresh() async {
-        await latest.read({ await readPresentation() }, publish: { next in
+        _ = await latest.read({ await readPresentation() }, publish: { next in
             guard !Task.isCancelled else { return }
             presentationLoaded = true
             switch next.registry {

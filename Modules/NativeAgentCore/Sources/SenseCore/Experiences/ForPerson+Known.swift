@@ -52,14 +52,19 @@ extension ForPerson {
 
     package func sawPiece(_ piece: Matter, at moment: Date) async throws {
         try await file(piece, doors: [], notice: .inbox)
-        try await know(piece.id, by: .seen, at: moment)
+        try await sawChange(piece.id, at: moment)
     }
 
-    private func know(_ id: String, by evidence: Known.Evidence, at moment: Date, reach: Known.Reach?) async throws {
+    package func sawChange(_ id: String, at moment: Date) async throws {
+        try await know(id, by: .seen, at: moment, reach: nil, onToday: true)
+    }
+
+    private func know(_ id: String, by evidence: Known.Evidence, at moment: Date, reach: Known.Reach?, onToday: Bool = false) async throws {
         try await write(id) { store in
             guard let current = try await store.experience(id) else { return }
             var known = Known(at: NativeTimestampFormat.fractionalZulu(moment), by: evidence)
             known.reach = reach
+            if onToday { known.onToday = true }
             if let first = Self.known(current) {
                 if let reach, reach.advances(first.reach) {
                     try await store.append([.known(known)], to: id)

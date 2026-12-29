@@ -24,8 +24,8 @@ A lived judgment can change a stance, close an open question or ask another besi
 stance with its reason and what would change it, on the care it names. A view, a takeaway or a question cites at
 least one of the causes the reflection was given. Its takeaway is something the agent
 has come to understand: it stays on the care it names as a dated understanding in that care's story,
-seeds included, and the night's care line shows the latest one. Only a question the reflection is still
-holding asks for a gap; one asked of any seed but the user's becomes a care of its own. Recorded stance transitions delimit stance
+seeds included, and the night's care line shows the latest one. A question still open after reflection
+stays on the named care, including a root. Recorded stance transitions delimit stance
 pressure and stay in the story. Provenance controls whether the source may change, revive or
 create a care. The care's pressure comes from retained movement and its gap. A life care
 contributes pressure through an open gap. [Subconscious](SUBCONSCIOUS.md#lived-moments) owns how
@@ -40,16 +40,17 @@ cares, then older pairs. Each new title is compared by cosine to the other live 
 stances and leading questions. A relative must stand at least two standard deviations above the
 other scores. The ordinary comparison uses each care's full meaning in both directions and
 requires that standing both ways. Every pair in a group must qualify by one of these measures
-and share the same `with` set. A care with an open question cannot join a root unable to hold it.
+and share the same `with` set.
 Only the agent can join cares at night. Each merge takes a disjoint set of two to six unchanged,
 live cares from one shown group. The named or oldest survivor keeps the stories and movement and every question still open in
 any of them, each with when it was asked. Each donor fades with a survivor link. The night receipt
 keeps answers, merge outcomes and malformed-entry counts.
 
-The night shows what is still open: the questions of the eight cares that moved most that day, and up to five quiet
-cares that hold one, first those a fade is waiting on, then those considered longest ago (deeper than `now` and unmoved
-for a week). Each question has a key of its own,
-and an id of its own under it, which the night's answers use.
+`CognitiveSubstrate` ranks up to eight live cares by total absolute movement over the
+last 86,400 seconds. Add up to five quiet cares with questions, first those awaiting
+a fade, then those considered longest ago (deeper than `now` and unmoved for a week).
+`CognitiveCare.questionsToConsider` selects up to three per care, least recently
+considered first. Only shown questions receive keys bound to their IDs.
 The night can settle one, let it go, or fold the ones shown for a care into one question in its own words; the
 story keeps the words of a question it closed. A question it was shown and left alone is marked considered; one it was not shown is not. A care
 that has gone quiet past its depth's span fades, except a life care, a seed, and one that holds a question no night has considered.
@@ -58,10 +59,9 @@ A story keeps its last 24 movements. An older one folds into counts, days, the n
 and the charge still left in it, so shortening a story does not move the care. When the agent last took the care
 up is kept on its own.
 
-A night settles once. What it decided and the mark that this dream has settled are saved in one write
-(`night_cares`), kept until that dream's journal is done, and the cares change in mind only once it is saved. A dream delivered again finds its mark, applies nothing twice and
-goes on with what is still owed, such as a card for a life care. Depth and life-care decisions remain with the
-checked care-night and approval owners.
+Care decisions settle once per [dream pass](COGNITION_WIRING.md#dream-publication).
+Save the decisions and `night_cares` mark together before changing resident cares.
+Redelivery resumes outstanding effects such as approval for a life care.
 
 ## Self and relationships
 

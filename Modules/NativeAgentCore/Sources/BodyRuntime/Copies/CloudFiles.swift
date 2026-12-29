@@ -1,6 +1,7 @@
 import Darwin
 import Foundation
-// Blueprint: | `CloudFiles.swift` | One file in iCloud Drive: whether its bytes are on this Mac, whether they have been sent, and bringing them down until they are here or iCloud says why not |
+import PersistenceCore
+// Blueprint: | `CloudFiles.swift` | One file in iCloud Drive: whether its bytes are on this Mac, whether they have been sent, republishing a failed upload in place, and bringing them down until they are here or iCloud says why not |
 
 enum CloudFiles {
     static func isHere(_ url: URL) throws -> Bool {
@@ -24,6 +25,22 @@ enum CloudFiles {
                 throw CopyFiles.error(503, "iCloud could not bring \(url.lastPathComponent) down: \(failure.localizedDescription)")
             }
         }
+    }
+
+    static func republish(_ file: URL) throws {
+        try CopyFiles.requireFile(file)
+        guard case .failed = try sending(file), try isHere(file) else { return }
+        let stamp = SnapshotTailOpLog.fileStamp(file)
+        let stage = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: stage) }
+        try FileManager.default.copyItem(at: file, to: stage)
+        let handle = try FileHandle(forWritingTo: stage)
+        try handle.synchronize()
+        try handle.close()
+        try Task.checkCancellation()
+        guard stamp != nil, stamp == SnapshotTailOpLog.fileStamp(file) else { throw CocoaError(.fileReadUnknown) }
+        guard unsafe rename(stage.path, file.path) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        try DurableFiles.syncDirectory(file.deletingLastPathComponent())
     }
 
     enum Sending: Equatable { case sent, waiting, failed(String) }

@@ -35,7 +35,8 @@ extension ChromeControlRuntime {
         for id in captureErrors.keys where rows[id] == nil { captureErrors.removeValue(forKey: id) }
     }
 
-    func recordReleasedTab(_ tab: JSONValue) {
+    func recordReleasedTab(_ tab: JSONValue, installation: UUID) {
+        guard channel?.installation == installation else { return }
         if case .object(let row) = tab, case .int(let id)? = row["tabId"] {
             conversationTabs.forget(id)
             if let taken = ChromeTabTaken(tabID: id, released: row) {
@@ -64,11 +65,18 @@ extension ChromeControlRuntime {
         return result
     }
 
+    private struct TabTarget: Sendable {
+        let id: Int64
+        let tab: ChromeConversationTab?
+        let pid: pid_t?
+        let birth: UInt64?
+        let installation: UUID?
+    }
+
     public func performInConversation(
         _ effect: ChromeControlEffect, payload: [String: JSONValue], verifiedSessionID: String?,
         turn: Turn, context: MacOperationContext
     ) async throws -> JSONValue {
-        if channel != nil, readyChannel == nil { throw await connectionFailure( context: context) }
         let session = verifiedSessionID?.trimmingCharacters(in: .whitespacesAndNewlines)
         let occupies = effect != .preview
         if occupies, let session, !session.isEmpty {
@@ -78,29 +86,51 @@ extension ChromeControlRuntime {
             }
         }
         defer { if occupies, let session { busyConversations.remove(session) } }
-        refreshGroupTabs()
-        var resolved = payload
         let newTab = effect == .navigate && payload["newTab"] == .bool(true)
         if newTab, payload["tabId"] != nil || ["back", "forward"].contains(payload["url"]?.stringValue ?? "") {
             throw ChromeControlRuntimeError.conversationContext("new_tab opens a URL in another background tab; omit tab_id and do not use back/forward.")
         }
+        refreshGroupTabs()
         let explicitID: Int64? = if case .int(let id)? = payload["tabId"] { id } else { nil }
-        let rememberedID = conversationTabs.current(session)
-        let current = explicitID.flatMap { groupTabs[$0] }
-            ?? (explicitID == nil && !newTab ? rememberedID.flatMap { groupTabs[$0] } : nil)
-        if resolved["tabId"] == nil && !newTab, let current {
-            resolved["tabId"] = .int(current.tabID)
+        let target = (explicitID ?? (newTab ? nil : conversationTabs.current(session))).map {
+            TabTarget(id: $0, tab: groupTabs[$0], pid: connectedBrowserPID, birth: browserBirth, installation: channel?.installation)
         }
-        if effect != .navigate, resolved["tabId"] == nil {
-            if channel == nil { throw await connectionFailure(context: context) }
+        if context.driver == nil {
+            let binding = try await MacAttentionSessionStore.shared.bindDriver()
+            return try await withTaskCancellationHandler {
+                try await context.holding(\.driver, binding) { context in
+                    try await performBound(effect, payload: payload, target: target, session: session, turn: turn, context: context)
+                }
+            } onCancel: { binding.cancel() }
+        }
+        return try await performBound(effect, payload: payload, target: target, session: session, turn: turn, context: context)
+    }
+
+    private func performBound(_ effect: ChromeControlEffect, payload: [String: JSONValue], target: TabTarget?,
+                              session: String?, turn: Turn, context: MacOperationContext) async throws -> JSONValue {
+        let connection = try await attachedChannel(acting: effect.actsOnPage, context: context)
+        var resolved = payload
+        if let target {
+            resolved["tabId"] = .int(target.id)
+            if resolved["expectedUserSequence"] == nil { resolved["expectedUserSequence"] = target.tab?.userSequence }
+        } else if effect != .navigate {
             throw ChromeControlRuntimeError.conversationContext(
                 "This conversation has no Chrome tab yet. chrome.navigate{url} opens one; later calls reuse it. Nothing was sent.")
         }
-        if resolved["expectedUserSequence"] == nil, let current,
-            resolved["tabId"] == .int(current.tabID) { resolved["expectedUserSequence"] = current.userSequence }
         let reply: (response: JSONValue, channel: ChromeControlChannel)
         do {
-            reply = try await performOnChannel(effect, payload: resolved, turn: turn, context: context)
+            do {
+                reply = try await send(effect, payload: resolved, target: target, on: connection, turn: turn, context: context)
+            } catch is ChromeControlChannel.NotSent {
+                let replacement = try await attachedChannel(acting: effect.actsOnPage, context: context)
+                reply = try await send(effect, payload: resolved, target: target, on: replacement, turn: turn, context: context)
+            }
+        } catch let error as ChromeControlChannel.NotSent {
+            throw ToolFailureError(error.localizedDescription, effects: .none, owner: "Chrome extension")
+        } catch ChromeControlRuntimeError.disconnected where attaching || channel !== connection && channel != nil {
+            throw ToolFailureError("The Chrome connection changed before I received the reply.", effects: .none, owner: "Chrome extension")
+        } catch ChromeControlRuntimeError.outcomeUnknown(let action, let reason, _) where attaching || channel !== connection && channel != nil {
+            throw ChromeControlRuntimeError.outcomeUnknown(action: action, reason: reason)
         } catch ChromeControlRuntimeError.extensionRejected(let code, let message) where code == "tab_not_owned" {
             if case .int(let id)? = resolved["tabId"] { conversationTabs.forget(id) }
             throw ChromeControlRuntimeError.extensionRejected(code: code, message: message)
@@ -120,11 +150,29 @@ extension ChromeControlRuntime {
         }
         if effect == .media || effect == .closeTab, case .object(var envelope) = response,
            case .object(var result)? = envelope["result"] {
-            result["tabSelection"] = .string(explicitID != nil ? "Explicit tab_id."
+            result["tabSelection"] = .string(payload["tabId"] != nil ? "Explicit tab_id."
                 : "Default tab: this conversation's remembered tab (tab_id omitted).")
             envelope["result"] = .object(result)
             return .object(envelope)
         }
         return response
+    }
+
+    private func send(_ effect: ChromeControlEffect, payload: [String: JSONValue], target: TabTarget?, on connection: ChromeControlChannel,
+                      turn: Turn, context: MacOperationContext) async throws -> (JSONValue, ChromeControlChannel) {
+        if effect.requiresEffectTimeAuthorization { try await authorizeEffect(origin: turn.chromeOrigin, turn: turn) }
+        try Task.checkCancellation()
+        guard !context.expired else { throw context.cancellationError }
+        guard channel === connection, !attaching, let tabs = connection.tabs() else { throw ChromeControlChannel.NotSent() }
+        if let target {
+            guard let prior = target.tab, let tab = tabs[target.id],
+                  tab.userSequence == prior.userSequence, tab.userSequence == payload["expectedUserSequence"],
+                  tab.groupID == prior.groupID,
+                  target.installation == connection.installation ||
+                    (target.birth != nil && target.birth == browserBirth && target.pid == connectedBrowserPID && (prior.groupID ?? -1) >= 0) else {
+                throw ChromeControlRuntimeError.conversationContext("I could not verify the same Chrome tab. Nothing was sent. Read the page again.")
+            }
+        }
+        return (try await connection.request(action: effect, payload: payload, context: context), connection)
     }
 }

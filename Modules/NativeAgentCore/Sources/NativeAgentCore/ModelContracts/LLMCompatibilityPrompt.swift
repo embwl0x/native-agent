@@ -1,22 +1,37 @@
 import Foundation
-// Blueprint: | `LLMCompatibilityPrompt.swift` | `llmCompatibilityPrompt` |
+// Blueprint: | `LLMCompatibilityPrompt.swift` | Render checked sections of a completion policy from one reading and format compatibility messages |
 
 package func completionPolicy(_ job: String, section: String = "prompt", arguments: [String] = []) throws -> String {
-    let url = Bundle.main.bundleURL.appendingPathComponent("Contents/Resources/prompts/\(job).md")
-    let text = try String(contentsOf: url, encoding: .utf8)
-    let marker = "<!-- \(section) -->\n"
-    let matches = text.components(separatedBy: "\n<!-- end -->\n").filter { $0.hasPrefix(marker) }
-    guard matches.count == 1, let match = matches.first else {
-        throw CocoaError(.fileReadCorruptFile, userInfo: [NSFilePathErrorKey: url.path,
-            NSLocalizedDescriptionKey: "Completion policy \(job).\(section) is missing or repeated."])
+    try CompletionPolicy(job).render(section, arguments)
+}
+
+package struct CompletionPolicy {
+    private let url: URL
+    private let job: String
+    private let sections: [String]
+
+    package init(_ job: String) throws {
+        self.job = job
+        url = Bundle.main.bundleURL.appendingPathComponent("Contents/Resources/prompts/\(job).md")
+        sections = try String(contentsOf: url, encoding: .utf8).components(separatedBy: "\n<!-- end -->\n")
     }
-    let template = String(match.dropFirst(marker.count))
-    guard template.components(separatedBy: "%@").count - 1 == arguments.count,
-          !template.replacingOccurrences(of: "%@", with: "").contains("%") else {
-        throw CocoaError(.fileReadCorruptFile, userInfo: [NSFilePathErrorKey: url.path,
-            NSLocalizedDescriptionKey: "Completion policy \(job).\(section) has invalid substitutions."])
+
+    package func render(_ section: String, _ arguments: [String]) throws -> String {
+        let marker = "<!-- \(section) -->\n"
+        let matches = sections.filter { $0.hasPrefix(marker) }
+        guard matches.count == 1, let match = matches.first else {
+            throw CocoaError(.fileReadCorruptFile, userInfo: [NSFilePathErrorKey: url.path,
+                NSLocalizedDescriptionKey: "Completion policy \(job).\(section) is missing or repeated."])
+        }
+        let template = String(match.dropFirst(marker.count))
+        guard template.components(separatedBy: "%@").count - 1 == arguments.count,
+              !template.replacingOccurrences(of: "%@", with: "").contains("%") else {
+            throw CocoaError(.fileReadCorruptFile, userInfo: [NSFilePathErrorKey: url.path,
+                NSLocalizedDescriptionKey: "Completion policy \(job).\(section) has invalid substitutions."])
+        }
+        if arguments.isEmpty { return template }
+        return unsafe String(format: template, locale: Locale(identifier: "en_US_POSIX"), arguments: arguments.map { $0 as CVarArg })
     }
-    return String(format: template, locale: Locale(identifier: "en_US_POSIX"), arguments: arguments.map { $0 as CVarArg })
 }
 
 package func llmCompatibilityPrompt(

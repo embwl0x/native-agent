@@ -69,7 +69,9 @@ struct ChatTranscriptRoom: View {
     }
 
     private func document(_ session: String, shown: Bool) -> some View {
-        TranscriptDocumentView(sessionID: session, bottomInset: clearance.clearance(), handle: rooms.handle(for: session))
+        let handle = rooms.handle(for: session)
+        let inset = shown && chatPageIsVisible ? clearance.clearance() : handle.controller?.scrollView.contentInsets.bottom ?? 0
+        return TranscriptDocumentView(sessionID: session, bottomInset: inset, handle: handle)
             .ignoresSafeArea(.container, edges: .bottom)
             .environment(\.transcriptOpenSettings) { [inlineCards] in inlineCards.openPage(.settings) }
             .faceStage(\.chatStage, shown: shown && chatPageIsVisible)

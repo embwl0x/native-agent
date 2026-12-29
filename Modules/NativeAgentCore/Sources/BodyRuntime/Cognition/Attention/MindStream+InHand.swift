@@ -40,6 +40,7 @@ extension MindStream {
             evidence: [.init(source: "happening", id: moment.id)], outcome: .init(thought: .hit),
             addressedTo: ["conversation:" + Attention.stream], thought: thought,
             steeredBy: Array(Set((moment.peers ?? []) + (moment.elevated ?? []))).sorted())
+        if await claimExpired(attended) { return [] }
         guard OwnWork.current != .off, try NativeCognitionRuntime.hourAlone([hour], dataRoot: dataRoot, at: Date()) else { return nil }
         try await Attention.postMoment(moment, dataRoot: dataRoot, hour: taken)
         return gathered.map(\.id)

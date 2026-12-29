@@ -12,9 +12,7 @@ extension ChatView {
     func captureScreen() {
         if draft.settleDictation(owner: voiceOwner, then: captureScreen) { return }
         let session = appModel.activeChatSessionId
-        appModel.showScreen(in: session, while: { appModel.activeChatSessionId == $0 }) {
-            if appModel.activeChatSessionId == session { transcriptLatestRequest &+= 1 }
-        }
+        appModel.showScreen(in: session, while: { appModel.activeChatSessionId == $0 }, sent: transcriptHandle.afterSend(in: session))
     }
 
     func pickFileToAttach() {

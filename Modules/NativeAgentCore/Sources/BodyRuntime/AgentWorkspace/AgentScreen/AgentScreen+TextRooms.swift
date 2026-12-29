@@ -58,35 +58,7 @@ extension AgentScreen {
                          status: JSONValue, dataRoot: URL, scope: String = "", now: Date = Date()) -> String {
         do {
             let projection = AgentWorkspaceReadiness.filter(workspace: workspace, projection)
-            func text(_ value: JSONValue?) -> String? {
-                switch value {
-                case .string(let text)?: return text.trimmedNonEmpty
-                case .int(let n)?: return String(n)
-                case .double(let n)?: return String(n)
-                case .bool(let b)?: return b ? "yes" : nil
-                default: return nil
-                }
-            }
-            let fields: [(key: String, lead: String)] = [("sender", ""), ("from", ""), ("who", ""), ("with", ""), ("kind", ""), ("site", ""),
-                ("start_at", ""), ("start", ""), ("date", ""), ("when", ""), ("due_at", "due "), ("due", "due "), ("updated", ""),
-                ("state", ""), ("summary", ""), ("snippet", ""), ("preview", ""), ("path", ""), ("url", ""), ("source", "")]
-            func summary(_ content: JSONValue, title: String) -> String {
-                if case .string(let text) = content { return firstLine(text) }
-                guard case .object(let row) = content else { return "" }
-                var parts = fields.compactMap { field -> String? in
-                    guard var value = text(row[field.key]).map(firstLine), !value.isEmpty, value != title else { return nil }
-                    let bare = title.hasSuffix("…") ? String(title.dropLast()) : title
-                    if !bare.isEmpty, value.hasPrefix(bare) || (value.count >= 20 && bare.hasPrefix(value)) { return nil }
-                    if let at = NativeTimestampFormat.parseISO8601FractionalFirst(value) { value = friendly(at, now: now) }
-                    else if field.key == "sender", let angle = value.firstIndex(of: "<"), angle > value.startIndex {
-                        value = value[..<angle].trimmingCharacters(in: CharacterSet(charactersIn: " \"'"))
-                    }
-                    return field.lead + value
-                }.prefix(3).map { clip($0, room == "research" ? 110 : 40) }
-                if row["unread"] == .bool(true) { parts.append("unread") }
-                return parts.joined(separator: " · ")
-            }
-            let status = text(status) ?? "ok"
+            let status = roomScalar(status) ?? "ok"
             let reply = ToolResult(projection.content)
             let fine = reply.hasReadEvidence()
             let content = JSONValue.objectOrEmpty(projection.content)
@@ -140,7 +112,7 @@ extension AgentScreen {
                         own.append((verb, clip(button.label, 56) + (button.needsText ? " (text)" : "")))
                         if index == 0, rowVerb == nil { rowVerb = (room + ".N." + String(verb.split(separator: ".").last ?? ""), clip(button.label, 56)) }
                     }
-                    var about = summary(item.content, title: item.title)
+                    var about = itemSummary(item.content, title: item.title, room: room, now: now)
                     if case .open(.record("agent_read", let input, _))? = item.actions.first?.action, case .string(let agent)? = input["agent"],
                        let warning = trouble[agent.lowercased()] { about = about.isEmpty ? warning : about + " · " + warning }
                     if !opens {
@@ -207,7 +179,7 @@ extension AgentScreen {
             if room == "activity", content["capture_enabled"] == .bool(false) { header = ["ACTIVITY", "capture off"] }
             if fine, content["status"] == .string("partial") { header.append("partial") }
             if lines.contains(where: { $0.0 != "·" }) { header.append(numbersNote) }
-            var about = fine ? ["message", "detail", "about", "note", "error"].compactMap { text(content[$0]) }.prefix(2).flatMap {
+            var about = fine ? ["message", "detail", "about", "note", "error"].compactMap { roomScalar(content[$0]) }.prefix(2).flatMap {
                 content["status"] == .string("partial") ? wrap($0, width: 100) : [clip($0, 110)]
             }
                 : [failureFace(.object(content))]
@@ -219,6 +191,36 @@ extension AgentScreen {
                                    section(fine ? "ABOUT" : "READ", about),
                                    section("GAPS", pageGaps(projection.content))], verbs: verbs)
         } catch { return nameFailure(error) }
+    }
+
+    private static func roomScalar(_ value: JSONValue?) -> String? {
+        switch value {
+        case .string(let text)?: return text.trimmedNonEmpty
+        case .int(let n)?: return String(n)
+        case .double(let n)?: return String(n)
+        case .bool(let b)?: return b ? "yes" : nil
+        default: return nil
+        }
+    }
+
+    private static func itemSummary(_ content: JSONValue, title: String, room: String, now: Date) -> String {
+        if case .string(let text) = content { return firstLine(text) }
+        guard case .object(let row) = content else { return "" }
+        let fields: [(key: String, lead: String)] = [("sender", ""), ("from", ""), ("who", ""), ("with", ""), ("kind", ""), ("site", ""),
+            ("start_at", ""), ("start", ""), ("date", ""), ("when", ""), ("due_at", "due "), ("due", "due "), ("updated", ""),
+            ("state", ""), ("summary", ""), ("snippet", ""), ("preview", ""), ("path", ""), ("url", ""), ("source", "")]
+        var parts = fields.compactMap { field -> String? in
+            guard var value = roomScalar(row[field.key]).map(firstLine), !value.isEmpty, value != title else { return nil }
+            let bare = title.hasSuffix("…") ? String(title.dropLast()) : title
+            if !bare.isEmpty, value.hasPrefix(bare) || (value.count >= 20 && bare.hasPrefix(value)) { return nil }
+            if let at = NativeTimestampFormat.parseISO8601FractionalFirst(value) { value = friendly(at, now: now) }
+            else if field.key == "sender", let angle = value.firstIndex(of: "<"), angle > value.startIndex {
+                value = value[..<angle].trimmingCharacters(in: CharacterSet(charactersIn: " \"'"))
+            }
+            return field.lead + value
+        }.prefix(3).map { clip($0, room == "research" ? 110 : 40) }
+        if row["unread"] == .bool(true) { parts.append("unread") }
+        return parts.joined(separator: " · ")
     }
 
     static func pageGaps(_ content: JSONValue) -> [String] {

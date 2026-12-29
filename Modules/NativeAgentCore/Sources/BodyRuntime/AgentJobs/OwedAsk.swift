@@ -96,9 +96,13 @@ struct OwedAsk {
         }
         var runs: [String: [Presence]] = [:]
         var found: [OwedAsk] = []
-        let commissioned = Dictionary(grouping: world.work, by: \.agent)
+        let asking = world.waiting.refs(.agent)
+        var commissioned: [String: [String: [AgentScreen.JobGlance]]] = [:]
+        for job in world.work {
+            if let key = job.commission.sessionKey { commissioned[job.agent, default: [:]][key, default: []].append(job) }
+        }
         for here in all {
-            let jobs = commissioned[here.agent]?.filter { $0.commission.sameSession(here) } ?? []
+            let jobs = commissioned[here.agent]?[here.session] ?? []
             if jobs.contains(where: { $0.commission.holds(here) }) { continue }
             if let launcher = here.launcher {
                 let key = [here.agent, launcher, here.folder ?? ""].joined(separator: "\u{0}")
@@ -122,7 +126,10 @@ struct OwedAsk {
                 ask.links.append("from " + short(sender) + (turn.reply == nil ? " · pickup unconfirmed" : " · taken up"))
             }
             ask.links += to[here.address] ?? []
-            if here.standing == .waiting || (here.question ?? turn.question) != nil && here.standing != .working {
+            if case .recorded = here.known, here.questionAt != nil, world.waiting.isRead, !asking.contains(here.address) {
+                ask.move = "Ended with a question"
+                ask.question = here.question
+            } else if here.standing == .waiting || (here.question ?? turn.question) != nil && here.standing != .working {
                 ask.priority = .person
                 ask.move = "User · waiting"
                 ask.question = here.question ?? turn.question

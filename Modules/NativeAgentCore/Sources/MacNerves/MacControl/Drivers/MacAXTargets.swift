@@ -13,7 +13,7 @@ final class MacAXTargets: Sendable {
     func note(_ pid: pid_t) {
         guard pid > 0, apps.withLock({ $0[pid] == nil }) else { return }
         var buffer = [CChar](repeating: 0, count: 256)
-        let named = proc_name(pid, &buffer, UInt32(buffer.count)) > 0
+        let named = unsafe proc_name(pid, &buffer, UInt32(buffer.count)) > 0
             ? buffer.withUnsafeBufferPointer { unsafe String(cString: $0.baseAddress!) } : "process \(pid)"
         apps.withLock { $0[pid] = named }
     }

@@ -1,6 +1,6 @@
 import NativeAgentCore
 import PersistenceCore
-// Blueprint: | `ToolDispatchRecord.swift` | Pre-execution call identity, result and whether an intact bot check was returned |
+// Blueprint: | `ToolDispatchRecord.swift` | Pre-execution call identity, result, intact model reading and bot check |
 
 public struct ToolDispatchRecord: Sendable {
     public let id: String?
@@ -9,6 +9,8 @@ public struct ToolDispatchRecord: Sendable {
     public let ranCall: (tool: String, input: [String: JSONValue])
     public let result: JSONValue
     package let allowsReadBack: Bool
+    package var wholeLook: String?
+    package var lookHeld = false
 
     public init(
         id: String? = nil,

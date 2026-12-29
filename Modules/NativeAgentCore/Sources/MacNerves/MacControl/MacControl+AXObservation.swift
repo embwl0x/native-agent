@@ -22,10 +22,11 @@ extension MacControl {
     }
     static let selfInspectionError = "self_inspection_unsupported"
     static let selfInspectionNote =
-        "NativeAgent's own UI is for the user only and cannot be read through Accessibility. "
-        + "Use app {page:\"current\"} for pages, settings and actions; page.screenshot for an image; "
+        "NativeAgent's own controls are the user's, and are not read through Accessibility. "
+        + "mac.look app:\"NativeAgent\" shows its windows as they stand; page.screenshot draws a page apart; "
+        + "app {page:\"current\"} for pages, settings and actions; "
         + "setting.set for controls; chat.* for drafts, sending, model, Think and cards; page.show to select a page. "
-        + "desk.read, mind.inner_state and agent.introspect read NativeAgent's state. mac.look reads other apps."
+        + "desk.read, mind.inner_state and agent.introspect read NativeAgent's state."
     func runningAppProjection(context: MacOperationContext) -> [String: JSONValue] {
         let front = accessibilitySource(context: context).frontmostApp()?.processIdentifier
         let apps = accessibilitySource(context: context).runningApps().filter(\.isDockApp).sorted {
@@ -131,6 +132,7 @@ extension MacControl {
             }
         }
         identity = identity?.retainingWindow(root, in: accessibilitySource(context: context), context: context)
+        if context.capture?.file?.matches(identity) == false { return .windowDrifted("document_or_window_changed") }
         var sectionRoot = root
         var sectionPath: [Int] = []
         var ancestors: [MacAXNode] = []
@@ -351,8 +353,7 @@ extension MacControl {
                 && roles.map { $0.contains(attributes.role) } ?? true
         }
         guard !wanted.isEmpty else { return (read, [:]) }
-        let kept = MacPerceptionCompiler.compile(
-            snapshot: read.snapshot, secretContext: MacScreenViewTextRedaction.nodeSecretContext(read.snapshot.nodes),
+        let kept = MacPerceptionCompiler.compile(.init(read.snapshot),
             app: read.app, windowTitle: read.rootTitle, focusPath: read.focusPath
         ).affordances
         if kept.contains(where: { TextNormalization.lowercasedWithCollapsedWhitespace($0.label) == wanted && (roles?.contains($0.role) ?? true) }) {

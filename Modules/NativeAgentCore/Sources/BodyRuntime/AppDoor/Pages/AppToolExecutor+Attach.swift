@@ -25,19 +25,23 @@ extension AppToolExecutor {
     }
 
     @MainActor
-    func runReplyAttach(input: [String: JSONValue], turn: Turn) async throws -> JSONValue {
+    func runReplyAttach(input: [String: JSONValue], turn: Turn, surface: String) async throws -> JSONValue {
         guard let choices = turn.replyChoices else {
             return Self.failure("no_reply", "Only a turn answering a conversation has a reply to attach to. Nothing was attached.")
         }
         let requested = input["path"]?.trimmedString
-        if let requested, requested.hasPrefix(FileSystemActions.Original.prefix), requested.hasSuffix("/all") {
+        let sheet: FileSystemActions.PictureSheet?
+        if let requested, requested.hasPrefix(FileSystemActions.Original.prefix) {
+            sheet = try await turn.execution?.sheet(requested, turn: turn, surface: surface)
+        } else { sheet = nil }
+        if let sheet, requested == sheet.address || requested == sheet.address + "/all" {
             guard ["image", "ref", "version", "format", "from", "changed"].allSatisfy({ (input[$0] ?? .null) == .null }) else {
                 return Self.failure("invalid_input", "Use the sheet path alone for a group of originals. Nothing was attached.")
             }
             guard !turn.untrustedSteering else { return Self.unverifiedReplyImage() }
-            return try await attachSheet(String(requested.dropLast("all".count)), turn: turn, choices: choices)
+            return try await attachSheet(sheet, whole: requested == sheet.address, turn: turn, choices: choices)
         }
-        let original = requested.flatMap { turn.execution?.original($0) }
+        let original = requested.flatMap { sheet?.original($0) }
         if requested?.hasPrefix(FileSystemActions.Original.prefix) == true, original == nil {
             return Self.failure("unknown_picture", "I have no original for that number in this turn. Nothing was attached.")
         }
@@ -56,9 +60,10 @@ extension AppToolExecutor {
         case .telegram: place = "Telegram reply"
         case .slack: place = "Slack reply"
         case .chat: place = "Mac reply"
-        case nil: place = "reply"
+        case nil: place = route == "caller-result" ? "contact reply" : "reply"
         }
         var shown = (isNew ? "Attached to this " : "Already in this ") + place + "."
+        if route == "caller-result" { shown += Self.contactFileLimits }
         if route == "chat", let session = turn.session, !InFront.shared.holds(session) {
             shown += " I can't confirm this chat is in view. If asked, page.show {page:\"chat\",item:\"\(session)\"}."
         }
@@ -67,14 +72,22 @@ extension AppToolExecutor {
             .answer(status: "ok", ["effects": .string("occurred")])
     }
 
+    private static let contactFileLimits = " If a file exceeds the reply limit, the contact gets its name and size."
+
     @MainActor
-    private func attachSheet(_ prefix: String, turn: Turn, choices: ReplyChoices) async throws -> JSONValue {
+    private func attachSheet(_ sheet: FileSystemActions.PictureSheet, whole: Bool, turn: Turn, choices: ReplyChoices) async throws -> JSONValue {
         var pictures: [ReplyAttached.Picture] = []
         var left: [String] = []
-        for number in 1...Sight.onSheet {
-            let path = prefix + String(number)
-            guard let original = turn.execution?.original(path) else { continue }
+        let page = sheet.page
+        for index in 0..<(whole ? sheet.members.count : page.count) {
             if Task.isCancelled { break }
+            let number = whole ? index + 1 : page[index].number
+            guard let original = whole ? sheet.members[index].original : page[index].original else {
+                let refusal = Self.failure("unavailable", sheet.members[index].failure ?? "No original here.")
+                pictures.append(.init(number: number, refusal: refusal))
+                continue
+            }
+            let path = original.path
             let admitted = await carried(input: ["path": .string(path)], turn: turn, original: original)
             guard let kept = admitted.attachment?.path else {
                 let refusal = admitted.refusal ?? Self.failure("invalid_input", "I couldn't attach this picture.")
@@ -101,7 +114,8 @@ extension AppToolExecutor {
         }
         let behind = Self.leftBehind(left)
         let status = count == 0 ? "failed" : count == pictures.count && !Task.isCancelled ? "ok" : "partial"
-        let detail = "\(count) of \(pictures.count) checked originals in this reply." + (behind.map { " " + $0.words } ?? "")
+        var detail = "\(count) of \(pictures.count) checked originals in this reply." + (behind.map { " " + $0.words } ?? "")
+        if count > 0, turn.envelope?.replyRoute.surface == "caller-result" { detail += Self.contactFileLimits }
         let answer = ReplyAttached(attached: nil, ref: nil, version: nil, leftOut: behind?.named, detail: detail, pictures: pictures)
         var receipt: [String: JSONValue] = ["effects": .string(count == 0 ? "none" : "occurred")]
         if Task.isCancelled { receipt["stopped"] = .bool(true) }
@@ -164,7 +178,12 @@ extension AppToolExecutor {
                         """)
                 }
                 guard let ext = UTType(mimeType: picture.mediaType)?.preferredFilenameExtension else { throw CocoaError(.fileWriteUnknown) }
-                let file = try ChatGeneratedImageArtifacts.replyCopy(picture.bytes, named: "picture." + ext, dataRoot: root)
+                let sheet = ProviderToolResultRecoveryStore.sheet(image, dataRoot: root)
+                if let sheet, sheet.digest != SHA256Hex.of(picture.bytes) {
+                    return refused("image_changed", "The sheet changed. Nothing was attached.")
+                }
+                let name = sheet == nil ? "picture" : "sheet-" + image
+                let file = try ChatGeneratedImageArtifacts.replyCopy(picture.bytes, named: name + "." + ext, dataRoot: root)
                 let attachment = ChatGeneratedImageArtifacts.replyAttachment(file)
                 return Carried(attachment: attachment, key: attachment?.id)
             default:
@@ -199,7 +218,7 @@ extension AppToolExecutor {
 
     @concurrent private static func kept(_ file: URL, original: FileSystemActions.Original?, as ref: String?, with coming: MakeStudio.Coming, asked: Bool, input: [String: JSONValue], root: URL,
                                          turn: Turn) async throws -> (file: URL, ref: String?, version: Int?, left: [String]) {
-        let verified = try original.map { try ChatGeneratedImageArtifacts.replyCopy($0.bytes(at: file), named: file.lastPathComponent, dataRoot: root) }
+        let verified = try original.map { try ChatGeneratedImageArtifacts.replyCopy($0.attachment(at: file), named: file.lastPathComponent, dataRoot: root) }
         let page = try await whole(verified ?? file, root: root, turn: turn)
         defer { if page.staged { try? FileManager.default.removeItem(at: page.file.deletingLastPathComponent()) } }
         try ChatGeneratedImageArtifacts.checkReply(page.file)

@@ -12,9 +12,7 @@ If the shared folder isn’t writable, NativeAgent uses your own Applications fo
 An older copy goes to the Trash. If the same build or a newer one is there,
 choose **Open installed copy**. For a source install, see [Contributing](../CONTRIBUTING.md).
 
-Already on 0.6.30? Choose **NativeAgent → Check for updates…** on the Mac.
-If you use the companion, update it separately in the App Store. Use 0.6.31 on
-both devices. You can chat on the Mac while you wait for the other update.
+Already installed? [Check the upgrade notes](release-notes/0.6.35.md#updating-from-0631).
 
 ## Set up Chat
 
@@ -24,7 +22,7 @@ both devices. You can chat on the Mac while you wait for the other update.
    Claude setup token from `claude setup-token` in Terminal.
 2. You need access to a **Chat model**. If asked to choose, select one and
    press **Use this model**. To switch, open **Change Chat model**.
-3. Check **What I start on my own**. Choose how often the agent can start
+3. Check **What I start on my own**. Choose how often your agent can start
    work while you’re away, or choose **Off**. Your provider may charge for
    this work as well as replies. Check the names and press **Start**.
 
@@ -32,22 +30,22 @@ You can choose **Start without an account** and send your first question in Chat
 It waits there while you sign in. If the model list is empty, try **Read accounts again**
 or choose **Start without Chat** and finish in [Providers](SETTINGS.md#mac--control--providers).
 
-With iCloud Drive on, NativeAgent makes a daily copy of chats, memories and files
-in your iCloud Drive. [What’s included and how to remove copies](../PRIVACY.md#icloud-and-phone-data)
+After the first chat or memory, NativeAgent backs up chats, memories and files monthly
+if iCloud Drive is on. [What’s included and how to remove copies](../PRIVACY.md#icloud-and-phone-data)
 
 ## The first hour
 
-Once Chat is ready, the agent says hello unless you spoke first. You can describe
-the role and tone you want now or later.
+Once Chat is ready, your agent says hello unless you spoke first. You can describe
+the role and tone you want now or later. If you skipped that question, your agent can ask again when it checks your day.
 
 If you see **My senses on this Mac**, choose **Review permissions** to go
 through the requests or **Not now** to skip. The card shows what each
 permission made available and whether you need to restart. Choose **Continue**
 to resume an interrupted review. Change access in [Trust](SETTINGS.md#mac--control--trust).
-Screen access and control also need **Full Mac**, which lets the agent act
-without asking first, including deleting files.
+Before granting **Full Mac**, read [Control your Mac](USER_GUIDE.md#control-your-mac).
+It explains what your agent can do without asking and which macOS grants you need.
 
-The agent looks for an unanswered request or something to help with today.
+Your agent looks for an unanswered request or something to help with today.
 If you choose **Not now**, that first look uses what’s already open and what
 you’ve said.
 
@@ -60,19 +58,22 @@ When you return in the morning, Today leaves any draft or running reply in view.
 
 ## Add an iPhone or iPad
 
-1. Get [NativeAgent 0.6.31 from the App Store](https://apps.apple.com/app/id6795542051)
+1. Get [NativeAgent from the App Store](https://apps.apple.com/app/id6795542051)
    on iOS 26 or iPadOS 26 or later. **Have an iPhone?** on the Mac permission
    card also has a code you can scan to open the Store page.
 2. Use the same Apple Account for iCloud on both devices. Keep the Mac awake
    and online with NativeAgent open for pairing, replies and actions.
+   [Chat can sync before you choose Pair](ios-device-pairing.md#connect).
 3. Open **Pair with Mac** on the phone. Tap **Check for Mac** or **Connect**
    if needed. The phone shows a code while asking. If the request is waiting,
    open **Control → Connectors → iPhone** on the Mac. Choose **Pair** only
    if both groups of four characters match. [Pairing help](ios-device-pairing.md)
 
 Open the checklist in the same chat on your phone. Select a line, choose
-**Reply to selection**, then hold the voice key to ask a question. Release to
-send. To keep talking, tap the key instead and tap again to finish.
+**Reply to selection**, then tap the voice key. Allow speech recognition and
+microphone access if asked, then tap again. Speak when the phone is listening.
+On an open line, each pause sends your words. Tap again to finish.
+Once permissions are set, hold to ask one question and release to send.
 [Voice and reading aloud](mobile_companion.md#the-voice-key)
 
 ## Bring your agent to another Mac

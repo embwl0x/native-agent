@@ -87,9 +87,10 @@ public struct AgentJob: Codable, Sendable, Equatable {
         public var origin: SecurityOriginContext? = nil
         public var turn: String? = nil
         var ownWork: Bool? = nil
+        var reply: String? = nil
     }
 
-    enum RelayDelivery: String, Codable, Sendable { case delivered, held }
+    enum RelayDelivery: String, Codable, Sendable { case delivered, held, refused }
 
     enum Send: Codable, Sendable, Equatable {
         case codex(thread: String)
@@ -136,6 +137,7 @@ public struct AgentJob: Codable, Sendable, Equatable {
     public var endedAt: Date?
     var judgments: [Judgment]? = nil
     var returnOwed: Bool? = nil
+    var returnTold: Bool? = nil
     var receivedIn: String? = nil
     var continued: Int? = nil
     var earlier: [Earlier]? = nil
@@ -190,33 +192,31 @@ public struct AgentJob: Codable, Sendable, Equatable {
     var codexWait: Wait? {
         guard state == .working, case .codex? = send else { return nil }
         if codexTurn != nil { return codexStopUnconfirmed == true ? .stopUnconfirmed : nil }
-        guard let codexQueue, codexQueue.review != .unconfirmed else { return .unconfirmed }
+        guard attempt?.sight == nil, let codexQueue, codexQueue.review != .unconfirmed else { return .unconfirmed }
         return .queued
     }
 
     var pickupOverdue: Bool { codexWait == .queued && codexQueue?.review == .pending }
-    var progressState: String { codexWait?.rawValue ?? (isChecking ? "checking" : state.rawValue) }
-    var moving: Bool { state == .working && codexWait == nil }
+    var awaitingArrival: Bool { state == .working && send != nil && messageStanding?.heard == false }
+    var progressState: String {
+        if awaitingArrival { return codexWait?.rawValue ?? (relayDelivery == .held ? "held" : "unconfirmed") }
+        return following == nil ? codexWait?.rawValue ?? (isChecking ? "checking" : state.rawValue) : state.rawValue
+    }
+    var moving: Bool { state == .working && !awaitingArrival && codexWait == nil && following == nil }
     var progressNote: String? {
-        switch codexWait {
+        if let following { return following }
+        if awaitingArrival, codexWait == nil { return messageWord }
+        return switch codexWait {
         case .queued: codexQueue.map { (pickupOverdue ? "Still queued at the pickup check. " : "") + $0.advice }
-        case .unconfirmed: "Pickup has not been confirmed. Do not resend."
+        case .unconfirmed: messageWord + ". Nothing was resent."
         case .stopUnconfirmed: "Codex shows an interruption without a confirmed stop. Still watching."
-        case nil: checking.map { "Checking its work since \(NativeTimestampFormat.fractionalZulu($0.startedAt)): " + $0.what } ?? note
+        case nil: checking.map { "Checking its work since \(NativeTimestampFormat.local($0.startedAt)): " + $0.what } ?? note
         }
     }
 
     var dispatchEvidence: String? {
-        switch send {
-        case .claude:
-            switch relayDelivery {
-            case .delivered: "Relay confirmed delivery"
-            case .held: "Relay initially held the message"
-            case nil: nil
-            }
-        case .codex: codexTurn == nil ? nil : "Matched a Codex turn"
-        case nil: nil
-        }
+        guard send != nil else { return nil }
+        return messageWord
     }
 
     var holdsFiles: Bool { worktree.map { $0.applied == nil && $0.discarded != true } ?? false }
@@ -244,6 +244,8 @@ public struct AgentJob: Codable, Sendable, Equatable {
 
     var returnOnce: String {
         let key = "job:" + id + ":" + state.rawValue
+        if state == .working, let attempt, attempt.sight != nil { return key + ":sight:" + (transcriptRelay ?? attempt.id) }
+        if turnSaid, let attempt, let said = attempt.background?.told { return key + ":turn:" + attempt.id + ":" + said }
         if pickupOverdue { return key + ":pickup" }
         if state == .needsYou, let request { return key + ":" + request.id }
         return key + (continued.map { ":" + String($0) } ?? "") + (retaken.map { ":again" + String($0) } ?? "")

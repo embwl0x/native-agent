@@ -20,8 +20,8 @@ struct HistoryExchange {
         let ends = Dictionary(transcript.lines.compactMap { line in
             line.message.map { ($0.mark, line.end) }
         }, uniquingKeysWith: min)
-        let moments = try transcript.moments
         let runs = ExchangeRuns(transcript.replay.messages)
+        let moments = try transcript.moments(using: runs)
         func member(_ row: HistoryChatMessage, opening: Int) -> Link {
             var link = Link(opening: opening)
             if row.role == "user" || row.role == "assistant" {

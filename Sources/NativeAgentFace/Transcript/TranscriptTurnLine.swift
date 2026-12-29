@@ -79,6 +79,7 @@ struct TranscriptTurnLineRoot: View {
 
 struct TranscriptTurnLine: View {
     struct Report: Equatable {
+        var operation: MessageViewpoint.Operation?
         var session = ""
         var shown = false
         var running = false
@@ -110,7 +111,7 @@ struct TranscriptTurnLine: View {
         let reading = appModel.turnPart("transcript.turnLine", for: session) { TranscriptTurnLineReading($0) }
         let holding = held.map { Self.unsettled($0.session) } ?? false
         let shown = reading.running || holding
-        let report = Report(session: session, shown: shown, running: reading.running, height: shown ? height : 0,
+        let report = Report(operation: reading.operation, session: session, shown: shown, running: reading.running, height: shown ? height : 0,
                             row: reading.running ? NativeAgentSpacing.lg + rowHeight : 0)
         VStack(alignment: .leading, spacing: 0) {
             if reading.running {
@@ -149,7 +150,7 @@ struct TranscriptTurnLine: View {
         return VStack(alignment: .leading, spacing: NativeAgentSpacing.sm) {
             AccountSignInList(offered: readiness == .needsConnection)
             if readiness == .needsChatModel {
-                Button("Choose a Chat model") { MacFaceLinks.open("page:providers", appModel) }
+                Button("Choose a Chat model") { MacFaceLinks.show(.init(page: "providers", item: nil, session: nil, message: nil)) }
                     .buttonStyle(.shellPlain)
                     .font(ShellType.labelMedium)
             }
@@ -199,6 +200,7 @@ struct TranscriptTurnLineReading: Equatable {
     static let trailCap = 12
 
     var running = false
+    var operation: MessageViewpoint.Operation?
     var turnID = ""
     var activity = AgentActivity(.rest)
     var doing = ""
@@ -227,6 +229,11 @@ struct TranscriptTurnLineReading: Equatable {
             aside = card?.approval?.inputSummary
         default:
             doing = Self.words(turn)
+            if turn.phase != .waiting, turn.phase != .retrying, !turnID.isEmpty,
+               let step = turn.steps.first(where: \.isRunning), let id = step.invocation,
+               turn.preview?.imageError == nil || !Self.belongsToStep(turn.preview, turn) {
+                operation = .init(turn: turnID, invocation: id)
+            }
             opens = turn.card?.opens
             answering = turn.answering
         }
@@ -257,17 +264,12 @@ struct TranscriptTurnLineReading: Equatable {
         return preview.updatedAt >= step.startedAt
     }
 
-    func still(at instant: Date) -> Bool {
-        activity.kind(at: instant) == .still
-    }
+    var still: Bool { activity.kind == .still }
+    var action: String { still ? "No movement" : doing }
 
-    func doing(at instant: Date) -> String {
-        still(at: instant) ? "No movement" : doing
-    }
-
-    func words(at instant: Date) -> String {
-        var said = doing(at: instant)
-        if still(at: instant), let since = activity.stillSince, let clock {
+    var words: String {
+        var said = action
+        if still, let clock, let since = clock.stillSince {
             said = "No movement since " + since.formatted(date: .omitted, time: .standard)
                 + "; the turn began at " + clock.startedAt.formatted(date: .omitted, time: .standard)
         }
@@ -276,24 +278,5 @@ struct TranscriptTurnLineReading: Equatable {
 
     func elapsed(at instant: Date) -> TimeInterval? {
         clock.map { MacChatTurnCardModel.Clock.wholeSeconds(($0.endedAt ?? instant).timeIntervalSince($0.startedAt)) }
-    }
-}
-
-struct TranscriptTurnClock: TimelineSchedule {
-    let from: Date
-    let until: Date?
-
-    func entries(from start: Date, mode: TimelineScheduleMode) -> AnyIterator<Date> {
-        var next = from.addingTimeInterval(max(0, start.timeIntervalSince(from).rounded(.down)))
-        var ended = false
-        return AnyIterator {
-            guard !ended else { return nil }
-            if let until, next >= until {
-                ended = true
-                return until
-            }
-            defer { next = next.addingTimeInterval(1) }
-            return next
-        }
     }
 }

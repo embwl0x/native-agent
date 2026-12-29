@@ -23,8 +23,8 @@ extension AppActions {
                                    uniquingKeysWith: { first, _ in first })
         let actionByTool = Dictionary(toolsByID.map { ($0.value.schema.name, $0.key) }, uniquingKeysWith: { first, _ in first })
         var classified = Dictionary(catalog.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-        let dependenciesByID = try toolsByID.mapValues { tool in
-            try tool.actions.map { dependency in
+        let dependenciesByID = toolsByID.mapValues { tool in
+            tool.actions.map { dependency in
                 let key = dependency.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
                 if classified[key] != nil || toolsByID[key] != nil { return key }
                 return ToolNameAliases.authoredTool(key).flatMap { actionByTool[$0] } ?? key
@@ -101,7 +101,7 @@ extension AppActions {
                 let returns = answered?["returns"].flatMap { AnswerForm.parsed($0, kinds: { kinds[$0] }) } ?? .open
                 classified[member] = AppAction(member, tool.page ?? "diagnostics",
                              answered?["summary"]?.stringValue ?? firstSentence(tool.schema.description),
-                             try ToolSignature.doorArgs(tool.schema.parametersJSON).map(DoorActionArguments.Field.init(admitted:)), answers: OpenAnswer.self,
+                             try ToolSignature.doorArgs(schema: parameters.foundationObject).map(DoorActionArguments.Field.init(admitted:)), answers: OpenAnswer.self,
                              ways: DoorActionArguments.Way.declared(in: parameters),
                              examples: parameters.objectValue?["examples"]?.arrayValue?.compactMap(\.objectValue) ?? [],
                              irreversible: cyclic || dependenciesIrreversible || authoredIrreversible || answered?["irreversible"] == .bool(true),

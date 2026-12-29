@@ -8,7 +8,11 @@ final class ChatHeldFile: @unchecked Sendable {
     private let file: URL
     private let defaults: UserDefaults
     private let queue = DispatchQueue(label: "nativeagent.mobile.chat-held", qos: .userInitiated)
-    private let newest = Mutex<ChatHeld?>(nil)
+    private struct Batch {
+        var held: ChatHeld
+        var waiting: [CheckedContinuation<ChatHeld, Error>] = []
+    }
+    private let newest = Mutex<Batch?>(nil)
     private var written: Data?
     private var owned: [MultimodalAttachment] = []
 
@@ -19,27 +23,35 @@ final class ChatHeldFile: @unchecked Sendable {
 
     func read() async throws -> ChatHeld {
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<ChatHeld, Error>) in
-            queue.async { [self] in continuation.resume(with: Result { try load().settled() }) }
+            queue.async { [self] in continuation.resume(with: Result { try load() }) }
         }
     }
 
-    @MainActor func commit(_ held: ChatHeld) async throws {
-        newest.withLock { $0 = held }
-        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-            queue.async { [self] in continuation.resume(with: Result { try writeNewest() }) }
+    @MainActor func commit(_ held: ChatHeld) async throws -> ChatHeld {
+        try await withCheckedThrowingContinuation { continuation in
+            let start = newest.withLock { batch in
+                if batch == nil { batch = Batch(held: held) }
+                else { batch?.held = held }
+                batch?.waiting.append(continuation)
+                return batch?.waiting.count == 1
+            }
+            if start { queue.async { [self] in writeNewest() } }
         }
     }
 
-    private func writeNewest() throws {
-        guard let held = newest.withLock({ held in defer { held = nil }; return held }) else { return }
-        do { try write(held) } catch {
-            newest.withLock { if $0 == nil { $0 = held } }
-            throw error
+    private func writeNewest() {
+        guard let batch = newest.withLock({ batch in defer { batch = nil }; return batch }) else { return }
+        let result = Result {
+            var held = batch.held
+            held.outgoing.removeAll(where: \.removingHere)
+            try write(held)
+            return batch.held
         }
+        for waiter in batch.waiting { waiter.resume(with: result) }
     }
 
     private func load() throws -> ChatHeld {
-        let held: ChatHeld
+        var held: ChatHeld
         do {
             let data = try Data(contentsOf: file)
             held = try JSONDecoder().decode(ChatHeld.self, from: data)
@@ -51,6 +63,12 @@ final class ChatHeldFile: @unchecked Sendable {
         }
         ChatHeld.removeEarlier(from: defaults)
         OutgoingAttachments.letGo(keeping: owned)
+        for i in held.outgoing.indices {
+            held.outgoing[i].releaseBytes()
+            if !OutgoingAttachments.owns(held.outgoing[i].attachments) {
+                held.outgoing[i].missingFile = true
+            }
+        }
         return held
     }
 

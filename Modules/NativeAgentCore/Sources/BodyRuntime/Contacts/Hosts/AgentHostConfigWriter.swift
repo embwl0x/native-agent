@@ -70,18 +70,19 @@ public enum AgentHostConfigWriter {
     final class Replaced: Sendable { let helper = Mutex<String?>(nil) }
 
     public struct Operation: Sendable {
-        let checking: Bool?
+        public enum Mode: Sendable { case write, checkProposed, verifyExisting }
+        let mode: Mode
         let repairingPeer: String?
         let replaced = Replaced()
-        public init(checking: Bool? = nil, repairingPeer: String? = nil) {
-            self.checking = checking
+        public init(mode: Mode = .write, repairingPeer: String? = nil) {
+            self.mode = mode
             self.repairingPeer = repairingPeer
         }
     }
 
     static func checkEntry(configuration: AgentHostConfigWriter.Operation, _ existing: String?, expected: String, json: Bool, at: String) throws -> Bool {
         guard let existing else {
-            if configuration.checking == true { throw Failure.unparsable(
+            if configuration.mode == .verifyExisting { throw Failure.unparsable(
                 "missing connector at \(at); connect this host after reviewing host.configPath/format with agent.recipe") }
             return false
         }
@@ -101,13 +102,13 @@ public enum AgentHostConfigWriter {
         guard let peer = new.peerID, !peer.isEmpty, old.peerID == peer,
               configuration.repairingPeer == nil || configuration.repairingPeer == peer else {
             let helper = old.command ?? "no command"
-            guard configuration.checking == nil else {
+            guard configuration.mode == .write else {
                 throw Failure.staleEntry(at: at, helper: helper, gone: !FileManager.default.isExecutableFile(atPath: helper))
             }
             configuration.replaced.helper.withLock { $0 = helper }
             return false
         }
-        if configuration.checking != nil {
+        if configuration.mode != .write {
             throw ToolFailureError("This contact's connector at \(at) needs reconciliation. Connect it again to update its owned entry.",
                 effects: .none, owner: at, nextCall: ToolFailureError.call("app", ["action": .string("agent.connect"),
                     "args": .object(["name": .string("peer:" + peer)])]))
@@ -199,7 +200,7 @@ public enum AgentHostConfigWriter {
         tomlOwnership: ((Data) throws -> JSONOwnership?)? = nil,
         _ splice: (Data, Operation) throws -> (data: Data, replaced: Bool, removed: Bool)?
     ) throws -> Outcome {
-        if configuration.checking != nil { _ = try backupRecords(at: backupRecordURL) }
+        if configuration.mode != .write { _ = try backupRecords(at: backupRecordURL) }
         var info = stat()
         let missing = unsafe lstat(path, &info) != 0 && errno == ENOENT
         if missing && removing { return Outcome(path: path, backupPath: nil, removed: false) }
@@ -207,14 +208,14 @@ public enum AgentHostConfigWriter {
         let identity: FileIdentity?
         if missing, let initial { existing = initial; identity = nil }
         else { (existing, identity) = try read(path: path) }
-        let configuration = Operation(checking: configuration.checking, repairingPeer: configuration.repairingPeer)
+        let configuration = Operation(mode: configuration.mode, repairingPeer: configuration.repairingPeer)
         let replacing = configuration.replaced
         guard var result = try splice(existing, configuration) else {
             if removing && cleanupBackups { try removeBackups(path: path, recordURL: backupRecordURL) }
             return Outcome(path: path, backupPath: nil, removed: false)
         }
         guard result.data.count <= maximumConfigurationBytes else { throw Failure.tooLarge }
-        if configuration.checking != nil { return Outcome(path: path, backupPath: nil, removed: false) }
+        if configuration.mode != .write { return Outcome(path: path, backupPath: nil, removed: false) }
         var restoreAbsence = false
         if removing, let record = try backupRecords(at: backupRecordURL).last,
            record.restoresOriginal == true, record.writtenDigest == SHA256Hex.of(existing), record.path.hasPrefix(path + ".") {
@@ -233,12 +234,12 @@ public enum AgentHostConfigWriter {
                                      jsonOwnership: try ownership?(existing), tomlOwnership: try tomlOwnership?(existing), recordURL: backupRecordURL)
         if restoreAbsence {
             let claimed = path + ".nativeagent-removal-" + UUID().uuidString
-            guard renamex_np(path, claimed, UInt32(RENAME_EXCL)) == 0 else { throw Failure.changedUnderneath }
+            guard unsafe renamex_np(path, claimed, UInt32(RENAME_EXCL)) == 0 else { throw Failure.changedUnderneath }
             let current: Data
             let currentIdentity: FileIdentity
             do { (current, currentIdentity) = try read(path: claimed) }
             catch {
-                if renamex_np(claimed, path, UInt32(RENAME_EXCL)) != 0 {
+                if unsafe renamex_np(claimed, path, UInt32(RENAME_EXCL)) != 0 {
                     throw Failure.removalFailed(path: path, displaced: claimed,
                         detail: "Read failed: \(error.localizedDescription); restoring the original path failed: \(unsafe String(cString: strerror(errno))).")
                 }
@@ -246,8 +247,8 @@ public enum AgentHostConfigWriter {
             }
             do {
                 if currentIdentity == identity, current == existing {
-                    guard Darwin.unlink(claimed) == 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
-                } else if renamex_np(claimed, path, UInt32(RENAME_EXCL)) != 0 {
+                    guard unsafe Darwin.unlink(claimed) == 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
+                } else if unsafe renamex_np(claimed, path, UInt32(RENAME_EXCL)) != 0 {
                     guard errno == EEXIST else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
                     if let fresh = try splice(current, configuration) {
                         try replaceAtomically(path: claimed, data: fresh.data, unchangedSince: currentIdentity, original: current)
@@ -285,7 +286,7 @@ public enum AgentHostConfigWriter {
                                 do { try saveBackupRecords(backup.previous, at: backupRecordURL) }
                                 catch { throw Failure.receiptPreparationFailed(path: backupRecordURL.path, detail: error.localizedDescription) }
                             }
-                            _ = Darwin.unlink(backup.record.path)
+                            _ = unsafe Darwin.unlink(backup.record.path)
                         }
                     default: break
                     }
@@ -373,7 +374,7 @@ public enum AgentHostConfigWriter {
                                                 jsonOwnership: jsonOwnership, tomlOwnership: tomlOwnership)
                     return PreparedBackup(record: record, previous: records)
                 } catch {
-                    _ = Darwin.unlink(backup)
+                    _ = unsafe Darwin.unlink(backup)
                     throw error
                 }
             }
@@ -455,16 +456,16 @@ public enum AgentHostConfigWriter {
         let temporary = path + ".nativeagent-tmp-" + UUID().uuidString
         guard write(data, to: temporary) else { throw Failure.writeFailed }
         var removeTemporary = true
-        defer { if removeTemporary { _ = Darwin.unlink(temporary) } }
+        defer { if removeTemporary { _ = unsafe Darwin.unlink(temporary) } }
         guard let identity else {
             try beforePublishing?()
-            guard Darwin.link(temporary, path) == 0 else { throw Failure.changedUnderneath }
+            guard unsafe Darwin.link(temporary, path) == 0 else { throw Failure.changedUnderneath }
             return
         }
         try beforePublishing?()
         let (beforeSwap, beforeSwapIdentity) = try read(path: path)
         guard beforeSwapIdentity == identity, original == nil || beforeSwap == original else { throw Failure.changedUnderneath }
-        guard renamex_np(temporary, path, UInt32(RENAME_SWAP)) == 0 else { throw Failure.changedUnderneath }
+        guard unsafe renamex_np(temporary, path, UInt32(RENAME_SWAP)) == 0 else { throw Failure.changedUnderneath }
         removeTemporary = false
         do {
             let (current, currentIdentity) = try read(path: temporary)
@@ -472,7 +473,7 @@ public enum AgentHostConfigWriter {
         } catch {
             throw Failure.publicationUnconfirmed(temporary)
         }
-        guard Darwin.unlink(temporary) == 0 else {
+        guard unsafe Darwin.unlink(temporary) == 0 else {
             throw Failure.cleanupFailed(path: temporary, detail: unsafe String(cString: strerror(errno)))
         }
     }
@@ -482,7 +483,7 @@ public enum AgentHostConfigWriter {
         guard fd >= 0 else { return false }
         var written = 0
         let ok: Bool = unsafe data.withUnsafeBytes { buffer -> Bool in
-            guard let base = unsafe buffer.baseAddress else { return true }
+            guard let base = buffer.baseAddress else { return true }
             while written < data.count {
                 let count = unsafe Darwin.write(fd, base.advanced(by: written), data.count - written)
                 if count <= 0 { if errno == EINTR { continue }; return false }

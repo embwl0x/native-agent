@@ -15,7 +15,8 @@ extension NativeAgentEngine {
             return try await memoryReading(item)
         })
         await pages.register(page: Self.memoryReadingPage, contains: { $0.hasPrefix(Self.memoryWordsKey) }, body: { [self] key in
-            try await memoryWords(of: String(key.dropFirst(Self.memoryWordsKey.count)))
+            let text = try await memoryWords(of: String(key.dropFirst(Self.memoryWordsKey.count)))
+            return (text, try StableHash.sortedJSONSHA256(text))
         })
     }
 
@@ -32,9 +33,9 @@ extension NativeAgentEngine {
     @concurrent private func memoryWords(of item: String) async throws -> String {
         let storage = try await MemoryStore.resolvedStorage(dataRoot: dataRoot)
         guard case .memory(let id)? = MemoriesFaceTarget(row: item) else {
-            return ContextSecretContentPolicy.redactedFragment(try await proposal(of: item, storage: storage).content)
+            return ContextSecretContentPolicy.redactedFragment(try await proposal(of: item, storage: storage).wording)
         }
-        return ContextSecretContentPolicy.redactedFragment(try await openable(id, storage: storage).content)
+        return ContextSecretContentPolicy.redactedFragment(try await openable(id, storage: storage).wording)
     }
 
     nonisolated static var memoryGone: PartCallError { .init(code: "memory_gone", message: "I don't have this one any more.") }
@@ -62,11 +63,11 @@ extension NativeAgentEngine {
             face = PartFace(sections: [try wordsSection(words, item: item)])
         case .memory(let id):
             let stored = try await openable(id, storage: storage)
-            words = stored.content
+            words = stored.wording
             face = try await keptReading(stored, item: item, storage: storage)
         case .proposal, .rejected:
             let stored = try await proposal(of: item, storage: storage)
-            words = stored.content
+            words = stored.wording
             face = try await proposalReading(stored, item: item, storage: storage)
         case .graph, .upkeep: throw Self.memoryGone
         }
@@ -95,10 +96,10 @@ extension NativeAgentEngine {
         let text = ContextSecretContentPolicy.redactedFragment(stored.content)
         let standing = try await memoryStanding(stored, storage: storage)
         var sections: [PartFace.Section] = standing.isEmpty ? [] : [.init(id: "standing", style: .list, rows: standing)]
-        sections.append(try wordsSection(stored.content, item: item))
+        sections.append(try wordsSection(stored.wording, item: item))
         guard stored.isHeld() else { return PartFace(sections: sections) }
         sections.append(.init(id: "correct", title: "Correct this", rows: [], folded: true, block: .init(kind: "form", key: "correct",
-            revision: try StableHash.sortedJSONSHA256(text), fields: [
+            revision: try StableHash.sortedJSONSHA256(ContextSecretContentPolicy.redactedFragment(stored.wording)), fields: [
                 .init(id: "wrong", label: "What's wrong", kind: "line", value: .string(""), placeholder: "Say it in a sentence, or change the words below"),
                 .init(id: "words", label: "What it should say", kind: "lines", value: .string(text)),
             ], submit: [.init(id: "send", label: "Send", role: .primary, call: .init(Self.correctAction, ["id": .string(stored.id)]))],
@@ -142,7 +143,7 @@ extension NativeAgentEngine {
         case "superseded": standing = .init(id: "decided", title: "Something newer took its place", value: decided, tone: .quiet)
         default: standing = .init(id: "decided", title: "I can't tell what became of this", detail: "It's marked \u{201C}\(proposal.status)\u{201D}.", tone: .quiet)
         }
-        let sections = [PartFace.Section(id: "standing", style: .list, rows: [standing]), try wordsSection(proposal.content, item: item),
+        let sections = [PartFace.Section(id: "standing", style: .list, rows: [standing]), try wordsSection(proposal.wording, item: item),
                         .init(id: "facts", style: .list, rows: [.init(id: "staged", title: "Came up", value: Self.memoryDate(proposal.stagedAt))])]
         return PartFace(sections: sections + (try await restsOn(metadata: proposal.metadata, source: proposal.source, observed: nil, memory: nil, storage: storage)))
     }
@@ -221,7 +222,7 @@ extension NativeAgentEngine {
             for before in try await storage.replaced(by: id) where before.id != id {
                 let at = before.metadata?.objectValue?["corrected_at"]?.stringValue
                 dated.append((at.flatMap(UserDisplayFormatters.parseISOTimestamp), .init(id: "before:" + before.id, title: "It replaced what I kept before",
-                    detail: TodayWords.line(ContextSecretContentPolicy.redactedFragment(before.content), limit: 160), at: at,
+                    detail: TodayWords.line(ContextSecretContentPolicy.redactedFragment(before.wording), limit: 160), at: at,
                     open: MemoriesFaceTarget.memory(before.id).link)))
             }
         }

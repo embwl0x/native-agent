@@ -192,7 +192,7 @@ extension AgentConversationSession {
         let ago = seconds < 5400 ? "\(max(1, seconds / 60)) minutes" : seconds < 172_800 ? "\(seconds / 3600) hours" : "\(seconds / 86400) days"
         fields["thread_note"] = .string("""
             No conversation was named, so this went on in “\(carried.label)”, begun in another chat; its last message was \(ago) earlier \
-            (\(NativeTimestampFormat.plainZulu(when))). Name a conversation, or pass new_conversation: true, to keep a new topic apart.
+            (\(NativeTimestampFormat.local(when))). Name a conversation, or pass new_conversation: true, to keep a new topic apart.
             """)
         return .object(fields)
     }
@@ -295,7 +295,7 @@ extension AgentConversationSession {
             .object(["agent": .string(candidate.id), "name": .string(candidate.name)])
         }
         return .object(["status": .string("unknown_contact"), "state": .string("unknown_contact"),
-            "agent": .string(agent), "nearest_contacts": .array(nearest), "effects": .string("none"),
+            "agent": .string(agent), "argument_path": .string("args.agent"), "nearest_contacts": .array(nearest), "effects": .string("none"),
             "execution": .string("not_run"), "effect": .string("none"),
             "detail": .string("No contact has that name. Choose one of the nearest contacts or read agent.contacts.")])
     }

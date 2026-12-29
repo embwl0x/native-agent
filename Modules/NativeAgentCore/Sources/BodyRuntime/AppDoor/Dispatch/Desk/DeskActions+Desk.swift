@@ -51,16 +51,9 @@ extension DeskActions {
                                                              input: input, state: context.deskState!)
                 }, toolClass: .write, capabilities: [.ledgerWrite, .toolCall],
                 description: """
-                    Set the next move on any open Desk item or queue step. on:"agent" hands ordinary work back to me in my free time; work the user \
-                    stopped goes on only by what they said after the Stop. \
-                    Bound habits, fixed speech, rhythms, cards and independent dependencies keep their conditions. on:"owner" holds for the user's \
-                    answer (put the question in note). Review their next message and hand back only if answered. A contact or \
-                    conversation waits for its next message. A Desk handle/number, experience id or list waits for settlement. \
-                    Wait on thread.wait_on for one send. A held send settles on the contact's reply naming it or my withdrawal. \
-                    on can name a cause: \(DeskStep.CausalWait.Trigger.forms). I return when it arrives and the item can move. \
-                    queue.update {id, wait_for:null} clears it. \
-                    A wait no row can answer is refused: ask the user, or let the work go with the reason. \
-                    Unknown identifier-shaped inputs are refused.
+                    on:"agent" hands work back to me. Only the user can resume stopped work. on:"owner" holds for their answer to note. \
+                    Review their next message and hand back if answered. Otherwise give \(DeskStep.CausalWait.Trigger.forms). \
+                    A contact waits for a reply, thread.wait_on for one send. queue.update {id,wait_for:null} clears a cause.
                     """
             ),
             ActionDescriptor(DeskUpdateItemArgs.self, name: "desk_update_item", answers: DeskReceipt.self,

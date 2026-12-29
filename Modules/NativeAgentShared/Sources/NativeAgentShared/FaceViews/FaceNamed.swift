@@ -24,7 +24,7 @@ struct FaceNamedGround: View {
 
 #if os(iOS)
 extension EnvironmentValues {
-    @Entry public var askTableCell: (@MainActor @Sendable (InHand.Point) -> Void)? = nil
+    @Entry public var askTableCell: FaceAction<InHand.Point>? = nil
 }
 #endif
 

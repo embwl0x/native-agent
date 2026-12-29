@@ -14,8 +14,8 @@ final class NativeAgentMobilePushDelegate: NSObject, UIApplicationDelegate {
         Task { @MainActor in
             guard let apnsEnvironment = await Task.detached(operation: { NativeAgentAPNSEnvironmentResolver.current() }).value else {
                 iCloudSyncEngine.shared.syncError = PhoneNoticeCauses.shared.noted(
-                    "I couldn't set up direct wakes from your Mac on this iPhone. Install the current signed NativeAgent to set them up.",
-                    cause: "The signed APNS environment could not be read. Install the current signed iPhone app.")
+                    "I couldn't set up direct wakes from your Mac on this \(PhoneDevice.name). Install the current signed NativeAgent to set them up.",
+                    cause: "The signed APNS environment could not be read. Install the current signed \(PhoneDevice.name) app.")
                 return
             }
             let environment = apnsEnvironment.rawValue
@@ -49,7 +49,7 @@ final class NativeAgentMobilePushDelegate: NSObject, UIApplicationDelegate {
                 NSLog("[NativeAgentMobile] APNS token synced to Mac")
             } catch {
                 iCloudSyncEngine.shared.syncError = PhoneNoticeCauses.shared.noted(
-                    "I couldn't finish setting up direct wakes from your Mac. Diagnostics on this iPhone has the cause.",
+                    "I couldn't finish setting up direct wakes from your Mac. Diagnostics on this \(PhoneDevice.name) has the cause.",
                     cause: "APNS token sync: \(error.localizedDescription)")
                 NSLog("[NativeAgentMobile] APNS token sync failed: %@", error.localizedDescription)
             }
@@ -64,7 +64,7 @@ final class NativeAgentMobilePushDelegate: NSObject, UIApplicationDelegate {
         let detail = error.localizedDescription
         Task { @MainActor in
             iCloudSyncEngine.shared.syncError = PhoneNoticeCauses.shared.noted(
-                "This iPhone couldn't register for direct wakes from your Mac. Diagnostics on this iPhone has the cause.",
+                "This \(PhoneDevice.name) couldn't register for direct wakes from your Mac. Diagnostics on this \(PhoneDevice.name) has the cause.",
                 cause: "APNS registration failed: \(detail)")
         }
     }

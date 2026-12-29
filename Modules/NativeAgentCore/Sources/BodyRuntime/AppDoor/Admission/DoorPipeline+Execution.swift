@@ -34,7 +34,7 @@ extension DoorPipeline {
                 ?? judged.wordTurn ?? turn,
             work: work)
         if case .object(var fields) = result, let terms = fields.removeValue(forKey: PagePress.asks) {
-            let answer = try await dispatchNormalized(tool: tool, input: input.merging([PagePress.key: terms]) { $1 }, surface: surface, turn: turn, work: work)
+            let answer = try await judgeCall(tool: tool, input: input.merging([PagePress.key: terms]) { $1 }, surface: surface, turn: turn, work: work)
             guard case .object(let asked) = answer else { return answer }
             return .object(asked.merging(fields) { own, _ in own })
         }

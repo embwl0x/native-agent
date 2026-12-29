@@ -63,20 +63,27 @@ extension UndoEndings {
             step = UndoStep(id: id, action: action, subject: host, before: previous, after: version + "@" + digest)
         case "setting.set":
             guard fields["changed"] == .bool(true), let setting = fields["setting"]?.stringValue,
-                  let old = fields["old_value"], old != .null, let new = fields["new_value"], old != new,
-                  ChatSecretRedactor.redactValue(old) == old, ChatSecretRedactor.redactValue(new) == new,
-                  let before = try? old.serialize(pretty: false), let after = try? new.serialize(pretty: false) else { return nil }
+                  let old = fields["old_value"], old != .null, let new = fields["new_value"] else { return nil }
+            var original = old
+            if let saved = fields["saved_before"], let written = fields["saved_after"] {
+                var proof: [String: JSONValue] = ["setting_value": old, "saved_before": saved, "saved_after": written]
+                proof["chat_access_before"] = fields["chat_access_before"]
+                proof["chat_access_after"] = fields["chat_access_after"]
+                original = .object(proof)
+            }
+            guard original != new, ChatSecretRedactor.redactValue(original) == original, ChatSecretRedactor.redactValue(new) == new,
+                  let before = try? original.serialize(pretty: false), let after = try? new.serialize(pretty: false) else { return nil }
             step = UndoStep(id: id, action: action, subject: setting, before: before, after: after)
         default: return nil
         }
-        let key = file(session, root).path
+        let key = DataRootPaths.liveTranscript(session, in: root).path
         holder.pending.withLock { $0[key, default: []].append((step, nil)) }
         return .object(["action": .string("undo"), "args": .object(["receipt": .string(id)])])
     }
 
     static func attach(_ ids: [String], to metadata: inout [String: JSONValue], session: String, root: URL, turn: Turn) throws {
         guard !ids.isEmpty, let holder = turn[TurnUndo.self] else { return }
-        let key = file(session, root).path
+        let key = DataRootPaths.liveTranscript(session, in: root).path
         let steps = holder.pending.withLock { held in ids.compactMap { id in held[key]?.first { $0.step.id == id }?.step } }
         if !steps.isEmpty { metadata["undoSteps"] = try JSONValue.fromEncodable(steps) }
     }
@@ -92,7 +99,7 @@ extension UndoEndings {
                   NativeAgentChatSessionID.normalizedPathComponent(match) == match else { return [] }
             owner = match
         } else { owner = session }
-        let path = file(owner, root)
+        let path = DataRootPaths.liveTranscript(owner, in: root)
         let held = turn[TurnUndo.self]?.pending.withLock { $0[path.path] ?? [] } ?? []
         var found: [Held] = []
         func collect(_ step: UndoStep, _ ending: UndoEnding?) {

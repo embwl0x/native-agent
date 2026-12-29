@@ -105,7 +105,6 @@ public actor HelperSenseRunner: SenseWatchReporting {
         do {
             let selection = try fileRegistry.helperSelection(record)
             selected = selection
-            let process: SenseHelperProcess
             let callID = UUID()
             admissions[callID] = selection
             defer { admissions.removeValue(forKey: callID) }
@@ -140,30 +139,8 @@ public actor HelperSenseRunner: SenseWatchReporting {
             try requireRunning()
             try Task.checkCancellation()
             guard admissions[callID] == selection else { throw CancellationError() }
-            let generation: UUID
-            if record.mode == .live {
-                if let slot = live[key] {
-                    generation = slot.generation
-                    if case .site = record.corner {
-                        if case .read = request {
-                            live[key]?.address = address
-                        }
-                    } else { live[key]?.address = address }
-                    armIdle(key)
-                    process = slot.process
-                } else {
-                    generation = UUID()
-                    let created = try makeProcess(record, selection: selection, key: key, generation: generation, address: address)
-                    live[key] = Live(record: record, selection: selection, process: created,
-                        generation: generation, address: address, idleAt: Date().addingTimeInterval(limits.idleSeconds))
-                    armIdle(key)
-                    process = created
-                }
-            } else {
-                generation = UUID()
-                process = try makeProcess(record, selection: selection, key: key, generation: generation, address: address)
-                onCall[callID] = Call(selection: selection, passive: operation.passive, process: process)
-            }
+            let (process, generation) = try admitProcess(record, selection: selection, key: key, callID: callID,
+                                                         address: address, request: request, passive: operation.passive)
             let outcome: SenseOutcome
             if record.mode == .live, request != .watch, !isEvent {
                 let result = await process.requestFollowing(request, source: source, operation: operation)
@@ -174,13 +151,13 @@ public actor HelperSenseRunner: SenseWatchReporting {
                     live[key]?.following = result.following
                     armIdle(key)
                 }
-                if case .page = outcome, let failure = result.watchFailure, !shutDown, admissions[callID] == selection {
+                if case .page(_, let served) = outcome, let failure = result.watchFailure, !shutDown, admissions[callID] == selection {
                     if record.status == .on {
                         await SenseNewsBoard.shared.post(SenseNews(senseID: record.id, version: record.version,
                             address: address ?? record.corner.key,
                             summary: """
                                 Live updates could not start: \
-                                \(ContextSecretContentPolicy.redactedFragment(failure.message))\n\(provenance.line(now: Date()))
+                                \(ContextSecretContentPolicy.redactedFragment(failure.message))\n\(served.line(now: Date()))
                                 """, at: Date(), whose: []))
                     }
                 }
@@ -217,6 +194,36 @@ public actor HelperSenseRunner: SenseWatchReporting {
         }
     }
 
+    private func admitProcess(_ record: SenseRecord, selection: String, key: String, callID: UUID,
+                              address: String?, request: SenseRequest, passive: Bool) throws -> (SenseHelperProcess, UUID) {
+        let process: SenseHelperProcess
+        let generation: UUID
+        if record.mode == .live {
+            if let slot = live[key] {
+                generation = slot.generation
+                if case .site = record.corner {
+                    if case .read = request {
+                        live[key]?.address = address
+                    }
+                } else { live[key]?.address = address }
+                armIdle(key)
+                process = slot.process
+            } else {
+                generation = UUID()
+                let created = try makeProcess(record, selection: selection, key: key, generation: generation, address: address)
+                live[key] = Live(record: record, selection: selection, process: created,
+                    generation: generation, address: address, idleAt: Date().addingTimeInterval(limits.idleSeconds))
+                armIdle(key)
+                process = created
+            }
+        } else {
+            generation = UUID()
+            process = try makeProcess(record, selection: selection, key: key, generation: generation, address: address)
+            onCall[callID] = Call(selection: selection, passive: passive, process: process)
+        }
+        return (process, generation)
+    }
+
     private func complete(_ outcome: SenseOutcome, record: SenseRecord, request: SenseRequest, turn: Turn?) async -> SenseOutcome {
         guard !Task.isCancelled else {
             if case .acted = outcome { return Self.attributed(outcome, to: record) }
@@ -237,14 +244,10 @@ public actor HelperSenseRunner: SenseWatchReporting {
                 )
             }
             if record.status == .on, !record.verbsEnabled { for i in page.things.indices { page.things[i].verbs = [] } }
-            if case .read = request, record.status == .on, let registry = SensesHub.shared.registry {
+            if case .read = request, record.status == .on, record.language == .native {
                 do {
-                    if record.language == .native {
-                        try await registry.recordUse(senseID: record.id, version: record.version, turn: turn)
-                        let (uses, overflow) = provenance.uses.addingReportingOverflow(1)
-                        guard !overflow else { throw SenseFailure(code: "accounting_error", message: "Sense use count overflow.") }
-                        provenance.uses = uses
-                    }
+                    let uses = try await SensesHub.shared.registry?.recordUse(senseID: record.id, version: record.version, turn: turn)
+                    provenance.counted(uses)
                 } catch { return .failed(Self.failure(error, provenance: provenance)) }
             }
             outcome = .page(page, provenance)
@@ -275,9 +278,12 @@ public actor HelperSenseRunner: SenseWatchReporting {
         defer { NotificationCenter.default.post(SenseNewsBoard.PresentationDidChange()) }
         shutDown = true
         admissions.removeAll()
-        for key in Array(live.keys) { await stopSlot(key) }
+        let slots = Array(live.values)
+        live.removeAll()
+        for slot in slots { slot.idle?.cancel() }
         let active = Array(onCall.values)
         onCall.removeAll()
+        for slot in slots { await slot.process.stop() }
         for call in active { await call.process.stop() }
     }
 
@@ -385,7 +391,7 @@ public actor HelperSenseRunner: SenseWatchReporting {
     }
 
     private func unavailable(_ record: SenseRecord, selection: String, failure: SenseFailure) async {
-        guard record.status == .on else { return }
+        guard !shutDown, record.status == .on else { return }
         var reason = "Sense helper at \(helperURL.path): \(failure.code): \(failure.message)"
         var announce = true
         do {
@@ -401,14 +407,10 @@ public actor HelperSenseRunner: SenseWatchReporting {
     }
 
     private static func attributed(_ outcome: SenseOutcome, to record: SenseRecord) -> SenseOutcome {
-        let provenance = SenseProvenance(record: record)
         switch outcome {
-        case .page(let page, let served):
-            var provenance = provenance
-            provenance.useCountUnconfirmed = served.useCountUnconfirmed
-            return .page(page, provenance)
-        case .acted(let result, _): return .acted(result, provenance)
-        case .failed(var failure): failure.provenance = provenance; return .failed(failure)
+        case .page: return outcome
+        case .acted(let result, _): return .acted(result, SenseProvenance(record: record))
+        case .failed(var failure): failure.provenance = SenseProvenance(record: record); return .failed(failure)
         }
     }
 

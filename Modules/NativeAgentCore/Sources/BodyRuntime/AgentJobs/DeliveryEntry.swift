@@ -16,7 +16,7 @@ struct DeliveryEntry: DoorAnswer {
         deliveryOutcome = row.standing.rawValue
         guard whole else { return }
         source = row.source
-        recoveryNote = row.restored ? DataRootLife.stoppedReason : "\(Asked.relativePath), record \(row.key)"
+        recoveryNote = row.restored ? DataRootLife.stoppedReason : row.cause ?? "\(Asked.relativePath), record \(row.key)"
         deliveryUpdatedAt = row.updated
     }
 }

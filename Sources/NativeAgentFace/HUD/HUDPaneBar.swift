@@ -55,6 +55,7 @@ struct HUDPaneBar: View {
 struct HUDBarControls<Words: View>: View {
     let always: Bool
     let words: Words
+    @Environment(\.faceDrawing) private var drawing
     @Environment(\.hudFeel) private var feel
     @Environment(\.controlActiveState) private var active
     @Environment(\.accessibilityVoiceOverEnabled) private var voiceOver
@@ -65,7 +66,7 @@ struct HUDBarControls<Words: View>: View {
     }
 
     var body: some View {
-        let shown = always || feel?.owns == true || active == .key || voiceOver
+        let shown = always || voiceOver || drawing.shown && (feel?.owns == true || active == .key)
         HStack(spacing: NativeAgentSpacing.sm) { words }
             .padding(.leading, NativeAgentSpacing.sm)
             .fixedSize()

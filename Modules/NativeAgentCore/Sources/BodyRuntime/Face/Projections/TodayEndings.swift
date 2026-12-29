@@ -4,12 +4,11 @@ import MacNerves
 import NativeAgentCore
 import NativeAgentShared
 import PersistenceCore
+import SenseCore
 // Blueprint: | `TodayEndings.swift` | `TodayEndings`: the other agents' sessions that ended while the user was away from this Mac, the agent's own jobs left out; one stands until the user has seen it, its session goes on, or until the day after it ended is over |
 
 struct TodayEndings: Sendable {
     private var missed: [String: Date] = [:]
-
-    mutating func leave(_ seen: Set<String>) { missed = missed.filter { !seen.contains("ending:" + $0.key) } }
 
     mutating func read(_ engine: NativeAgentEngine) async -> TodaySource {
         var source = TodaySource()
@@ -25,16 +24,27 @@ struct TodayEndings: Sendable {
         let calendar = Calendar.autoupdatingCurrent, away = !MacPersonInput.presence().here, lastInput = MacPersonInput.lastInput
         let oldest = calendar.date(byAdding: .day, value: -1, to: calendar.startOfDay(for: Date())) ?? .distantPast
         var standing: [String: Date] = [:]
-        let rows = presences.compactMap { here -> (at: Date, row: JSONValue)? in
+        let notes = ForPerson.at(engine.dataRoot)
+        var rows: [(at: Date, row: JSONValue)] = []
+        for here in presences {
             let id = here.address
             guard !here.commissioned(jobs), let since = here.since, since >= oldest, let ending = Self.words(here),
-                  missed[id] == since || (away && since > lastInput) else { return nil }
-            standing[id] = since
+                  missed[id] == since || (away && since > lastInput) else { continue }
+            let key = "ending:" + SHA256Hex.of(utf8: here.agent + "/" + Presences.endingKey(here, at: since))
+            let title = TodayWords.line(WorkOverviewRead.safe(ending.title), limit: 120)
             let about = (ending.failed ? here.why : nil) ?? here.closing ?? ""
-            return (since, .object(["key": .string("ending:" + id), "title": .string(TodayWords.line(WorkOverviewRead.safe(ending.title), limit: 120)),
-                "detail": .string(TodayWords.firstSentence(WorkOverviewRead.safe(about))),
-                "failed": .bool(ending.failed), "at": .double(since.timeIntervalSince1970)]))
-        }.sorted { $0.at > $1.at }
+            let detail = TodayWords.firstSentence(WorkOverviewRead.safe(about))
+            do {
+                if let note = try await notes.matter(key), !ForPerson.isUnknown(note) { continue }
+            } catch {
+                source.unavailable.append("Session ending \(id): " + error.localizedDescription)
+            }
+            standing[id] = since
+            source.endingNotes[key] = Matter(id: key, form: .words, from: "session_ending", title: title, summary: detail)
+            rows.append((since, .object(["key": .string(key), "title": .string(title), "detail": .string(detail),
+                "failed": .bool(ending.failed), "at": .double(since.timeIntervalSince1970)])))
+        }
+        rows.sort { $0.at > $1.at }
         missed = standing
         source.input["endings"] = .object(["state": .string("available"), "rows": .array(rows.map(\.row))])
         return source

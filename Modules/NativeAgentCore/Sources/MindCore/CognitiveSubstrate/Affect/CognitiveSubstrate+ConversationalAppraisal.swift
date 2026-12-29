@@ -65,10 +65,6 @@ extension CognitiveSubstrate {
         var isActive: Bool { valence != 0 || warmth != 0 || tension != 0 || pressure != 0 || arousal != 0 }
     }
 
-    static let landingReactionScale = 0.24
-    static func landingScore(fromReactionValence valence: Double) -> Double {
-        (valence / landingReactionScale).clampedSigned()
-    }
 }
 
 extension CognitiveSubstrate {

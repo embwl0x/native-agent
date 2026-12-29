@@ -23,8 +23,6 @@ extension CognitiveSubstrate {
         "What does the user keep doing by hand, again and again?",
     ]
 
-    func holdsQuestions(_ care: CognitiveCare) -> Bool { care.origin != .seed || care.id == careSeedID(Self.personSeed) }
-
     public func wondersNothingOfUser() -> Bool {
         guard configuration.enabled, let person = cares[careSeedID(Self.personSeed)], person.fadedAt == nil else { return false }
         return person.questions.isEmpty && !person.story.contains { $0.closedGap == true }

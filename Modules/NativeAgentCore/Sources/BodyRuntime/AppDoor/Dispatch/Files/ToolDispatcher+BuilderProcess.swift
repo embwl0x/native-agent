@@ -478,6 +478,13 @@ extension ToolDispatcher {
             run.detail = exit.launched
                 ? "Stopped the owned process group. Captured output is saved in the audit; any changes already made remain."
                 : "Stopped before launch. Nothing ran."
+        } else if exit.launched, exitCode != 0, exit.signal == nil,
+                  stderrText.split(whereSeparator: \.isNewline).contains(where: { line in
+                      (line.contains("xcrun:") || line.contains("xcode-select:"))
+                          && (line.contains(unavailableDeveloperDirectory) || line.contains("No developer tools were found")
+                              || line.contains("invalid active developer path") || line.contains("unable to get active developer directory"))
+                  }) {
+            run.detail = "The command ran and failed because this Mac has no usable developer tools selected. Install the Command Line Tools or select an installed Xcode."
         }
         if !resolvedCompatRewrites.isEmpty { run.compatRewrites = resolvedCompatRewrites }
         if envStdoutTruncated || envStderrTruncated || pipeTruncated { run.truncated = true }

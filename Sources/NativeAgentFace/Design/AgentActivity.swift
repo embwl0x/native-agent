@@ -17,27 +17,16 @@ struct AgentActivity: Equatable, Sendable {
     }
 
     let kind: Kind
-    var stillSince: Date?
-    var stallsAt: Date?
-
-    init(_ kind: Kind, stillSince: Date? = nil, stallsAt: Date? = nil) {
-        self.kind = kind
-        self.stillSince = stillSince
-        self.stallsAt = stallsAt
-    }
+    init(_ kind: Kind) { self.kind = kind }
 
     static func turn(_ turn: TurnFace?) -> AgentActivity? {
         guard let turn, let kind = read(turn) else { return nil }
-        guard kind != .stopping, kind != .needsYou, kind != .rest, turn.isRunning,
-              let clock = turn.card?.clock, !clock.isTerminal else { return AgentActivity(kind) }
-        let since = clock.lastMovementAt
-        if kind == .still { return AgentActivity(.still, stillSince: since, stallsAt: since) }
-        guard clock.stepStartedAt == nil, !turn.steps.contains(where: \.isRunning) else { return AgentActivity(kind) }
-        return AgentActivity(kind, stillSince: since, stallsAt: since.addingTimeInterval(TurnFace.movementNoticeAfter))
+        return AgentActivity(kind)
     }
 
     private static func read(_ turn: TurnFace) -> Kind? {
         if turn.card?.cancellationPending == true { return .stopping }
+        if turn.card?.clock.stillSince != nil { return .still }
         switch turn.card?.approval?.outcome {
         case .pending?: return .needsYou
         case .expired?, .unresolved?: return .trouble
@@ -59,25 +48,6 @@ struct AgentActivity: Equatable, Sendable {
             if turn.steps.contains(where: \.isRunning) { .acting }
             else if !turn.isThinking && turn.isStreaming { .writing }
             else { .thinking }
-        }
-    }
-
-    func kind(at instant: Date) -> Kind {
-        stalled(at: instant) ? .still : kind
-    }
-
-    func stalled(at instant: Date) -> Bool {
-        stallsAt.map { instant >= $0 } ?? false
-    }
-
-    var schedule: Schedule { Schedule(stallsAt: stallsAt) }
-
-    struct Schedule: TimelineSchedule {
-        let stallsAt: Date?
-
-        func entries(from start: Date, mode: TimelineScheduleMode) -> AnyIterator<Date> {
-            let dates = stallsAt.map { $0 > start ? [start, $0] : [start] } ?? [start]
-            return AnyIterator(dates.makeIterator())
         }
     }
 }

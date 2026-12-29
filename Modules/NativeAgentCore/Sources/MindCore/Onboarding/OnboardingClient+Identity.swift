@@ -42,9 +42,9 @@ extension OnboardingClient {
         guard try NativeAgentPublicSafety.onboardingEntryExists(at: path) else { return nil }
         let data: Data
         do { data = try Data(contentsOf: path) }
-        catch { throw OnboardingError.ioFailure("read \(label) failed: \(error.localizedDescription)") }
+        catch { throw OnboardingError.ioFailure("I couldn’t open \(label). \(error.localizedDescription)") }
         do { return try JSONDecoder().decode(type, from: data) }
-        catch { throw OnboardingError.ioFailure("\(label) is malformed; preserving it for recovery") }
+        catch { throw OnboardingError.ioFailure("I can’t read \(label). I left it in place.") }
     }
     static func writeTransaction<Manifest: Encodable>(
         _ manifest: Manifest,
@@ -58,7 +58,7 @@ extension OnboardingClient {
             data = try encoder.encode(manifest)
         } catch {
             throw OnboardingError.ioFailure(
-                "encode \(encodingContext) failed: \(error.localizedDescription)"
+                "I couldn’t prepare \(encodingContext) to save on this Mac."
             )
         }
         try NativeAgentPublicSafety.publishOnboardingIntent {
@@ -71,7 +71,7 @@ extension OnboardingClient {
             do {
                 current = try Data(contentsOf: path)
             } catch {
-                throw OnboardingError.ioFailure("read \(path.lastPathComponent) during onboarding recovery failed")
+                throw OnboardingError.ioFailure("I couldn’t open the saved setup file to pick up where we left off.")
             }
             let currentHash = SHA256Hex.of(current)
             if currentHash == intent.sha256 {
@@ -85,25 +85,17 @@ extension OnboardingClient {
         } else if intent.baseSHA256 != nil {
             throw OnboardingError.conflict("Our saved names went missing after setup began.")
         }
-        if intent.role == "profile" {
-            do { try PersonaEngine.atomicWriteText(intent.content, to: path) }
-            catch { throw OnboardingError.ioFailure("write \(path.lastPathComponent) failed: \(error.localizedDescription)") }
-        } else {
-            try atomicWriteText(intent.content, to: path)
-        }
+        try atomicWriteData(Data(intent.content.utf8), to: path)
         let committed = try Data(contentsOf: path)
         guard SHA256Hex.of(committed) == intent.sha256 else {
-            throw OnboardingError.ioFailure("\(path.lastPathComponent) failed post-write verification")
+            throw OnboardingError.ioFailure("I read my setup back and it didn’t match what I saved.")
         }
-    }
-    static func atomicWriteText(_ content: String, to path: URL) throws {
-        try atomicWriteData(Data(content.utf8), to: path)
     }
     static func atomicWriteData(_ data: Data, to path: URL) throws {
         do {
             try DurableFiles.writeDataAtomicDurable(data, to: path)
         } catch {
-            throw OnboardingError.ioFailure("write \(path.lastPathComponent) failed: \(error.localizedDescription)")
+            throw OnboardingError.ioFailure("I couldn’t save setup on this Mac. \(error.localizedDescription)")
         }
     }
     static func makeProfileUpdatePlan(
@@ -113,7 +105,8 @@ extension OnboardingClient {
             return try PersonaEngine.onboardingProfileUpdate(
                 profilePath: profilePath, agentName: agentName, personaType: personaType, userName: userName)
         } catch let PersonaWriteError.ioFailure(detail) {
-            throw OnboardingError.ioFailure(detail)
+            nativeLog("[setup] names unavailable: %@", NativeAppSecretRedactor.redactText(detail))
+            throw OnboardingError.ioFailure("I couldn’t prepare our names to save on this Mac.")
         }
     }
 }

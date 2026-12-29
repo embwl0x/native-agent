@@ -2,6 +2,7 @@ import Foundation
 import NativeAgentCore
 import NativeAgentShared
 import PersistenceCore
+import SenseCore
 // Blueprint: | `GrantedSenses+Held.swift` | What each granted source last held, as digests in a private file, and what a new reading changes against it: a first reading is silent, a rewrite of the same content is nothing, each change keeps a name of its own however it is told, and what is waiting to be told is saved with the reading it came from |
 
 extension GrantedSenses {
@@ -62,6 +63,7 @@ extension GrantedSenses {
         var departed: [String: Departure] = [:]
         var at: Date
         var through: Date?
+        var actsSince: Date?
     }
 
     struct Change: Sendable {
@@ -72,6 +74,7 @@ extension GrantedSenses {
         var summary: String?
         var who: String?
         var letter: Happening.Letter?
+        var effect: ActConsequences.Change?
     }
 
     struct News: Sendable {
@@ -79,7 +82,6 @@ extension GrantedSenses {
         var next: Held
         var changed = true
         var heard: Set<String> = []
-        var mine: [OwnPIMWrites.Write] = []
     }
 
     private static let toldApart = 3
@@ -124,7 +126,7 @@ extension GrantedSenses {
 
     static func digest(_ parts: [String]) -> String { String(SHA256Hex.of(utf8: parts.joined(separator: "\u{1f}")).prefix(32)) }
 
-    static func compare(_ reading: Reading, held: Held?, sense: Sense, mine: [OwnPIMWrites.Write]) -> News {
+    static func compare(_ reading: Reading, held: Held?, sense: Sense) -> News {
         var next = Held(generation: held.map { $0.generation + 1 } ?? Int(reading.at.timeIntervalSince1970), readAt: reading.at, through: reading.through)
         for item in reading.items {
             next.marks[item.id] = Mark(digest: item.digest, ends: item.ends, place: item.place,
@@ -133,12 +135,6 @@ extension GrantedSenses {
         }
         guard let held, held.resting != true else { return News(next: next) }
         var news = News(next: next)
-        func own(_ id: String, _ version: String) -> Bool {
-            let base = String(id.prefix { $0 != "@" })
-            guard let write = mine.first(where: { $0.id == base && $0.version == version }) else { return false }
-            news.mine.append(write)
-            return true
-        }
         var absent: [String: [String]] = [:]
         for (id, mark) in held.marks where next.marks[id] == nil { absent[mark.digest, default: []].append(id) }
         var renamed: Set<String> = []
@@ -165,7 +161,6 @@ extension GrantedSenses {
                 continue
             }
             news.heard.formUnion([item.id] + item.names)
-            if own(item.id, item.digest) { continue }
             news.changes.append(change(item, was: was, since: held.readAt, source: sense.source))
         }
         for (id, mark) in held.marks where next.marks[id] == nil && !renamed.contains(id) {
@@ -180,12 +175,12 @@ extension GrantedSenses {
             news.heard.insert(id)
             let version = switch departure {
             case .moved(_, let digest)?: digest
-            case .done?: OwnPIMWrites.done
-            case .removed?, .unknown?, nil: OwnPIMWrites.gone
+            case .done?: "done"
+            case .removed?, .unknown?, nil: "gone"
             }
-            if own(id, version) { continue }
             guard let words = mark.words, let said = departed(departure, words: words, source: sense.source) else { continue }
-            news.changes.append(Change(id: id, digest: "gone:" + mark.digest, words: said, outside: mark.outside != false))
+            news.changes.append(Change(id: id, digest: "gone:" + mark.digest, words: said, outside: mark.outside != false,
+                effect: .init(sense.source.rawValue, object: id, version: version)))
         }
         news.changed = news.next.marks != held.marks || reading.at.timeIntervalSince(held.readAt) >= 3_600
         return news
@@ -199,8 +194,13 @@ extension GrantedSenses {
         case .reminders: (was == nil ? "New reminder: " : "Reminder changed: ") + item.words + before
         case .mail, .messages, .files: item.words
         }
+        let effect: ActConsequences.Change? = switch source {
+        case .calendar, .reminders: .init(source.rawValue, object: item.id, version: item.digest)
+        case .mail: sent(header: item.letter?.mail?.header, from: item.letter?.from)
+        case .messages, .files: nil
+        }
         return Change(id: item.id, digest: item.digest, words: words, outside: item.outside || was.map { $0.outside != false } ?? false,
-                      summary: item.summary, who: item.who, letter: item.letter)
+                      summary: item.summary, who: item.who, letter: item.letter, effect: effect)
     }
 
     private static func departed(_ departure: Departure?, words: String, source: Source) -> String? {

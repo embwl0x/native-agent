@@ -53,7 +53,8 @@ struct KGMap: Sendable {
             linksOf[to].append(links.count)
             links.append(Link(from: from, to: to))
         }
-        guard let spots = KGMapPlacing.spots(near: near, known: entities.map { known[$0.id] }) else { return nil }
+        let ranked = KGMapPlacing.ranked(near.indices, by: near)
+        guard let spots = KGMapPlacing.spots(near: near, ranked: ranked, known: entities.map { known[$0.id] }) else { return nil }
         let things = entities.indices.map { at in
             let entity = entities[at]
             let name = entity.name.split(whereSeparator: \.isWhitespace).joined(separator: " ")
@@ -61,7 +62,6 @@ struct KGMap: Sendable {
             return Thing(id: entity.id, name: name, short: short,
                          kind: entity.kind, radius: min(20, 5 + 2 * CGFloat(near[at].count).squareRoot()), width: width(short))
         }
-        let ranked = things.indices.sorted { near[$0].count == near[$1].count ? $0 < $1 : near[$0].count > near[$1].count }
         return KGMap(things: things, links: links, near: near, linksOf: linksOf, ranked: ranked, spots: spots, index: index)
     }
 
@@ -104,25 +104,29 @@ enum KGMapPlacing {
         }
     }
 
-    static func spots(near: [[Int]], known: [CGPoint?]) -> [CGPoint]? {
+    static func ranked(_ things: some Sequence<Int>, by near: [[Int]]) -> [Int] {
+        things.sorted { near[$0].count == near[$1].count ? $0 < $1 : near[$0].count > near[$1].count }
+    }
+
+    static func spots(near: [[Int]], ranked: [Int], known: [CGPoint?]) -> [CGPoint]? {
         var spots = known
         let fresh = spots.indices.filter { spots[$0] == nil }
         guard !fresh.isEmpty else { return spots.compactMap { $0 } }
         let placed = spots.compactMap { $0 }
         let middle = placed.isEmpty ? .zero : CGPoint(x: placed.reduce(0) { $0 + $1.x } / CGFloat(placed.count),
                                                       y: placed.reduce(0) { $0 + $1.y } / CGFloat(placed.count))
-        guard seat(&spots, near: near, fresh: fresh, middle: middle) else { return nil }
+        let order = placed.isEmpty ? ranked : ranked.filter { known[$0] == nil }
+        guard seat(&spots, near: near, order: order, middle: middle) else { return nil }
         var all = spots.compactMap { $0 }
         guard relax(&all, near: near, moving: fresh, middle: middle) else { return nil }
         return all
     }
 
-    private static func seat(_ spots: inout [CGPoint?], near: [[Int]], fresh: [Int], middle: CGPoint) -> Bool {
+    private static func seat(_ spots: inout [CGPoint?], near: [[Int]], order: [Int], middle: CGPoint) -> Bool {
         var grid = Grid(size: room)
         for (thing, spot) in spots.enumerated() { if let spot { grid.add(thing, at: spot) } }
-        func most(_ things: [Int]) -> [Int] { things.sorted { near[$0].count == near[$1].count ? $0 < $1 : near[$0].count > near[$1].count } }
-        let order = most(fresh)
         var queue = order.filter { near[$0].contains { spots[$0] != nil } }
+        var queued = Set(queue)
         var at = 0, next = 0, rim = 0
         while true {
             guard !Task.isCancelled else { return false }
@@ -149,7 +153,7 @@ enum KGMapPlacing {
             if beside.isEmpty { rim = step }
             spots[thing] = spot
             grid.add(thing, at: spot)
-            queue += most(near[thing].filter { spots[$0] == nil })
+            queue += ranked(near[thing].filter { spots[$0] == nil && queued.insert($0).inserted }, by: near)
         }
     }
 

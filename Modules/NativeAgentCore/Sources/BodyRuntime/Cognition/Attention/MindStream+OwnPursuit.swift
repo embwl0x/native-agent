@@ -2,7 +2,7 @@ import DeskCore
 import Foundation
 import NativeAgentCore
 import NativeAgentShared
-// Blueprint: | `MindStream+OwnPursuit.swift` | What a thought about a care says of its own thing: the open one and what it waits on, or the offer of a new one when the user has not refused one; and the one an hour goes back to |
+// Blueprint: | `MindStream+OwnPursuit.swift` | Open pursuits on a care, what they wait on and the work in hand for an hour |
 
 extension MindStream {
     static func ownInHand(dataRoot: URL) async throws -> (cares: [UUID], going: Bool)? {
@@ -13,7 +13,7 @@ extension MindStream {
         return (item.cares, piece.standing == .going)
     }
 
-    static func pursuitLine(citing cares: Set<UUID>, dataRoot: URL) async -> (words: String, offers: Bool)? {
+    static func pursuitLine(citing cares: Set<UUID>, dataRoot: URL) async -> String? {
         let state: DeskState
         do { state = try await DeskStore(dataRoot: dataRoot).liveState() }
         catch {
@@ -22,10 +22,7 @@ extension MindStream {
         }
         let cited = DeskStore.agentPursuits(citing: Set(cares.map(\.uuidString)), in: state)
         let open = cited.filter { !$0.status.isTerminal }
-        if !open.isEmpty { return (open.map { " " + held($0, in: state, dataRoot: dataRoot) }.joined(), false) }
-        guard OwnWork.current != .off, !cited.contains(where: \.refusedByUser) else { return nil }
-        return (" For work of your own over time, queue.add {text: <first step>, pursuit: {title, why}, aim: {met, against, unless}}. "
-            + "Needs unattended work allowed and no untrusted steering.", true)
+        return open.isEmpty ? nil : open.map { " " + held($0, in: state, dataRoot: dataRoot) }.joined()
     }
 
     private static func named(_ item: DeskItem, dataRoot: URL) -> String {

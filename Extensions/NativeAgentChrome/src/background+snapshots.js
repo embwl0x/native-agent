@@ -1,12 +1,13 @@
-import { MAX_SNAPSHOT_RESULT_BYTES, frameAddressFragment, boundSnapshotForTransport } from "./page-evidence.js";
+import { assemblePage } from "./page-evidence.js";
 import { tabNotOwnedError } from "./browser-workspace.js";
 import { coveredPicture } from "./screen-preview.js";
 import { DEFAULT_SNAPSHOT_NODES, DEFAULT_SNAPSHOT_TEXT_CHARS } from "./protocol.js";
 import { ProtocolError } from "./protocol-error.js";
 import { MAX_SNAPSHOT_FRAMES, LOOK_MAX_PIXELS, LOOK_MAX_JPEG_BYTES, PAGE_VIEW_STORAGE_KEY, snapshotRoutes, activeSnapshotReads, pageDocumentGenerations, pageSnapshotViews, readyPageFrames, pageLoads, workspace, requireActiveRequest, sendEvent } from "./background.js";
-import { readIdentityMatches, waitForTabArrival } from "./background+navigation.js";
+import { readIdentityMatches, waitForDestination, waitForTabArrival } from "./background+navigation.js";
 import { retainCleanup, withDebuggerSession } from "./background+debugger.js";
 import { reportPageObservationFailure, sendPageMessage } from "./background+page-reader.js";
+import { followedAct, forgetAct } from "./background+act-watch.js";
 import { drainSiteChanges } from "./background+page-changes.js";
 // Blueprint: | `background+snapshots.js` | Structured page capture, route publication and invalidation |
 
@@ -18,33 +19,82 @@ function internalPageRead(tab) {
     reading: { mode: "none", domAccessible: false, reason: "Chrome allows no reader on its internal pages" } };
 }
 
-export async function readStructuredSnapshot(payload, actionId) {
+export async function readStructuredSnapshot(payload, actionId, { afterAct = false } = {}) {
   const start = performance.now();
   payload = { ...payload, scope: payload.scope ?? pageSnapshotViews.get(payload.tabId)?.scope ?? "page" };
-  const ownedTab = await workspace.requireForPageAction(payload);
-  requireActiveRequest(actionId);
-  if (payload.expectedURL && payload.expectedURL !== ownedTab.url) {
-    throw new ProtocolError("page_changed", "The address changed before I could read the document.");
+  const follow = !payload.expectedDocumentId && !payload.expectedURL && !payload.readCursor;
+  const { tabId } = payload;
+  const journey = { changes: 0 };
+  for (;;) {
+    const ownedTab = follow ? await waitForDestination(payload, actionId, journey) : await workspace.requireForPageAction(payload);
+    requireActiveRequest(actionId);
+    if (payload.expectedURL && payload.expectedURL !== ownedTab.url) {
+      throw new ProtocolError("page_changed", "The address changed before I could read the document.");
+    }
+    const timings = { arrivalMs: Math.round(performance.now() - start) };
+    const route = pageLoads.documents.get(tabId);
+    let top, snapshot = internalPageRead(ownedTab);
+    if (snapshot && payload.expectedDocumentId) {
+      const frame = await chrome.webNavigation.getFrame({ tabId, frameId: 0 });
+      if (frame?.documentId !== payload.expectedDocumentId) throw new ProtocolError("page_changed", "The requested document is gone.");
+    }
+    try {
+      if (!snapshot && !/^https?:/.test(ownedTab.url ?? "")) {
+        snapshot = await lookAtTab(payload, actionId, { expectedDocumentId: payload.expectedDocumentId,
+          pictureReason: "This Chrome page has no DOM reader; reading the picture Chrome renders." });
+      } else if (!snapshot) {
+        top = await admitTopDocument(tabId, actionId, payload);
+        timings.readerMs = Math.round(performance.now() - start);
+        requireActiveRequest(actionId);
+        snapshot = top.kind ? { document: top } : await readDOMSnapshot({ ...payload, expectedDocumentId: top.documentId }, actionId);
+        if (snapshot.document && !snapshot.snapshotId) {
+          const { kind } = snapshot.document;
+          snapshot = await lookAtTab(payload, actionId, {
+            documentKind: kind, expectedDocumentId: snapshot.documentId ?? top.documentId,
+            pictureReason: "Reading Chrome's displayed " + kind + " document as a picture." });
+        }
+      }
+    } catch (error) {
+      if (!follow || error.details?.reason === "newer_read" ||
+          !["page_changed", "snapshot_superseded", "page_agent_loading", "page_reader_blocked", "page_agent_unavailable"].includes(error.code)) throw error;
+      requireActiveRequest(actionId);
+      const tab = await chrome.tabs.get(tabId);
+      const now = await chrome.webNavigation.getFrame({ tabId, frameId: 0 });
+      const current = pageLoads.documents.get(tabId);
+      const leaving = pageLoads.leaving(tab);
+      const replaced = current !== route && current?.transitionQualifiers;
+      if (!leaving && !replaced && (!top || !now?.documentId || now.documentId === top.documentId)) throw error;
+      continue;
+    }
+    const followed = afterAct ? await followedAct(tabId) : null;
+    requireActiveRequest(actionId);
+    if (follow) {
+      const tab = await chrome.tabs.get(tabId);
+      await workspace.requireForPageAction({ tabId, expectedUserSequence: ownedTab.userSequence });
+      requireActiveRequest(actionId);
+      const current = pageLoads.documents.get(tabId);
+      if (pageLoads.leaving(tab) || (route !== current && current?.transitionQualifiers)) continue;
+      if (tab.url !== snapshot.url) {
+        if (tab.url !== ownedTab.url) continue;
+        throw new ProtocolError("page_changed", "Chrome and the reader reported different addresses for this page.");
+      }
+      if (snapshot.snapshotId && !snapshotRoutes.has(snapshot.snapshotId)) {
+        throw new ProtocolError("snapshot_superseded", "Another read superseded this page before it could be returned.");
+      }
+      if (current?.stopped) {
+        const note = "Chrome ended the navigation without replacing this page: " + current.stopped.error;
+        snapshot.reading.navigationEnded = note;
+        if (snapshot.reading.reason) snapshot.reading.reason += " " + note;
+        current.stopped = null;
+      }
+    }
+    if (followed) {
+      snapshot.followed = followed;
+      forgetAct(tabId, followed.actionId);
+    }
+    timings.readMs = Math.round(performance.now() - start);
+    return { ...snapshot, timings };
   }
-  const timings = { arrivalMs: Math.round(performance.now() - start) };
-  const internal = internalPageRead(ownedTab);
-  if (internal) return internal;
-  if (!/^https?:/.test(ownedTab.url ?? "")) {
-    return lookAtTab(payload, actionId, { expectedDocumentId: payload.expectedDocumentId, pictureReason: "This Chrome page has no DOM reader; reading the picture Chrome renders." });
-  }
-  const top = await admitTopDocument(ownedTab.tabId, actionId, payload);
-  timings.readerMs = Math.round(performance.now() - start);
-  await workspace.requireForPageAction(payload);
-  requireActiveRequest(actionId);
-  const snapshot = top.kind ? { document: top } : await readDOMSnapshot({ ...payload, expectedDocumentId: top.documentId }, actionId);
-  if (snapshot.document && !snapshot.snapshotId) {
-    const { kind } = snapshot.document;
-    return lookAtTab(payload, actionId, {
-      documentKind: kind, expectedDocumentId: snapshot.documentId ?? top.documentId,
-      pictureReason: "Reading Chrome's displayed " + kind + " document as a picture." });
-  }
-  timings.readMs = Math.round(performance.now() - start);
-  return { ...snapshot, timings };
 }
 
 async function admitTopDocument(tabId, actionId, expected, waitForReader = true) {
@@ -158,11 +208,12 @@ async function readDOMSnapshot(payload, actionId) {
     return publishCurrentSnapshotCapture(ownedTab, capture, () => {
       if (payload.expectedURL && tab.url !== payload.expectedURL) throw new ProtocolError("page_changed", "The address changed during capture.");
       snapshot.reading.pageMoved ||= snapshotCaptureMoved(capture);
-      const loaded = tab.status === "complete" && !tab.pendingUrl && tab.url === snapshot.url;
+      const leaving = pageLoads.leaving(tab);
+      const loaded = tab.status === "complete" && !leaving && tab.url === snapshot.url;
       const error = pageLoads.arrival(ownedTab.tabId, snapshot.documentId, snapshot.url)?.error;
       if (error) throw new ProtocolError("navigation_failed", error);
       const arrival = snapshot.reading.arrival;
-      if (tab.pendingUrl) snapshot.reading.arrival = { by: null, missing: "Chrome is opening another address." };
+      if (leaving) snapshot.reading.arrival = { by: null, missing: "Chrome is opening another address." };
       else if (!arrival.by && !arrival.missing) snapshot.reading.arrival = loaded && snapshot.rendering.readyState === "complete"
         ? { by: "document_loaded" } : { by: null, missing: "I haven't seen the main content or the end of loading yet." };
       return { ...snapshot, rendering: { ...snapshot.rendering, loaded } };
@@ -200,7 +251,7 @@ export function beginSnapshotCapture(tabId, properties) {
   cancelSnapshotCapture(tabId);
   if (!pageDocumentGenerations.has(tabId)) pageDocumentGenerations.set(tabId, Symbol());
   const capture = { ...properties, id: crypto.randomUUID(), documentGeneration: pageDocumentGenerations.get(tabId),
-    invalidatedFrameIds: new Set(), localSnapshotKeys: new Set(), invalidatedSnapshotKeys: new Set(), invalidationOverflow: false };
+    invalidatedFrameIds: new Set(), moved: false };
   activeSnapshotReads.set(tabId, capture);
   return capture;
 }
@@ -228,8 +279,7 @@ export async function requireCurrentSnapshotCapture(ownedTab, capture) {
 }
 
 export function snapshotCaptureMoved(capture) {
-  return capture.invalidatedFrameIds.size > 0 || capture.invalidationOverflow
-    || [...capture.localSnapshotKeys].some((key) => capture.invalidatedSnapshotKeys.has(key));
+  return capture.invalidatedFrameIds.size > 0 || capture.moved;
 }
 
 async function readFrame(ownedTab, capture, frame, message) {
@@ -324,13 +374,19 @@ export async function readStructuredSnapshotForCapture(payload, ownedTab, captur
   let topSnapshot = null;
   let finding = find;
   let readMore = null;
-  let truncationReasonsForFrames = false;
+  const limits = new Set();
+
+  function continueAt(frame, readLayer) {
+    return { url: topSnapshot.url, frameURL: frame.url, frameId: frame.frameId, readLayer,
+      frameDocumentId: frame.documentId, ...(finding ? { find: finding } : {}), name: frame.frameId ? "Embedded page" : "Remaining page" };
+  }
 
   let cursorLayer = payload.readCursor?.readLayer ?? "content";
   const held = new Map(), unreadable = new Set();
   // What a frame already answered stands unless the search has ended since or its rows no longer fit what the other frames left.
   function heldLayer(frame, readLayer) {
-    const answer = held.get(frame.frameId), layer = answer?.layers[readLayer];
+    const layer = held.get(frame.frameId)?.layers[readLayer];
+    if (layer?.deferred) return layer.find === finding ? layer : null;
     if (!layer || (layer.reading?.find?.text ?? undefined) !== finding) return null;
     return layer.nodes.length <= remainingNodes && layer.spent.chars <= remainingText
       && layer.spent.bytes <= Math.max(12_000, remainingText) ? layer : null;
@@ -354,7 +410,7 @@ export async function readStructuredSnapshotForCapture(payload, ownedTab, captur
     };
     const answer = await readFrame(ownedTab, capture, frame, message);
     if (!answer?.document || !answer.layers || (frame.frameId === 0 && readLayer === "content"
-      && answer.document.kind === "dom" && !answer.layers.content?.reading?.arrival)) {
+      && answer.document.kind === "dom" && !answer.layers.content?.deferred && !answer.layers.content?.reading?.arrival)) {
       throw new ProtocolError("snapshot_reader_outdated", "This page has an older reader. Reload the page before reading it.");
     }
     if (typeof answer.waited === "boolean") answers.push(answer.waited);
@@ -373,11 +429,10 @@ export async function readStructuredSnapshotForCapture(payload, ownedTab, captur
     if (payload.readCursor && !identityOnly && ((cursorLayer === "overlay" && readLayer === "content")
       || (readLayer === cursorLayer && frame.frameId < cursorFrame))) continue;
     if (unreadable.has(frame.frameId)) continue;
-    if (recorded.size >= MAX_SNAPSHOT_FRAMES) truncationReasonsForFrames = true;
-    if (truncationReasonsForFrames && !frame.documentId) continue;
-    if (frame.documentId && (remainingNodes <= 0 || remainingText <= 0 || truncationReasonsForFrames)) {
-      readMore = { url: topSnapshot.url, frameURL: frame.url, frameId: frame.frameId, readLayer,
-        frameDocumentId: frame.documentId, ...(finding ? { find: finding } : {}), name: "Embedded page" };
+    if (recorded.size >= MAX_SNAPSHOT_FRAMES) limits.add("frame_limit");
+    if (limits.has("frame_limit") && !frame.documentId) continue;
+    if (frame.documentId && (remainingNodes <= 0 || remainingText <= 0 || limits.has("frame_limit"))) {
+      readMore = continueAt(frame, readLayer);
       break layers;
     }
     await requireCurrentSnapshotCapture(ownedTab, capture);
@@ -428,12 +483,17 @@ export async function readStructuredSnapshotForCapture(payload, ownedTab, captur
       });
       continue;
     }
-    capture.localSnapshotKeys.add(JSON.stringify([frame.frameId, local.snapshotId]));
+    if (local.deferred) {
+      await requireCurrentSnapshotCapture(ownedTab, capture);
+      if (remainingNodes === maxNodes && remainingText === maxTextChars) {
+        throw new ProtocolError("read_budget_too_small", local.deferred);
+      }
+      limits.add(local.limit);
+      readMore = continueAt(frame, readLayer);
+      break layers;
+    }
     await requireCurrentSnapshotCapture(ownedTab, capture);
     const nodes = Array.isArray(local.nodes) ? local.nodes : [];
-    const text = String(local.summary?.text ?? "").slice(0, remainingText);
-    remainingNodes -= nodes.length;
-    remainingText -= text.length;
     if (frame.frameId === 0 && readLayer === "content") topSnapshot = local;
     if (frame.frameId === 0 && local.url !== topSnapshot?.url) pageMoved = true;
     if (restarted) {
@@ -443,11 +503,9 @@ export async function readStructuredSnapshotForCapture(payload, ownedTab, captur
       cursorLayer = "content";
       find = finding = payload.find;
     }
-    if (identityOnly && !restarted) {
-      remainingNodes += nodes.length; remainingText += text.length;
-      continue;
-    }
-    // An identity-only top capture above cannot consume the pending search.
+    if (identityOnly && !restarted) continue;
+    remainingNodes -= nodes.length;
+    remainingText -= local.spent.chars;
     if (local.reading?.find?.matched === true) finding = undefined;
     localSnapshots.push({ frame, local, readLayer });
     recordFrame({
@@ -468,111 +526,23 @@ export async function readStructuredSnapshotForCapture(payload, ownedTab, captur
     }
   }
 
-  const frames = [...recorded.values()];
-  const snapshotId = crypto.randomUUID();
-  const nodes = [];
-  const routes = new Map();
-  const truncationReasons = [];
-  for (const { frame, local, readLayer } of localSnapshots) {
-    const localToGlobal = new Map();
-    for (const localNode of local.nodes ?? []) {
-      const globalNodeId = `n${routes.size + 1}`;
-      localToGlobal.set(localNode.nodeId, globalNodeId);
-      routes.set(globalNodeId, {
-        frameId: frame.frameId,
-        documentId: frame.documentId,
-        localSnapshotId: local.snapshotId,
-        localNodeId: localNode.nodeId,
-      });
-    }
-    for (const localNode of local.nodes ?? []) {
-      const globalNodeId = localToGlobal.get(localNode.nodeId);
-      nodes.push({
-        ...localNode,
-        nodeId: globalNodeId,
-        addressFragment: frameAddressFragment(frame.frameId, localNode.addressFragment),
-        ...(typeof localNode.elementPath === "string" && localNode.elementPath
-          ? { elementPath: `frame/${frame.frameId}/${localNode.elementPath}` } : {}),
-        inlineText: (localNode.inlineText ?? []).map(part => ({ ...part,
-          ...(part.elementPath ? { elementPath: `frame/${frame.frameId}/${part.elementPath}` } : {}) })),
-        ...(localNode.more ? { more: { ...localNode.more, tabId: ownedTab.tabId, documentId, readLayer, url: topSnapshot.url,
-          frameURL: local.url, frameId: frame.frameId, frameDocumentId: frame.documentId } } : {}),
-        parentNodeId: localToGlobal.get(localNode.parentNodeId) ?? null,
-        frameId: frame.frameId,
-        frameDocumentId: frame.documentId,
-        ...(frame.frameId ? { frameOrigin: local.frame?.origin } : {}),
-      });
-    }
-    for (const reason of local.summary?.truncationReasons ?? []) truncationReasons.push(reason);
-  }
-  if (truncationReasonsForFrames) truncationReasons.push("frame_limit");
-  if (frames.some((frame) => frame.error)) truncationReasons.push("frame_unavailable");
-  if (remainingNodes <= 0) truncationReasons.push("node_limit");
-  if (remainingText <= 0) truncationReasons.push("text_limit");
-  const joinedSummary = nodes.filter(node => !node.inlineProof).map(node => node.text || node.name).filter(Boolean).join("\n");
-  if (joinedSummary.length > maxTextChars) truncationReasons.push("text_limit");
-  const summaryText = joinedSummary.slice(0, maxTextChars);
-  const { frame: _topFrameMetadata, spent: _spent, ...topPage } = topSnapshot;
-  const result = boundSnapshotForTransport({
-    ...topPage,
-    access: topPage.access ?? (summaryText.length < 600 ? localSnapshots.find(({ local }) => local.access)?.local.access : null) ?? null,
-    snapshotId,
-    documentId,
-    reading: {
-      scope: payload.scope ?? "page",
-      arrival: topSnapshot.reading.arrival,
-      mainContentAvailable: localSnapshots.some(({ local }) => local.reading?.mainContentAvailable === true),
-      sections: [...new Set(localSnapshots.flatMap(({ local }) => local.reading?.sections ?? []))],
-      maxNodes,
-      maxTextChars,
-      transportByteLimit: MAX_SNAPSHOT_RESULT_BYTES,
-      cursor: payload.readCursor ?? null,
-      ...(find ? { find: {
-        text: find,
-        matched: localSnapshots.some(({ local }) => local.reading?.find?.matched === true),
-        walkLimited: localSnapshots.some(({ local }) => local.reading?.find?.walkLimited === true),
-      } } : {}),
-      ...(answers.length ? { waited: answers.every(Boolean) } : {}),
-      fromViewport: true,
-      pageMoved: pageMoved || localSnapshots.some(({ local }) => local.reading?.pageMoved === true),
-      viewportObservationId: localSnapshots.find(({ frame }) => frame.frameId === cursorFrame)?.local.reading?.viewportObservationId ?? null,
-      ...(payload.readCursor?.viewportObservationId ? {
-        viewportChanged: localSnapshots.find(({ frame }) => frame.frameId === cursorFrame)?.local.reading?.viewportChanged ?? null,
-      } : {}),
-    },
-    nodes,
-    readMore: readMore ? { ...readMore, tabId: ownedTab.tabId, documentId } : null,
-    frames,
-    summary: {
-      text: summaryText,
-      nodeCount: nodes.length,
-      truncated: truncationReasons.length > 0 || frames.some((frame) => !frame.accessible),
-      truncationReasons: [...new Set(truncationReasons)],
-      gaps: [...frames.filter(frame => frame.error).map(frame => ({ frameId: frame.frameId, url: frame.url, ...frame.error })),
-        ...localSnapshots.flatMap(({ frame, local }) => {
-          const gaps = local.summary?.gaps;
-          const unidentified = evidence => ({ frameId: frame.frameId, url: frame.url, evidence });
-          if (!Array.isArray(gaps)) return [unidentified(gaps)];
-          return gaps.map(gap => gap && typeof gap === "object" && !Array.isArray(gap)
-            ? { ...gap, frameId: frame.frameId, url: frame.url } : unidentified(gap));
-        })],
-    },
-  }, routes, MAX_SNAPSHOT_RESULT_BYTES);
+  if (remainingNodes <= 0) limits.add("node_limit");
+  if (remainingText <= 0) limits.add("text_limit");
+  const { result, routes } = assemblePage({
+    tabId: ownedTab.tabId, documentId, payload, topSnapshot, localSnapshots, frames: [...recorded.values()],
+    maxNodes, maxTextChars, limits, find, cursorFrame, answers, pageMoved, readMore,
+  });
   await requireCurrentSnapshotCapture(ownedTab, capture);
   return publishCurrentSnapshotCapture(ownedTab, capture, () => {
     result.reading.pageMoved ||= snapshotCaptureMoved(capture);
-    // A moved page is readable evidence, but an invalidated node is still no
-    // authority to act. Mutation notices before route publication count too.
-    for (const [id, route] of [...routes]) {
-      const key = JSON.stringify([route.frameId, route.localSnapshotId]);
-      if (capture.invalidatedFrameIds.has(route.frameId) || capture.invalidationOverflow || (capture.invalidatedSnapshotKeys.has(key)
-        && !capture.retainedNavigationNodes?.get(key)?.includes(route.localNodeId))) routes.delete(id);
+    for (const [id, route] of routes) {
+      if (capture.invalidatedFrameIds.has(route.frameId)) routes.delete(id);
     }
-    snapshotRoutes.set(snapshotId, {
+    snapshotRoutes.set(result.snapshotId, {
       tabId: ownedTab.tabId,
       userSequence: ownedTab.userSequence,
       passive: capture.passive === true,
-      routes,
+      captureId: capture.id, embeddingChains: capture.embeddingChains, routes,
     });
     return result;
   });
@@ -687,30 +657,6 @@ export function invalidateSubframeSnapshots(tabId, frameId) {
     if (snapshot.tabId !== tabId) continue;
     for (const [nodeId, route] of [...snapshot.routes]) {
       if (route.frameId === frameId || capture?.invalidatedFrameIds.has(route.frameId)) snapshot.routes.delete(nodeId);
-    }
-  }
-}
-
-export function invalidateFrameSnapshots(tabId, frameId, localSnapshotIds, retainedNavigationNodes) {
-  const invalidated = new Set(Array.isArray(localSnapshotIds) ? localSnapshotIds : []);
-  const capture = activeSnapshotReads.get(tabId);
-  if (capture) {
-    for (const id of invalidated) {
-      if (capture.invalidatedSnapshotKeys.size >= MAX_SNAPSHOT_FRAMES * 2) {
-        capture.invalidationOverflow = true;
-        break;
-      }
-      capture.invalidatedSnapshotKeys.add(JSON.stringify([frameId, id]));
-      capture.retainedNavigationNodes ??= new Map();
-      capture.retainedNavigationNodes.set(JSON.stringify([frameId, id]), retainedNavigationNodes?.[id] ?? []);
-    }
-  }
-  for (const snapshot of snapshotRoutes.values()) {
-    if (snapshot.tabId !== tabId) continue;
-    for (const [nodeId, route] of snapshot.routes) {
-      if (route.frameId !== frameId || !invalidated.has(route.localSnapshotId)) continue;
-      const allowed = retainedNavigationNodes?.[route.localSnapshotId];
-      if (!Array.isArray(allowed) || !allowed.includes(route.localNodeId)) snapshot.routes.delete(nodeId);
     }
   }
 }

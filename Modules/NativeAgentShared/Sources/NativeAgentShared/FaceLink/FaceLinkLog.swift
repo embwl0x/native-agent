@@ -142,11 +142,11 @@ private actor FaceLogWriter {
     }
 
     private func keepPrevious() -> String? {
-        if unlink(previous.path) != 0 {
+        if unsafe unlink(previous.path) != 0 {
             let code = errno
             if code != ENOENT { return "remove \(previous.lastPathComponent) POSIX \(code)" }
         }
-        guard copyfile(url.path, previous.path, nil, copyfile_flags_t(COPYFILE_CLONE_FORCE)) == 0 else {
+        guard unsafe copyfile(url.path, previous.path, nil, copyfile_flags_t(COPYFILE_CLONE_FORCE)) == 0 else {
             let code = errno
             return "copy to \(previous.lastPathComponent) POSIX \(code)"
         }
@@ -252,6 +252,7 @@ extension FaceLinkLog {
         case .contextReceipt: "contextReceipt"
         case .macControl: "macControl"
         case .voice: "voice"
+        case .readAloud: "readAloud"
         case .unsentSpeech: "unsentSpeech"
         case .microphone: "microphone"
         }

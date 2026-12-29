@@ -1,6 +1,7 @@
 import DeskCore
 import Foundation
 import NativeAgentCore
+import NativeAgentShared
 // Blueprint: | `Counted.swift` | `Counted`: one open thing someone is counting on, read from its owner (a plan of the user's, a step that waits for news, a question or a stance of the agent's own): its words, what would end it, who has the move, by when and since when |
 
 package struct Counted: Sendable {
@@ -8,10 +9,11 @@ package struct Counted: Sendable {
         case plan(MemoryPlan)
         case step(MyQueue.Entry, topic: String)
         case question(care: UUID, id: UUID)
-        case stance(care: UUID)
+        case stance(care: UUID, view: CognitiveCare.Stance)
     }
 
     package let owner: Owner
+    package let key: String
     package let words: String
     package let ends: String
     package let move: String?
@@ -28,14 +30,13 @@ package struct Counted: Sendable {
 
     init(owner: Owner, words: String, ends: String, move: String? = nil, by: Date? = nil, since: Date? = nil) {
         (self.owner, self.words, self.ends, self.move, self.by, self.since) = (owner, words, ends, move, by, since)
-    }
-
-    package var key: String {
-        switch owner {
+        key = switch owner {
         case .plan(let plan): "plan:" + plan.id
         case .step(let entry, _): "step:" + entry.item.handle
         case .question(_, let id): "question:" + id.uuidString
-        case .stance(let care): "stance:" + care.uuidString
+        case .stance(let care, let view):
+            "stance:" + care.uuidString + ":" + StableHash.sha256UUID(utf8: [view.text, view.because, view.wouldChangeMind]
+                .map { "\($0.utf8.count):\($0)" }.joined()).uuidString
         }
     }
 
@@ -43,8 +44,10 @@ package struct Counted: Sendable {
         func parts(_ name: String) -> Set<String> {
             Set(name.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: nil).split { !$0.isLetter && !$0.isNumber }.map(String.init))
         }
+        let from = parts(String(sender.prefix { $0 != "<" }))
+        if case .step(_, let topic) = owner { return !from.isEmpty && from.isSubset(of: parts(topic)) }
         guard let move, move.lowercased() != "user" else { return false }
-        let named = parts(move), from = parts(String(sender.prefix { $0 != "<" }))
+        let named = parts(move)
         return !named.isEmpty && !from.isEmpty && (named.isSubset(of: from) || from.isSubset(of: named))
     }
 }

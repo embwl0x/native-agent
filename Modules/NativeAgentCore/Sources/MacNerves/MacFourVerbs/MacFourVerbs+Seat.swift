@@ -32,6 +32,9 @@ extension MacFourVerbs {
             guard let undrawn else { return reply }
             return .init(ok: reply.ok, text: reply.text + "\n" + undrawn, detail: reply.detail)
         } catch let refusal as MacAppActRefusal { return .init(ok: false, text: refusal.message, detail: refusal.fields) }
+        catch let taken as MacWindowHolder.Taken {
+            return .init(ok: false, text: taken.localizedDescription, detail: ["error": .string("window_in_use"), "effects": .string("none")])
+        }
         catch {
             return .init(ok: false, text: error.localizedDescription,
                          detail: ["error": .string("window_out_of_reach"), "effects": .string("none")])

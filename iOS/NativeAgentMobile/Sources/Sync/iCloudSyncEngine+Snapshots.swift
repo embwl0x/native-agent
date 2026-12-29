@@ -109,15 +109,11 @@ extension iCloudSyncEngine {
         defer { finishSnapshotRefresh(lifecycle: lifecycle) }
         var refreshed = false
         var publishedApprovals = false
-        var overview: SnapshotReading<WorkOverview> = (nil, nil)
         var layout: SnapshotReading<SurfaceLayoutAvailability> = (nil, nil)
         _ = await snapshotRead.read({ () async -> LightweightSnapshotBundle in
             await approvalsRead.read({ () async -> LightweightSnapshotBundle in
-                async let latestOverview: SnapshotReading<WorkOverview> = Self.loadSnapshot(
-                    named: "work_overview.json", in: snapshotDir)
                 let bundle = await loadLightweightSnapshots(snapshotDir: snapshotDir, lifecycle: lifecycle)
                 _ = await refreshTelegramSnapshot()
-                overview = await latestOverview
                 await refreshWorkActivitySnapshot()
                 layout = await Self.loadSnapshot(named: "ui_layout.json", in: snapshotDir)
                 return bundle
@@ -131,7 +127,6 @@ extension iCloudSyncEngine {
             })
         }, publish: { bundle in
             guard lifecycle == lifecycleGeneration, !Task.isCancelled else { return }
-            applyWorkOverview(acceptSnapshot(overview, named: "work_overview.json"))
             if let accepted = acceptSnapshot(layout, named: "ui_layout.json") {
                 if accepted.value != nil || surfaceLayout?.value == nil { surfaceLayout = accepted }
                 if let failure = accepted.failure {
@@ -166,8 +161,14 @@ extension iCloudSyncEngine {
         }
     }
 
-    func refreshSnapshotStaleness() async {
-        _ = await refreshFile("snapshot_staleness.json", owner: stalenessRead) { (markers: [String: String]?) in
+    func inboxSnapshotIsCurrent(_ group: NAMobileSnapshotGroup, checked: Set<String>) -> Bool {
+        checked.contains(NAMobileSnapshotGroup.core.statusKey) && checked.contains(group.statusKey)
+            && staleSnapshotGroups[group == .activity ? "inbox" : "approvals"] == nil
+    }
+
+    @discardableResult
+    func refreshSnapshotStaleness() async -> Bool {
+        await refreshFile("snapshot_staleness.json", owner: stalenessRead) { (markers: [String: String]?) in
             guard let markers else { return false }
             staleSnapshotGroups = NAMobileSnapshotGroup.stalenessMessages(markers)
             return true
@@ -179,21 +180,17 @@ extension iCloudSyncEngine {
         guard let snapshotDir else { return nil }
         let lifecycle = lifecycleGeneration
         let filename = "approvals.json"
-        let read = await approvalsRead.read({
-            async let latestOverview: SnapshotReading<WorkOverview> = Self.loadSnapshot(
-                named: "work_overview.json", in: snapshotDir)
-            let latest: SnapshotReading<MacSnapshotRead<[ApprovalRequest]>> = await Self.loadSnapshot(named: filename, in: snapshotDir)
-            return (latest: latest, overview: await latestOverview)
+        let read = await approvalsRead.read({ () async -> SnapshotReading<MacSnapshotRead<[ApprovalRequest]>> in
+            await Self.loadSnapshot(named: filename, in: snapshotDir)
         }, publish: { read in
             guard lifecycle == lifecycleGeneration, !Task.isCancelled else { return }
-            applyWorkOverview(acceptSnapshot(read.overview, named: "work_overview.json"))
-            if let latest = acceptSnapshot(read.latest, named: filename) {
+            if let latest = acceptSnapshot(read, named: filename) {
                 approvalsSnapshotLoaded = true
                 approvals = orderedSnapshot(latest, file: filename, current: approvals)
                 noteRefreshSucceeded()
             }
         })
-        guard lifecycle == lifecycleGeneration, !Task.isCancelled, let latest = read.latest.value,
+        guard lifecycle == lifecycleGeneration, !Task.isCancelled, let latest = read.value,
               latest.revision >= (snapshotReadRevisions[filename] ?? 0) else { return nil }
         return latest.value
     }
@@ -222,11 +219,15 @@ extension iCloudSyncEngine {
     }
 
     @discardableResult
-    func refreshPages() async -> Bool {
+    func refreshPages(checking page: String? = nil) async -> Bool {
         let read = await iCloudBridge.shared.readConversation(toTheEnd: true)
         await faces.settled()
         guard case .success = read else { return false }
-        return !faces.keys.isEmpty
+        if let page, !faces.checked(page) {
+            faces.take([ZoneName.page(page)])
+            await faces.settled()
+        }
+        return page.map { faces.checked($0) } ?? !faces.keys.isEmpty
     }
 
     func refreshCatalogSnapshot() async -> Bool {
@@ -265,20 +266,20 @@ extension iCloudSyncEngine {
     }
 
     @discardableResult
-    func refreshDeskSnapshot() async -> Bool {
+    func refreshDeskSnapshot(loadingCache: Bool = false) async -> Bool {
         await refreshFile("work_overview.json", owner: deskRead) { (overview: WorkOverview?) in
             guard let overview else {
-                syncError = snapshotHealth.damageSentence() ?? "Desk is still syncing from the Mac. Try again in a moment."
+                if !loadingCache { syncError = snapshotHealth.damageSentence() ?? "Desk is still syncing from the Mac. Try again in a moment." }
                 return false
             }
             applyWorkOverview(overview)
-            noteRefreshSucceeded()
+            if !loadingCache { noteRefreshSucceeded() }
             return true
         }
     }
 
-    func applyWorkOverview(_ overview: WorkOverview?) {
-        guard let overview, let incoming = NativeTimestampFormat.parseOptionalISO8601FractionalFirst(overview.capturedAt) else { return }
+    private func applyWorkOverview(_ overview: WorkOverview) {
+        guard let incoming = NativeTimestampFormat.parseOptionalISO8601FractionalFirst(overview.capturedAt) else { return }
         if let current = workOverview.flatMap({ NativeTimestampFormat.parseOptionalISO8601FractionalFirst($0.capturedAt) }), incoming <= current {
             if incoming < current {
                 NSLog("[iCloudSync] work overview refused older capturedAt=%@", overview.capturedAt)
@@ -308,28 +309,17 @@ extension iCloudSyncEngine {
 
     @discardableResult
     func refreshInboxSnapshot(recovery: DeviceSyncRecovery = .init()) async -> Bool {
-        guard let snapshotDir else { return false }
-        let lifecycle = lifecycleGeneration
-        var refreshed = false
-        _ = await inboxRead.read({
-            async let latestOverview: SnapshotReading<WorkOverview> = Self.loadSnapshot(
-                named: "work_overview.json", in: snapshotDir)
-            let latest: SnapshotReading<MacSnapshotRead<[InboxItemRecord]>> = await Self.loadSnapshot(named: "inbox.json", in: snapshotDir)
-            return (latest: latest, overview: await latestOverview)
-        }, publish: { read in
-            guard lifecycle == lifecycleGeneration, !Task.isCancelled else { return }
-            applyWorkOverview(acceptSnapshot(read.overview, named: "work_overview.json"))
-            if let latest = acceptSnapshot(read.latest, named: "inbox.json") {
-                inboxSnapshotLoaded = true
-                inboxItems = orderedSnapshot(latest, file: "inbox.json", current: inboxItems)
-                noteRefreshSucceeded()
-                recovery.didApplyData?()
-                refreshed = true
-            } else {
+        await refreshFile("inbox.json", owner: inboxRead) { (latest: MacSnapshotRead<[InboxItemRecord]>?) in
+            guard let latest else {
                 syncError = snapshotHealth.damageSentence() ?? "Inbox snapshot is still downloading from iCloud. Try again in a moment."
+                return false
             }
-        })
-        return refreshed
+            inboxSnapshotLoaded = true
+            inboxItems = orderedSnapshot(latest, file: "inbox.json", current: inboxItems)
+            noteRefreshSucceeded()
+            recovery.didApplyData?()
+            return true
+        }
     }
 
     private func adoptLightweightSnapshot(_ bundle: LightweightSnapshotBundle) {

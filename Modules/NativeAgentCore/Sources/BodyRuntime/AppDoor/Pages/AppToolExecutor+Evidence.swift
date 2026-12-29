@@ -10,29 +10,28 @@ extension AppToolExecutor {
     static func selectedEvidence(_ selection: JSONValue, surface: String, turn: Turn) throws -> [MakeStudio.Evidence] {
         guard let names = selection.arrayValue, !names.isEmpty, turn.abilityID == nil,
               let held = ScriptObservations.current(turn)?.available(turn: turn, surface: surface) else {
-            throw MakeStudio.Refusal(reason: "invalid_evidence", message: """
-                I need the reads this rests on, made by a script this turn: each answer's dispatch_receipt_id, or its name in reads. Nothing was added.
-                """)
+            throw ToolFailureError("Which reads? Give their checked keys or dispatch_receipt_id from this turn.",
+                argumentPath: "args.checked", effects: .none, code: "invalid_evidence")
         }
         return try names.enumerated().map { index, name in
             let parts = name.stringValue?.split(separator: "#", omittingEmptySubsequences: false) ?? []
             let row = parts.count == 2 ? Int(parts[1]) : nil
-            guard let first = parts.first, parts.count == 1 || row != nil,
-                  let read = held[String(first)] ?? held.values.first(where: { $0.receipt == String(first) }), !read.masked,
+            let key = parts.first.map(String.init) ?? ""
+            let matches = held[key].map { [$0] } ?? held.values.filter { $0.receipt == key }
+            guard !key.isEmpty, parts.count == 1 || (parts.count == 2 && row != nil),
+                  matches.count == 1, let read = matches.first, !read.masked,
                   let call = read.source.objectValue, let fields = read.value.objectValue,
                   let coverage = read.stamp.objectValue?["coverage"]?.stringValue,
                   let (reference, _) = try MakeStudio.Evidence.reading(call, answer: fields, row: row, coverage: coverage) else {
-                throw MakeStudio.Refusal(reason: "invalid_evidence", message: """
-                    I couldn't pin checked[\(index)]. Give the dispatch_receipt_id of a chat.message or files.read text a script read this turn, \
-                    or of trace.receipts or make.read evidence with #row (from 0). I can't use a masked or expired read. Nothing was added.
-                    """)
+                throw ToolFailureError("Which read for checked[\(index)]? Copy its checked key from this turn, including #row for a list. "
+                    + "I can’t use a masked or expired read.", argumentPath: "args.checked[\(index)]", effects: .none, code: "invalid_evidence")
             }
             return reference
         }
     }
 
     @concurrent static func readEvidence(_ address: String, input: [String: JSONValue], studio: MakeStudio,
-                                         turn: Turn, execution: AppActionExecution) async -> JSONValue {
+                                         surface: String, turn: Turn, execution: AppActionExecution) async -> JSONValue {
         let parts = address.split(separator: "@", omittingEmptySubsequences: false)
         let from = input["from"]?.integerValue.map { Int(clamping: $0) } ?? 0
         guard parts.count == 2, let number = Int(parts[1]), number > 0, MakeStudio.isRef(String(parts[0])), from >= 0,
@@ -52,7 +51,8 @@ extension AppToolExecutor {
         } catch { return failure("make_unreadable", error.localizedDescription) }
         guard from <= refs.count else { return failure("invalid_input", "This set has only \(refs.count) rows.") }
         let code = turn.reach.isCode
-        let reader = turn.with(\.reach, .code(room: Reach.script))
+        let check = code ? nil : ScriptObservations.checking("make.read", args: .object(["evidence": .string(address)]), turn: turn, surface: surface)
+        let reader = turn.unseeing.with(\.reach, .code(room: Reach.script))
         var rows: [JSONValue] = [], spent = 0
         var reading = execution
         reading.handsBack = true
@@ -83,15 +83,13 @@ extension AppToolExecutor {
                     row["state"] = .string(ref.state(comparedWith: now))
                     row["coverage"] = .string(ref.coverage)
                     if now.coverage != ref.coverage { row["now"] = .string(now.coverage) }
-                    if code {
-                        row["value"] = current
-                        row["action"] = .string(action)
-                        row["args"] = .object(now.call.args)
-                    }
+                    row["value"] = current
+                    row["action"] = .string(action)
+                    row["args"] = .object(now.call.args)
                 }
                 let size = try JSONValue.object(row).serializedData(pretty: false).count + 1
-                if code, size > turn.reach.room - spent {
-                    if rows.isEmpty { return failure("evidence_too_large", "The checked window at row \(index) exceeds this script's room.") }
+                if size > (code ? turn.reach.room : Reach.held) - spent {
+                    if rows.isEmpty { return failure("evidence_too_large", "The checked window at row \(index) exceeds the room for this read.") }
                     break
                 }
                 spent += size
@@ -102,9 +100,26 @@ extension AppToolExecutor {
             rows.append(.object(row))
         }
         if Task.isCancelled { return failure("cancelled", "I stopped checking the sources.") }
+        if code, let caller = turn.wordsRead {
+            for row in rows {
+                guard let fields = row.objectValue, let value = fields["value"] else { continue }
+                let words = caller.call()
+                let names = CallWords(tool: "app", input: fields, turn: turn).take(value, into: words)
+                _ = words.close(naming: names)
+            }
+        }
         let end = from + rows.count
         var answer: [String: JSONValue] = ["status": .string("ok"), "evidence": .array(rows), "total": .int(Int64(refs.count))]
         if end < refs.count { answer["next_from"] = .int(Int64(end)) }
+        if !code {
+            if let id = turn.act {
+                let receipt = answer.merging(["dispatch_receipt_id": .string(id)]) { own, _ in own }
+                answer["checked"] = check?(.object(receipt))
+            }
+            answer["evidence"] = .array(rows.map { row in
+                .object((row.objectValue ?? [:]).filter { !["action", "args", "value"].contains($0.key) })
+            })
+        }
         return .object(answer)
     }
 }

@@ -9,7 +9,7 @@ let connectorGrepMaxResults = 50
 
 extension FileSystemActions {
 
-    static func grep(_ input: [String: JSONValue], _ ctx: ConnectorActionContext) -> JSONValue {
+    static func grep(_ input: [String: JSONValue], _ ctx: ConnectorActionContext) async -> JSONValue {
         let pattern = input["pattern"]?.stringValue ?? ""
         if pattern.isEmpty { return errResult("pattern is required", code: "bad_input") }
         let rawMr = input["max_results"]
@@ -41,7 +41,7 @@ extension FileSystemActions {
             fileDisplayPath: &fileDisplayPath) {
             return refusal
         }
-        return runVerifiedGrep(pattern: pattern, caseSensitive: caseSensitive, sliceCount: maxResults, searchPath: searchPath,
+        return await runVerifiedGrep(pattern: pattern, caseSensitive: caseSensitive, sliceCount: maxResults, searchPath: searchPath,
             searchTarget: searchTarget, spawnDirectory: spawnDirectory, fileDisplayPath: fileDisplayPath,
             cwdFD: cwdFD, searchFD: searchFD, inheritedChildDescriptor: inheritedChildDescriptor, ctx: ctx)
     }
@@ -109,7 +109,7 @@ extension FileSystemActions {
 
     private static func runVerifiedGrep(pattern: String, caseSensitive: Bool, sliceCount: Int, searchPath: URL, searchTarget: String,
         spawnDirectory: URL?, fileDisplayPath: String?, cwdFD: Int32, searchFD: Int32, inheritedChildDescriptor: Int32,
-        ctx: ConnectorActionContext) -> JSONValue {
+        ctx: ConnectorActionContext) async -> JSONValue {
         let launch = "/usr/bin/grep"
         guard FileManager.default.isExecutableFile(atPath: launch) else {
             return errResult(
@@ -143,25 +143,45 @@ extension FileSystemActions {
             return grepAnswer([], observed: 0, documents: DocumentScope(first: searchPath, count: 1), pattern: pattern, sliceCount: sliceCount,
                               searchPath: searchPath, captureLimit: captureLimit, searchDeadline: searchDeadline, ctx: ctx)
         }
-        let run = runProcess(
+        guard !Task.isCancelled else { return errResult(stoppedSearch.message, code: stoppedSearch.code) }
+        let deadline = ProcessInfo.processInfo.systemUptime + searchDeadline
+        let run = await runProcess(
             launch, args, cwdDescriptor: cwdFD,
             inheritDescriptor: searchFD >= 0
                 ? (source: searchFD, target: inheritedChildDescriptor) : nil,
-            timeout: searchDeadline, environment: environment, captureByteLimit: captureLimit, captureAsBytes: true
+            deadline: deadline, environment: environment, captureByteLimit: captureLimit, captureAsBytes: true
         )
-        let documents = fileDisplayPath == nil
-            ? documentScope(searchPath, excluding: exclusions, cwd: cwdFD, environment: environment, deadline: searchDeadline, ctx: ctx)
-            : DocumentScope(files: 1)
-        return grepReceipt(run, documents: documents, pattern: pattern, sliceCount: sliceCount, searchPath: searchPath, searchTarget: searchTarget,
-            spawnDirectory: spawnDirectory, fileDisplayPath: fileDisplayPath, captureLimit: captureLimit, searchDeadline: searchDeadline, ctx: ctx)
+        return await grepReceipt(run, pattern: pattern, sliceCount: sliceCount, searchPath: searchPath, searchTarget: searchTarget,
+            spawnDirectory: spawnDirectory, fileDisplayPath: fileDisplayPath, captureLimit: captureLimit, searchDeadline: searchDeadline, ctx: ctx) {
+            await documentScope(searchPath, excluding: exclusions, cwd: cwdFD, environment: environment, deadline: deadline, ctx: ctx)
+        }
     }
 
-    private static func grepReceipt(_ run: FileSystemProcessRunResult, documents: DocumentScope, pattern: String, sliceCount: Int, searchPath: URL, searchTarget: String,
-        spawnDirectory: URL?, fileDisplayPath: String?, captureLimit: Int, searchDeadline: TimeInterval, ctx: ConnectorActionContext) -> JSONValue {
-        if !run.launched { return errResult("Could not start /usr/bin/grep: \(run.stderr)", code: "grep_error") }
+    private static func grepReceipt(_ run: FileSystemProcessRunResult, pattern: String, sliceCount: Int, searchPath: URL, searchTarget: String,
+        spawnDirectory: URL?, fileDisplayPath: String?, captureLimit: Int, searchDeadline: TimeInterval, ctx: ConnectorActionContext,
+        listDocuments: () async -> DocumentScope) async -> JSONValue {
+        if !run.launched {
+            if Task.isCancelled { return errResult(stoppedSearch.message, code: stoppedSearch.code) }
+            if run.timedOut { return errResult(run.stderr, code: "grep_error") }
+            return errResult("Could not start /usr/bin/grep: \(run.stderr)", code: "grep_error")
+        }
         guard let raw = run.rawOutput else {
             return errResult("Search capture did not return its requested bytes; search coverage is unknown.", code: "grep_error")
         }
+        let failure: String? = switch run.termination {
+        case _ where run.timedOut: nil
+        case .exited(0)?: nil
+        case .exited(1)? where raw.stderr.isEmpty: nil
+        case .exited(let status)?: "grep exited with status \(status). Search coverage is incomplete."
+        case .signaled(let signal)?: "grep stopped on signal \(signal). Search coverage is incomplete."
+        case nil: "grep's exit could not be verified. Search coverage is unknown."
+        }
+        let failed = failure != nil || run.captureReadFailed
+        let documents: DocumentScope
+        if fileDisplayPath != nil { documents = DocumentScope(files: 1) }
+        else if !run.timedOut, !failed, !Task.isCancelled {
+            documents = await listDocuments()
+        } else { documents = DocumentScope(complete: false) }
         var gaps: [JSONValue] = []
         var gapCount = 0
         func gap(_ fields: [String: JSONValue]) {
@@ -241,21 +261,13 @@ extension FileSystemActions {
             gap(["code": .string("search_diagnostic_capture_cut"),
                  "message": .string("Search diagnostic capture was capped; further path failures may be unavailable.")])
         }
-        if run.timedOut {
+        if run.timedOut || documents.timedOut {
             gap(["code": .string("search_timed_out"),
                  "deadline_seconds": .int(Int64(searchDeadline)),
                  "message": .string("""
                      Search reached its \(Int(searchDeadline))-second deadline; these are only the matches captured before it stopped. Narrow the \
                      path or pattern; no matches does not establish absence.
                      """)])
-        }
-        let failure: String? = switch run.termination {
-        case _ where run.timedOut: nil
-        case .exited(0)?: nil
-        case .exited(1)? where raw.stderr.isEmpty: nil
-        case .exited(let status)?: "grep exited with status \(status). Search coverage is incomplete."
-        case .signaled(let signal)?: "grep stopped on signal \(signal). Search coverage is incomplete."
-        case nil: "grep's exit could not be verified. Search coverage is unknown."
         }
         if let failure {
             if raw.stdout.isEmpty && !hasPathDiagnostic {
@@ -270,7 +282,7 @@ extension FileSystemActions {
         }
         return grepAnswer(lines, observed: observed, documents: documents, pattern: pattern, sliceCount: sliceCount,
                           searchPath: searchPath, captureLimit: captureLimit, searchDeadline: searchDeadline, ctx: ctx,
-                          gaps: gaps, gapCount: gapCount, timedOut: run.timedOut, failed: failure != nil, cut: run.stdoutTruncated)
+                          gaps: gaps, gapCount: gapCount, timedOut: run.timedOut || documents.timedOut, failed: failed, cut: run.stdoutTruncated)
     }
 
     private static func grepAnswer(_ lines: [String], observed: Int, documents: DocumentScope, pattern: String, sliceCount: Int,
@@ -331,10 +343,11 @@ extension FileSystemActions {
         var count = 0
         var files = 0
         var complete = true
+        var timedOut = false
     }
 
     private static func documentScope(_ path: URL, excluding rules: [Exclusion], cwd: Int32,
-                                      environment: [String: String], deadline: TimeInterval, ctx: ConnectorActionContext) -> DocumentScope {
+                                      environment: [String: String], deadline: TimeInterval, ctx: ConnectorActionContext) async -> DocumentScope {
         let kinds = MacDocumentRead.documentKinds
         var args = ["-P", "."]
         for rule in rules {
@@ -343,11 +356,12 @@ extension FileSystemActions {
             args += ["-name", rule.name, "-prune", "-o"]
         }
         args += ["-type", "f", "-print0"]
-        let listing = runProcess("/usr/bin/find", args, cwdDescriptor: cwd, timeout: deadline, environment: environment,
+        guard !Task.isCancelled else { return DocumentScope(complete: false) }
+        let listing = await runProcess("/usr/bin/find", args, cwdDescriptor: cwd, deadline: deadline, environment: environment,
                                  captureByteLimit: 33_554_432, captureAsBytes: true)
-        guard let raw = listing.rawOutput else { return DocumentScope(complete: false) }
+        guard let raw = listing.rawOutput else { return DocumentScope(complete: false, timedOut: listing.timedOut) }
         var scope = DocumentScope(complete: listing.launched && listing.status == 0 && !listing.timedOut && !listing.stdoutTruncated
-            && !listing.captureReadFailed && raw.stderr.isEmpty && !listing.stderrTruncated)
+            && !listing.captureReadFailed && raw.stderr.isEmpty && !listing.stderrTruncated, timedOut: listing.timedOut)
         var bytes = raw.stdout[...]
         while let end = bytes.firstIndex(of: 0) {
             defer { bytes = bytes[bytes.index(after: end)...] }
@@ -441,7 +455,7 @@ extension FileSystemActions {
                 guard later.hasPrefix("!") else { return false }
                 let name = String(later.dropFirst()).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
                 if name.contains(where: { "*?[\\".contains($0) }) { return true }
-                return fnmatch(pattern, (name as NSString).lastPathComponent, 0) == 0
+                return unsafe fnmatch(pattern, (name as NSString).lastPathComponent, 0) == 0
             }
             guard !mayReinclude else { continue }
             arguments.append(Exclusion(name: pattern, directoryOnly: directoryOnly))

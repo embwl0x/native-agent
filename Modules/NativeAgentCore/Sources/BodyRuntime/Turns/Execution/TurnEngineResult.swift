@@ -22,15 +22,19 @@ public struct TurnEngineResult: Sendable {
         case incomplete
         case completionUnreported = "completion_unreported"
 
-        public var state: TerminalState {
+        private var verdict: (state: TerminalState, kind: String) {
             switch self {
-            case .replyCompleted: return .completed
-            case .approvalRequired, .interactionRequired, .providerRequired: return .waiting
-            case .cancelled: return .stopped
-            case .providerInterrupted, .incomplete, .completionUnreported: return .interrupted
-            case .providerFailed, .executionFailed: return .failed
+            case .replyCompleted: (.completed, "turn.terminal")
+            case .approvalRequired, .interactionRequired: (.waiting, "turn.terminal")
+            case .cancelled: (.stopped, "turn.cancelled")
+            case .incomplete, .completionUnreported: (.interrupted, "turn.terminal")
+            case .providerInterrupted: (.interrupted, "turn.failed")
+            case .providerRequired, .providerFailed, .executionFailed: (.failed, "turn.failed")
             }
         }
+
+        var traceKind: String { verdict.kind }
+        public var state: TerminalState { verdict.state }
     }
 
     public struct LoopCounters: Sendable {
@@ -99,6 +103,8 @@ public struct TurnEngineResult: Sendable {
     public let cognitiveContextDelivered: Bool
     public internal(set) var afterReply: AfterReply?
     var quietReflection: String?
+    var readOn: HeardTo.Return?
+    var answerEdge: AnswerEdge.Saved?
     var providerFailure: String?
     public let workingCommentaryCharacters: Int?
 

@@ -73,6 +73,7 @@ public actor NativeCognitionRuntime: CognitiveRuntimeProviding {
     var pursuitCarriedContext: MyQueue.Context?
     var pursuitQueue: QueuePass?
     var causalReplays: Set<String> = []
+    var weighingSubjects: [String: ScopedWaiter] = [:]
     var rowsLookedFor: Set<String> = []
     var laidWork: Set<String> = []
     let pursuitRead = LatestRead()
@@ -95,6 +96,7 @@ public actor NativeCognitionRuntime: CognitiveRuntimeProviding {
     var doorDone = ScopedWaiter()
     var organismRestoreFailedHard = false
     var organismSave: Task<Bool, Never>?
+    var organismSaveFailed = false
     var organismSaveWaiting: Task<Bool, Never>?
     var nonLiveTurnKindByRunId: [String: CognitiveTurnKind] = [:]
     private var nonLiveTurnKindRunOrder: [String] = []
@@ -177,7 +179,7 @@ public actor NativeCognitionRuntime: CognitiveRuntimeProviding {
                 },
                 dynamics: {
                     let traits = try PersonaCompiler.compileProfile(dataRoot: root).traits
-                    return .derived(warmth: traits.warmth, humor: traits.humor)
+                    return .derived(warmth: traits.warmth)
                 },
                 dreamThemes: { message, spent in
                     let memory = MemoryStore.resolvedOwner(dataRoot: root)
@@ -208,10 +210,6 @@ public actor NativeCognitionRuntime: CognitiveRuntimeProviding {
                 },
                 carePersonAliases: {
                     try AgentContactIdentity(dataRoot: root, peers: AgentPeerStore(dataRoot: root).list()).aliases
-                },
-                surfaceIsPrivate: {
-                    MemoryRecordDisclosurePolicy.localPrivateSurfaces.contains(
-                        MemoryRecordDisclosurePolicy.canonicalSurface($0))
                 },
                 sinceGap: { from, to, _ in
                     await NativeCognitionRuntime.sinceGapItems(from: from, to: to, dataRoot: root)
@@ -290,7 +288,7 @@ public actor NativeCognitionRuntime: CognitiveRuntimeProviding {
         }
         guard admission.accepted || somaticAccepted else { return }
         if inherited.event.kind == .userMessageReceived || inherited.event.kind == .assistantTurnCompleted || inherited.event.kind == .providerFailure {
-            sourceWakes.horizonDirty = true
+            sourceWakes.horizon.dirty.insert(.question)
         }
         if somaticAccepted {
             bodyReadOrder.write { cachedBodyRead = nil }

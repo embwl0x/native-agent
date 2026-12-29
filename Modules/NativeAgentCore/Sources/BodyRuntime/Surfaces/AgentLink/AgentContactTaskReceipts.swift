@@ -39,6 +39,18 @@ extension AgentContactTasks {
 
     static var beingAccepted: AgentContactFailure { .init(code: -32004, message: "That message is already being accepted") }
 
+    func makeRoom() throws {
+        guard records.count >= capacity else { return }
+        guard let oldest = order.first(where: { id in
+            guard let record = records[id], !record.task.needsReplyRecovery, record.worker == nil,
+                  record.waiters.isEmpty, record.subscribers.isEmpty else { return false }
+            return !pushDeliveries.keys.contains { $0.hasPrefix(id + ":") }
+        }) else { throw AgentContactFailure(code: -32004, message: "Too much work is active. Try again later.") }
+        records.removeValue(forKey: oldest)
+        order.removeAll { $0 == oldest }
+        pushConfigs.removeValue(forKey: oldest)
+    }
+
     func admit(_ created: AgentContactTask, for key: String, digest: String, push: AgentContactPushConfig? = nil,
                rawTool: Bool = false) throws -> AgentContactTask {
         var task = created
@@ -46,13 +58,7 @@ extension AgentContactTasks {
         guard records[task.id] == nil, try retainedTask(id: task.id, owner: task.owner) == nil else {
             throw AgentContactFailure(code: -32602, message: "This request already has retained task evidence. Read its result; do not resend.")
         }
-        if records.count >= capacity {
-            guard let oldest = order.first(where: { records[$0]?.task.state.terminal == true }) else {
-                throw AgentContactFailure(code: -32004, message: "Too much work is active. Try again later.")
-            }
-            records.removeValue(forKey: oldest); order.removeAll { $0 == oldest }
-            pushConfigs.removeValue(forKey: oldest)
-        }
+        try makeRoom()
         try Task.checkCancellation()
         if let push {
             try push.keep()
@@ -70,14 +76,18 @@ extension AgentContactTasks {
     func retain(_ task: AgentContactTask) throws { try asked.save(.task, task.kept()) }
 
     func retainedTask(id: String, owner: String) throws -> AgentContactTask? {
-        do { return try asked.row(.task, AgentContactTask.key(id: id, owner: owner)).map { try AgentContactTask($0) } }
+        try retainedTask(key: AgentContactTask.key(id: id, owner: owner), in: nil)
+    }
+
+    func retainedTask(key: String, in page: [String: Asked.Kept]?) throws -> AgentContactTask? {
+        do { return try asked.row(.task, key, in: page).map { try AgentContactTask($0, in: asked) } }
         catch let lost as Asked.Unreadable {
             throw AgentContactFailure(code: -32603, message: "The retained task at key \(lost.key) is invalid. Existing bytes were preserved.")
         }
     }
 
     func retainedTasks(owner: String) throws -> [AgentContactTask] {
-        try asked.rows([.task], where: "json_extract(facts, '$.owner') = ?", [owner], answers: false).map { try AgentContactTask($0.row) }
+        try asked.rows([.task], where: "json_extract(facts, '$.owner') = ?", [owner], answers: false).map { try AgentContactTask($0.row, in: asked) }
     }
 
     func unsettledTasks() throws -> [String: String] {
@@ -86,7 +96,7 @@ extension AgentContactTasks {
 
     func retainedTasksAwaitingRecovery() throws -> [AgentContactTask] {
         let life = try DataRootLife.current(in: dataRoot)
-        return try asked.rows([.task], where: "open").map { try AgentContactTask($0.row) }.filter { DataRootLife.life(of: $0.lifeID) == life }
+        return try asked.rows([.task], where: "open").map { try AgentContactTask($0.row, in: asked) }.filter { DataRootLife.life(of: $0.lifeID) == life }
     }
 
     static func earlierClaim(_ name: String, _ bytes: Data) throws -> Asked.Kept {
@@ -124,7 +134,7 @@ extension AgentContactTask {
 
     static func key(id: String, owner: String) -> String { SHA256Hex.of(utf8: owner + "\u{1f}" + id) }
 
-    init(_ row: Asked.Kept) throws {
+    init(_ row: Asked.Kept, in asked: Asked) throws {
         self = try Asked.value(row.facts)
         guard let answer = row.answer else { return }
         guard !answer.isEmpty else {
@@ -135,10 +145,26 @@ extension AgentContactTask {
         let reply: Reply = try Asked.value(answer)
         text = reply.text
         parts = reply.parts
-        toolResult = reply.toolResult
+        toolResult = try resolvingSteer(reply.toolResult, in: asked)
         delegatedCompletions = reply.delegatedCompletions
         failure = reply.failure
         for id in (delegatedCompletions ?? [:]).keys { delegatedCompletionDigests?[id] = nil }
+    }
+
+    func resolvingSteer(_ result: JSONValue?, in asked: Asked) throws -> JSONValue? {
+        guard case .object(var fields)? = result, fields["status"] == .string("steered"), fields["context"]?.stringValue == nil,
+              let request = fields["requestId"]?.stringValue, let run = fields["runId"]?.stringValue, let session = canonicalSession else {
+            return result
+        }
+        let matches = try asked.rows([.task], where: """
+            CASE WHEN json_valid(facts) THEN json_extract(facts, '$.owner') = ? AND json_extract(facts, '$.canonicalSession') = ?
+            AND json_extract(facts, '$.canonicalRunID') = ? END
+            """, [owner, session, run], answers: false)
+        guard matches.count == 1 else { return result }
+        let reader: AgentContactTask = try Asked.value(matches[0].row.facts)
+        guard matches[0].row.key == Self.key(id: reader.id, owner: owner), reader.id == "na3.\(reader.context).\(request)" else { return result }
+        fields["context"] = .string(reader.context)
+        return .object(fields)
     }
 
     func kept() throws -> Asked.Kept {

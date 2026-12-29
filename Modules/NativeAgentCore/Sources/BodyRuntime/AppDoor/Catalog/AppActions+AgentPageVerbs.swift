@@ -17,7 +17,7 @@ extension AppActions {
                           owner: .person("a veto is the user's no to the agent's own pursuit",
                                          instead: "desk.close {handle, reason} closes a pursuit of my own", name: "Vetoing one of my pursuits"),
                           irreversible: true, tool: "upkeep", input: verb("desk_veto")),
-                AppAction("memories.search", "memories", "Search Memories, including the Work pane Screen preference I learned (three letters or more, empty shows all)",
+                AppAction("memories.search", "memories", "Fill the Memories page's search box, including the Work pane Screen preference I learned (three letters or more, empty shows all); memory.recall answers me directly",
                           [.required("value")], answers: HostWords.self, tool: "upkeep", input: verb("memories_search"), read: true),
                 AppAction("memories.bring_back", "memories", """
                     Bring an old memory store's memories back into the agent's memory, each through the agent's own memory write with the root its recorded \

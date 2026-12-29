@@ -22,7 +22,7 @@ public enum DataRootLife {
             let pending = root.appendingPathComponent(".life-\(UUID().uuidString).tmp")
             defer { try? FileManager.default.removeItem(at: pending) }
             try DurableFiles.writeDataAtomicDurable(Data(first.utf8), to: pending)
-            if link(pending.path, path.path) == 0 { try DurableFiles.syncDirectory(root) }
+            if unsafe link(pending.path, path.path) == 0 { try DurableFiles.syncDirectory(root) }
             else if errno != EEXIST { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
             guard unsafe lstat(path.path, &info) == 0 else { throw CocoaError(.fileReadCorruptFile) }
         }

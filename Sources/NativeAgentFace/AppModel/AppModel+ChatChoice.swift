@@ -7,15 +7,6 @@ enum ChatChoicePick: Equatable {
     case effort(String)
     case fast(Bool)
 
-    init?(_ route: ChatSlashCommandRoute, _ argument: String) {
-        switch route {
-        case .model where !argument.isEmpty: self = .model(argument, provider: nil)
-        case .think: self = .effort(argument.lowercased())
-        case .fast: self = .fast(argument.lowercased() == "on")
-        default: return nil
-        }
-    }
-
     var words: String {
         switch self {
         case .model: "save the Chat model"
@@ -43,7 +34,6 @@ enum ChatChoicePick: Equatable {
 
 struct ChatChoiceChange: Identifiable, Equatable {
     var id = UUID().uuidString
-    var session: String
     let pick: ChatChoicePick
 }
 
@@ -64,31 +54,48 @@ extension AppModel {
     }
 
     private func newestPick<Choice>(in session: String, _ read: (ChatChoicePick) -> Choice?) -> Choice? {
-        for change in chatChoices.reversed() where change.session == session {
+        guard !QuietComposerCommands.Routing(appModel: self, sessionID: session).isBotConversation else { return nil }
+        for change in chatChoices.reversed() {
             if let choice = read(change.pick) { return choice }
         }
         return nil
     }
 
     func pickChoice(_ pick: ChatChoicePick, in session: String, failed: @escaping @MainActor (String) -> Void) {
-        let change = ChatChoiceChange(session: session, pick: pick)
-        let opening = chatPlaces[session]?.opening
-        chatChoices.append(change)
-        Task { @MainActor in
-            defer { chatChoices.removeAll { $0.id == change.id } }
-            do { _ = try await saveChoice(pick, in: openedConversation(session, by: opening)) }
+        let saving = reserveChoice(pick, in: session)
+        Task {
+            do { _ = try await saving.value }
             catch { failed(FaceActionFeedback.message(error, action: pick.words)) }
         }
     }
 
-    func saveChoice(_ pick: ChatChoicePick?, in session: String) async throws -> ProviderTurnChoice {
-        let earlier = chatChoiceTail
-        let saving = Task { @MainActor in
+    func reserveSlashChoice(_ message: SentMessage, in session: String) -> Task<(session: String, words: String), Error>? {
+        guard case .command(let route, let argument) = message.route else { return nil }
+        let pick: ChatChoicePick?
+        switch route {
+        case .model: pick = argument.isEmpty ? nil : .model(argument, provider: nil)
+        case .think: pick = .effort(argument.lowercased())
+        case .fast: pick = .fast(argument.lowercased() == "on")
+        default: return nil
+        }
+        return reserveChoice(pick, in: session)
+    }
+
+    private func reserveChoice(_ pick: ChatChoicePick?, in session: String) -> Task<(session: String, words: String), Error> {
+        let change = pick.map { ChatChoiceChange(pick: $0) }
+        if let change { chatChoices.append(change) }
+        let earlier = chatChoiceTail, sends = chatSendTails[session]?.task, opening = chatPlaces[session]?.opening
+        let saving = Task<(session: String, words: String), Error> { @MainActor in
+            defer { if let change { chatChoices.removeAll { $0.id == change.id } } }
             _ = await earlier?.result
-            return try await writeChoice(pick, in: session)
+            await sends?.value
+            let place = try await openedConversation(session, by: opening)
+            let choice = try await writeChoice(pick, in: place)
+            let words = pick == nil ? "Chat model: " + choice.model : "Chat brain saved: " + choice.model + " / " + choice.reasoningEffort
+            return (place, words)
         }
         chatChoiceTail = saving
-        return try await saving.value
+        return saving
     }
 
     private func writeChoice(_ pick: ChatChoicePick?, in session: String) async throws -> ProviderTurnChoice {

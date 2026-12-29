@@ -48,7 +48,7 @@ extension CopyPlace {
         return !held.isEmpty && held.intersection(conversations).count * 2 >= held.count
     }
 
-    fileprivate static func conversations(in root: URL) throws -> Set<String> {
+    static func conversations(in root: URL) throws -> Set<String> {
         var ids: Set<String> = []
         for folder in ["chat/messages", "chat/archive/messages"] {
             let url = root.appendingPathComponent(folder, isDirectory: true)

@@ -167,7 +167,7 @@ extension ToolDispatcher {
             let day = DateFormatter()
             day.locale = Locale(identifier: "en_US_POSIX"); day.dateFormat = "yyyy-MM-dd"; day.isLenient = false
             guard let date = NativeTimestampFormat.parseISO8601FractionalFirst(text) ?? (text.count == 10 ? day.date(from: text) : nil) else {
-                throw StandingBotsError.invalidValue("since must be YYYY-MM-DD (local day) or an ISO 8601 time with time zone")
+                throw StandingBotsError.invalidValue("since takes a local day, a length like 3h or an ISO 8601 time with time zone")
             }
             return date
         }

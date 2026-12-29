@@ -85,17 +85,26 @@ extension CloudKitDeviceTransport {
 
     @discardableResult
     public func saveZone(_ things: [ZoneThing], removing names: [String] = [], in zone: String, unlessChanged: Bool = false,
-                         outlivesApp: Bool = false, rings: Bool = false,
-                         progress: (@Sendable (Double) -> Void)? = nil) async throws -> [String: ZoneSaved] {
-        guard !things.isEmpty || !names.isEmpty else { return [:] }
+                         outlivesApp: Bool = false, rings: Bool = false, returning name: String? = nil,
+                         progress: (@Sendable (Double) -> Void)? = nil) async throws -> ZoneSaved? {
+        guard !things.isEmpty || !names.isEmpty else { return nil }
         try refuseUnlessHoldingPairing()
-        var saved = try await inZone("saveZone") {
+        let saved = try await inZone("saveZone") {
             let records = try things.map { try Self.record(for: $0, in: zone) } + (rings && !unlessChanged ? [self.bell(in: zone)] : [])
             return try await self.save(records, removing: names, in: zone, things: things, unlessChanged: unlessChanged, outlivesApp: outlivesApp,
-                                       progress: progress)
+                                       returning: name, progress: progress)
         }
-        saved[ZoneName.bell] = nil
         guard rings, unlessChanged else { return saved }
+        if outlivesApp {
+            let ring = modification([bell(in: zone)], removing: [], in: zone, unlessChanged: false, outlivesApp: true)
+            ring.modifyRecordsResultBlock = { result in
+                if case .failure(let error) = result {
+                    nativeLog("[ck-device] the bell did not ring; the other device reads this at its next look: %@", error.localizedDescription)
+                }
+            }
+            database.add(ring)
+            return saved
+        }
         do {
             _ = try await inZone("ringZone") {
                 try await self.save([self.bell(in: zone)], in: zone, things: [], unlessChanged: false, outlivesApp: outlivesApp, progress: nil)
@@ -112,30 +121,41 @@ extension CloudKitDeviceTransport {
         return record
     }
 
-    private func save(_ records: [CKRecord], removing names: [String] = [], in zone: String, things: [ZoneThing], unlessChanged: Bool,
-                      outlivesApp: Bool, progress: (@Sendable (Double) -> Void)?) async throws -> [String: ZoneSaved] {
+    private func modification(_ records: [CKRecord], removing names: [String], in zone: String, unlessChanged: Bool,
+                              outlivesApp: Bool) -> CKModifyRecordsOperation {
         let operation = CKModifyRecordsOperation(recordsToSave: records,
             recordIDsToDelete: names.map { CKRecord.ID(recordName: $0, zoneID: Self.zoneID(zone)) })
         operation.savePolicy = unlessChanged ? .ifServerRecordUnchanged : .allKeys
         operation.isAtomic = true
         operation.qualityOfService = .userInitiated
         operation.configuration.isLongLived = outlivesApp
-        let saved = Mutex<[String: ZoneSaved]>([:])
-        let carried = Mutex<[String: Double]>([:])
-        let expected = Double(max(1, things.filter { $0.file != nil }.count))
-        operation.perRecordProgressBlock = { record, part in
-            guard let progress, record["payloadAsset"] is CKAsset else { return }
-            let name = record.recordID.recordName
-            progress(carried.withLock { parts in
-                parts[name] = part
-                return min(1, parts.values.reduce(0, +) / expected)
-            })
+        return operation
+    }
+
+    private func save(_ records: [CKRecord], removing names: [String] = [], in zone: String, things: [ZoneThing], unlessChanged: Bool,
+                      outlivesApp: Bool, returning name: String? = nil, progress: (@Sendable (Double) -> Void)?) async throws -> ZoneSaved? {
+        let operation = modification(records, removing: names, in: zone, unlessChanged: unlessChanged, outlivesApp: outlivesApp)
+        if let progress {
+            let carried = Mutex<[String: Double]>([:])
+            let expected = Double(max(1, things.count { $0.file != nil }))
+            operation.perRecordProgressBlock = { record, part in
+                guard record["payloadAsset"] is CKAsset else { return }
+                progress(carried.withLock { parts in
+                    parts[record.recordID.recordName] = part
+                    return min(1, parts.values.reduce(0, +) / expected)
+                })
+            }
         }
-        operation.perRecordSaveBlock = { id, result in
-            guard case .success(let record) = result else { return }
-            let system = Self.system(of: record), at = record.modificationDate
-            saved.withLock { $0[id.recordName] = ZoneSaved(system: system, at: at) }
-        }
+        let result: @Sendable () -> ZoneSaved?
+        if let name, name != ZoneName.bell {
+            let saved = Mutex<ZoneSaved?>(nil)
+            operation.perRecordSaveBlock = { id, result in
+                guard id.recordName == name, case .success(let record) = result else { return }
+                let fields = ZoneSaved(system: Self.system(of: record), at: record.modificationDate)
+                saved.withLock { $0 = fields }
+            }
+            result = { saved.withLock { $0 } }
+        } else { result = { nil } }
         try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { (done: CheckedContinuation<Void, Error>) in
                 operation.modifyRecordsResultBlock = { done.resume(with: $0) }
@@ -143,7 +163,7 @@ extension CloudKitDeviceTransport {
                 if Task.isCancelled, !outlivesApp { operation.cancel() }
             }
         } onCancel: { if !outlivesApp { operation.cancel() } }
-        return saved.withLock { $0 }
+        return result()
     }
 
     public func fetchZoneFile(_ name: String, in zone: String, to destination: URL,

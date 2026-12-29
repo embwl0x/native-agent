@@ -1,3 +1,4 @@
+import NativeAgentShared
 import CoreFoundation
 import ProviderRouting
 import Foundation
@@ -53,7 +54,7 @@ public enum AgentPeerCredentials {
     private static func resolve(_ token: String, reads: [CredentialRead]) -> AgentPeerContact? {
         let matches = reads.filter { read in
             switch read.result {
-            case .success(let stored?): return BridgeCore.constantTimeEquals(stored, token)
+            case .success(let stored?): return SecretComparison.equal(stored, token)
             case .success(nil), .failure: return false
             }
         }
@@ -180,7 +181,7 @@ public enum AgentPeerCredentials {
             item[kSecUseAuthenticationUI as String] = nil
             item[kSecValueData as String] = data
             item[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
-            status = unsafe SecItemAdd(item as CFDictionary, nil)
+            status = SecItemAdd(item as CFDictionary, nil)
         }
         guard status == errSecSuccess else { throw CredentialError.unavailable(status).failure }
     }

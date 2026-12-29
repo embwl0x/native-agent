@@ -107,8 +107,8 @@ public struct VisionPixelGrid: Sendable {
         let space = CGColorSpaceCreateDeviceRGB()
         let info = CGImageAlphaInfo.premultipliedLast.rawValue
         let drawn: Bool = buffer.withUnsafeMutableBytes { raw -> Bool in
-            guard let base = unsafe raw.baseAddress,
-                  let context = CGContext(
+            guard let base = raw.baseAddress,
+                  let context = unsafe CGContext(
                       data: base,
                       width: columns,
                       height: rows,
@@ -161,6 +161,52 @@ public enum VisionColorRegionLayer {
         let green = lhs.y - rhs.y
         let blue = lhs.z - rhs.z
         return red * red + green * green + blue * blue
+    }
+
+    private static func componentShape(_ grid: VisionPixelGrid, column: Int, row: Int, index: Int,
+                                       belongs: (Int, Int) -> Bool) -> String? {
+        var queue: [(column: Int, row: Int)] = [(column, row)]
+        var cursor = 0
+        var component: Set<Int> = [index]
+        var minColumn = column, maxColumn = column
+        var minRow = row, maxRow = row
+        while cursor < queue.count, component.count <= 10_000 {
+            let cell = queue[cursor]
+            cursor += 1
+            let neighbors = [
+                (cell.column - 1, cell.row), (cell.column + 1, cell.row),
+                (cell.column, cell.row - 1), (cell.column, cell.row + 1),
+            ]
+            for (nextColumn, nextRow) in neighbors {
+                guard nextColumn >= 0, nextColumn < grid.columns,
+                      nextRow >= 0, nextRow < grid.rows,
+                      belongs(nextColumn, nextRow) else { continue }
+                let nextIndex = nextRow * grid.columns + nextColumn
+                guard component.insert(nextIndex).inserted else { continue }
+                queue.append((nextColumn, nextRow))
+                minColumn = min(minColumn, nextColumn)
+                maxColumn = max(maxColumn, nextColumn)
+                minRow = min(minRow, nextRow)
+                maxRow = max(maxRow, nextRow)
+            }
+        }
+        guard component.count <= 10_000 else { return nil }
+        let componentWidth = maxColumn - minColumn + 1
+        let componentHeight = maxRow - minRow + 1
+        guard componentWidth >= 3, componentHeight >= 3 else { return nil }
+        let aspect = Double(componentWidth) / Double(componentHeight)
+        guard aspect >= 0.75, aspect <= 1.33 else { return nil }
+        let boxCells = componentWidth * componentHeight
+        let occupancy = Double(component.count) / Double(boxCells)
+        let corners = [
+            minRow * grid.columns + minColumn,
+            minRow * grid.columns + maxColumn,
+            maxRow * grid.columns + minColumn,
+            maxRow * grid.columns + maxColumn,
+        ].filter { component.contains($0) }.count
+        if occupancy >= 0.90, corners >= 3 { return "square" }
+        if occupancy >= 0.45, occupancy <= 0.90, corners <= 1 { return "round" }
+        return nil
     }
 
     public static func candidates(
@@ -251,50 +297,7 @@ public enum VisionColorRegionLayer {
                 let contrast = min(1, backgroundDistances[index] / 0.08)
                 let boundsConfidence = (touchesEdge ? 0.45 : 0.75) + 0.2 * contrast
                 let luminance = 0.2126 * seed.x + 0.7152 * seed.y + 0.0722 * seed.z
-                let visualShape: String? = {
-                    var queue: [(column: Int, row: Int)] = [(column, row)]
-                    var cursor = 0
-                    var component: Set<Int> = [index]
-                    var minColumn = column, maxColumn = column
-                    var minRow = row, maxRow = row
-                    while cursor < queue.count, component.count <= 10_000 {
-                        let cell = queue[cursor]
-                        cursor += 1
-                        let neighbors = [
-                            (cell.column - 1, cell.row), (cell.column + 1, cell.row),
-                            (cell.column, cell.row - 1), (cell.column, cell.row + 1),
-                        ]
-                        for (nextColumn, nextRow) in neighbors {
-                            guard nextColumn >= 0, nextColumn < grid.columns,
-                                  nextRow >= 0, nextRow < grid.rows,
-                                  belongs(nextColumn, nextRow) else { continue }
-                            let nextIndex = nextRow * grid.columns + nextColumn
-                            guard component.insert(nextIndex).inserted else { continue }
-                            queue.append((nextColumn, nextRow))
-                            minColumn = min(minColumn, nextColumn)
-                            maxColumn = max(maxColumn, nextColumn)
-                            minRow = min(minRow, nextRow)
-                            maxRow = max(maxRow, nextRow)
-                        }
-                    }
-                    guard component.count <= 10_000 else { return nil }
-                    let componentWidth = maxColumn - minColumn + 1
-                    let componentHeight = maxRow - minRow + 1
-                    guard componentWidth >= 3, componentHeight >= 3 else { return nil }
-                    let aspect = Double(componentWidth) / Double(componentHeight)
-                    guard aspect >= 0.75, aspect <= 1.33 else { return nil }
-                    let boxCells = componentWidth * componentHeight
-                    let occupancy = Double(component.count) / Double(boxCells)
-                    let corners = [
-                        minRow * grid.columns + minColumn,
-                        minRow * grid.columns + maxColumn,
-                        maxRow * grid.columns + minColumn,
-                        maxRow * grid.columns + maxColumn,
-                    ].filter { component.contains($0) }.count
-                    if occupancy >= 0.90, corners >= 3 { return "square" }
-                    if occupancy >= 0.45, occupancy <= 0.90, corners <= 1 { return "round" }
-                    return nil
-                }()
+                let visualShape = componentShape(grid, column: column, row: row, index: index, belongs: belongs)
                 raw.append(VisionCandidate(
                     rect: rect,
                     sources: [.colorRegion],

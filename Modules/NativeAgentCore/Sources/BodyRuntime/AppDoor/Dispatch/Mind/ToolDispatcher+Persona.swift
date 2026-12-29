@@ -32,6 +32,7 @@ extension ToolDispatcher {
             while !head.isEmpty, String(data: head, encoding: .utf8) == nil { head.removeLast() }
             held.content = String(decoding: head, as: UTF8.self)
             held.truncated = true
+            held.undertakings = nil
         }
         return try held.answer(status: "ok")
     }
@@ -50,11 +51,21 @@ extension ToolDispatcher {
 
     private func heldDocument(_ document: String, turn: Turn, surface: String, kind: String) async throws -> SelfDocument? {
         let text: String?
+        var undertakings: [SelfDocument.Undertaking] = []
         do {
             let storage = try await MemoryStore.selfStorage(dataRoot: dataRoot)
             if document == "USER" {
                 let recall = try MemoryPolicyGate.crossSessionRecallEnabled(dataRoot: dataRoot) && !turn.untrustedSteering
                 text = try await storage.userPromptCore(surface: surface, includePins: recall).document
+            } else if document == "GROWTH", !turn.untrustedSteering, turn.originPrincipal == "person",
+                      (turn.afterTurnOrigin?.attribution ?? turn.messageAttribution)?.speaker == .owner,
+                      try MemoryPolicyGate.crossSessionRecallEnabled(dataRoot: dataRoot) {
+                let parts = try await storage.selfInMind(persona: SelfInMind.canonical, document: document)
+                text = SelfInMind.text(parts)
+                for (index, part) in parts.enumerated() {
+                    guard let origin = SelfInMind.Undertaking.read(part.origin) else { continue }
+                    undertakings.append(.init(paragraph: index + 1, occasion: origin.occasion, clause: origin.clause))
+                }
             } else {
                 text = try await storage.selfText(document: document)
             }
@@ -64,7 +75,8 @@ extension ToolDispatcher {
             throw AutonomyGateError.toolDenied(reason: "Could not read the self from mind: \(error.localizedDescription)")
         }
         return text.map {
-            SelfDocument(kind: kind, content: $0, sizeBytes: $0.utf8.count, contentDigest: SHA256Hex.of(Data($0.utf8)))
+            SelfDocument(kind: kind, undertakings: undertakings.isEmpty ? nil : undertakings,
+                         content: $0, sizeBytes: $0.utf8.count, contentDigest: SHA256Hex.of(Data($0.utf8)))
         }
     }
 

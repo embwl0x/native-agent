@@ -12,7 +12,6 @@ extension ToolDispatcher {
         let trustedRoots = try await trustedWorkspaceRoots()
         let modelNameSet = Self.modelVisibleCatalogToolNames(Set(catalog.names))
         let alwaysOnTools = modelNameSet.sorted()
-        let contributedBuckets = Dictionary((appTools?.descriptors ?? []).map { ($0.name, $0.bucket) }) { first, _ in first }
         let rows: [JSONValue] = try catalog.schemas.filter { modelNameSet.contains($0.name) }.sorted { $0.name < $1.name }.map { schema in
             var row: [String: JSONValue] = [
                 "name": .string(schema.name),
@@ -22,7 +21,7 @@ extension ToolDispatcher {
                 "model_visible": .bool(true),
             ]
             row["catalog_bucket"] = .string(
-                (Self.catalogBucket(forRegisteredToolNamed: schema.name) ?? contributedBuckets[schema.name])?.rawValue
+                (Self.catalogBucket(forRegisteredToolNamed: schema.name) ?? executorDescriptors[schema.name]?.bucket)?.rawValue
                     ?? ChatToolCatalogBucket.unclassified.rawValue
             )
             let parameters: JSONValue

@@ -11,7 +11,7 @@ extension MobileTranscriptController {
             guard PhoneDestinations.shared.pending?.id == id else { handle?.endSeek(); return }
         }
         guard let position = shown.blocks.firstIndex(where: { $0.messageID == sought.message }) else {
-            if !documentComplete, !hasPendingDocumentCommand, pageContains(sought.message) { withWholeDocument {} }
+            if !documentComplete, !hasPendingDocumentCommand, pageContains(sought.message) { withWholeDocument() }
             return
         }
         if let held = sought.held {
@@ -20,7 +20,7 @@ extension MobileTranscriptController {
             else if documentComplete {
                 handle?.endSeek()
                 SystemToastCenter.shared.push(info: "I can’t find that passage here now.")
-            } else if !hasPendingDocumentCommand { withWholeDocument {} }
+            } else if !hasPendingDocumentCommand { withWholeDocument() }
             return
         }
         if sought.destination != nil, readMarks[sought.message] == nil { return }

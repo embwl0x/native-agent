@@ -49,7 +49,7 @@ public enum ScheduledReads {
         var time = OneClock.Time(id: id, rhythm: when.rhythm, next: when.next, zone: zone, payload: .object(payload))
         if when.sourceDriven { time.sourceDriven = true }
         let accepted = try await clock.declare(time, creating: true)
-        let savedPayload = try checkedPayload(accepted)
+        let savedPayload = try checkedPayload(accepted).fields
         var receipt = ScheduleCreated(read: ScheduleEntry(accepted, payload: .success(savedPayload)))
         if owner == "watch" {
             do {
@@ -69,10 +69,10 @@ public enum ScheduledReads {
               current.payload?.objectValue?["made"] == .string(made) else {
             return "Unknown: the original watch binding is no longer pending."
         }
-        guard let seen = try checkedPayload(current)["seen"]?.arrayValue else {
+        guard let seen = try checkedPayload(current).seen else {
             return "Unknown: no baseline was saved for \(id). The first completed read takes the baseline."
         }
-        let observed = seen.filter { $0.stringValue?.hasPrefix("id:") != true }.count
+        let observed = seen.filter { !$0.hasPrefix("id:") }.count
         return "Observed: the saved baseline contains \(observed) observation\(observed == 1 ? "" : "s")."
     }
 
@@ -82,7 +82,10 @@ public enum ScheduledReads {
 
     public static func list(dataRoot: URL) async throws -> JSONValue {
         let rows = try await OneClock.at(dataRoot).occupied(owners: Set(owners.values)).map { time in
-            ScheduleEntry(time, payload: Result { try checkedPayload(time) }, listing: true)
+            ScheduleEntry(time, payload: Result {
+                if let issue = SchedulerJobNormalizer.cronIssue(time.rhythm) { throw issue }
+                return try checkedPayload(time).fields
+            }, listing: true)
         }
         return try ScheduleList(reads: rows, count: rows.count).answer()
     }
@@ -102,7 +105,7 @@ public enum ScheduledReads {
             throw ToolFailureError("No scheduled read is called \(id).", argumentPath: "$.job_id", accepted: "An id from schedule.list.", effects: .none)
         }
         let made = time.payload?.objectValue?["made"]
-        let payload = Result { try checkedPayload(time) }
+        let payload = Result { try checkedPayload(time).fields }
         if made?.stringValue?.isEmpty != false { _ = try payload.get() }
         guard try await clock.withdraw(time.id, when: {
             $0.isSourceDriven == time.isSourceDriven && $0.payload?.objectValue?["made"] == made
@@ -128,7 +131,7 @@ public enum ScheduledReads {
     private static func rememberedPayload(_ seen: [String], on time: OneClock.Time, read delivered: OneClock.Time) throws -> JSONValue? {
         guard owners.values.contains(time.owner), time.owner == delivered.owner,
               time.payload?.objectValue?["made"] == delivered.payload?.objectValue?["made"] else { return nil }
-        var payload = try checkedPayload(time)
+        var payload = try checkedPayload(time).fields
         guard payload["seen"] != .array(seen.map(JSONValue.string)) else { return nil }
         payload["seen"] = .array(seen.map(JSONValue.string))
         return .object(payload)
@@ -173,13 +176,13 @@ public enum ScheduledReads {
                 return (nil, now, true)
             }
             if type == "once" { return (nil, try next(fields), false) }
-            guard let rhythm = SchedulerJobNormalizer.rhythm(.object(fields), zone: zone), case .object(let checked) = rhythm else {
+            guard let rhythm = try SchedulerJobNormalizer.rhythm(.object(fields), zone: zone), case .object(let checked) = rhythm else {
                 _ = try next(fields)
                 throw TriggerSchedulerError.schedulerInvalid("schedule.type must name once, every, hourly, daily, weekly, monthly or cron", path: "$.schedule")
             }
             return (rhythm, try next(checked), false)
         case .string(let text)?:
-            if let rhythm = SchedulerJobNormalizer.rhythm(.string(text), zone: zone), case .object(let checked) = rhythm {
+            if let rhythm = try SchedulerJobNormalizer.rhythm(.string(text), zone: zone), case .object(let checked) = rhythm {
                 return (rhythm, try next(checked), false)
             }
             return (nil, try next(["type": .string("once"), "at": .string(text)]), false)
@@ -188,7 +191,7 @@ public enum ScheduledReads {
         }
     }
 
-    public static func checkedPayload(_ time: OneClock.Time) throws -> [String: JSONValue] {
+    package static func checkedPayload(_ time: OneClock.Time) throws -> (fields: [String: JSONValue], seen: [String]?) {
         guard let kind = owners.first(where: { $0.value == time.owner })?.key,
               case .object(let payload)? = time.payload,
               case .string? = payload["name"] else {
@@ -198,10 +201,12 @@ public enum ScheduledReads {
             || time.rhythm != nil || payload["made"]?.stringValue?.isEmpty != false {
             throw TriggerSchedulerError.persistenceFailure("Scheduled read \(time.id) has an invalid change-driven binding." + redeclare)
         }
-        if let seen = payload["seen"] {
-            guard case .array(let keys) = seen,
-                  keys.allSatisfy({ if case .string = $0 { return true }; return false }) else {
-                throw TriggerSchedulerError.persistenceFailure("Scheduled read \(time.id) has invalid saved seen keys." + redeclare)
+        let seen = try payload["seen"].map { value -> [String] in
+            let invalid = TriggerSchedulerError.persistenceFailure("Scheduled read \(time.id) has invalid saved seen keys." + redeclare)
+            guard case .array(let keys) = value else { throw invalid }
+            return try keys.map { key in
+                guard case .string(let text) = key else { throw invalid }
+                return text
             }
         }
         if let made = payload["made"] {
@@ -217,6 +222,6 @@ public enum ScheduledReads {
         if time.owner == "watch", arguments["input"]?.objectValue == nil {
             throw TriggerSchedulerError.persistenceFailure("Watch \(time.id) has no saved input object." + redeclare)
         }
-        return payload
+        return (payload, seen)
     }
 }

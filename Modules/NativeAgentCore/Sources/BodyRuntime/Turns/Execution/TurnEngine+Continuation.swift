@@ -73,11 +73,17 @@ extension TurnEngine {
             record.replacementUserMessageID = turn.rows.replacementUserMessageID
             record.replacementAssistantMessageID = turn.rows.replacementAssistantMessageID
             if !turn.careWakes.isEmpty { record.careWakes = try JSONValue.fromEncodable(turn.careWakes) }
+            record.careNumbers = turn[CareNumbers.self]?.shown
             record.attentionBatchID = MindStream.boundThoughtID(turn)
         }
         record.ownWork = saved.ownWork
         record.fileAccessCeiling = saved.fileAccessCeiling
         return record
+    }
+
+    struct ProviderMove: Error {
+        let admission: ModelAdmission
+        let progress: TurnCheckpoint
     }
 
     public func executeTurnWithStreamingToolLoop(
@@ -127,7 +133,7 @@ extension TurnEngine {
         func settleWorker() {
             guard let workerRecord, let root = remPinsDataRoot else { return }
             do { try workerRecord.remove(dataRoot: root) }
-            catch { nativeLog("A worker's checkpoint was not removed; launch recovery will find it: %@", error.localizedDescription) }
+            catch { nativeLog("A worker's checkpoint was not removed: %@", error.localizedDescription) }
         }
         return try await holding(work.with(\.checkpoint, checkpoint)) { work in
         return try await holding(work.with(\.journal, journal)) { work in
@@ -168,7 +174,10 @@ extension TurnEngine {
                 outcome = .failure(error)
             }
             await withdrawalWriter?.endWithdrawalAdmission()
-            if case .failure(let moved) = outcome, moved is ProviderHold.Moved { throw moved }
+            if case .failure(let error) = outcome, let moved = error as? ProviderHold.Moved {
+                guard let checkpoint, sessionId != nil else { throw moved }
+                throw ProviderMove(admission: moved.admission, progress: await checkpoint.record)
+            }
             if ownsJournal, let journal {
                 let record = await journal.snapshot()
                 let completingSuccessor = disposition.state == .complete && record.resumeCount > 0 && record.pending.isEmpty

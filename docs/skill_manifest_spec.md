@@ -47,8 +47,15 @@ Reading the result never repeats a call.
 
 ### Live trials
 
-Every ability revision can show a change on the first real use, including edits made without a trial.
+With trusted steering and origin, `ability.save` tries up to 24 recent runs per changed entry, including
+`weigh` and `chooseHour`. Ability history starts at first save. Only recorded wakes skip schema checks.
+The helper gets original inputs and recorded answers in order. A new request ends that case. Up to three
+differences in exact returns, writes or sends appear, the rest through `result.page`. Short runs report progress.
+Without usable runs the receipt stays silent. Comparison never acts, calls a model, changes admission or counts as live use.
+
+On real use, even without a trial, versions can also be compared.
 `ability.read` groups retained calls by ability, public verb and input digest under compatible contracts.
+The digest uses the bytes checked against the program limit and sent to the helper, including any wake.
 The latest path for each match carries `same_input` with previous and current counts. The call path, including line,
 status and effects, can change. The operation keys here are short path digests. The night gives one such comparison
 after a previous stop, with all matches from that window in `mind.night` under `same_input`. The cause is unknown.
@@ -156,7 +163,7 @@ cut walk prevents a safe read it is `withheld` with no text; no process or no Ac
 `part.call(id, input)` returns `{ok:true,value}` or `{ok:false,error:{code,message}}`; the caller declares `authored.<id>`. `Parts.call` is the
 same boundary for Swift, which may narrow the part's reach and commits any decision in its own transaction.
 
-`Parts.face` computes a `PartFace` from frozen, redacted input, with no host effects and no notebook. `PartFaces` gathers the readings and the
+`Parts.face` computes a `PartFace` from frozen, redacted input, without host effects or direct notebook access. `PartFaces` gathers the readings and the
 part's notebook, checks the packet and publishes it; the Face draws it in
 the one renderer's vocabulary. A row's action is a typed door call, whose own owner keeps the
 authority.
@@ -164,8 +171,13 @@ authority.
 ### Part notebook
 
 Keyed values live in `senses/<id>/state.json`, reached as `host.state` in an ability and `sense.state` in a sense: at most 256 keys, 256 KiB a
-value, 2 MiB in all. A preview or rehearsal writes to scratch. `get()` and `set(value)` without a key address the `part` packet, which the
-part's page reads as `input.notebook`.
+value, 2 MiB in all. A preview or rehearsal writes to scratch.
+
+Only abilities can omit the key in `get()` and `set(value)`. These address `part`,
+the page input object. A null or absent packet starts empty. A different shape fails
+with `bad_notebook`. Reserve `notebook` in that object. When other keys exist they
+replace that field. For example, `host.state.set({title:"Trips"})` supplies `input.title`
+and `host.state.set("city","Paris")` supplies `input.notebook.city`. Senses require keys.
 
 | Operation | Result |
 |---|---|
@@ -184,10 +196,10 @@ face `input.reads` and `input.now`; a failed read keeps its last good value, mar
 
 The names are `schedule:<cron>`, `file.changed:<path>`, `app.installed`, `turn.ended`, `message.arrived:slack`, `message.arrived:telegram`,
 `held`, `resumed`, `person.away`, `person.here`, `network.down`, `network.up`, `chrome.tab_taken`, `table.changed`, `make.changed`,
-`body.changed` and `body.changed:<joint>` (`front`, `browser`, `files`, `threads`, `somatic`). `PartWakeCoordinator` matches source events to
+`body.changed` and `body.changed:<joint>` (see [Mac body joints](SENSES.md#body-joints) for names and somatic wake conditions). `PartWakeCoordinator` matches source events to
 them; the run receives `input.wake` with `signal`, `at` and the payload.
 
-- **An installation** reaches `app.installed` subscribers once per bundle and version. The narrower subscription
+- **Another app's installation** reaches `app.installed` subscribers once per bundle and version. The narrower subscription
   `app.installed:scriptable` used by `notice` matches only a true `scriptable` field. Both receive the same `app.installed`
   signal, once even when a part subscribes both ways.
 - **A schedule** is read by the clock before the part is kept, and refused if the clock cannot keep it. `next_wakes` names the next time;
@@ -210,7 +222,8 @@ start and never run again for proof. `ability.read` and Capabilities show `unask
 
 `TurnProgram` serves the held `Turn` with `step(state,event)`, which returns `{state,do:[effects]}`. The stem owns event delivery, streaming,
 call execution and settlement. Events include `message`, `model`, `result`, `observation`, `resumed` and `provider_failure`; effects include
-`model.call`, `app`, `reply.stream`, `reply.end`, `after` and `notebook`, each bound to the event's Ask. A step can read `turn.persona()`,
+`model.call`, `app`, `reply.stream`, `reply.end`, `after` and `notebook`, each bound to the event's Ask.
+`reply.stream` requires a text string. `reply.end` can be silent. Select a proposed call before requesting another model round. A step can read `turn.persona()`,
 `turn.pins()`, `turn.recall()`, `turn.context()`, `turn.body()` and `turn.notebook()`, and records what it read for replay. The turn itself is
 in [Anatomy of a turn](ANATOMY_OF_A_TURN.md#1-a-surface-admits-the-turn).
 
@@ -241,19 +254,19 @@ the writing turn, program digest and trial held at selection, even after superse
 that interval separately. Null deletes a key. No change leaves the list empty. At launch `Parts.carryTurn` lays the agent's
 part over the bundled turn, links a carried trial to its predecessor and tells the agent once.
 
-`ability.read {id,function}` selects an exact function such as `step`, `run` or `face`. `body:"shipped"` or `body:"own"`
-selects one side. An absent definition reads as null. A turn function includes the retained observations for revisions that
-changed it. Omit `function` for paged source and the index of measured trials.
+`ability.read {id,function}` selects a function. `body:"shipped"` or `body:"own"` selects one side.
+Absent definitions read as null. Turn functions include observations for revisions that changed them.
+Omit `function` for paged source and trials. Ordinary abilities also accept `body:"own"` alone.
 
 ### Weigh
 
 For a free [hour](SUBCONSCIOUS.md#the-hour), the turn's top-level `chooseHour(cares, notebook)`
-returns one offered care ID on CPU without effects. Each candidate gives `id`, `about`, open question IDs
-in `questions`, `elapsed` seconds since last taken up, movement magnitude in the story (`magnitude`)
-and before it (`folded`), `hits`, `tries` and `touch` (null for none, zero for a faded touch).
-When the installed turn has no such function the shipped turn supplies it. A failed choice leaves the hour unoffered.
-An offered hour keeps its care as it matures. Work in hand keeps its live care. Where the work
-names no eligible care, the shipped order supplies one and the hour still belongs to that work.
+returns an offered ID or `null` to leave it free, on CPU. Each care gives `id`, `about`, question IDs in
+`questions`, `elapsed` seconds since last taken up, movement `magnitude` and `folded`, `hits`, `tries`, `touch` (null if absent,
+zero if faded), `freshAt` (latest unseen evidence in Unix seconds or null) and `changed` (unseen question or stance).
+Optional `again` names the preferred question ID. The seed prefers it when free and supplies a missing function.
+Invalid choices fail. Maturation keeps the choice.
+Work keeps its live care or uses the seed with `inHand` true.
 
 `TurnWeigh` runs optional `weigh(h,felt)` without effects and reads a finite worth from it. A failed judgment leaves the happening waiting to
 be weighed. When there is a [preceding judgment](SUBCONSCIOUS.md#attention), `felt.previous`
@@ -262,14 +275,14 @@ Return a number or an object with `worth`. The object can leave a small JSON `ma
 weighing and name an earlier happening ID in `cites`. The record keeps the object in `said`.
 On opening, `step` gets each weighed member's landed `worth` and any `mark` and checked `cites`
 in `attended.happenings`. A work hour gives those fields with the original IDs and times.
-The experience record keeps each distinct notebook once and resolves the revision on historical reads.
+The experience record resolves each weighing’s notebook by revision. It keeps the preceding judgment, summary count
+and input digest so a later summary cannot enter that [comparison](#live-trials). A free choice keeps its offer and answer.
 Older inline weighings read directly. Live weighing and hearing see the whole current notebook. The agent can inspect the [current values](EXPERIENCE.md#reading-the-agents-own-record) with `record.read {of:"notebook"}`. [Subconscious](SUBCONSCIOUS.md#attention) owns the readings and what worth does.
 
 ### Turn recovery
 
-A fault belongs to the exact source that threw. A helper's fault gets one fresh lease for each source in a turn; after that, or on a fault of
-the program itself, that source is failed for the turn, and recovery takes an unfailed previous version or the bundled one, under the store's
-lock and only after a successful write. If every source fails, the turn ends with the failure. The agent is told the cause.
+See [Turn-program failure](TURN_RESILIENCE.md#turn-program-failure) for source selection,
+helper faults and replay after a concurrent edit.
 
 ## Storage and package metadata
 

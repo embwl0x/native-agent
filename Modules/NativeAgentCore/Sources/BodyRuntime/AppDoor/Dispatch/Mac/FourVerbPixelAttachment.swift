@@ -335,14 +335,14 @@ final class FourVerbPixelAttachment: Sendable {
         let said = "Picture \(id): \(width)×\(height) of \(area ?? "the window")"
         let b = bounds
         guard [b.x, b.y, b.w, b.h].allSatisfy(\.isFinite), b.w > 0, b.h > 0 else { return said + "." }
-        func n(_ value: Double) -> String { value == value.rounded() ? String(Int(value)) : String(format: "%.1f", value) }
+        func n(_ value: Double) -> String { unsafe value == value.rounded() ? String(Int(value)) : String(format: "%.1f", value) }
         let scale = Double(width) / b.w
         return said + ", screen (\(n(b.x)), \(n(b.y))) \(n(b.w))×\(n(b.h))" + (abs(scale - 1) < 0.01 ? "" : ", \(n(scale)) px per point") + "."
     }
 
     private static func pixelBytes(_ image: CGImage, width: Int, height: Int) -> Data? {
         guard let space = CGColorSpace(name: CGColorSpace.sRGB),
-              let context = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8,
+              let context = unsafe CGContext(data: nil, width: width, height: height, bitsPerComponent: 8,
                                       bytesPerRow: width * 4, space: space,
                                       bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) else { return nil }
         context.interpolationQuality = .high

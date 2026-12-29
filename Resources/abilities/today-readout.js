@@ -4,7 +4,7 @@
   "reach": {"capabilities": [], "readPaths": [], "hosts": [], "apps": []},
   "face": {"projection":true},
   "record": {
-    "description": "Draw Today from current news: the answers they haven't read, what changed, then their day with what they said they'd do, and what they are counting on with what ended or broke it; the agent's own day folds into one row, and named source gaps close it.",
+    "description": "Draw Today with unread answers, changes, the user's day and plans, what they're counting on and what ended or broke it. Fold the agent's day into one row. Show only gaps the user can fix.",
     "actions": [], "inputSchema": {"type": "object",
       "required": ["day","plans","moments","dream","nextDream","toward","intentions","own","conversations","builders","news","endings",
         "clusters","keys","waiting","hour"]}
@@ -59,8 +59,7 @@ function run(input) {
     did.sort((a,b)=>a.at-b.at);
     const night=input.nextDream;
     if (night.state==="available" && Number.isFinite(night.at)) {
-        const dreams=night.dream.state==="off" ? " Dreams are off."
-            : night.dream.state==="unavailable" ? " Dream setting unavailable: "+night.dream.reason : "";
+        const dreams=night.dream.state==="off" ? " Dreams are off." : "";
         ahead.push(row("nextDream","Next night check",night.reason+dreams,["nextDream"],night.at));
     }
     if (input.toward.state==="available") {
@@ -109,12 +108,6 @@ function face(input) {
         sections.push({id:"did",style:"list",rows:[{id:"own",title:"My day",detail:line,tone:"quiet",rows:own}]});
     }
     const gaps=input.availability ? input.availability.unavailable.slice() : [];
-    for (const [field,label] of [["moments","Memory"],["dream","Dream"],["nextDream","Dream schedule"],["toward","Direction"],["intentions","Intentions"]]) {
-        const source=input[field];
-        if (["unavailable","partial"].includes(source.state)) {
-            gaps.push(label+(source.state==="partial" ? " is only partly readable." : " can't be read right now.")+(source.reason ? " "+source.reason : ""));
-        }
-    }
     const unread=[...new Set(gaps)].slice(0,100).map((title,i)=>({id:"source-gap:"+i,title,tone:"quiet"}));
     if (unread.length) sections.push({id:"gaps",title:"What I couldn't read",style:"list",rows:unread});
     sections.push({id:"queues",style:"flow",rows:[

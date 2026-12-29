@@ -5,12 +5,14 @@ import SenseCore
 // Blueprint: | `ConversationPanes+Packet.swift` | A pane's packet as JSON: setters for its controls and forms that have none, all saved controls applied in one walk of the rows, forms and canvas handles, and the values read as words |
 
 extension ConversationPanes {
-    static func keyed(_ packet: JSONValue, action: String) -> JSONValue {
+    static func keyed(_ packet: JSONValue, action: String, showing: String? = nil) -> JSONValue {
         guard case .object(var fields) = packet, case .object(let face)? = fields["face"],
               fields["keys"] == nil || fields["keys"]?.objectValue != nil else { return packet }
         var keys = fields["keys"]?.objectValue ?? [:]
         func call(_ field: String, _ key: String) -> JSONValue {
-            .object(["action": .string(action), "args": .object([field: .string(key)])])
+            var args = [field: JSONValue.string(key)]
+            args["shown"] = showing.map(JSONValue.string)
+            return .object(["action": .string(action), "args": .object(args)])
         }
         func entry(_ key: String) -> [String: JSONValue]? {
             guard let held = keys[key] else { return [:] }

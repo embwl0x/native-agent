@@ -329,3 +329,24 @@ extension ToolDispatcher {
         return response
     }
 }
+
+extension ToolDispatcher {
+    static func historyPeerPrincipals(_ peer: String?) -> [String] {
+        (peer ?? "").split(separator: "\n").map(String.init)
+    }
+
+    static func heardFrom(_ peer: String?, whose: [String] = [], words: String, dataRoot: URL,
+                          trust: PeerDataTaint.TrustRead? = nil) -> HeardFrom {
+        var heard = HeardFrom()
+        if !whose.isEmpty, !words.isEmpty { heard.whose = WhoseWords.shown(whose) }
+        let principals = historyPeerPrincipals(peer)
+        guard let speaker = principals.first else { return heard }
+        let trust = trust ?? PeerTrust.read(principals, dataRoot: dataRoot)
+        let attested = principals.map { trust.principal($0) }
+        heard.agent = speaker
+        heard.untrustedRemoteData = !attested.allSatisfy { trust.ownerTrusts($0) } && !words.isEmpty
+        if attested[0] != speaker { heard.agentID = attested[0] }
+        if principals.count > 1 { heard.steeredBy = Array(principals.dropFirst()) }
+        return heard
+    }
+}

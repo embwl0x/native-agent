@@ -53,7 +53,7 @@ package final class ProcessPipeDrain: @unchecked Sendable {
     private func drain() {
         var bytes = [UInt8](repeating: 0, count: 65_536)
         for _ in 0..<64 {
-            let count = read(handle.fileDescriptor, &bytes, bytes.count)
+            let count = unsafe read(handle.fileDescriptor, &bytes, bytes.count)
             if count > 0 {
                 onData(Data(bytes.prefix(count)))
             } else if count == 0 {

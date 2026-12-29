@@ -13,5 +13,5 @@ extension HeardTo {
         return lines.isEmpty ? nil : lines.joined(separator: "\n")
     }
 
-    var withoutSecrets: HeardTo { HeardTo(answer: answer, heard: ChatSecretRedactor.redactText(words), cutIn: cutIn) }
+    var withoutSecrets: HeardTo { replacingWords(ChatSecretRedactor.redactText(words)) }
 }

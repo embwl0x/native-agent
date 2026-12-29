@@ -55,21 +55,15 @@ extension MacFourVerbs {
 
     private struct Passage {
         var names: [String] = []
-        private var emitted: Int64 = 0
-        private var delivered = false
-        private var attempted = false
+        private var delivery = InputDelivery()
         private var outcomes: [JSONValue] = []
         private var errors: [String] = []
 
         var said: String { names.map { "\"\($0)\"" }.joined(separator: ", then ") }
 
         mutating func add(_ reply: MacFourVerbsReply) {
-            let own = array(reply.detail["ax_outcomes"])
-            let receipts = [JSONValue.object(reply.detail)] + own
-            emitted += int(reply.detail["requested_events_emitted"]) ?? int(reply.detail["posted_events"]) ?? 0
-            delivered = delivered || bool(reply.detail["ax_delivered"]) == true || receipts.contains(where: MacAXActOutcome.wasSent)
-            attempted = attempted || receipts.contains { bool(object($0)["ax_emission_attempted"]) == true }
-            outcomes += own
+            delivery.add(reply.detail)
+            outcomes += array(reply.detail["ax_outcomes"])
             if let failed = string(reply.detail["operation_record_error"]) { errors.append(failed) }
         }
 
@@ -78,9 +72,7 @@ extension MacFourVerbs {
             whole.add(reply)
             var detail = reply.detail
             detail["went_through"] = .array(names.map(JSONValue.string))
-            if whole.emitted > 0 { detail["requested_events_emitted"] = .int(whole.emitted) }
-            if whole.delivered { detail["ax_delivered"] = .bool(true) }
-            if whole.attempted { detail["ax_emission_attempted"] = .bool(true) }
+            whole.delivery.publish(into: &detail)
             if !whole.outcomes.isEmpty { detail["ax_outcomes"] = .array(whole.outcomes) }
             if !whole.errors.isEmpty { detail["operation_record_error"] = .string(whole.errors.joined(separator: "; ")) }
             if !reply.ok, !names.isEmpty {

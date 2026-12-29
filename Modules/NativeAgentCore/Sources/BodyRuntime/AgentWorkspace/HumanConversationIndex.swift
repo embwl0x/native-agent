@@ -13,24 +13,24 @@ package enum HumanConversationIndex {
     private static let cachedRows = Mutex<[String: (stamp: SnapshotTailOpLog.FileStamp, rows: [[String: JSONValue]])]>([:])
 
     package static func rows(dataRoot: URL) throws -> [[String: JSONValue]] {
-        let path = dataRoot.appendingPathComponent("chat/sessions.json")
+        let path = DataRootPaths.chatSessionIndex(in: dataRoot)
         let key = dataRoot.standardizedFileURL.path
         let snapshot = try ChatSessionIndexFile.snapshot(at: path)
         if snapshot.stamp == .absent {
-            cachedRows.withLock { $0.removeValue(forKey: key) }
+            _ = cachedRows.withLock { $0.removeValue(forKey: key) }
             return []
         }
         if let presentStamp = snapshot.stamp, case .present = presentStamp,
            let hit = cachedRows.withLock({ $0[key] }), hit.stamp == presentStamp {
             return hit.rows
         }
-        let filtered = snapshot.rows
+        let active = snapshot.rows
             .filter { row in
                 guard let source = row["source"]?.stringValue else { return false }
                 return sources.contains(source) && row["archived"] != .bool(true)
                     && NativeAgentChatSessionID.normalizedPathComponent(row["id"]?.stringValue) != nil
             }
-            .sorted { ($0["updatedAt"]?.stringValue ?? "") > ($1["updatedAt"]?.stringValue ?? "") }
+        let filtered = ChatSession.recentFirst(active, by: { $0["updatedAt"]?.stringValue })
         if let presentStamp = snapshot.stamp, case .present = presentStamp {
             cachedRows.withLock { entries in
                 if entries.count >= 8 && entries[key] == nil, let evicted = entries.keys.first {

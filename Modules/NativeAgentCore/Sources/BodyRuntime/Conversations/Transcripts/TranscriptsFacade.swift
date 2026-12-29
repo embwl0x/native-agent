@@ -15,6 +15,7 @@ import Darwin
 private final class ChatTranscriptSlot {
     @ObservationIgnored var messages: [ChatMessage] = []
     @ObservationIgnored var saved: [ChatMessage] = []
+    @ObservationIgnored var places: [UInt64: Int] = [:]
     @ObservationIgnored var savedIsComplete = false
     @ObservationIgnored var gap: TranscriptGap?
     @ObservationIgnored var reach = TranscriptExtent(rows: TranscriptsFacade.pageRows)
@@ -317,7 +318,14 @@ public final class TranscriptsFacade {
         slot(for: sessionId).structureVersion
     }
     public func forgetReach(of sessionID: String) {
-        storage[sessionID]?.reach = TranscriptExtent(rows: Self.pageRows)
+        guard let slot = storage[sessionID] else { return }
+        slot.reach = TranscriptExtent(rows: Self.pageRows)
+        guard slot.live.isEmpty, slot.saved.count > Self.pageRows else { return }
+        slot.saved = Array(slot.saved.suffix(Self.pageRows))
+        slot.places = [:]
+        slot.savedIsComplete = false
+        if let gap = slot.gap, !slot.saved.contains(where: { $0.id == gap.after }) { slot.gap = nil }
+        reproject(sessionID, extentChanged: true)
     }
     public func transcriptReadStatus(for sessionID: String) -> TranscriptReadout.ReadStatus {
         slot(for: sessionID).readStatus
@@ -328,7 +336,7 @@ public final class TranscriptsFacade {
     }
     @concurrent public nonisolated func watchChanges(sessionID: String, refresh: @escaping @MainActor @Sendable () async -> Void) async {
         guard let session = NativeAgentChatSessionID.normalizedPathComponent(sessionID) else { return }
-        let changes = FileChangeEvents(paths: [dataRoot.appendingPathComponent("chat/messages/\(session).jsonl")], emitInitial: false)
+        let changes = FileChangeEvents(paths: [DataRootPaths.liveTranscript(session, in: dataRoot)], emitInitial: false)
         let reload = StoreReloadDebouncer(delay: .milliseconds(100)) { await refresh() }
         await changes.waitUntilArmed()
         if !Task.isCancelled { await refresh() }
@@ -361,6 +369,7 @@ public final class TranscriptsFacade {
         let current = slot(for: sessionId)
         current.cardReads.write {
             current.saved = messages
+            current.places = [:]
             current.savedIsComplete = true
             current.gap = nil
             current.readStatus = .current
@@ -370,7 +379,11 @@ public final class TranscriptsFacade {
     private func reproject(_ sessionId: String, extentChanged: Bool = false) {
         let slot = slot(for: sessionId)
         let rows = Self.projectedRows(slot.saved, live: &slot.live)
-        if extentChanged || rows != slot.messages || !loadedSessions.contains(sessionId) { publishMessages(rows, for: sessionId) }
+        if extentChanged || rows != slot.messages || !loadedSessions.contains(sessionId) {
+            publishMessages(rows, for: sessionId)
+        } else {
+            slot.messages = rows
+        }
     }
 
     func liveRows(for sessionId: String) -> [LiveRow] { storage[sessionId]?.live ?? [] }
@@ -383,6 +396,7 @@ public final class TranscriptsFacade {
             if savedIDs.contains(row.message.id) { return true }
             return saved.contains { $0.role == "assistant" && !$0.macChatPartial && !$0.macChatCancelled && !row.seen.contains($0.id) }
         }
+        guard !live.isEmpty else { return saved }
         let leading = Dictionary(live.filter(\.leads).map { ($0.message.id, $0.message) }, uniquingKeysWith: { first, _ in first })
         let replaced = live.filter(\.leads).reduce(into: Set<String>()) { $0.formUnion($1.replaces) }
         var rows: [ChatMessage] = saved.compactMap { row in
@@ -423,7 +437,7 @@ public final class TranscriptsFacade {
         guard loadedSessions.remove(sessionId) != nil else { return nil }
         let slot = slot(for: sessionId)
         let messages = slot.messages
-        slot.saved = []; slot.live = []
+        slot.saved = []; slot.places = [:]; slot.live = []
         slot.savedIsComplete = false
         slot.gap = nil
         publishMessages([], for: sessionId)
@@ -436,7 +450,7 @@ public final class TranscriptsFacade {
             current.readStatus = .current
             current.savedIsComplete = true
             current.gap = nil
-            current.saved = []; current.live = []
+            current.saved = []; current.places = [:]; current.live = []
             publishMessages([], for: sessionId)
         }
     }
@@ -480,8 +494,7 @@ public final class TranscriptsFacade {
     }
     @discardableResult
     public func refreshMessages(sessionId: String, cached: Bool = true) async throws -> Bool {
-        guard let safeSessionId = NativeAgentChatSessionID.normalizedPathComponent(sessionId) else { return false }
-        return try await readPublishedTranscript(safeSessionId: safeSessionId, cached: cached).applied
+        try await refreshDisplayedMessages(sessionId: sessionId, cached: cached)
     }
     @discardableResult
     public func refreshDisplayedMessages(sessionId: String, cached: Bool = true, reaching: TranscriptReach? = nil) async throws -> Bool {
@@ -518,14 +531,19 @@ public final class TranscriptsFacade {
         slot.live[index].message.content = content
         reproject(sessionId)
     }
-    internal func readPublishedTranscript(safeSessionId: String, cached: Bool, opening: Bool = false)
+    func messagesForTurn(sessionId: String, cached: Bool = false) async throws -> [ChatMessage] {
+        guard let safeSessionId = NativeAgentChatSessionID.normalizedPathComponent(sessionId) else { return [] }
+        return try await readPublishedTranscript(safeSessionId: safeSessionId, cached: cached).projection.messages
+    }
+    private func readPublishedTranscript(safeSessionId: String, cached: Bool, opening: Bool = false)
         async throws -> (projection: TranscriptReadout, applied: Bool) {
         let current = slot(for: safeSessionId)
         let extent = opening ? current.reach : nil
         var applied = false
         let outcome: Result<TranscriptReadout, Error> = await current.cardReads.read {
             do {
-                return .success(try await readTranscriptProjection(safeSessionId: safeSessionId, cached: cached, extent: extent))
+                let previous = ShownRows(messages: current.saved, places: current.places)
+                return .success(try await readTranscriptProjection(safeSessionId: safeSessionId, cached: cached, extent: extent, previous: previous))
             }
             catch { return .failure(error) }
         } publish: { read in
@@ -535,6 +553,7 @@ public final class TranscriptsFacade {
                 let extentChanged = current.savedIsComplete != projection.isComplete || current.gap != projection.gap
                 current.readStatus = .current
                 current.saved = projection.messages
+                current.places = projection.places
                 current.savedIsComplete = projection.isComplete
                 current.gap = projection.gap
                 reproject(safeSessionId, extentChanged: extentChanged)

@@ -69,10 +69,8 @@ enum MadePictures {
 
     static func granted(_ version: FaceMakeVersion, client: any FaceClient) async throws -> MakePreviewFace {
         let reply = try await client.act(.readMake(reference: version.reference, version: version.version))
-        guard case .make(let made) = reply, !made.resources.isEmpty else {
-            try FaceWindowReply.check(reply)
-            throw missing
-        }
+        guard case .make(let made) = reply else { throw reply.unexpected("the requested piece") }
+        guard !made.resources.isEmpty else { throw missing }
         return made
     }
 

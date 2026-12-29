@@ -1,3 +1,4 @@
+// Blueprint: | `zip.js` | Bounded ZIP directory and member decoding |
 var SenseZip = (() => {
     const fail = NativeKit.fail, limit = 32 * 1024 * 1024;
     function u16(b, p) { if (p + 2 > b.length) fail("Truncated ZIP integer"); return b[p] | b[p + 1] << 8; }

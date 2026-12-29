@@ -13,7 +13,7 @@ extension AppModel {
     func readiness(in place: String, to destination: String? = nil) -> ComposerReadiness {
         let draft = composerDraft(for: place)
         let attachments = chatPendingAttachments[place] ?? []
-        if chatCapturing.values.contains(place) { return .held(Self.capturingHold) }
+        if capturing(in: place) { return .held(Self.capturingHold) }
         guard draft.hasVisibleText || draft.dictating || !attachments.isEmpty else { return .empty }
         if let issue = draft.issue { return .held(issue) }
         return sendHold(attachments, to: destination ?? place).map(ComposerReadiness.held) ?? .ready
@@ -33,7 +33,7 @@ extension AppModel {
     private func sendHold(_ attachments: [FaceAttachment], to destination: String) -> String? {
         if let hold = attachmentHold(attachments) { return hold }
         if destination.isEmpty { return chatPlaces[""]?.refusal == nil ? "Still opening our conversation." : "No conversation is open to send this to." }
-        if chatCapturing.values.contains(destination) { return Self.capturingHold }
+        if capturing(in: destination) { return Self.capturingHold }
         if destination.hasPrefix(Self.contactPlace("bot:")) {
             let thread = face.slot(.contactThread(String(destination.dropFirst(Self.contactPlace("").count))))
             let answering = thread.select("running", as: ContactThreadFace.self) { $0?.flight?.isRunning } == true
@@ -45,22 +45,22 @@ extension AppModel {
     func submitComposer(in session: String, owner: UUID, literal: Bool = false, while stillHere: @escaping @MainActor () -> Bool = { true },
                         command: (@MainActor (String) -> Void)? = nil, sent: @escaping @MainActor () -> Void) {
         guard readiness(in: session) == .ready else { return }
-        submitComposer(in: session, holding: hands[session].reserve(), owner: owner, literal: literal, while: stillHere, command: command, sent: sent)
+        submitComposer(in: session, holding: hands[session].reserve(), viewpoint: sentFrom(session), owner: owner, literal: literal, while: stillHere, command: command, sent: sent)
     }
 
-    private func submitComposer(in session: String, holding held: HandTake?, owner: UUID, literal: Bool, while stillHere: @escaping @MainActor () -> Bool,
+    private func submitComposer(in session: String, holding held: HandTake?, viewpoint: MessageViewpoint?, owner: UUID, literal: Bool, while stillHere: @escaping @MainActor () -> Bool,
                                 command: (@MainActor (String) -> Void)?, sent: @escaping @MainActor () -> Void) {
         let draft = composerDraft(for: session)
         if draft.settleDictation(owner: owner, then: {
             guard stillHere(), self.readiness(in: session) == .ready else { return }
-            self.submitComposer(in: session, holding: held, owner: owner, literal: literal, while: stillHere, command: command, sent: sent)
+            self.submitComposer(in: session, holding: held, viewpoint: viewpoint, owner: owner, literal: literal, while: stillHere, command: command, sent: sent)
         }) { return }
         switch literal ? .sendAsMessage : ChatSlashCommandRouting.decide(text: draft.text, supportsDispatch: command != nil) {
         case .dispatch(let line): command?(line)
         case .unknownCommand(let name): draft.hold(because: ChatSlashCommandRouting.unknownMessage(command: name))
         case .unsupportedHere(let name): draft.hold(because: ChatSlashCommandRouting.unsupportedMessage(command: name))
         case .sendAsMessage:
-            sendComposer(readFaceComposer(session: session), holding: held)
+            sendComposer(submission(in: session, viewpoint: viewpoint), holding: held)
             sent()
         }
     }
@@ -69,19 +69,22 @@ extension AppModel {
         session.hasPrefix(Self.contactPlace("")) ? nil : hands[session]
     }
 
-    func sendComposer(_ submitted: ComposerSnapshot, holding held: HandTake?, adding: [FaceAttachment] = [], text: String? = nil, before: String = "",
+    func sendComposer(_ submission: ComposerSubmission, holding held: HandTake?, adding: [FaceAttachment] = [], text: String? = nil, before: String = "",
                       route: SentMessage.Route = .conversation, to destination: String? = nil, askedFrom: String? = nil) {
+        let submitted = submission.snapshot
         let place = destination ?? submitted.session
         let draft = composerDraft(for: submitted.session)
         if place == activeChatSessionId { WorkPaneState.shared.endPreviewChoice() }
-        let clips: [String: DictatedSpan] = text != nil ? [:] : draft.clips.mapValues { clip in
+        let clips: [String: DictatedSpan] = text != nil ? [:] : submission.clips.mapValues { clip in
             var clip = clip
             clip.follow(EditedRange(range: 0..<0, count: before.utf16.count))
             return clip
         }
         let message = SentMessage(text: before + (text ?? submitted.text), attachments: submitted.attachments + adding, clips: clips,
                                   route: route, origin: origin(of: route), askedFrom: askedFrom,
-                                  inHand: held?.thing, cardShown: text == nil && route == .conversation ? writing.named[submitted.session]?.line : nil)
+                                  inHand: held?.thing, offer: text == nil && before.isEmpty ? submission.offer : nil,
+                                  cardShown: text == nil && route == .conversation ? submission.cardShown : nil,
+                                  viewpoint: route == .conversation && place == submitted.session ? submission.viewpoint : nil)
         held?.went()
         if let question = message.inHand?.asked { hands.answered(question) }
         draft.remark = nil
@@ -111,14 +114,16 @@ extension AppModel {
     }
 
     func answer(_ reply: BannerReply) async -> (any Error)? {
+        var message = SentMessage(id: reply.id.uuidString, text: reply.text, inHand: reply.alert, bannerID: reply.id)
         if let reason = reply.refused {
             guard whereSent(reply.id.uuidString) == nil else { return nil }
-            chatSent[reply.session, default: []].append(SentMessage(id: reply.id.uuidString, text: reply.text, inHand: reply.alert,
-                                                                   submittedAt: reply.at, standing: .refused("Didn’t go. " + reason)))
+            message.submittedAt = reply.at
+            message.standing = .refused("Didn’t go. " + reason)
+            chatSent[reply.session, default: []].append(message)
             if chatSpoken[reply.session] == nil { chatSpoken[reply.session] = reply.at }
             return nil
         }
-        return await post(SentMessage(id: reply.id.uuidString, text: reply.text, inHand: reply.alert), in: reply.session).value
+        return await post(message, in: reply.session).value
     }
 
     func saidStands(_ id: UUID) async throws -> FaceActOutcome {
@@ -178,8 +183,13 @@ extension AppModel {
             composerDraft(for: session).hold(because: usage)
             return
         }
-        var submitted = readFaceComposer(session: session)
-        submitted.attachments = []
+        if route == .new {
+            composerDraft(for: session).edit("")
+            startConversation()
+            return
+        }
+        var submitted = submission(in: session)
+        submitted.snapshot.attachments = []
         sendComposer(submitted, holding: nil, text: "/" + route.rawValue + (argument.isEmpty ? "" : " " + argument),
                      route: .command(route, argument: argument))
     }
@@ -189,21 +199,24 @@ extension AppModel {
         if let hold = sendHold(chatPendingAttachments[session] ?? [], to: session) { return draft.notes.show(hold) }
         draft.remark = nil
         let capture = UUID()
-        chatCapturing[capture] = session
-        let before = readFaceComposer(session: session), held = hands[session].reserve()
+        chatCapturing[capture] = submission(in: session)
+        let held = hands[session].reserve()
         Task { @MainActor in
-            defer { chatCapturing[capture] = nil }
+            defer {
+                let files = chatCapturing.removeValue(forKey: capture)?.snapshot.attachments ?? []
+                self.picture.release(Set(files.filter { $0.local != nil }.map(\.id)))
+                releaseAttachmentFailures()
+            }
             do {
                 let picture = try ChatAttachmentTypeResolver.admittedAttachment(
                     try await client.act(.captureScreen), warning: { draft.notes.show($0) })
-                var submitted = before
-                submitted.session = chatCapturing[capture] ?? session
-                guard stillHere(submitted.session) else {
+                guard let submitted = chatCapturing[capture] else { return self.picture.release([picture.id]) }
+                guard stillHere(submitted.snapshot.session) else {
                     self.picture.release([picture.id])
-                    composerDraft(for: submitted.session).remark = "You left before I had the picture, so I sent nothing."
+                    composerDraft(for: submitted.snapshot.session).remark = "You left before I had the picture, so I sent nothing."
                     return
                 }
-                sendComposer(submitted, holding: held, adding: [picture], text: ChatTranscriptPresentation.hasVisibleText(submitted.text)
+                sendComposer(submitted, holding: held, adding: [picture], text: ChatTranscriptPresentation.hasVisibleText(submitted.snapshot.text)
                     ? nil : "Look at this screenshot and tell me what you see.")
                 sent()
             } catch { draft.notes.show(error.localizedDescription) }
@@ -226,24 +239,25 @@ extension AppModel {
 
     @discardableResult
     private func deliver(_ message: SentMessage, in place: String) -> Task<(any Error)?, Never> {
-        let opening = message.route == .command(.new, argument: "") ? nil : chatPlaces[message.origin ?? place]?.opening
-        if case .command(let route, let argument) = message.route, let pick = ChatChoicePick(route, argument) {
-            chatChoices.append(ChatChoiceChange(id: message.id, session: place, pick: pick))
-        }
+        let opening = chatPlaces[message.origin ?? place]?.opening
+        let choice = reserveSlashChoice(message, in: place)
         return inSendOrder(in: place) { [self] in
             var refusal: String?
             var refused: (any Error)?
             var waits = false
             wait(message.id, nil)
-            do { try await carry(message, to: openedConversation(message.origin ?? place, by: opening)) }
-            catch {
+            do {
+                if let choice {
+                    let saved = try await choice.value
+                    composerDraft(for: saved.session).notes.show(saved.words)
+                } else { try await carry(message, to: openedConversation(message.origin ?? place, by: opening)) }
+            } catch {
                 refused = error
                 let unknown = (error as? WireFailure)?.effects == .unknown
                 waits = client.bodyLeft && isSending(message.id) && message.waitsForBody(told: unknown)
                 if !waits { setFailureStatus(error, action: "send your message") }
                 refusal = (unknown ? "I can’t tell whether this went. " : "Didn’t go. ") + error.localizedDescription
             }
-            chatChoices.removeAll { $0.id == message.id }
             if waits { wait(message.id, true) } else { settle(message, from: place, refusal: refusal) }
             return refused
         }
@@ -261,15 +275,15 @@ extension AppModel {
             if message.whileSelected { chatAsked[message.id] = (session, false) }
             let accepted = try await submitChat(message.text, attachments: message.attachments, session: session, whileSelected: message.whileSelected,
                                                 messageID: message.id, inHand: message.inHand,
-                                                cardShown: message.cardShown)
+                                                cardShown: message.cardShown, viewpoint: message.viewpoint)
             if message.whileSelected { chatAsked[message.id] = (session, true) }
             follow(message) {
                 $0?.session = accepted.session
                 $0?.turn = accepted.turn
             }
         case .contact(let contact):
-            try await client.act(.sendContactMessage(ContactSendRequest(
-                contact: contact, text: message.text.trimmingCharacters(in: .whitespacesAndNewlines), session: session.isEmpty ? nil : session, messageID: message.id))).checkedContactAcceptance()
+            _ = try await client.act(.sendContactMessage(ContactSendRequest(
+                contact: contact, text: message.text.trimmingCharacters(in: .whitespacesAndNewlines), session: session.isEmpty ? nil : session, messageID: message.id))).confirmedCommit()
         case .command(let route, let argument):
             if let said = try await performSlashMutation(route, argument: argument, session: session) {
                 composerDraft(for: session).notes.show(said)
@@ -340,18 +354,15 @@ extension AppModel {
         guard let at = whereSent(id), let message = chatSent[at.place]?[at.index], !message.isGoing else { return }
         switch act {
         case .sendAgain: sendAgain(message, at: at)
-        case .edit:
-            letGoReply(message)
-            edit(message, at: at)
+        case .edit: edit(message, at: at)
         case .remove:
-            letGoReply(message)
+            if let id = message.bannerID { letGoReply(id) }
             follow(message) { $0 = nil }
             forgetSent(id)
         }
     }
 
-    private func letGoReply(_ message: SentMessage) {
-        guard message.inHand?.kind == .alert, let id = UUID(uuidString: message.id) else { return }
+    func letGoReply(_ id: UUID) {
         Task {
             do { try await client.act(.letGoReply(id)).checkedAcknowledgement() }
             catch { setFailureStatus(error, action: "let go of your reply") }
@@ -402,6 +413,12 @@ extension AppModel {
             edit(refused, at: at)
             return
         }
+        if refused.route == .command(.new, argument: "") {
+            forgetSent(refused.id)
+            picture.keepWords(in: at.place)
+            startConversation()
+            return
+        }
         if let hold = sendHold(refused.attachments, to: at.place) {
             chatSent[at.place]?[at.index].standing = .refused("Not sent yet. " + hold)
             return
@@ -413,7 +430,10 @@ extension AppModel {
         follow(message) { $0 = following(message, in: at.place) }
         chatSentAfter.removeValue(forKey: message.id)
         chatSent[at.place]?.remove(at: at.index)
-        _ = post(message, in: at.place)
+        let sent = post(message, in: at.place)
+        if let id = message.bannerID {
+            Task { if await sent.value == nil { letGoReply(id) } }
+        }
     }
 
     private func edit(_ message: SentMessage, at: (place: String, index: Int)) {
@@ -422,23 +442,26 @@ extension AppModel {
         if draft.settleDictation(owner: UUID(), then: { self.resolveSent(message.id, by: .edit) }) { return }
         follow(message) { $0 = nil }
         if case .contact(let contact) = message.route, contact.hasPrefix("bot:") { askedAboutHelpers.remove(String(contact.dropFirst(4))) }
-        let now = readFaceComposer(session: place)
+        let now = submission(in: place)
         chatPendingAttachments[place] = message.attachments
-        let setsAside = draft.hasVisibleText || !now.attachments.isEmpty
+        let setsAside = draft.hasVisibleText || !now.snapshot.attachments.isEmpty
         if setsAside {
             var route = message.route
             if case .command = route { route = .conversation }
-            let aside = SentMessage(text: now.text, attachments: now.attachments, clips: draft.clips, route: route, origin: origin(of: route), inHand: hands[place].thing, standing: .aside)
+            let aside = SentMessage(text: now.snapshot.text, attachments: now.snapshot.attachments, clips: now.clips, route: route,
+                                    origin: origin(of: route), inHand: hands[place].thing, offer: now.offer, standing: .aside)
             if let anchor = chatSentAfter.removeValue(forKey: message.id) { chatSentAfter.updateValue(anchor, forKey: aside.id) }
             chatSent[place]?[at.index] = aside
         } else { forgetSent(message.id) }
         if setsAside || message.inHand != nil { hands[place].take(message.inHand) }
-        draft.take(message.text, clips: message.clips)
+        draft.take(message.text, clips: message.clips, offer: message.offer)
+        if let id = message.bannerID { picture.editedReply(id, in: place) }
     }
 
-    func setAside(_ words: ComposerSnapshot, clips: [String: DictatedSpan], holding held: InHand?, in session: String) {
+    func setAside(_ submission: ComposerSubmission, holding held: InHand?, in session: String) {
+        let words = submission.snapshot
         guard ChatTranscriptPresentation.hasVisibleText(words.text) || !words.attachments.isEmpty else { return }
-        chatSent[session, default: []].append(SentMessage(text: words.text, attachments: words.attachments, clips: clips, inHand: held, standing: .aside))
+        chatSent[session, default: []].append(SentMessage(text: words.text, attachments: words.attachments, clips: submission.clips, inHand: held, offer: submission.offer, standing: .aside))
         if chatSpoken[session] == nil { chatSpoken[session] = Date() }
         picture.keepWords(in: session)
     }
@@ -464,8 +487,7 @@ extension AppModel {
         if let spoken = chatSpoken.removeValue(forKey: place) { chatSpoken[session] = max(spoken, chatSpoken[session] ?? spoken) }
         if let accepted = chatAccepted.removeValue(forKey: place) { chatAccepted[session] = max(accepted, chatAccepted[session] ?? accepted) }
         for (page, sent) in askBar where sent.session == place { askBar[page]?.session = session }
-        for (capture, at) in chatCapturing where at == place { chatCapturing[capture] = session }
-        for index in chatChoices.indices where chatChoices[index].session == place { chatChoices[index].session = session }
+        for (id, capture) in chatCapturing where capture.snapshot.session == place { chatCapturing[id]?.snapshot.session = session }
         moveDraft(from: place, to: session)
     }
 

@@ -27,7 +27,7 @@ public enum LockSidecars {
 
     private static func namesOnlyAProcess(_ file: Int32) -> Bool {
         var bytes = [UInt8](repeating: 0, count: 16)
-        let count = unsafe bytes.withUnsafeMutableBytes { unsafe pread(file, $0.baseAddress, $0.count, 0) }
+        let count = bytes.withUnsafeMutableBytes { unsafe pread(file, $0.baseAddress, $0.count, 0) }
         guard count >= 0, count < bytes.count else { return false }
         let named = bytes.prefix(count)
         let digits = named.last == UInt8(ascii: "\n") ? named.dropLast() : named

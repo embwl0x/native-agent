@@ -187,8 +187,16 @@ struct ActivityRollups: Sendable {
             .prefix(bucketLimit)
             .sorted { ($0.start, $0.seconds) < ($1.start, $1.seconds) }
 
-        let allExemplars = try Self.merge(clipped).sorted { ($0.duration, $1.startedAt) > ($1.duration, $0.startedAt) }
-        let keptExemplars = allExemplars.prefix(sectionLimit)
+        let allExemplars = try Self.merge(clipped)
+        var keptExemplars: [ActivitySpan] = []
+        for span in allExemplars {
+            func precedes(_ other: ActivitySpan) -> Bool { (span.duration, other.startedAt) > (other.duration, span.startedAt) }
+            if keptExemplars.count == sectionLimit, let last = keptExemplars.last {
+                guard precedes(last) else { continue }
+                keptExemplars.removeLast()
+            }
+            keptExemplars.insert(span, at: keptExemplars.firstIndex(where: precedes) ?? keptExemplars.endIndex)
+        }
 
         var truncated: [String] = []
         if !dropped.isEmpty {

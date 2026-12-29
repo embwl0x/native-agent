@@ -25,16 +25,11 @@ public enum MemoryManagerLane {
     public static let lane = "fact"
 
 
-    public static func parse(_ array: [Any]) throws -> [MemoryManagerDecision] {
-        var decisions: [MemoryManagerDecision] = []
-        for (index, candidate) in array.enumerated() {
-            guard let object = candidate as? [String: Any] else { continue }
-            if let decision = try decision(from: object, index: index) { decisions.append(decision) }
+    package static func parse(_ object: [String: Any], index: Int) throws -> MemoryManagerDecision {
+        guard let decision = try decision(from: object, index: index) else {
+            throw FoundationModelsError.decodeFailed("memory candidate \(index) did not match the declared shape")
         }
-        guard decisions.count == array.count else {
-            throw FoundationModelsError.decodeFailed("a memory candidate did not match the declared shape")
-        }
-        return decisions
+        return decision
     }
 
     private static func decision(from object: [String: Any], index: Int) throws -> MemoryManagerDecision? {
@@ -76,7 +71,7 @@ public enum MemoryManagerLane {
             guard action == .skip else { return nil }
             grounding = nil
         }
-        return MemoryManagerDecision(
+        var decision = MemoryManagerDecision(
             statement: statement,
             kind: stated == nil ? kindRaw : "schedule",
             whyItMatters: ((object["why_it_matters"] as? String) ?? "")
@@ -91,6 +86,10 @@ public enum MemoryManagerLane {
             plan: stated,
             grounding: grounding
         )
+        if (action == .add || action == .update), stated == nil, kindRaw == "preference" || kindRaw == "correction" {
+            decision.limit = MemoryLimit(object)
+        }
+        return decision
     }
 
     private static func contextTopics(_ value: Any?) throws -> [String]? {
@@ -106,7 +105,6 @@ public enum MemoryManagerLane {
         let fields = value as? [String: Any]
         func line(_ key: String) -> String? {
             (fields?[key] as? String)?.split(whereSeparator: \.isWhitespace).joined(separator: " ").trimmedNonEmpty
-                .map { MemoryTextClip.wordClip($0, cap: MemoryManagerPlan.wordsCap) }
         }
         guard let words = line("words"), let ends = line("ends"), let move = line("move") else {
             throw MemoryV2Error.underlying("'plan' must be null or {\"on\",\"words\",\"ends\",\"move\"}, with no on when no day was given")
@@ -153,7 +151,7 @@ public enum MemoryManagerLane {
         return nil
     }
 
-    static func unquotedHumanMessage(_ message: String) -> String {
+    package static func unquotedHumanMessage(_ message: String) -> String {
         var text = message
         for pattern in [#"(?s)```.*?```"#, #"(?s)\".*?\""#, #"(?s)“.*?”"#,
                         #"(?s)`[^`]*`"#, #"(?s)‘.*?’"#,
@@ -230,6 +228,7 @@ public enum MemoryManagerLane {
                 standingEvidence: decision.standingEvidence, plan: decision.plan,
                 reviewedTarget: target.map { .init(id: $0.id, fingerprint: contentFingerprint($0.content),
                                                    pending: kept == nil) }, grounding: decision.grounding)
+            resolved.limit = decision.limit
             resolved.challenged = decision.challenged
             return resolved
         }

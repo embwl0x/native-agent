@@ -8,6 +8,14 @@ import NativeAgentShared
 import PersistenceCore
 // Blueprint: | `MindStream+Returns.swift` | Offer what is owed to a conversation in batches that share one destination, let go of what no longer stands and give every batch its one ending |
 
+extension Happening {
+    static func replyAddress(_ fields: [String: String]?, surface: String) -> String? {
+        let address = fields ?? ["surface": surface]
+        guard fields != nil || surface == "chat" else { return nil }
+        return try? JSONValue.object(address.mapValues(JSONValue.string)).serialize(pretty: false)
+    }
+}
+
 extension MindStream {
     public func returnTo(_ session: String, _ happenings: [Experience]) async {
         guard !closed else { return }
@@ -20,7 +28,7 @@ extension MindStream {
     }
 
     static func workEvidence(_ experience: Experience) -> Bool {
-        guard let news = experience.happening, news.kind == .returned, news.reply == nil else { return false }
+        guard let news = experience.happening, news.kind == .returned else { return false }
         return news.subject.hasPrefix(BodyCommands.subject) || news.subject.hasPrefix("job:")
     }
 
@@ -318,7 +326,7 @@ extension MindStream {
         guard remaining.allSatisfy({ $0.happening?.door.hasPrefix("bot-run:") == true }) else { return false }
         let rows = try AgentConversationStore(dataRoot: dataRoot).records(reconcilingApprovals: false)
         return remaining.allSatisfy { member in
-            guard let news = member.happening, news.kind == .returned, news.route == session, news.reply == nil else { return false }
+            guard let news = member.happening, news.kind == .returned, news.route == session else { return false }
             return rows.contains { row in
                 row.scopeSessionID == session && row.agent == news.door && news.subject == "conversation:" + row.id
                     && news.once == "reply:" + row.operationID && row.shownInline == row.operationID + ":ready" && row.completedCheck != nil
@@ -421,16 +429,19 @@ extension MindStream {
                         let item = try await DeskStore(dataRoot: root).liveState().items.first { $0.handle == handle }
                         if !Self.independentlyRequested(members, in: item) {
                             var turn = ending.turn
-                            if turn == nil, ran, item?.isPursuit == true {
+                            var silent = false
+                            if turn == nil, ran, !ending.readInTurn {
                                 let run = CausalTransitionEvidence.opaqueIdentity(batch.deliveryID)
-                                turn = try await ExperienceStore.at(root).experience(Experience.answer(run: run))?.cause.first
+                                let answer = try await ExperienceStore.at(root).experience(Experience.answer(run: run))
+                                turn = answer?.cause.first
+                                silent = answer?.evidence.contains(where: { $0.source == "silence" && $0.id == turn }) == true
                             }
                             let round: DeskRound? = if let known = ending.round { known }
                                 else if WorkConversation.handle(batch.route) != nil, ran, !ending.readInTurn, item?.isPursuit != true || turn != nil {
                                     await WorkRound.read(batch.route, turn: turn, as: WorkRound.kind(members.compactMap(\.happening), of: item),
-                                                         stopped: ending.kind == .stopped, dataRoot: root)
+                                                         stopped: ending.kind == .stopped, silent: silent, dataRoot: root)
                                 } else { nil }
-                            revised = try await MyQueue.handled(handle, moments: moments.map(\.once), by: turn, admitted: ending.admitted,
+                            revised = try await MyQueue.handled(handle, moments: members, by: turn, admitted: ending.admitted,
                                                                 round: round, store: DeskStore(dataRoot: root))
                             if status == .completed, item?.isPursuit == true, !ending.readInTurn, let turn {
                                 try await cognition?.settleProjects(closedBy: turn, in: batch.route)

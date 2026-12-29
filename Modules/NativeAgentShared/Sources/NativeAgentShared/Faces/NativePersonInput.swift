@@ -13,7 +13,7 @@ public enum NativePersonInput {
         if pid == 0 { return true }
         guard pid != getpid() else { return false }
         var name = [UInt8](repeating: 0, count: 64)
-        let length = proc_name(pid, &name, UInt32(name.count))
+        let length = unsafe proc_name(pid, &name, UInt32(name.count))
         return length > 0 && String(decoding: name.prefix(Int(length)), as: UTF8.self) == "WindowServer"
     }
 

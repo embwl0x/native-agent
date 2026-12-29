@@ -140,6 +140,7 @@ extension PartFace {
 }
 
 private struct SimpleHelperDetails: View {
+    @State private var activityTarget: WorkDetailTarget?
     let helperID: String
     @Environment(AppModel.self) private var appModel
     @State private var expanded = false
@@ -153,6 +154,7 @@ private struct SimpleHelperDetails: View {
         }
         .font(ShellType.labelSemibold)
         .tint(NativeAgentShell.secondary)
+        .workDetail($activityTarget)
     }
 
     @ViewBuilder private var details: some View {
@@ -168,7 +170,7 @@ private struct SimpleHelperDetails: View {
                     return schedule
                 })
                 FaceView(face: PartFace(sections: [section, brief]),
-                         door: appModel.pageDoor(page: "bots", open: { MacFaceLinks.open($0, appModel) }),
+                         door: appModel.pageDoor(page: "bots", open: { MacFaceLinks.open($0, appModel, card: $activityTarget) }),
                          session: session, reading: snapshot.pageRevision)
                     .environment(\.faceRowsPage, "bots")
                     .environment(\.faceRowNotes, appModel.rowNotes)

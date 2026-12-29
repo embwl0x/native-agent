@@ -2,7 +2,7 @@ import Foundation
 import NativeAgentCore
 import PersistenceCore
 import NativeAgentShared
-// Blueprint: | `DeskStep.swift` | A step's words, moment, aim and the version chosen for it, with a promise's quoted evidence, origin, watch reporting, occurrence and stored identity kept distinct, and whether it still says what was first asked |
+// Blueprint: | `DeskStep.swift` | A step's words, moment, needs, aim and the version chosen for it, with a promise's quoted evidence, origin, watch reporting, occurrence and stored identity kept distinct, and whether it still says what was first asked |
 
 public struct DeskStep: Sendable, Equatable {
     public var lifeID: String?
@@ -16,6 +16,10 @@ public struct DeskStep: Sendable, Equatable {
     public var scheduledJobID: String?
     public var until: String?
     public var aim: DeskAim?
+    package var needs: JSONValue?
+    package var needSourceIssue: String?
+    package var needSources: [SourceTime] = []
+    package var room: DeskRoom.Standing?
     package var best: DeskChoice?
     public var say: String?
     package var sayRequested: Bool?
@@ -25,6 +29,13 @@ public struct DeskStep: Sendable, Equatable {
     public var card: String?
     public var action: JSONValue?
     public private(set) var habitRevision: String?
+
+    package func sameFiling(as other: DeskStep) -> Bool {
+        var step = self
+        step.room = other.room
+        return step == other
+    }
+
     struct Evidence: Sendable, Equatable {
         let quote: String?
         let session: String?
@@ -50,9 +61,34 @@ public struct DeskStep: Sendable, Equatable {
     package var run: String?
     public var origin: String?
     package var ownWork: Bool?
-    public var filedAt: String?
+    public var filedAt: String? {
+        didSet { filedRow = nil }
+    }
+    package var filedRow: Int64?
     public var replyRoute: JSONValue?
-    package var causalWait: CausalWait?
+    package var declaredWait: CausalWait?
+    package var userRow: DeskWaitRow? {
+        guard when.hasPrefix("when_user_messages"), let condition = MyQueue.When(when), case .userWrites = condition else { return nil }
+        return condition.row
+    }
+
+    package var causalWait: CausalWait? {
+        get {
+            if let declaredWait { return declaredWait }
+            guard let filedAt, let userRow else { return nil }
+            var wait = CausalWait(trigger: .row(userRow), since: filedAt)
+            wait.sinceRow = filedRow
+            return wait
+        }
+        set {
+            if newValue == nil, declaredWait == nil, userRow != nil {
+                when = MyQueue.When.ownTurn.stored
+                filedRow = nil
+            }
+            declaredWait = newValue
+        }
+    }
+
     public private(set) var asFirstAsked: Bool? = true
 
     public enum Status: Sendable, Equatable {
@@ -93,114 +129,8 @@ public struct DeskStep: Sendable, Equatable {
     package var statusIsUnreadable: Bool { if case .unreadable? = status { true } else { false } }
     package var canRun: Bool {
         switch status {
-        case nil, .cardReleased?, .legacyCardReleased?: true
+        case nil, .cardReleased?, .legacyCardReleased?: SchedulerJobNormalizer.cronIssue(rhythm) == nil
         case .stopped?, .unreadable?: false
-        }
-    }
-
-    package struct CausalWait: Sendable, Equatable {
-        package enum Trigger: Sendable, Equatable {
-            case at(Date)
-            case happening(Happening.Kind, subject: String)
-            case desk(String)
-            case row(DeskWaitRow)
-
-            package init?(_ value: JSONValue) {
-                guard let fields = value.objectValue, fields.count == 1 else { return nil }
-                if let at = fields["at"]?.stringValue, let date = DeskClock.parseISO(at) {
-                    self = .at(date)
-                } else if let signal = fields["happening"]?.objectValue, signal.count == 2,
-                          let name = signal["kind"]?.stringValue, let kind = Happening.Kind(rawValue: name),
-                          let subject = Self.address(signal["subject"]) {
-                    self = .happening(kind, subject: subject)
-                } else if let handle = Self.address(fields["desk"]) {
-                    self = .desk(handle)
-                } else if let row = DeskWaitRow(fields["row"]) {
-                    self = .row(row)
-                } else { return nil }
-            }
-
-            package static let forms = "{at:ISO}, {minutes:N} from now, " + SourceTime.form + ", {happening:{kind,subject}}, {desk:id}, " + DeskWaitRow.forms
-
-            package static func misfit(_ value: JSONValue) -> DeskWaitRow.Misfit? {
-                guard let fields = value.objectValue, fields.count == 1, let given = fields["row"],
-                      case .failure(let misfit) = DeskWaitRow.read(given) else { return nil }
-                return .init(field: "row." + misfit.field, takes: misfit.takes)
-            }
-
-            package init?(declared value: JSONValue) {
-                var value = value
-                if let fields = value.objectValue, fields.count == 1, let minutes = fields["minutes"]?.integerValue, minutes > 0, minutes <= 5_256_000 {
-                    self = .at(Date(timeIntervalSinceNow: Double(minutes) * 60))
-                    return
-                }
-                if case .object(var fields) = value, let at = fields["at"]?.stringValue,
-                   let day = NativeTimestampFormat.dateWordWindow(at) {
-                    fields["at"] = .string(NativeTimestampFormat.plainZulu(day.start))
-                    value = .object(fields)
-                }
-                self.init(value)
-            }
-
-            private static func address(_ value: JSONValue?) -> String? {
-                guard let text = value?.stringValue, !text.isEmpty, text.count <= 4096,
-                      text == text.trimmingCharacters(in: .whitespacesAndNewlines), !text.contains("\u{0}") else { return nil }
-                return text
-            }
-
-            package var json: JSONValue {
-                switch self {
-                case .at(let date): .object(["at": .string(DeskClock.nowISO(date))])
-                case .happening(let kind, let subject): .object(["happening": .object(["kind": .string(kind.rawValue), "subject": .string(subject)])])
-                case .desk(let handle): .object(["desk": .string(handle)])
-                case .row(let row): .object(["row": row.json])
-                }
-            }
-
-            package var words: String {
-                switch self {
-                case .at(let date): "the time " + MyQueue.shown(date)
-                case .happening(let kind, let subject): kind.rawValue + " happening " + subject
-                case .desk(let handle): "a change to Desk item " + handle
-                case .row(let row): row.words
-                }
-            }
-
-            package var arrivesOnce: Bool {
-                switch self {
-                case .at, .row: true
-                case .happening, .desk: false
-                }
-            }
-        }
-
-        package var trigger: Trigger
-        package var sourceTime: SourceTime?
-        package var since: String
-        package let baseline: String?
-
-        init(trigger: Trigger, since: String, baseline: String?) {
-            self.trigger = trigger
-            self.since = since
-            self.baseline = baseline
-        }
-
-        init?(_ json: JSONValue) {
-            guard let fields = json.objectValue, let value = fields["trigger"], let trigger = Trigger(value),
-                  let since = fields["since"]?.stringValue, DeskClock.parseISO(since) != nil,
-                  DeskJSON.optionalStringsAreValid(fields, keys: ["baseline"]) else { return nil }
-            self.init(trigger: trigger, since: since, baseline: fields["baseline"]?.stringValue)
-            if let saved = fields["sourceTime"] {
-                guard case .at = trigger, let binding = SourceTime(saved) else { return nil }
-                sourceTime = binding
-            }
-        }
-
-        var json: JSONValue {
-            var fields: [String: JSONValue] = ["trigger": trigger.json, "since": .string(since)]
-            if let sourceTime { fields["sourceTime"] = sourceTime.json }
-            if let baseline { fields["baseline"] = .string(baseline) }
-            return .object(fields)
         }
     }
 
@@ -249,7 +179,7 @@ public struct DeskStep: Sendable, Equatable {
         if obj["best"] != nil && best == nil { return nil }
         let wait = obj["causalWait"].flatMap(CausalWait.init)
         if obj["causalWait"] != nil {
-            guard wait != nil, obj["action"] == nil, obj["say"] == nil, obj["rhythm"] == nil else { return nil }
+            guard wait != nil else { return nil }
         }
         if let value = obj["action"] {
             guard value.objectValue != nil, Self.plannedAction(value) == value else { return nil }
@@ -271,6 +201,11 @@ public struct DeskStep: Sendable, Equatable {
             guard case .bool(let own) = flag else { return nil }
             ownWork = own
         }
+        if case .userWrites = condition { self.when = condition.stored }
+        if let row = obj["filedRow"] {
+            guard case .int(let position) = row, position > 0, filedAt != nil, userRow?.userMessage == true else { return nil }
+            filedRow = position
+        }
         lifeID = obj["lifeID"]?.stringValue
         if let value = obj["status"] {
             guard let decoded = Status(value, condition: condition) else { return nil }
@@ -281,6 +216,13 @@ public struct DeskStep: Sendable, Equatable {
         sayRequested = obj["sayRequested"]?.boolValue
         quietReport = obj["report"] == .string("quiet")
         habitRevision = obj["habitRevision"]?.stringValue
+        needs = obj["needs"]
+        needSourceIssue = obj["needSourceIssue"]?.stringValue
+        if let raw = obj["needSources"], let values = raw.arrayValue {
+            let sources = values.compactMap(SourceTime.init)
+            if sources.count == values.count { needSources = sources }
+        }
+        room = obj["room"].flatMap(DeskRoom.Standing.init)
         self.best = best
         asFirstAsked = obj["asFirstAsked"]?.boolValue
         self.proofOf = proofOf
@@ -288,7 +230,7 @@ public struct DeskStep: Sendable, Equatable {
             guard case .at = condition, rhythm == nil, let binding = SourceTime(saved) else { return nil }
             sourceTime = binding
         }
-        causalWait = wait
+        declaredWait = wait
     }
 
     var fields: [String: JSONValue] {
@@ -297,8 +239,13 @@ public struct DeskStep: Sendable, Equatable {
                      ("session", session), ("run", run), ("origin", origin), ("filedAt", filedAt),
                      ("lifeID", lifeID), ("reason", reason), ("until", until), ("say", say),
                      ("clockStart", clockStart), ("scheduledJobID", scheduledJobID), ("habitRevision", habitRevision), in: &obj)
+        if let filedRow { obj["filedRow"] = .int(filedRow) }
         if let ownWork { obj["ownWork"] = .bool(ownWork) }
         if let aim { obj["aim"] = aim.json }
+        obj["needs"] = needs
+        obj["needSourceIssue"] = needSourceIssue.map(JSONValue.string)
+        if !needSources.isEmpty { obj["needSources"] = .array(needSources.map(\.json)) }
+        obj["room"] = room?.json
         if let best { obj["best"] = best.json }
         if let status { obj["status"] = .string(status.stored) }
         if !peers.isEmpty { obj["peers"] = .array(peers.map(JSONValue.string)) }
@@ -314,7 +261,7 @@ public struct DeskStep: Sendable, Equatable {
         if let actionRequested { obj["actionRequested"] = .bool(actionRequested) }
         if let sayRequested { obj["sayRequested"] = .bool(sayRequested) }
         if let sourceTime { obj["sourceTime"] = sourceTime.json }
-        if let causalWait { obj["causalWait"] = causalWait.json }
+        if let declaredWait { obj["causalWait"] = declaredWait.json }
         if let asFirstAsked { obj["asFirstAsked"] = .bool(asFirstAsked) }
         return obj
     }
@@ -322,6 +269,12 @@ public struct DeskStep: Sendable, Equatable {
     public static func plannedAction(_ value: JSONValue?) -> JSONValue? {
         guard let value, value != .null else { return nil }
         let fields = value.stringValue.map { ["action": JSONValue.string($0)] } ?? value.objectValue
+        if let fields, let question = fields["watch"]?.objectValue {
+            guard Set(fields.keys).isSubset(of: ["watch", "news"]), fields["news"] == nil || fields["news"] == .bool(true),
+                  Set(question.keys) == ["reads", "code"], question["code"]?.stringValue?.trimmedNonEmpty != nil,
+                  let reads = question["reads"]?.objectValue, !reads.isEmpty else { return nil }
+            return .object(fields)
+        }
         guard let fields, Set(fields.keys).isSubset(of: ["action", "args", "watch", "news"]),
               let id = fields["action"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines), !id.isEmpty,
               fields["args"] == nil || fields["args"]?.objectValue != nil else { return nil }
@@ -342,12 +295,24 @@ public struct DeskStep: Sendable, Equatable {
     package var ends: MyQueue.Until { MyQueue.Until(until) ?? .once }
 
     package var keepsNews: Bool { action?.objectValue?["news"] == .bool(true) }
-    package var watch: [String]? { action?.objectValue?["watch"]?.arrayValue?.compactMap(\.stringValue) }
+    package var question: [String: JSONValue]? { action?.objectValue?["watch"]?.objectValue }
+    package var watch: [String]? {
+        question?["reads"]?.objectValue?.keys.sorted() ?? action?.objectValue?["watch"]?.arrayValue?.compactMap(\.stringValue)
+    }
+
+    package var readSignals: Set<String> {
+        guard let reads = question?["reads"]?.objectValue else { return [] }
+        return Set(reads.values.flatMap { JSONValue.stringArray($0.objectValue?["on"]) })
+    }
 
     public var actionText: String? { action.flatMap { try? $0.serialize(pretty: false) } }
 
+    package func trusted(in dataRoot: URL) -> Bool {
+        (peers + elevated).allSatisfy { CapabilityLifecycle.ownerTrusts(dataRoot, $0) }
+    }
+
     public func title(dataRoot: URL) -> String {
-        (peers + elevated).allSatisfy { CapabilityLifecycle.ownerTrusts(dataRoot, $0) } ? ownTitle : withheldTitle
+        trusted(in: dataRoot) ? ownTitle : withheldTitle
     }
     public var ownTitle: String {
         let whole = words.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -371,9 +336,9 @@ public struct DeskStep: Sendable, Equatable {
         if source == nil || source == previous.source { evidence = previous.evidence }
     }
 
-    func waitsFor(_ trigger: CausalWait.Trigger?, sourceTime: SourceTime?) -> Bool {
-        sourceTime.map { causalWait?.sourceTime?.follows($0) == true }
-            ?? (causalWait?.sourceTime == nil && causalWait?.trigger == trigger)
+    func waitsFor(_ requested: CausalWait?) -> Bool {
+        guard let requested, let held = causalWait else { return requested == causalWait }
+        return held.sameCauses(as: requested)
     }
 
     mutating func preserveOrigin(of previous: DeskStep) {
@@ -391,10 +356,15 @@ public struct DeskStep: Sendable, Equatable {
         origin = previous.origin
         ownWork = previous.ownWork
         filedAt = previous.filedAt
+        filedRow = previous.filedRow
         replyRoute = previous.replyRoute
         scheduledJobID = previous.scheduledJobID
-        causalWait = previous.causalWait
+        declaredWait = previous.declaredWait
         habitRevision = action == previous.action || action == nil ? previous.habitRevision : DeskClock.newRefId()
+    }
+
+    package var standingOccurrence: Bool {
+        ends != .once || watch != nil || rhythm != nil || causalWait?.trigger.arrivesOnce == false
     }
 
     public var owedToPerson: Bool { origin == "person" && (words.trimmedNonEmpty != nil || say != nil || action != nil) }

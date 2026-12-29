@@ -8,7 +8,7 @@ import Observation
 
 @MainActor
 @Observable
-final class GlobalHotkey {
+@safe final class GlobalHotkey {
     static let shared = GlobalHotkey()
     static let keys = "⌘⇧J"
     private(set) var refused: String?
@@ -27,17 +27,17 @@ final class GlobalHotkey {
     func setEnabled(_ enabled: Bool) {
         refused = nil
         if !enabled {
-            guard let hotKeyRef else { return }
-            UnregisterEventHotKey(hotKeyRef)
-            self.hotKeyRef = nil
+            guard let hotKeyRef = unsafe hotKeyRef else { return }
+            unsafe UnregisterEventHotKey(hotKeyRef)
+            unsafe self.hotKeyRef = nil
             if case .waiting(let task)? = press { task.cancel() }
             press = nil
             onVoiceCancel?()
             return
         }
-        guard hotKeyRef == nil else { return }
-        let status = AppHotKey.summon.register(38, modifiers: UInt32(cmdKey | shiftKey), into: &hotKeyRef)
-        guard status == noErr, hotKeyRef != nil else {
+        guard unsafe hotKeyRef == nil else { return }
+        let status = unsafe AppHotKey.summon.register(38, modifiers: UInt32(cmdKey | shiftKey), into: &hotKeyRef)
+        guard status == noErr, unsafe hotKeyRef != nil else {
             refused = Self.keys
             ModuleLog.app("[GlobalHotkey] Registration failed: %d", status)
             return
@@ -46,7 +46,7 @@ final class GlobalHotkey {
     }
 
     fileprivate func handle(pressed: Bool) {
-        guard hotKeyRef != nil else { return }
+        guard unsafe hotKeyRef != nil else { return }
         if pressed {
             guard press == nil else { return }
             press = .waiting(Task { @MainActor in
@@ -80,17 +80,17 @@ enum AppHotKey: UInt32, Sendable {
     }
 
     @MainActor func register(_ key: UInt32, modifiers: UInt32, into ref: inout EventHotKeyRef?) -> OSStatus {
-        let target = GetApplicationEventTarget()
-        if Self.handler == nil {
+        let target = unsafe GetApplicationEventTarget()
+        if unsafe Self.handler == nil {
             var events = [
                 EventTypeSpec(eventClass: UInt32(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed)),
                 EventTypeSpec(eventClass: UInt32(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyReleased))
             ]
-            let status = InstallEventHandler(target, { _, event, _ -> OSStatus in
-                guard let event, let id = hotKeyID(of: event), let key = AppHotKey(rawValue: id.id), key.signature == id.signature else {
+            let status = unsafe InstallEventHandler(target, { _, event, _ -> OSStatus in
+                guard let event = unsafe event, let id = unsafe hotKeyID(of: event), let key = AppHotKey(rawValue: id.id), key.signature == id.signature else {
                     return OSStatus(eventNotHandledErr)
                 }
-                let pressed = GetEventKind(event) == UInt32(kEventHotKeyPressed)
+                let pressed = unsafe GetEventKind(event) == UInt32(kEventHotKeyPressed)
                 guard pressed || key == .summon else { return OSStatus(eventNotHandledErr) }
                 Task { @MainActor in
                     switch key {
@@ -103,13 +103,13 @@ enum AppHotKey: UInt32, Sendable {
             }, 2, &events, nil, &Self.handler)
             guard status == noErr else { return status }
         }
-        return RegisterEventHotKey(key, modifiers, EventHotKeyID(signature: signature, id: rawValue), target, 0, &ref)
+        return unsafe RegisterEventHotKey(key, modifiers, EventHotKeyID(signature: signature, id: rawValue), target, 0, &ref)
     }
 }
 
 private func hotKeyID(of event: EventRef) -> EventHotKeyID? {
     var id = EventHotKeyID()
-    let status = GetEventParameter(
+    let status = unsafe GetEventParameter(
         event, EventParamName(kEventParamDirectObject), EventParamType(typeEventHotKeyID),
         nil, MemoryLayout<EventHotKeyID>.size, nil, &id
     )

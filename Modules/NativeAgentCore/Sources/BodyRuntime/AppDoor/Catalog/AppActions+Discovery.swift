@@ -7,7 +7,7 @@ import MacNerves
 import ProviderRouting
 import MindCore
 import NativeAgentShared
-// Blueprint: | `AppActions+Discovery.swift` | Guides, schema constraints, examples and scalar-list discovery |
+// Blueprint: | `AppActions+Discovery.swift` | Guides, schema constraints, examples, argument binding and call advice |
 
 extension AppActions {
     public static let guided: Set<String> = ["mac.act", "files.read", "memory.commit", "chat.new", "chat.list"]
@@ -234,16 +234,43 @@ extension AppActions {
         return .init(schema: schema, form: Result {
             if action.id == "record.read" { return action.signature }
             if !ways.isEmpty { return action.id + "(" + action.arguments.parameters(compact: true) + ")" }
-            return try ToolSignature.call(action.id, schema.serializedData(pretty: false))
+            let object = schema.foundationObject
+            if !JSONSerialization.isValidJSONObject(object) {
+                _ = try JSONSerialization.jsonObject(with: schema.serializedData(pretty: false))
+            }
+            return try ToolSignature.call(action.id, schema: object)
         },
                      example: call(forms[0]), examples: forms.count > 1 ? forms.map(call) : [], plural: pluralKeys(action, properties: props))
     }
 
-    static let cognitionCapsuleRead: AppAction? = {
-        guard let title = AppDoorNames.items["cognition"]?["capsule"] else { return nil }
-        return AppAction("cognition/capsule", "cognition", title, answers: OpenAnswer.self, tool: "app_page_read",
-            input: ["page": .string("cognition"), "item": .string("capsule")], read: true)
-    }()
+    struct Availability: Sendable {
+        let permissions: MacIntegrationPermissionStore.Snapshot?
+        let failure: JSONValue?
+        let chromeBlocker: String?
+
+        init(_ actions: [AppAction], root: URL) async throws {
+            chromeBlocker = actions.contains(where: { $0.tool.hasPrefix("browser.chrome_") }) && !BrowserConnectionMirror.usesChrome
+                ? BrowserConnectionMirror.guidance : nil
+            do {
+                permissions = actions.contains { $0.schema?.macIntegration != nil }
+                    ? try await MacIntegrationPermissionStore(dataRoot: root).snapshotChecked() : nil
+                failure = nil
+            } catch is CancellationError { throw CancellationError() }
+            catch {
+                permissions = nil
+                failure = ChatToolOutcome.failure(error: error, tool: "app", effects: ToolFailureError.Effects.none)
+            }
+        }
+
+        func blocker(_ action: AppAction) -> String? {
+            if let chromeBlocker, action.tool.hasPrefix("browser.chrome_"),
+               ToolNameAliases.chromeVerbs.contains(String(action.tool.dropFirst("browser.chrome_".count))) {
+                return chromeBlocker
+            }
+            guard let gate = action.schema?.macIntegration else { return nil }
+            return permissions?.readiness.refusal(integration: gate.integration, mode: gate.mode)
+        }
+    }
 
     static func discovery(_ action: AppAction, projection: DoorActionArguments.Projection, full: Bool) -> [String: JSONValue] {
         var result = action.effectFields()
@@ -286,7 +313,15 @@ extension AppActions {
         guard let schema, case .object(let properties)? = schema.objectValue?["properties"] else { return (reasonFree(given, [:]), []) }
         let input = reasonFree(given, properties)
         var address = action.stopRead == nil ? ToolArguments.itemAddress(input, schema: schema) : (args: input, understood: [String]())
-        let said = address.args.compactMapValues(known)
+        var words = address.args.compactMapValues(known)
+        if words.count == address.args.count {
+            let changes = AppAction.understand(action.id, &words)
+            if !changes.isEmpty {
+                address.args = words.mapValues(make)
+                address.understood += changes
+            }
+        }
+        let said = words
         if said.count == address.args.count, let whole = ThingArgument.whole(said, in: properties) { address.args = [whole.name: make(whole.thing)] }
         var given = address.args
         for (key, value) in address.args {
@@ -298,12 +333,15 @@ extension AppActions {
                 given[name] = make(word)
             }
         }
+        lazy var beside = given.filter { properties[$0.key] == nil }.compactMapValues(known)
         for (key, value) in given {
-            guard let property = properties[key], let id = known(value), id.scalarText != nil else { continue }
-            let beside = given.filter { properties[$0.key] == nil }.compactMapValues(known)
-            guard let thing = ThingArgument.joined(id, beside, schema: property) else { continue }
+            guard let property = properties[key], ThingArgument.kind(property) != nil,
+                  let id = known(value), id.scalarText != nil, let thing = ThingArgument.joined(id, beside, schema: property) else { continue }
             given[key] = make(.object(thing))
-            for name in thing.keys where name != key { given.removeValue(forKey: name) }
+            for name in thing.keys where name != key {
+                given.removeValue(forKey: name)
+                beside.removeValue(forKey: name)
+            }
         }
         if action.id == "ability.save", given.keys.contains(where: Parts.saveAliases.contains) {
             return (given, address.understood)

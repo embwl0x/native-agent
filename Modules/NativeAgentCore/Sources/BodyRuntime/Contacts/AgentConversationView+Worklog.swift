@@ -43,11 +43,10 @@ extension AgentConversationView {
         }
         while let chunk = try file.read(upToCount: 65_536), !chunk.isEmpty {
             try Task.checkCancellation()
-            pending.append(chunk)
-            while let end = pending.firstIndex(of: 10) {
-                try consider(Data(pending[..<end]))
+            var lines = LineChunk(chunk)
+            while let bytes = lines.next(continuing: &pending) {
+                try consider(bytes)
                 if found.count > 1 { return found }
-                pending.removeSubrange(...end)
             }
             guard pending.count <= 4 * 1024 * 1024 else { throw CocoaError(.fileReadTooLarge) }
         }
@@ -59,7 +58,7 @@ extension AgentConversationView {
         guard let read = try DurableFiles.tailPhysicalLines(url, limit: .max, maxBytes: bytes)
         else { throw CocoaError(.fileReadNoSuchFile, userInfo: [NSFilePathErrorKey: url.path]) }
         var rows: [[String: Any]] = []
-        for (index, line) in read.lines.dropFirst(read.leadingFragment ? 1 : 0).enumerated() {
+        for (index, line) in read.lines.enumerated() {
             if let row = try entry(line, number: index + 1, url: url) { rows.append(row) }
         }
         return rows

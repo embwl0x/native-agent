@@ -58,7 +58,7 @@ extension AppToolExecutor {
         do {
             let result = try await perform(action.tool, call, turn, execution)
             observeOwnerResult?(result)
-            if turn.doorPreview == nil, action.id.hasPrefix("desk."), turn.personAct == nil, turn.admission != nil, case .object(let done) = result,
+            if turn.doorPreview == nil, action.id.hasPrefix("desk.") || action.id.hasPrefix("queue."), turn.personAct == nil, turn.admission != nil, case .object(let done) = result,
                done["status"] == .string("ok")
                 || action.proves == "desk.read" && done["effects"] == .string("occurred") && done["execution"] == .string("executed"),
                let handle = done["handle"]?.stringValue {
@@ -103,56 +103,19 @@ extension AppToolExecutor {
         case "mac_apps":
             return try await runMacApps(input: input, execution: execution)
         case "app_anatomy":
-            let sections: Set<MacAppAnatomy.Section>
-            if let selection = input["sections"] {
-                let names = selection.arrayValue ?? []
-                let parsed = names.compactMap { $0.stringValue.flatMap(MacAppAnatomy.Section.init(rawValue:)) }
-                guard selection.arrayValue != nil, parsed.count == names.count else {
-                    return Self.doorRefusal("invalid_argument", "sections must contain only the documented app.anatomy section names.",
-                        remedy: "correct_arguments", "Use bundle, url_schemes, scripting, app_intents, controls or permissions.")
-                }
-                sections = Set(parsed)
-            } else {
-                sections = Set(MacAppAnatomy.Section.allCases)
-            }
-            let scrub = await execution.anatomyScrub?()
-            let result = try await MacAppAnatomy.read(JSONValue.trimmedScalarTextOrEmpty(input["app"]),
-                sections: sections, includeSdefXML: input["include_sdef_xml"] == .bool(true), scrub: scrub?.text)
-            if let scrub, !(await scrub.isCurrent()) {
-                return Self.failure("redaction_scope_changed", "The calling part's secret scope changed during the read.")
-            }
-            return result
+            return try await runAppAnatomy(input, execution: execution)
         case "undo":
             return try await doorUndo(input: input, turn: turn, execution: execution)
         case "make_studio" where verb == "attach":
-            return try await runReplyAttach(input: input, turn: turn)
+            return try await runReplyAttach(input: input, turn: turn, surface: surface)
         case "codex_sessions", "claude_sessions":
-            let origin = SecurityOriginContext.currentTurn(turn: turn, surface: surface)
-            let permission = await securityCenter.drivenAgentLaunchPermission(origin: origin, turn: turn)
-            let commission = AgentJob.Commission(session: turn.verifiedSessionID ?? input["__session_id"]?.scalarText,
-                                                 surface: surface, origin: origin, turn: turn.id, ownWork: turn.ownWork)
-            if action.tool == "claude_sessions" {
-                return await ClaudeSessions.perform(action.id, input: input, permission: permission, turn: turn,
-                                                    commission: commission, root: agentJobs.dataRoot)
-            }
-            return await CodexSessions.perform(action.id, input: input, permission: permission, turn: turn,
-                                               commission: commission, root: agentJobs.dataRoot)
+            return await runDrivenSession(action, input: input, surface: surface, turn: turn)
         case "github_read", "github_comment":
             return try await GitHub.perform(action.id, input: input, root: securityCenter.dataRoot, turn: turn, surface: surface)
         case "claude_worklog":
             return try await AgentConversationView.claudeWorklog(dataRoot: agentJobs.dataRoot, input: input, reach: turn.reach)
         case "chat_working_memory":
-            guard let session = turn.verifiedSessionID ?? turn.session,
-                  NativeAgentChatSessionID.isSafePathComponent(session), case .string(let text)? = input["text"] else {
-                throw ToolFailureError("A private choice needs this turn's conversation and a text string.", effects: .none)
-            }
-            guard text.count <= ChatSessionScratch.workingMemoryLimit else {
-                throw ToolFailureError("Keep the private choice within 1200 characters; nothing was changed.", effects: .none)
-            }
-            try await ChatSessionScratch.holdWorkingMemory(dataRoot: quietHost()?.dataRootOverride ?? PersistenceCore.defaultDataRoot(),
-                sessionID: session, text: text)
-            return try ChoiceHeld(held: !text.isEmpty,
-                                  detail: text.isEmpty ? "Private working memory cleared." : "Private choice held for this conversation.").answer(status: "ok")
+            return try await runWorkingMemory(input, turn: turn)
         case "agent_contacts" where action.id == "agent.recipe":
             return try AgentRecipeStore.read(host: input["host"]?.scalarText)
         case "agent_connect" where action.id == "agent.recipe_write":
@@ -163,42 +126,15 @@ extension AppToolExecutor {
                 exchange: input["exchange"]?.scalarText, text: input["text"]?.scalarText ?? "", done: input["done"] != .bool(false),
                 dataRoot: quietHost()?.dataRootOverride ?? PersistenceCore.defaultDataRoot())
         case "agent_connect" where action.id == "agent.rename": return try AgentPeerStore(dataRoot: quietHost()?.dataRootOverride ?? PersistenceCore
-            .defaultDataRoot()).rename(input["agent"]?.scalarText ?? "", name: input["name"]?.scalarText ?? "")
+            .defaultDataRoot()).rename(input["agent"]?.scalarText ?? "", name: input["name"]?.scalarText?.trimmedNonEmpty,
+                    alsoCalled: input["also_called"]?.arrayValue?.compactMap(\.stringValue) ?? input["also_called"]?.stringValue.map { [$0] })
         case "app_page_read" where action.id == "layout.read":
             return SurfaceLayoutStore.read(dataRoot: quietHost()?.dataRootOverride ?? PersistenceCore.defaultDataRoot())
         case "app_setting_set" where action.id == "layout.write":
             return SurfaceLayoutStore.write(input["layout"] ?? .null, expectedVersion: input["layout_version"]?.scalarText ?? "",
                                             dataRoot: quietHost()?.dataRootOverride ?? PersistenceCore.defaultDataRoot(), undoing: execution.undoReceipt)
-        case "agent_job" where action.id == "agent.accept":
-            return try agentJobs.store.decide(.accepted, ending: input["ending"]?.stringValue ?? "", attempt: input["attempt"]?.nonblankString,
-                                              turn: turn, basis: input["basis"]?.nonblankString)
-        case "agent_job" where action.id == "agent.release":
-            guard let attempt = input["attempt"]?.nonblankString else {
-                return AgentJobs.refused("invalid_args", "Pass the attempt that ended, from agent.read {job}. Nothing was released.", path: "attempt")
-            }
-            return try agentJobs.store.decide(.released, ending: input["ending"]?.stringValue ?? "", attempt: attempt, turn: turn)
-        case "agent_job" where action.id == "agent.check":
-            guard let attempt = input["attempt"]?.nonblankString else {
-                return AgentJobs.refused("invalid_args", "Pass the attempt whose check should run again, from agent.read {job}. Nothing was run.", path: "attempt")
-            }
-            return try await AgentJobs.checkAgain(input["job"]?.scalarText ?? "", attempt: attempt, turn: turn,
-                                                  dataRoot: quietHost()?.dataRootOverride ?? PersistenceCore.defaultDataRoot())
-        case "agent_job" where action.id == "agent.discard":
-            return try await AgentJobs.discard(input["job"]?.scalarText ?? "", dataRoot: quietHost()?.dataRootOverride ?? PersistenceCore.defaultDataRoot())
-        case "agent_job" where action.id == "agent.apply":
-            guard let perform = execution.perform else {
-                return Self.doorRefusal("door_unavailable", "This call did not come from inside a chat turn, so it has no git to merge with. Nothing ran.",
-                    remedy: "correct_arguments", "Call app from inside a chat turn; this caller cannot bind a chat by supplying a session id.")
-            }
-            let session = input["__session_id"]?.scalarText
-            return try await AgentJobs.apply(input["job"]?.scalarText ?? "", dataRoot: quietHost()?.dataRootOverride ?? PersistenceCore.defaultDataRoot()) {
-                args, cwd in
-                let call = ChatToolSessionInjection.apply(toolName: "git", input: ["args": .array(args.map(JSONValue.string)), "cwd": .string(cwd)],
-                                                          sessionId: session)
-                return try await perform("git", call, turn, execution)
-            }
         case "agent_job":
-            return try await runAgentJob(input: input, surface: surface, turn: turn)
+            return try await runJobAction(action.id, input: input, surface: surface, turn: turn, execution: execution)
         case "agent_discovery_dismiss":
             return await AgentDiscoverySession.shared.dismiss(name: input["name"]?.scalarText ?? "",
                 dataRoot: quietHost()?.dataRootOverride ?? PersistenceCore.defaultDataRoot())
@@ -219,25 +155,7 @@ extension AppToolExecutor {
         case "hud_set":
             return try await runHUDSet(input: input)
         case "app_page_screenshot":
-            let reply = ToolResult(await presentation.pageScreenshot(input: input, imageSink: execution.localImageSink))
-            guard case .object(var fields) = reply.payload, reply.remedy == nil else { return reply.payload }
-            let page = JSONValue.trimmedScalarTextOrEmpty(input["page"])
-            switch JSONValue.trimmedScalarTextOrEmpty(fields["reason"]) {
-            case "unknown_tab":
-                fields["remedy"] = .object(["kind": .string("correct_arguments"),
-                    "next_call": .object(["tool": .string("app"), "input": .object(["page": .string(page)])]),
-                    "instruction": .string("Leave tab out to draw the whole page; name a tab only when the refusal lists this page's tabs.")])
-            case "desk_item_changed":
-                fields["remedy"] = .object(["kind": .string("inspect"),
-                    "next_call": .object(["tool": .string("app"), "input": .object(["page": .string("desk")])]),
-                    "instruction": .string("Read the current Desk selection before requesting another screenshot.")])
-            case "render_failed":
-                fields["remedy"] = Repair.remedy(owner: "page \(page) renderer",
-                    nextCall: .object(["tool": .string("app"), "input": .object(["page": .string(page)])]), tap: nil,
-                    instruction: "Read this page as text; offscreen rendering failed before a PNG could be saved.")
-            default: break
-            }
-            return .object(fields)
+            return await runPageScreenshot(input, execution: execution)
         case "make_studio":
             return await runMake(verb: verb, input: input, surface: surface, turn: turn, execution: execution)
         case "piece_change":
@@ -287,6 +205,133 @@ extension AppToolExecutor {
             break
         }
         return nil
+    }
+
+    @MainActor
+    private func runAppAnatomy(_ input: [String: JSONValue], execution: AppActionExecution) async throws -> JSONValue {
+        let sections: Set<MacAppAnatomy.Section>
+        if let selection = input["sections"] {
+            let names = selection.arrayValue ?? []
+            let parsed = names.compactMap { $0.stringValue.flatMap(MacAppAnatomy.Section.init(rawValue:)) }
+            guard selection.arrayValue != nil, parsed.count == names.count else {
+                return Self.doorRefusal("invalid_argument", "sections must contain only the documented app.anatomy section names.",
+                    remedy: "correct_arguments", "Use bundle, url_schemes, scripting, app_intents, controls or permissions.")
+            }
+            sections = Set(parsed)
+        } else {
+            sections = Set(MacAppAnatomy.Section.allCases)
+        }
+        let scrub = await execution.anatomyScrub?()
+        let result = try await MacAppAnatomy.read(JSONValue.trimmedScalarTextOrEmpty(input["app"]),
+            sections: sections, includeSdefXML: input["include_sdef_xml"] == .bool(true), scrub: scrub?.text)
+        if let scrub, !(await scrub.isCurrent()) {
+            return Self.failure("redaction_scope_changed", "The calling part's secret scope changed during the read.")
+        }
+        return result
+    }
+
+    @MainActor
+    private func runDrivenSession(_ action: AppAction, input: [String: JSONValue], surface: String, turn: Turn) async -> JSONValue {
+        let origin = SecurityOriginContext.currentTurn(turn: turn, surface: surface)
+        let permission = await securityCenter.drivenAgentLaunchPermission(origin: origin, turn: turn)
+        let commission = AgentJob.Commission(session: turn.verifiedSessionID ?? input["__session_id"]?.scalarText,
+                                             surface: surface, origin: origin, turn: turn.id, ownWork: turn.ownWork)
+        if action.tool == "claude_sessions" {
+            return await ClaudeSessions.perform(action.id, input: input, permission: permission, turn: turn,
+                                                commission: commission, root: agentJobs.dataRoot)
+        }
+        return await CodexSessions.perform(action.id, input: input, permission: permission, turn: turn,
+                                           commission: commission, root: agentJobs.dataRoot)
+    }
+
+    @MainActor
+    private func runWorkingMemory(_ input: [String: JSONValue], turn: Turn) async throws -> JSONValue {
+        guard let session = turn.verifiedSessionID ?? turn.session,
+              NativeAgentChatSessionID.isSafePathComponent(session), case .string(let text)? = input["text"] else {
+            throw ToolFailureError("A private choice needs this turn's conversation and a text string.", effects: .none)
+        }
+        guard text.count <= ChatSessionScratch.workingMemoryLimit else {
+            throw ToolFailureError("Keep the private choice within 1200 characters; nothing was changed.", effects: .none)
+        }
+        try await ChatSessionScratch.holdWorkingMemory(dataRoot: quietHost()?.dataRootOverride ?? PersistenceCore.defaultDataRoot(),
+            sessionID: session, text: text)
+        return try ChoiceHeld(held: !text.isEmpty,
+                              detail: text.isEmpty ? "Private working memory cleared." : "Private choice held for this conversation.").answer(status: "ok")
+    }
+
+    @MainActor
+    private func runAgentJob(input: [String: JSONValue], surface: String, turn: Turn) async throws -> JSONValue {
+        if input["codex_thread"] != nil, turn.untrustedSteering {
+            return AgentJobs.refused("untrusted_steering", "Only a trusted turn can resume a saved Codex chat.", path: "codex_thread")
+        }
+        let root = agentJobs.dataRoot
+        let origin = SecurityOriginContext.currentTurn(turn: turn, surface: surface)
+        let ceiling = await SecurityCenter(dataRoot: root).drivenAgentLaunchPermission(origin: origin, turn: turn)
+        let steering = PeerDataTaint.carried(turn: turn, surface: surface)
+        let limits = (peers: steering.sources, elevated: steering.elevated, fileAccess: turn.fileAccessCeiling)
+        return try await AgentJobs.commission(input.filter { !$0.key.hasPrefix("__") }, session: turn.verifiedSessionID ?? input["__session_id"]?.scalarText,
+            surface: surface, ceiling: ceiling, limits: limits, origin: origin, verified: turn.verifiedSessionID, turn: turn, service: agentJobs,
+            register: Self.jobRegistrar(dataRoot: root))
+    }
+
+    @MainActor
+    private func runJobAction(_ id: String, input: [String: JSONValue], surface: String, turn: Turn, execution: AppActionExecution) async throws -> JSONValue {
+        switch id {
+        case "agent.accept":
+            return try agentJobs.store.decide(.accepted, ending: input["ending"]?.stringValue ?? "", attempt: input["attempt"]?.nonblankString,
+                                              turn: turn, basis: input["basis"]?.nonblankString)
+        case "agent.release":
+            guard let attempt = input["attempt"]?.nonblankString else {
+                return AgentJobs.refused("invalid_args", "Pass the attempt that ended, from agent.read {job}. Nothing was released.", path: "attempt")
+            }
+            return try agentJobs.store.decide(.released, ending: input["ending"]?.stringValue ?? "", attempt: attempt,
+                                              turn: turn, basis: input["basis"]?.nonblankString)
+        case "agent.check":
+            guard let attempt = input["attempt"]?.nonblankString else {
+                return AgentJobs.refused("invalid_args", "Pass the attempt whose check should run again, from agent.read {job}. Nothing was run.", path: "attempt")
+            }
+            return try await AgentJobs.checkAgain(input["job"]?.scalarText ?? "", attempt: attempt, turn: turn,
+                                                  dataRoot: quietHost()?.dataRootOverride ?? PersistenceCore.defaultDataRoot())
+        case "agent.discard":
+            return try await AgentJobs.discard(input["job"]?.scalarText ?? "", dataRoot: quietHost()?.dataRootOverride ?? PersistenceCore.defaultDataRoot())
+        case "agent.apply":
+            guard let perform = execution.perform else {
+                return Self.doorRefusal("door_unavailable", "This call did not come from inside a chat turn, so it has no git to merge with. Nothing ran.",
+                    remedy: "correct_arguments", "Call app from inside a chat turn; this caller cannot bind a chat by supplying a session id.")
+            }
+            let session = input["__session_id"]?.scalarText
+            return try await AgentJobs.apply(input["job"]?.scalarText ?? "", dataRoot: quietHost()?.dataRootOverride ?? PersistenceCore.defaultDataRoot()) {
+                args, cwd in
+                let call = ChatToolSessionInjection.apply(toolName: "git", input: ["args": .array(args.map(JSONValue.string)), "cwd": .string(cwd)],
+                                                          sessionId: session)
+                return try await perform("git", call, turn, execution)
+            }
+        default:
+            return try await runAgentJob(input: input, surface: surface, turn: turn)
+        }
+    }
+
+    @MainActor
+    private func runPageScreenshot(_ input: [String: JSONValue], execution: AppActionExecution) async -> JSONValue {
+        let reply = ToolResult(await presentation.pageScreenshot(input: input, imageSink: execution.localImageSink))
+        guard case .object(var fields) = reply.payload, reply.remedy == nil else { return reply.payload }
+        let page = JSONValue.trimmedScalarTextOrEmpty(input["page"])
+        switch JSONValue.trimmedScalarTextOrEmpty(fields["reason"]) {
+        case "unknown_tab":
+            fields["remedy"] = .object(["kind": .string("correct_arguments"),
+                "next_call": .object(["tool": .string("app"), "input": .object(["page": .string(page)])]),
+                "instruction": .string("Leave tab out to draw the whole page; name a tab only when the refusal lists this page's tabs.")])
+        case "desk_item_changed":
+            fields["remedy"] = .object(["kind": .string("inspect"),
+                "next_call": .object(["tool": .string("app"), "input": .object(["page": .string("desk")])]),
+                "instruction": .string("Read the current Desk selection before requesting another screenshot.")])
+        case "render_failed":
+            fields["remedy"] = Repair.remedy(owner: "page \(page) renderer",
+                nextCall: .object(["tool": .string("app"), "input": .object(["page": .string(page)])]), tap: nil,
+                instruction: "Read this page as text; offscreen rendering failed before a PNG could be saved.")
+        default: break
+        }
+        return .object(fields)
     }
 
     @MainActor
@@ -357,6 +402,18 @@ extension AppToolExecutor {
         if let refused = ToolDispatcher.nameLedWait(tool: CanonicalToolNameDispatcher.canonical(action.tool), input: input,
             dataRoot: quietHost()?.dataRootOverride ?? PersistenceCore.defaultDataRoot()) {
             return ChatToolOutcome.failure(error: refused, tool: action.tool)
+        }
+        if action.tool == "my_queue", let verb = action.input["verb"]?.scalarText, ["add", "update"].contains(verb) {
+            let checked = await runMyQueue(verb: verb, input: input, surface: surface, turn: turn, checking: true)
+            return checked == .null ? nil : checked
+        }
+        if action.tool == "desk_wait", let on = input["on"] {
+            do {
+                let root = quietHost()?.dataRootOverride ?? PersistenceCore.defaultDataRoot()
+                let words = try await ToolDispatcher.checkDeskWait(on, item: input["handle"]?.nonblankString, dataRoot: root, turn: turn)
+                return words.map(Self.wouldWait)
+            }
+            catch { return ChatToolOutcome.failure(error: error, tool: action.tool) }
         }
         if action.tool == "request_interaction" {
             let root = quietHost()?.dataRootOverride ?? PersistenceCore.defaultDataRoot()

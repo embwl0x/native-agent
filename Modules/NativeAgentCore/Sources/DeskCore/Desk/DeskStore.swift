@@ -10,7 +10,13 @@ public struct DeskStore: Sendable {
         public let item: DeskItem
         public let reusedEquivalent: Bool
         package let noteOp: DeskOp?
-        public init(item: DeskItem, reusedEquivalent: Bool, committed: [DeskOp] = []) {
+        package let move: DeskNextMove
+        package let changed: Bool
+
+        init(_ handle: String, reusedEquivalent: Bool, state: DeskState, root: URL, committed: [DeskOp] = []) throws {
+            guard let item = state.items.first(where: { $0.handle == handle }) else { throw DeskError.unknownHandle(handle) }
+            move = state.move(for: item, dataRoot: root)
+            changed = !committed.isEmpty
             self.item = item
             self.reusedEquivalent = reusedEquivalent
             noteOp = committed.first { $0.body.token == "append_note" }
@@ -75,7 +81,7 @@ public struct DeskStore: Sendable {
             try await commitUnlocked(ops, feed: feed)
         }
     }
-    static func isNumber(_ alias: String) -> Bool {
+    package static func isNumber(_ alias: String) -> Bool {
         alias.split(separator: ".", omittingEmptySubsequences: false).allSatisfy { Int($0).map { $0 > 0 && $0 < Int.max } == true }
     }
     static func nextAlias(parentHandle: String?, parentAlias: String?, in reduction: Reduction) throws -> String {

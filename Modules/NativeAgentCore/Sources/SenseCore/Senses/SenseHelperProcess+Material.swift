@@ -68,14 +68,14 @@ extension SenseHelperProcess {
         var attrs = stat()
         var path = [CChar](repeating: 0, count: Int(MAXPATHLEN))
         guard unsafe fstat(fd, &attrs) == 0, (attrs.st_mode & mode_t(S_IFMT)) == mode_t(S_IFREG),
-              fcntl(fd, F_GETPATH, &path) == 0 else {
+              unsafe fcntl(fd, F_GETPATH, &path) == 0 else {
             throw SenseFailure(code: "source_denied", message: "Sense file material must remain a regular file.")
         }
         let openedPath = String(decoding: path.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }, as: UTF8.self)
         try SenseSandboxProfile.requirePublicPath(openedPath, dataRoot: dataRoot,
             personaRoot: PersistenceCore.defaultPersonaRoot(dataRoot: dataRoot))
-        let data = try handle.read(upToCount: 16 * 1_024 * 1_024 + 1) ?? Data()
-        guard data.count <= 16 * 1_024 * 1_024 else {
+        let data = try handle.read(upToCount: SenseMaterial.maximumFileBytes + 1) ?? Data()
+        guard data.count <= SenseMaterial.maximumFileBytes else {
             throw SenseFailure(code: "input_limit", message: "Sense file material exceeds 16 MiB.")
         }
         var after = stat()
@@ -100,7 +100,7 @@ extension SenseHelperProcess {
             let bytes = try boundedFile(url, dataRoot: dataRoot)
             totalBytes += bytes.count
             archive.add(name, bytes)
-            guard archive.count <= 16 * 1_024 * 1_024 else {
+            guard archive.count <= SenseMaterial.maximumFileBytes else {
                 throw SenseFailure(code: "input_limit", message: "Sense document package exceeds 16 MiB of ZIP material.")
             }
         }

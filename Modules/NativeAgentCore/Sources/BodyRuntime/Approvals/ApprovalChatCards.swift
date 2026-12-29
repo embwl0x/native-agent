@@ -118,8 +118,7 @@ public enum ApprovalChatCards {
     }
 
     static func appendRow(_ row: JSONValue, sessionID: String, dataRoot: URL, uniqueRunID: String? = nil) async throws {
-        let path = dataRoot.appendingPathComponent("chat/messages", isDirectory: true)
-            .appendingPathComponent("\(sessionID).jsonl")
+        let path = DataRootPaths.liveTranscript(sessionID, in: dataRoot)
         try await ContactThread.append(row, to: path, uniqueRunID: uniqueRunID)
         await publishTranscriptChanges(sessionID: sessionID, dataRoot: dataRoot)
     }

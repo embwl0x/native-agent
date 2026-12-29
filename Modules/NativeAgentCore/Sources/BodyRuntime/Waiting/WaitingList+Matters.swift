@@ -6,7 +6,7 @@ import NativeAgentCore
 import NativeAgentShared
 import PersistenceCore
 import SenseCore
-// Blueprint: | `WaitingList+Matters.swift` | Which held records wait on the user, each once and whole: a pending approval owns the Inbox ask, job card and Desk wait that mirror it, a Desk item owns its question, every asking for the same grant is one matter its newest leads, an ask whose approval is gone says so and can be let go, each phone waiting to pair is its own, another agent's session that waits on the user is one with its question and where to answer it, and one still waits until it is answered, let go or withdrawn; whose words each carries, and the conversation its card stands in |
+// Blueprint: | `WaitingList+Matters.swift` | Which held records wait on the user, each once and whole: a pending approval owns the Inbox ask, job card and Desk wait that mirror it, a Desk item owns its question, every asking for the same grant is one matter its newest leads, an ask whose approval is gone says so and can be let go, each phone waiting to pair is its own, another agent's session that waits on the user is one with its question and where to answer it, until answered or passed by; whose words each carries, and the conversation its card stands in |
 
 extension WaitingList {
     struct Owed: Sendable, Equatable {
@@ -38,12 +38,9 @@ extension WaitingList {
         var found: [WaitingMatter] = [], mirrored: [String: Set<String>] = [:]
         for item in held.desk where OwnerAttentionPolicy.waitsOnOwner(item, dataRoot: dataRoot) ?? (questions[item.handle] != nil) {
             let asked = questions[item.handle] ?? []
-            if let approval = mirror(of: item, in: pending, filed: held.approvals ?? []) {
-                mirrored[approval.id, default: []].formUnion([item.handle] + asked.map(\.id))
-                continue
-            }
-            if let answer = asked.isEmpty ? nil : mirror(of: item, in: held.approvals ?? [], filed: held.approvals ?? [], settledSince: asked.map(\.at).max()) {
-                for question in asked { owed.questions[question.id] = answer.id }
+            if let match = mirror(item, asked: asked, pending: pending, filed: filed, held: held) {
+                if match.pending { mirrored[match.id, default: []].formUnion([item.handle] + asked.map(\.id)) }
+                else { for question in asked { owed.questions[question.id] = match.id } }
                 continue
             }
             if held.answered.contains(item.handle) { continue }
@@ -102,9 +99,7 @@ extension WaitingList {
             WaitingMatter(kind: .phone, ref: phone.id, title: "An iPhone is waiting for you to choose Pair.", line: "Code: " + phone.code,
                           detail: "Code: " + phone.code, state: "Needs you", since: "", symbol: "iphone", open: "page:pairing")
         }
-        found += held.presences.filter { here in
-            here.standing == .waiting && here.launcher == nil && !here.commissioned(held.jobs)
-        }.map { matter($0) }
+        found += held.presences.map { matter($0) }
         return (found.sorted { $0.since == $1.since ? $0.id < $1.id : $0.since > $1.since }, owed)
     }
 
@@ -131,21 +126,25 @@ extension WaitingList {
                      symbol: ask.face?.row?.symbol, open: open, card: card, session: session, actions: actions, sources: sources, records: records)
     }
 
-    private static func mirror(of item: DeskItem, in approvals: [ApprovalRecord], filed: [ApprovalRecord],
-                               settledSince asked: String? = nil) -> ApprovalRecord? {
+    private static func mirror(_ item: DeskItem, asked: [Experience], pending: [ApprovalRecord],
+                               filed: [String: ApprovalRecord], held: Held) -> (id: String, pending: Bool)? {
         let request = (item.blockedReason ?? item.summary ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         guard !request.isEmpty else { return nil }
         let named = Set(item.refs.compactMap { ref -> String? in
-            if case .approval(let id, _) = ref.kind { return ApprovalInbox.standing(id, in: filed)?.id ?? id }
-            return nil
+            guard case .approval(let id, _) = ref.kind else { return nil }
+            return ApprovalInbox.standing(id, lookup: { filed[$0] })?.id ?? id
         })
-        return approvals.first { approval in
-            guard named.contains(approval.id), request == approval.reason.trimmingCharacters(in: .whitespacesAndNewlines) else { return false }
-            guard let asked else { return true }
-            guard let settled = approval.resolvedAt.flatMap(NativeTimestampFormat.parseISO8601FractionalFirst),
-                  let began = NativeTimestampFormat.parseISO8601FractionalFirst(asked) else { return false }
-            return settled >= began
+        guard !named.isEmpty else { return nil }
+        func matches(_ approval: ApprovalRecord) -> Bool {
+            named.contains(approval.id) && request == approval.reason.trimmingCharacters(in: .whitespacesAndNewlines)
         }
+        if let open = pending.first(where: matches) { return (open.id, true) }
+        guard let latest = asked.map(\.at).max(), let began = NativeTimestampFormat.parseISO8601FractionalFirst(latest) else { return nil }
+        return held.approvals?.first { approval in
+            guard matches(approval), !held.notUserAnswers.contains(approval.id),
+                  let settled = approval.resolvedAt.flatMap(NativeTimestampFormat.parseISO8601FractionalFirst) else { return false }
+            return settled >= began
+        }.map { ($0.id, false) }
     }
 
     private static func answers(_ item: DeskItem) -> [PartFace.Action] {

@@ -11,7 +11,10 @@ public enum PersonPresence {
     }
 
     package static func firstMovement(in events: [PhoneSenseEvent], after lastPersonInput: Date) -> PhoneSenseEvent? {
-        events.filter { $0.isMovement && $0.timestamp > lastPersonInput }.min { $0.timestamp < $1.timestamp }
+        events.compactMap { event -> (Date, PhoneSenseEvent)? in
+            guard let began = event.movementBeganAt, began > lastPersonInput else { return nil }
+            return (began, event)
+        }.min { $0.0 < $1.0 }?.1
     }
 
     public static func read(dataRoot: URL, now: Date = Date()) -> Reading {
@@ -21,12 +24,22 @@ public enum PersonPresence {
         var lines = [mac.here ? "at the computer (Mac input, \(Int(mac.seconds))s ago)"
             : "away from computer \(Int(mac.seconds / 60))m (Mac input)"]
         do {
-            let places = try PhonePlaceHistory.read(dataRoot)
-            let senses = try PhoneSenseHistory.read(dataRoot)
-            let newest = (places.map(\.timestamp) + senses.map(\.timestamp)).max()
+            let observations = try PhoneSenseHistory.read(dataRoot)
+            let crossings = try PhonePlaceHistory.read(dataRoot)
+            let newest = (crossings.map(\.timestamp) + observations.map(\.timestamp)).max()
             func clock(_ date: Date) -> String { date.formatted(.iso8601) }
             func fresh(_ date: Date) -> Bool { (0...phoneFreshFor).contains(now.timeIntervalSince(date)) }
-            let place = places.max { $0.timestamp < $1.timestamp }
+            let devices = Set(observations.filter { fresh($0.timestamp) }.compactMap(\.device)
+                + crossings.filter { fresh($0.timestamp) }.compactMap(\.device))
+            let history = PhoneSenseHistory.Latest(observations, device: devices.count == 1 ? devices.first : nil)
+            guard devices.count <= 1, let device = history.device else {
+                if devices.count > 1 { lines.append("phone unknown (several phones reporting)") }
+                else if let newest { lines.append("phone unknown (last report \(clock(newest)))") }
+                else { lines.append("phone unknown as of \(clock(now)) (never reported)") }
+                return Reading(line: lines.joined(separator: "; "), transition: transition)
+            }
+            let senses = observations.filter { $0.device == device }
+            let place = crossings.filter { $0.device == device }.max { $0.timestamp < $1.timestamp }
             if let place {
                 lines.append(
                     """
@@ -34,7 +47,6 @@ public enum PersonPresence {
                         place\(fresh(place.timestamp) ? "" : ", last observation"))
                         """)
             }
-            let history = PhoneSenseHistory.Latest(senses)
             let latest = history.readings
             for source in PhoneSenseEvent.Source.allCases where source != .location {
                 guard let event = latest[source], fresh(event.timestamp) else { continue }
@@ -55,24 +67,25 @@ public enum PersonPresence {
             } else if latestSetup.count < PhoneSenseEvent.Source.allCases.count {
                 lines.append("phone sense setup not fully reported; open the paired phone app, then read app {page:\"pairing\",item:\"phone-senses\"}")
             }
-            let firstMovement = Self.firstMovement(in: senses, after: lastPersonInput)
-            if let settled = transition, !settled.here, let firstMovement, firstMovement.timestamp < settled.since {
-                transition = (false, firstMovement.timestamp)
+            let firstMovement = Self.firstMovement(in: senses, after: lastPersonInput)?.movementBeganAt
+            if let settled = transition, !settled.here, let firstMovement, firstMovement < settled.since {
+                transition = (false, firstMovement)
             }
-            if let newest {
-                if !fresh(newest) {
-                    lines.append("phone unknown since \(clock(newest)) (app {page:\"pairing\",item:\"phone-senses\"} reads last observations)")
+            if let last = (senses.map(\.timestamp) + [place?.timestamp].compactMap { $0 }).max() {
+                if !fresh(last) {
+                    lines.append("phone unknown since \(clock(last)) (app {page:\"pairing\",item:\"phone-senses\"} reads last observations)")
                 }
             }
             else { lines.append("phone unknown as of \(clock(now)) (never reported)") }
-            if let motion = latest[.motion], fresh(motion.timestamp), motion.isMovement,
-               let firstMovement, firstMovement.timestamp <= motion.timestamp {
-                let began = firstMovement.timestamp
+            if let motion = latest[.motion], fresh(motion.timestamp),
+               let onset = motion.movementBeganAt, onset > lastPersonInput,
+               let began = firstMovement, began <= onset {
                 transition = (false, transition.flatMap { !$0.here ? min($0.since, began) : nil } ?? began)
                 MacPersonInput.observeReturn(after: began)
-                lines.append("away from computer inferred from phone \(motion.value)")
+                lines.append("away from computer inferred from phone \(motion.reportedValue)")
             }
-            if let charging = latest[.charging], charging.value == "charging", charging.localNight == true,
+            if history.setups[.charging]?.setup?.enabled != false, history.setups[.motion]?.setup?.enabled != false,
+               let charging = latest[.charging], charging.value == "charging", charging.localNight == true,
                fresh(charging.timestamp), let motion = latest[.motion], motion.value == "stationary", motion.supportsPresenceInference, fresh(motion.timestamp),
                !mac.here {
                 lines.append("probably asleep (inference: phone charging, phone stationary, phone-local night)")

@@ -14,7 +14,7 @@ extension ChatView {
         let session = appModel.activeChatSessionId
         appModel.submitComposer(in: session, owner: voiceOwner,
                                 while: { appModel.activeChatSessionId == session && chatPageIsVisible },
-                                command: { handleSlashCommand($0) }, sent: { transcriptLatestRequest &+= 1 })
+                                command: { handleSlashCommand($0) }, sent: transcriptHandle.afterSend(in: session))
     }
 
     func handleSlashCommand(_ raw: String) {

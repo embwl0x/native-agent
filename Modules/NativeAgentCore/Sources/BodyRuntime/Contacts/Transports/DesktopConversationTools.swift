@@ -51,14 +51,28 @@ package actor DesktopConversationTools: ToolDispatchClient {
     package func listAvailableToolSchemas(turn: Turn?, surface: String) async throws -> [LLMToolSchema] {
         try await inner.listAvailableToolSchemas(named: Self.offered, turn: turn, surface: surface).filter { Self.offered.contains($0.name) }
     }
+
+    struct ScopedCall: ~Copyable, Sendable {
+        let tool: String
+        let input: [String: JSONValue]
+        let surface: String
+
+        fileprivate init(tool: String, input: [String: JSONValue], surface: String) {
+            self.tool = tool
+            self.input = input
+            self.surface = surface
+        }
+    }
+
     private nonisolated func perform(tool: String, input: [String: JSONValue], surface: String, turn: Turn,
                          invocation: ChatToolInvocation) async throws -> JSONValue {
         try await inner.withToolArguments(turn: turn, invocation: invocation, tool: tool, input: input, surface: surface) { input, invocation in
             try await MacAppActGate.withAdmission(origin: .currentTurn(turn: turn, surface: surface), dataRoot: inner.dataRoot,
                 turn: turn, context: invocation.macContext(dataRoot: inner.dataRoot)) { turn, context in
                 let scoped = ChatToolSessionInjection.apply(turn: turn, toolName: tool, input: input)
-                return ChatToolOutcome.normalizedFailure(try await inner.dispatchAdmitted(turn: turn, invocation: invocation.serving(mac: context),
-                    tool: tool, input: scoped, surface: surface), tool: tool, throughAppDoor: invocation.appDoor != nil)
+                let call = ScopedCall(tool: tool, input: scoped, surface: surface)
+                return ChatToolOutcome.normalizedFailure(try await inner.dispatchCourier(consume call, turn: turn,
+                    invocation: invocation.serving(mac: context)), tool: tool, throughAppDoor: invocation.appDoor != nil)
             }
         }
     }
@@ -69,6 +83,7 @@ package actor DesktopConversationTools: ToolDispatchClient {
 
     package func executeAdmitted(_ admission: consuming SecurityToolAdmission, invocation: ChatToolInvocation) async throws -> JSONValue {
         let (tool, input, surface, turn) = (admission.tool, admission.input, admission.surface, admission.turn)
+        try admission.requireAllowed(input)
         var mac = self.mac
         if let deadline = invocation.waitDeadline {
             mac.deadline = mac.deadline.map { min($0, deadline) } ?? deadline

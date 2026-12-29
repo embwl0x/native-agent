@@ -59,7 +59,7 @@ struct MadeTold: View {
     private func read() async {
         do {
             let request = DeskCommandRequest(command: "piece.told", handle: version.reference, arguments: ["version": .string(version.version)])
-            let told = try FaceWindowReply.value(await appModel.client.act(.deskCommand(request)))
+            let told = try await appModel.client.act(.deskCommand(request)).checkedValue()
             guard !Task.isCancelled, case .object(let fields) = told else { return }
             words = Self.strings(fields["said"])
             files = Self.strings(fields["made_by"])

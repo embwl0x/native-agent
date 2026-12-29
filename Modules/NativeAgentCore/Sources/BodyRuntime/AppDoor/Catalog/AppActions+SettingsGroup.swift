@@ -113,7 +113,7 @@ extension AppActions {
                   owner: .person("only the user can pair it again; Connectors → iPhone", name: "Removing a paired iPhone"), irreversible: true,
                   capabilities: [.appDataWrite, .safeRead, .toolCall], tool: "connections", input: verb("pairing_remove")),
 
-        AppAction("doctor.run", "diagnostics", "Run Doctor checks", answers: DoctorAnswer.self, tool: "doctor_status", input: ["repair": .bool(false)], read: true, looked: ["report_completed_at"]),
+        AppAction("doctor.run", "diagnostics", "Run Doctor checks, including background loop run times and durations", answers: DoctorAnswer.self, tool: "doctor_status", input: ["repair": .bool(false)], read: true, looked: ["report_completed_at"]),
         AppAction("doctor.repair", "diagnostics", "Repair what Doctor found", [.optional("check_id", .thing(DoctorCheckEntry.self))], answers: DoctorAnswer.self, subject: ["check_id"], tool: "doctor_status", input: ["repair": .bool(true)]),
         AppAction(AgentScreen.namesRepairAction, "diagnostics", "Recover readable workspace names and preserve the damaged name book", answers: RepairAnswer.self,
                   toolClass: .write, capabilities: [.appDataWrite, .toolCall], tool: "workspace_repair_names", versionExempt: true, lifecycle: .change),

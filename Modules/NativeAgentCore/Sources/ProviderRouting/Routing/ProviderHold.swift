@@ -7,6 +7,11 @@ public struct ProviderHold: Codable, Equatable, Sendable {
     struct Account: Codable, Equatable, Sendable {
         var credential = ""
         var owner: String?
+
+        init(token: String? = nil, owner: String? = nil) {
+            if let token, !token.isEmpty { credential = LLMProviderStatusFeed.fingerprint(token) }
+            self.owner = owner.map(LLMProviderStatusFeed.fingerprint)
+        }
     }
 
     private(set) var id: UUID

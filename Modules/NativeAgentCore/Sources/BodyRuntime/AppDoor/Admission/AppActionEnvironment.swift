@@ -6,7 +6,7 @@ import NativeAgentShared
 import PersistenceCore
 import DeskCore
 import SenseCore
-// Blueprint: | `AppActionEnvironment.swift` | App effects and program-host binding for an admitted call |
+// Blueprint: | `AppActionEnvironment.swift` | Bind the program host and settle app effects and permission remedies |
 
 struct AppActionEnvironment: Sendable {
     let interactions: InlineInteractionCoordinator
@@ -30,14 +30,8 @@ struct AppActionEnvironment: Sendable {
         let execution = scoped
         let result: JSONValue
         do {
-            result = ChatToolOutcome.normalizedFailure(try await client.withToolArguments(turn: turn, invocation: invocation, tool: tool,
-                input: input, surface: surface) { input, invocation in
-                let envelope = try admission.decision(for: input)
-                var execution = execution
-                execution.invocation = invocation
-                return try await dispatchNormalized(client: client, tool: tool, input: input, surface: surface, turn: turn,
-                    envelope: envelope, execution: execution)
-            }, tool: tool)
+            result = ChatToolOutcome.normalizedFailure(try await client.dispatchAdmitted(consume admission, invocation: invocation,
+                app: (self, execution)), tool: tool)
         } catch {
             let filed = await filePermissionRemedy(in: ChatToolOutcome.failure(error: error, tool: tool), input: input, surface: surface, turn: turn,
                 execution: execution)
@@ -92,15 +86,16 @@ struct AppActionEnvironment: Sendable {
         return .object(fields)
     }
 
-    private func dispatchNormalized(client: ToolDispatcher, tool: String, input: [String: JSONValue], surface: String, turn: Turn, envelope: SecurityToolEnvelope,
-        execution: AppActionExecution) async throws -> JSONValue {
+    func runWithProgramHost(client: ToolDispatcher, tool: String, input: [String: JSONValue], surface: String, turn: Turn,
+        execution: AppActionExecution, handler: @Sendable (Turn, ChatToolInvocation) async throws -> JSONValue) async throws -> JSONValue {
         if let run = execution.invocation[Hand.Run.self] {
             return try await withAuthoredProgramHost(client: client, surface: surface, turn: turn, execution: execution) { callTurn, execution in
                 try await run.serve(turn: callTurn, surface: surface, root: securityCenter.dataRoot, execution: execution)
             }
         }
         let result = try await withAuthoredProgramHost(client: client, surface: surface, turn: turn, execution: execution) { callTurn, execution in
-            try await self.dispatchWithoutOrganismPosture(client: client, tool: tool, input: input, surface: surface, turn: callTurn, envelope: envelope, execution: execution)
+            try await self.runAppHandler(client: client, tool: tool, input: input, surface: surface, turn: callTurn,
+                execution: execution, handler: handler)
         }
         if turn.doorPreview == nil, let reference = ToolCausalBoundary.motorReference(tool: tool, output: result) {
             await motorOutcomeObserver(reference)
@@ -123,6 +118,8 @@ struct AppActionEnvironment: Sendable {
             return call
         }
         guard var call = calls.first else { return result }
+        let chrome = call["args"]?.objectValue?["target"] == .string("chrome") && call["action"] == .string("card.request")
+        if chrome && !BrowserConnectionMirror.needsConnection { return result }
         guard let session = turn.verifiedSessionID, let perform = execution.perform else {
             fields["permission_card"] = .object(["status": .string("unavailable"),
                 "detail": .string("No permission card was filed: this call has no originating conversation and gated app door.")])
@@ -132,6 +129,7 @@ struct AppActionEnvironment: Sendable {
         do {
             let request = try await perform("app", call, turn.with(\.partID, nil), execution)
             try Task.checkCancellation()
+            if chrome && !BrowserConnectionMirror.needsConnection { return result }
             if let need = InlineInteractionNeed.interaction(in: request), [.permission, .connector].contains(need.kind) {
                 let filed = try await self.interactions.filePermissionRequest(need, sessionID: session,
                     origin: TurnEnvelope.current(turn: turn, surface: surface), turn: turn)
@@ -212,21 +210,16 @@ struct AppActionEnvironment: Sendable {
         return scoped
     }
 
-    private func dispatchWithoutOrganismPosture(client: ToolDispatcher, tool: String, input: [String: JSONValue], surface: String, turn: Turn, envelope: SecurityToolEnvelope,
-        execution: AppActionExecution) async throws -> JSONValue {
+    private func runAppHandler(client: ToolDispatcher, tool: String, input: [String: JSONValue], surface: String, turn: Turn,
+        execution: AppActionExecution, handler: @Sendable (Turn, ChatToolInvocation) async throws -> JSONValue) async throws -> JSONValue {
         if let refusal = await client.unrecognizedAppActionRefusal(tool: tool, input: input, surface: surface,
             turn: turn, invocation: execution.invocation) { return refusal }
         if execution.admissionOnly {
             return .object(["status": .string("refused"), "effects": .string("none"),
                             "reason": .string("door_unavailable"), "detail": .string("Primitive admission requires the turn's autonomy gate.")])
         }
-        guard envelope.decision != .block,
-              !enforceAutonomySecurity || !envelope.requiresApproval else {
-            return Self.securityGateResponse(envelope)
-        }
         try Task.checkCancellation()
-        let ownerResult = try await client.dispatchAdmitted(turn: turn,
-            invocation: execution.toolInvocation, tool: tool, input: input, surface: surface)
+        let ownerResult = try await handler(turn, execution.toolInvocation)
         let proof = await AppToolExecutor.proveFolded(ownerResult, tool: tool, surface: surface, turn: turn, execution: execution)
         let result = ChatToolOutcome.normalizedFailure(proof, tool: tool,
             throughAppDoor: execution.invocation.appDoor != nil)
@@ -295,27 +288,5 @@ struct AppActionEnvironment: Sendable {
 
     static func securityOrigin(turn: Turn, surface: String) -> SecurityOriginContext {
         .currentTurn(turn: turn, surface: surface, source: "app_chat_tool_dispatcher")
-    }
-
-    private static func securityGateResponse(_ envelope: SecurityToolEnvelope) -> JSONValue {
-        var refusal: [String: JSONValue] = [
-            "status": .string(envelope.requiresApproval ? "pending_approval" : "blocked"),
-            "runtime": .string("swift-native"),
-            "tool": .string(envelope.tool),
-            "surface": .string(envelope.surface),
-            "decision": .string(envelope.decision.rawValue),
-            "risk": .string(envelope.risk),
-            "allowed": .bool(false),
-            "requires_approval": .bool(envelope.requiresApproval),
-            "origin_trusted": .bool(envelope.originTrusted),
-            "reason": .string(envelope.primaryReason),
-            "checker": .string("trust"),
-            "reasons": .array(envelope.reasons.map { .string($0.persistedValue) }),
-            "capabilities": .array(envelope.capabilities.wireNames.map { .string($0) }),
-            "message": .string(envelope.requiresApproval ? "Security Center requires approval before running this action."
-                : "Security Center blocked this action before it ran."),
-        ]
-        refusal["remedy"] = envelope.remedy
-        return ChatToolOutcome.refusedBeforeRunning(.object(refusal))
     }
 }

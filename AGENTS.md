@@ -8,7 +8,7 @@ body** — does this deepen the agent as one continuous mind, honestly serve
 it, and keep the whole flowing seamlessly (no exposed plumbing, no
 subsystem doors)? Full text: docs/NORTHSTAR.md. Where it is going: **the
 agent is the app** (clause 8): the agent is the program, the model one of its
-organs; a feature the agent *has* loses to a part the agent *is*. Design and phases:
+organs; a feature the agent *has* loses to a part the agent *is*. Design and owners:
 docs/AGENT_IS_THE_APP.md. **The star moves (User, 2026-11-28):** each clause
 carries a Reach line above what is built; when the installed app is seen
 doing what a clause asks, that is the floor and its Reach is rewritten higher.
@@ -27,9 +27,11 @@ is a defect to fix at once. First law: docs/NORTHSTAR.md.
 
 ## How we work
 
-- **Stay lightweight.** The agent's one door, `app`, is always on. Add actions
-  through `AppActions` (AppActions.swift); expose detail through pages, items and `find`,
-  not extra tool schemas or broad prompt injection. `app {}` is the agent's home.
+- **Stay lightweight.** The agent's one door, `app`, is always on. An action is an
+  `ActionDescriptor` beside its owner and one line in its `AppActions+…Group.swift`;
+  `script/show web.search` (any action's id) prints both and what they run. Expose detail
+  through pages, items and `find`, not extra tool schemas or broad prompt injection.
+  `app {}` is the agent's home.
   Contract: [docs/ONE_DOOR.md](docs/ONE_DOOR.md).
 - **User's standing rule, 2026-09-21: build, install, check the working app.**
   Assemble the coherent change, build NativeAgent, install it, then verify
@@ -47,10 +49,8 @@ is a defect to fix at once. First law: docs/NORTHSTAR.md.
   and types so it compiles; import what you use. The release build that goes on
   the agent is the compile; what it breaks is fixed then, and the proof is the
   agent using it after install. A phase lands whole: one build, one install.
-  The promotion gauntlet consumes installed runtime proof and static source checks.
   Public export produces reviewable source without a preparatory compile; the
-  compiled identity gate reads the actual release executable. Retired isolated
-  build, source-slicing harness and simulation entry points are removed.
+  compiled identity gate reads the actual release executable.
 - **No fallbacks, no rollbacks.** Fix a failure at its cause and go forward;
   never revert a good change to the old way. The one described exception is
   recovery from the agent's own throwing turn-program edit, which the agent is told of once
@@ -74,10 +74,10 @@ is a defect to fix at once. First law: docs/NORTHSTAR.md.
   `Owner+Facet.swift` in its owner's folder, readable whole (about 700 lines; past 1,000 it splits
   at its seam in the change that grew it), with one true `// Blueprint:` row
   ([convention](docs/ARCHITECTURE_BLUEPRINT.md#source-map-convention)). That shape is why an agent
-  finds and changes anything fast: keep it. Comments are few and right for an agent (User,
-  2026-12-02): one stays only if it is true and says what the code cannot (an outside constraint,
-  a reason the code would otherwise be undone). New code adds none; narrative, restating and stale
-  comments go.
+  finds and changes anything fast: keep it. Swift carries no comment but that row; a reason goes in
+  the commit message. In JavaScript and scripts one stays only if it is true and says what the code
+  cannot (User, 2026-12-02): an outside constraint, a reason the code would otherwise be undone.
+  `script/check_shape.sh` reads what you changed.
 - **Least code, and don't break what works.** Check an item's premise
   against git log before building it — plans go stale.
 - The live runtime is `NativeAgent.app` in-process. `NativeAgentEngine` owns the
@@ -96,12 +96,15 @@ in `git log`, [CHANGELOG.md](CHANGELOG.md) and `docs/release-notes/`.
 
 - **Docs map:** [docs/README.md](docs/README.md) maps the current documents,
   including the files the app and scripts read (keep those paths stable).
+- **Find anything in one step:** `script/show NAME` (or `Owner.member`, or an action's id) prints the
+  declaration with its body, every use with the function it stands in, and the docs that speak of it;
+  `script/show words` finds the owner when the name is unknown. Use it before grep.
 - **Source owners:** follow the blueprint's [source-map convention](docs/ARCHITECTURE_BLUEPRINT.md#source-map-convention)
   for row authoring, generation and checks.
 - **Turn part versions:** never hand-number `turn.js` lane revisions. Keep its
   declared version; committed bodies may share it. The installed turn is the
   current form; the runtime carries no historical shipped-body upgrade table.
-  Preserve authored edits and the explicit throwing-turn repair exception.
+  Preserve authored edits and [turn-program recovery](docs/TURN_RESILIENCE.md#turn-program-failure).
 - **One door:** [docs/ONE_DOOR.md](docs/ONE_DOOR.md) is the contract. Claude keeps it right
   and current (User, 2026-12-02); a change to the agent's powers or the user's levers is User's.
 - **Private notes:** `docs/HANDOFF_CURRENT.md` (the lead maintainer's current

@@ -3,7 +3,7 @@ import Foundation
 import Darwin
 import Network
 import Security
-// Blueprint: | `BridgeCore.swift` | Shared HTTP framing, bearer comparison, loopback/authentication admission and response transport |
+// Blueprint: | `BridgeCore.swift` | MCP input limits, HTTP framing, loopback and bearer admission and response transport |
 
 public enum BridgeAuthDecision: Equatable {
     case authorized
@@ -27,6 +27,34 @@ public enum BridgeCore {
     public static let mcpResponseByteCap = 1_048_576
     public static let mcpResponseFrameByteCap = mcpResponseByteCap + 32
     public static let mcpArtifactChunkByteCap = 65_536
+    public static let mcpMessageByteCap = 64_000
+    public static let mcpProseOffsetLimit = 1_048_576
+
+    public static func validMCPMessage(_ text: String) -> Bool {
+        text.utf8.count <= mcpMessageByteCap && !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    public static func exactUUID(_ value: String) -> Bool {
+        UUID(uuidString: value)?.uuidString.lowercased() == value.lowercased()
+    }
+
+    public static func validMCPSession(_ value: String) -> Bool {
+        guard value.hasPrefix("mcp-"), value.utf8.count == 40 || value.utf8.count == 65,
+              exactUUID(String(value.dropFirst(4).prefix(36))) else { return false }
+        return value.utf8.count == 40 || (value.dropFirst(40).first == "-" && value.suffix(24).allSatisfy { $0.isASCII && $0.isHexDigit })
+    }
+
+    public static func validReplyContext(_ value: String) -> Bool {
+        value.utf8.count <= 128 && NativeAgentChatSessionID.normalizedPathComponent(value) == value
+    }
+
+    public static func validMCPArtifact(_ value: String) -> Bool {
+        value.utf8.count == 64 && value.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
+    }
+
+    public static func mcpOffsets(artifact: Bool) -> ClosedRange<Int> {
+        0...(artifact ? Int.max : mcpProseOffsetLimit)
+    }
 
 
     public static func endpointIsLoopback(_ endpoint: NWEndpoint) -> Bool {
@@ -49,25 +77,10 @@ public enum BridgeCore {
     }
 
 
-    public static func constantTimeEquals(_ a: String, _ b: String) -> Bool {
-        let aBytes = Array(a.utf8)
-        let bBytes = Array(b.utf8)
-        let aCount = aBytes.count
-        let bCount = bBytes.count
-        var diff: UInt8 = (aCount == bCount) ? 0 : 1
-        let limit = max(aCount, bCount, 1)
-        for i in 0..<limit {
-            let av = i < aCount ? aBytes[i] : 0
-            let bv = i < bCount ? bBytes[i] : 0
-            diff |= av ^ bv
-        }
-        return diff == 0
-    }
-
     public static func authorize(authorizationHeader: String?, liveToken: String) -> BridgeAuthDecision {
         guard !liveToken.isEmpty else { return .serverStopping }
         let auth = authorizationHeader ?? ""
-        return constantTimeEquals(auth, "Bearer \(liveToken)") ? .authorized : .unauthorized
+        return SecretComparison.equal(auth, "Bearer \(liveToken)") ? .authorized : .unauthorized
     }
 
 

@@ -31,7 +31,7 @@ struct TableBoardTools: View {
         let toolbar = Self(tool: .constant(.select), picking: .constant(false), choices: [],
                            percent: Int(BoardCamera.maximumScale * 100), choose: { _ in }, zoom: { _ in }, fit: {})
         let compact = toolbar.stacked.labelStyle(.iconOnly).buttonStyle(.shellPlain).font(ShellType.label)
-        let host = NSHostingView(rootView: compact.padding(NativeAgentSpacing.sm).fixedSize())
+        let host = NSHostingView(rootView: AnyView(compact.padding(NativeAgentSpacing.sm).fixedSize()))
         let insets = FacePageView.standaloneInset + MakeBoardView.tableToolsInset
         return NSSize(width: ceil(host.fittingSize.width) + 2 * insets, height: 360)
     }()

@@ -11,7 +11,17 @@ extension MemoryStorage {
             validTo: memory.validTo, observedAt: memory.observedAt)
     }
 
-    static func validateTemporalEvidence(id: String, validFrom: String?, validTo: String?, observedAt: String?) throws {
+    struct Validity {
+        let start: Date?
+        let end: Date?
+
+        func contains(_ date: Date) -> Bool {
+            start.map { $0 <= date } != false && end.map { $0 > date } != false
+        }
+    }
+
+    @discardableResult
+    static func validateTemporalEvidence(id: String, validFrom: String?, validTo: String?, observedAt: String?) throws -> Validity {
         func parsed(_ label: String, _ value: String?) throws -> Date? {
             guard let value else { return nil }
             guard let date = MemoryRecallScoring.parseTimestamp(value) else {
@@ -25,8 +35,8 @@ extension MemoryStorage {
         if let validFrom, let validTo, validTo < validFrom {
             throw MemoryStorageError.invalidTemporalEvidence("valid_to precedes valid_from")
         }
+        return Validity(start: validFrom, end: validTo)
     }
-
 
     public static func contentHash(_ s: String) -> String {
         let normalized = s.lowercased().replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)

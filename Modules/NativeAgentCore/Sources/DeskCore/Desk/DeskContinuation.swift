@@ -182,9 +182,17 @@ public actor DeskContinuationTurn {
         self.handle = handle
     }
 
-    public func attach(handle: String, remainingWork: String) async throws {
+    package func attach(handle: String, remainingWork: String, changing status: @Sendable () async throws -> DeskStore.Edit) async throws -> DeskStore.Edit {
         await acquireWriter()
         defer { releaseWriter() }
+        return try await DurableFiles.withFileLock(store.opsPath) {
+            if let conflict = try await self.store.runHold(handle) { throw conflict }
+            try await self.attachUnlocked(handle: handle, remainingWork: remainingWork)
+            return try await status()
+        }
+    }
+
+    private func attachUnlocked(handle: String, remainingWork: String) async throws {
         guard !fenced else { throw DeskContinuationError.unsafe }
         if let current = self.handle {
             guard current == handle else { throw DeskContinuationError.conflict }

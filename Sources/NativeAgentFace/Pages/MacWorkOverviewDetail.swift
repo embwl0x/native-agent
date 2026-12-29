@@ -3,6 +3,19 @@ import SwiftUI
 import NativeAgentShared
 // Blueprint: | `MacWorkOverviewDetail.swift` | Shared work facts and document body; an approval or an Inbox matter is its own Inbox row with its answers |
 
+struct WorkDetailTarget: Identifiable {
+    let reference: WorkOverviewReference
+    var id: String { reference.kind.rawValue + ":" + reference.id }
+}
+
+extension View {
+    func workDetail(_ target: Binding<WorkDetailTarget?>) -> some View {
+        pageSheet(item: target) { item in
+            MacWorkOverviewDetail(reference: item.reference) { target.wrappedValue = nil }
+        }
+    }
+}
+
 struct MacWorkOverviewDetail: View {
     @Environment(AppModel.self) private var appModel
     let reference: WorkOverviewReference

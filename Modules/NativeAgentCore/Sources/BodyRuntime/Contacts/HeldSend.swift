@@ -15,6 +15,7 @@ public struct HeldSend: Sendable {
         public var conversation: String?
         public var row: String?
         public var scope: String?
+        var reply: String?
         public var name: String?
         public var label: String?
         public var byPerson: Bool?
@@ -159,6 +160,7 @@ public struct HeldSends: Sendable {
             let exchange = row.exchanges?.last { $0.id == row.operationID }
             line.contact = row.agent; line.conversation = conversation; line.row = row.id
             line.scope = exchange?.scopeSessionID ?? row.scopeSessionID
+            line.reply = Happening.replyAddress(row.replyRoute, surface: row.sourceSurface)
             line.name = row.name; line.label = row.label; line.byPerson = row.personInitiated == true; line.task = task
             line.ownWork = exchange?.ownWork
             line.text = exchange?.prompt
@@ -175,9 +177,25 @@ public struct HeldSends: Sendable {
         var scoped: Bool
     }
 
-    private func workFiles() throws -> [String] {
+    func matching(_ prefix: String) throws -> [HeldSend] {
+        let names = try workFiles() + workFiles(in: archive)
+        return Set(names.filter { $0.hasPrefix(prefix) }).map { read(String($0.dropLast(6))) }
+    }
+
+    func answering(_ id: String) throws -> [HeldSend] {
+        let names = try workFiles() + workFiles(in: archive)
+        var found: [HeldSend] = []
+        for name in Set(names) {
+            try Task.checkCancellation()
+            let record = read(String(name.dropLast(6)))
+            if record.answered?.by == id || record.sent?.task == id { found.append(record) }
+        }
+        return found
+    }
+
+    private func workFiles(in directory: URL? = nil) throws -> [String] {
         do {
-            return try FileManager.default.contentsOfDirectory(atPath: folder.path)
+            return try FileManager.default.contentsOfDirectory(atPath: (directory ?? folder).path)
                 .filter { $0.hasSuffix(".jsonl") }.sorted()
         } catch CocoaError.fileReadNoSuchFile { return [] }
     }
@@ -250,11 +268,32 @@ public struct HeldSends: Sendable {
         return claim
     }
 
-    func withdraw(_ id: String) async throws -> Bool {
+    func withdraw(_ id: String, row: String) async throws -> (changed: Bool, released: Bool, detail: String) {
         let store = AgentConversationStore(dataRoot: dataRoot)
+        var released = false
+        var detail = "I can’t confirm where it is. I need its held entry or the contact’s receipt. Nothing was withdrawn."
         let withdrew: Bool = try CredentialFileLock.withLock(store.fileURL) {
+            guard let saved = try store.loadCommitted().first(where: { $0.id == row }) else { return false }
+            let exchange = saved.exchanges?.first { $0.id == id }
             let ended: Bool = try append(id) { record in
-                guard record.unreadable == nil || record.missing, record.owed else { return (nil, false) }
+                guard record.unreadable == nil, let sent = record.sent, sent.row == row, sent.contact == saved.agent else { return (nil, false) }
+                if record.answered != nil || exchange?.replied == true {
+                    detail = "\(saved.name) already answered it. Nothing was withdrawn."
+                    return (nil, false)
+                }
+                if record.withdrawn != nil {
+                    detail = "It was already withdrawn."
+                    return (nil, false)
+                }
+                if let at = saved.reachedAt(id) {
+                    released = true
+                    detail = "It arrived at \(NativeTimestampFormat.local(at)). I stopped waiting for an answer. The message stays there."
+                } else if saved.acceptedHeldSend(id) {
+                    released = true
+                    detail = "\(saved.name) already received it. I stopped waiting for an answer. The message stays there."
+                } else if exchange?.status == "held" || saved.queueReservation != id && saved.queued?.contains(where: { $0.id == id && $0.waitingForMac == true }) == true {
+                    detail = "It was still here. I withdrew it before it went to \(saved.name)."
+                } else { return (nil, false) }
                 return (HeldSend.Line("withdrawn"), true)
             }
             if ended { try store.retireWithdrawn(id) }
@@ -265,7 +304,7 @@ public struct HeldSends: Sendable {
             catch { nativeLog("Withdrawn held send %@ could not be archived: %@", id, error.localizedDescription) }
             AgentConversationRunning.shared.changed()
         }
-        return withdrew
+        return (withdrew, released, detail)
     }
 
     public static func answeredNote(_ id: String) -> String {
@@ -457,7 +496,7 @@ public struct HeldSends: Sendable {
         let asked = asked.map { "\"" + String($0.prefix(80)) + "\"" } ?? "your message"
         var news = Happening(.returned, subject: "conversation:" + (sent.row ?? record.id), door: "contact:" + owner,
             words: (sent.name ?? owner) + " answered " + asked + " in \"" + String((sent.label ?? "").prefix(60)) + "\"",
-            once: "reply:" + record.id, route: sent.scope, shows: "Read its answer: " + readCall(record.id, agent: contact),
+            once: "reply:" + record.id, route: sent.scope, reply: sent.reply, shows: "Read its answer: " + readCall(record.id, agent: contact),
             cause: record.id)
         news.ownWork = sent.ownWork
         return news

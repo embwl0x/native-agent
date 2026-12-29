@@ -101,15 +101,17 @@ extension TurnEngine {
         var content: String?
         var exchange: String?
         var scripted = false
+        var searchHit = false
     }
 
-    static func memoryReads(_ receipt: JSONValue, tool: String, input: [String: JSONValue]) -> [MemoryRead] {
-        guard let fields = receipt.objectValue else { return [] }
+    static func memoryReads(_ receipt: JSONValue, shown: JSONValue, tool: String, input: [String: JSONValue]) -> [MemoryRead] {
+        guard let fields = receipt.objectValue, fields["execution"] != .string("preview") else { return [] }
         if tool == "app", let receipts = fields["receipts"]?.arrayValue {
             let steps = input["actions"]?.arrayValue
-            return receipts.flatMap { child in
+            return zip(receipts, shown.objectValue?["receipts"]?.arrayValue ?? []).flatMap { child, sent -> [MemoryRead] in
+                guard child.objectValue?["step"] == sent.objectValue?["step"] else { return [] }
                 let call = ReceiptSteps.request(child.objectValue?["step"], in: steps ?? []) ?? [:]
-                return memoryReads(child, tool: tool, input: call)
+                return memoryReads(child, shown: sent, tool: tool, input: call)
             }
         }
         if tool == "app", let calls = fields["calls"]?.arrayValue {
@@ -129,7 +131,7 @@ extension TurnEngine {
             body["action"] = .string(action)
             body["status"] = body["status"] ?? fields["status"]
             body["dispatch_receipt_id"] = fields["dispatch_receipt_id"] ?? body["dispatch_receipt_id"]
-            return memoryReads(.object(body), tool: tool, input: input)
+            return memoryReads(.object(body), shown: shown.objectValue?["result"] ?? shown, tool: tool, input: input)
         }
         if action == "chat.message" || action == "context.expand",
            let session = fields["session_id"]?.nonblankString, let message = fields["message_id"]?.nonblankString,
@@ -145,40 +147,48 @@ extension TurnEngine {
             let read = fields["content"]?.stringValue?.isEmpty == false
             return [MemoryRead(id: id, whole: whole(fields), receipt: read ? receiptID : nil, content: fields["content"]?.stringValue)]
         }
-        return (fields["hits"]?.arrayValue ?? []).compactMap { hit in
-            guard let row = hit.objectValue, let id = row["id"]?.stringValue else { return nil }
-            return MemoryRead(id: id, whole: row["text"]?.stringValue != nil && row["truncated"] != .bool(true), receipt: nil)
+        let sent = Dictionary(grouping: JSONValue.objectArray(shown.objectValue?["hits"])) { $0["id"]?.stringValue }
+        return JSONValue.objectArray(fields["hits"]).compactMap { row in
+            guard let id = row["id"]?.stringValue, let hit = sent[id]?.first else { return nil }
+            let text = row["text"]?.nonblankString != nil && hit["text"] == row["text"]
+            let preview = row["preview"]?.nonblankString != nil && hit["preview"] == row["preview"]
+            guard text || preview else { return nil }
+            return MemoryRead(id: id, whole: text && row["truncated"] != .bool(true), receipt: nil, searchHit: action == "memory.recall")
         }
     }
 
-    private func memoryReadIDs(_ readings: [ResultReading], in prepared: ContextPreparedTurn, delivered: Bool)
+    private static func fittedReads(_ readings: [ResultReading]) -> [(read: MemoryRead, shown: JSONValue)] {
+        readings.flatMap { reading -> [(MemoryRead, JSONValue)] in
+            guard reading.shown.objectValue?["provider_projection"] == nil else { return [] }
+            let call = reading.call
+            return memoryReads(call.result, shown: reading.shown, tool: call.name, input: call.input).map { ($0, reading.shown) }
+        }
+    }
+
+    private func memoryReadIDs(_ reads: [(read: MemoryRead, shown: JSONValue)], in prepared: ContextPreparedTurn, delivered: Bool)
         -> (whole: Set<ContextAtomID>, opened: Set<ContextAtomID>, excerpts: [ContextAtomID: String]) {
         var exchanges: [String: String] = [:]
         var whole = Set<ContextAtomID>(), opened = Set<ContextAtomID>()
-        for reading in readings where reading.shown.objectValue?["provider_projection"] == nil {
-            let call = reading.call
-            let reads = Self.memoryReads(call.result, tool: call.name, input: call.input)
-            for read in reads where read.whole {
-                if let exchange = read.exchange {
-                    if let text = read.content, Self.includes(text, in: reading.shown) {
-                        exchanges[exchange] = String(TurnSecretRedactor.redactText(text).prefix(180))
-                    }
-                    continue
+        for (read, shown) in reads where read.whole {
+            if let exchange = read.exchange {
+                if let text = read.content, Self.includes(text, in: shown) {
+                    exchanges[exchange] = String(TurnSecretRedactor.redactText(text).prefix(180))
                 }
-                let source = MemoryContext.source(ofRecord: read.id)
-                guard prepared.need.authorization.allowedSourceIDs.contains(source) else { continue }
-                for atom in prepared.generation.atoms(sourceID: source) where atom.validToGeneration == nil {
-                    let draft = atom.draft
-                    if read.scripted, !Self.carries(draft.body, in: reading.shown) { continue }
-                    whole.insert(draft.id)
-                    guard delivered, read.receipt != nil else { continue }
-                    if let content = read.content {
-                        let words = MemoryContext.normalizedText(content)
-                        guard !words.isEmpty, draft.body == words || draft.body.hasSuffix("\n" + words),
-                              Self.includes(content, in: reading.shown) else { continue }
-                    }
-                    opened.insert(draft.id)
+                continue
+            }
+            let source = MemoryContext.source(ofRecord: read.id)
+            guard prepared.need.authorization.allowedSourceIDs.contains(source) else { continue }
+            for atom in prepared.generation.atoms(sourceID: source) where atom.validToGeneration == nil {
+                let draft = atom.draft
+                if read.scripted, !Self.carries(draft.body, in: shown) { continue }
+                whole.insert(draft.id)
+                guard delivered, read.receipt != nil else { continue }
+                if let content = read.content {
+                    let words = MemoryContext.normalizedText(content)
+                    guard !words.isEmpty, draft.body == words || draft.body.hasSuffix("\n" + words),
+                          Self.includes(content, in: shown) else { continue }
                 }
+                opened.insert(draft.id)
             }
         }
         var excerpts: [ContextAtomID: String] = [:]
@@ -363,8 +373,11 @@ extension TurnEngine {
     func commitReadings(_ readings: [ResultReading], in stem: TurnStem) async throws {
         let turn = stem.turn
         guard turn.doorPreview == nil else { return }
+        let reads = Self.fittedReads(readings)
+        let used = Set(reads.compactMap { $0.read.searchHit ? $0.read.id : nil })
+        if !used.isEmpty { await memory?.recordServedContextHits(ids: used.sorted()) }
         if let prepared = stem.wire.resolvedTurnContext.fluidContextTurn {
-            let read = memoryReadIDs(readings, in: prepared, delivered: true)
+            let read = memoryReadIDs(reads, in: prepared, delivered: true)
             prepared.recordRead(read.whole)
             try openedMemories(read.opened, excerpts: read.excerpts, in: prepared, stem: stem)
         }
@@ -393,7 +406,7 @@ extension TurnEngine {
         let misses = KnowHow.misses(in: records).filter { !answered.contains($0.failure) }
         guard let preparedTurn, words != nil || !misses.isEmpty,
               ambientRecallAllowed(turn, sessionId: sessionId, surface: surface) else { return nil }
-        let offered = memoryReadIDs(readings, in: preparedTurn, delivered: false).whole
+        let offered = memoryReadIDs(Self.fittedReads(readings), in: preparedTurn, delivered: false).whole
         let excluding = held.union(offered)
         func report(_ status: String, _ detail: String) {
             reportAmbientRecall(status, detail, turn: turn, sessionId: sessionId, surface: surface)

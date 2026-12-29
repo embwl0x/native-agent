@@ -190,6 +190,9 @@ extension PartWakeCoordinator {
             }
             func news(_ now: [String: [Int64]], available: Bool, edge: FileChangeEvents.Change?, skippedLinks: Int = 0) async {
                 guard self.lifecycle == epoch, !Task.isCancelled else { return }
+                if last == nil, !available, intentionFiles.contains(signal) {
+                    await NativeAgentEngine.cognitionRuntime(for: dataRoot)?.carriedSignal(signal, payload: [:], readsOnly: true)
+                }
                 let paths = last.map { before in
                     Set(before.keys).union(now.keys).filter { before[$0] != now[$0] }.sorted()
                 } ?? []

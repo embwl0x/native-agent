@@ -123,7 +123,7 @@ extension Parts {
                 else { receipt["accounting_error"] = .string("Your turn program's trial changed meanwhile, so this version was saved without a trial.") }
             } catch { receipt["accounting_error"] = .string(error.localizedDescription) }
         }
-        return receipt
+        return await reliveTurn(revised, changed: changed, receipt: receipt, turn: turn)
     }
 
     private func setTurnTrialAside(why: String?, turn: Turn?, timing: inout SaveTiming) async throws -> [String: JSONValue] {
@@ -134,7 +134,7 @@ extension Parts {
             analysis = try await OwnedProgramRunner(dataRoot: root).analyze(previous.body)
             timing.validateMS = timing.milliseconds(since: validationStarted)
         } else { analysis = nil }
-        return try AbilityStore.withLock {
+        let (saved, forward, before) = try AbilityStore.withLock {
             guard let open = try abilities.states()[Self.turnID]?.objectValue?["trial"] else {
                 throw PartError.saveRefusal("""
                     Your turn program has no open trial to set aside. To drop something of yours, save code without it; code "" leaves the app's \
@@ -188,8 +188,10 @@ extension Parts {
                     receipt["accounting_error"] = .string("Your turn program's trial changed meanwhile, so it was not closed as set aside.")
                 }
             } catch { receipt["accounting_error"] = .string(error.localizedDescription) }
-            return receipt
+            return (receipt, forward, current)
         }
+        guard let changed = try? await changedFunctions(from: before.body, to: forward.body) else { return saved }
+        return await reliveTurn(forward, changed: changed, receipt: saved, turn: turn)
     }
 
     func turnReading(source: String, step: Int?) async throws -> [String: JSONValue] {

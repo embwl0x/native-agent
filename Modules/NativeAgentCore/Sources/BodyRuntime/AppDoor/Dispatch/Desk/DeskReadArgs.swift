@@ -42,12 +42,15 @@ struct DeskReadArgs: DoorArgs {
     static let detailVersionField = DoorFieldDescriptor("detail_version", ToolSchema.versionSchema("""
         Exact complete-record version returned by the owner. Required for a nonzero detail_offset; changed records must restart.
         """), required: false)
+    static let whatIfField = DoorFieldDescriptor("what_if", .object([:]), required: false)
     static let doorFields = [
+        whatIfField,
         includeArchivedField, archivedOffsetField, handleField, queryField,
         updatedOnField, waitingOnUserField, sortField, limitField, offsetField, notesOffsetField,
         refsOffsetField, detailOffsetField, detailVersionField
     ]
 
+    let whatIf: JSONValue?
     let includeArchived: Bool?
     let archivedOffset: Int?
     let handle: String?
@@ -63,6 +66,7 @@ struct DeskReadArgs: DoorArgs {
     let detailVersion: String?
 
     init(door: inout DoorObjectDecoder) throws(DoorDecodeError) {
+        whatIf = try door.value(Self.whatIfField)
         includeArchived = try door.bool(Self.includeArchivedField)
         archivedOffset = try door.int(Self.archivedOffsetField)
         handle = try door.thingID(Self.handleField)

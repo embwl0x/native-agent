@@ -22,7 +22,6 @@ public actor TurnEngine {
     internal let contextFlow: (any ContextTurnPreparing)?
     let remPinsDataRoot: URL?
     internal let cognitiveRuntime: (any CognitiveRuntimeProviding)?
-    internal let memoryAtomTranslator: (@Sendable (String) -> ContextAtomID?)?
 
     var deferredMemoryPromotion: Task<Void, Never>?
     var deferredMemoryPromotionID: UUID?
@@ -41,8 +40,7 @@ public actor TurnEngine {
         memoryPromoter: AdaptiveMemoryPromoter? = .shared,
         turnTraceBus: TurnTraceBus = .shared,
         contextFlow: (any ContextTurnPreparing)? = nil,
-        cognitiveRuntime: (any CognitiveRuntimeProviding)? = nil,
-        memoryAtomTranslator: (@Sendable (String) -> ContextAtomID?)? = nil
+        cognitiveRuntime: (any CognitiveRuntimeProviding)? = nil
     ) {
         self.persona = persona
         self.memory = memory
@@ -57,7 +55,6 @@ public actor TurnEngine {
         self.remPinsDataRoot = remPinsDataRoot
         self.contextFlow = contextFlow
         self.cognitiveRuntime = cognitiveRuntime
-        self.memoryAtomTranslator = memoryAtomTranslator
     }
     func readTurnQuietHours() throws -> TurnQuietHoursWindow? {
         try remPinsDataRoot.flatMap { try TurnQuietHoursWindow.checkedRead(dataRoot: $0) }

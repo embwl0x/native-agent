@@ -4,19 +4,22 @@ import { PageLoads } from "./page-load.js";
 import { captureScreenPreview } from "./screen-preview.js";
 import { ACTIONS, HOST_ID, PROTOCOL_VERSION, errorResponse, eventEnvelope, successResponse, validateRequest } from "./protocol.js";
 import { ProtocolError } from "./protocol-error.js";
-import { navigateOwnedTab, cancelTabWaits } from "./background+navigation.js";
-import { readStructuredSnapshot, persistPageViews, lookAtTab, invalidateTabSnapshots, invalidateSubframeSnapshots, invalidateFrameSnapshots } from "./background+snapshots.js";
-import { followedAct, forgetAct } from "./background+act-watch.js";
+import { navigateOwnedTab } from "./background+navigation.js";
+import { readStructuredSnapshot, persistPageViews, lookAtTab, invalidateTabSnapshots, invalidateSubframeSnapshots } from "./background+snapshots.js";
+import { forgetAct } from "./background+act-watch.js";
 import { holdForm, releaseForm, releaseHeldForms, clickSnapshotNode, fillSnapshotNode, typeIntoSnapshotNode, selectSnapshotNode, keypressSnapshotNode, setCheckedSnapshotNode, doubleClickSnapshotNode, dragSnapshotNode, performSnapshotMutation, scrollPage } from "./background+page-actions.js";
 import { retainCleanup, debuggerSessions, keepOwnedTabRendering, endRendering, debuggerDetached, withDebuggerSession } from "./background+debugger.js";
 import { installPageReader, readDocument, observeOwnedPage, acceptPageReady, reportPageObservationFailure } from "./background+page-reader.js";
-import { queueSiteChange, drainSiteChanges } from "./background+page-changes.js";
+import { queueSiteChange, drainSiteChanges, restorePageChanges } from "./background+page-changes.js";
 import { waitForPage } from "./background+waits.js";
 import { handOver, readWalls, tellWalls, wallTabClosed, wallTabMoved, wallTabReplaced } from "./background+walls.js";
 // Blueprint: | `background.js` | Native messaging service-worker entry, listener registration and dispatch |
 
 let nativePort = null;
 let nativeReady = false;
+let awaitingAcceptance = false;
+let acceptedPortId;
+let returningFrom;
 let activeTabRead;
 let lastActiveTab;
 let reloadingExtension = null; // "requested" or "retry", owned by the drain below.
@@ -73,17 +76,29 @@ async function retryUnacceptedReload() {
 // reload receipt can say whether the running code is the folder's code even
 // when the version did not change.
 const CODE_IMPORT_PATTERN = /from\s*["'](\.{1,2}\/[^"']+\.js)["']|import\s*["'](\.{1,2}\/[^"']+\.js)["']/g;
-export const PAGE_READER = ["src/page-agent+fields.js", "src/page-agent+survey.js", "src/page-agent+order.js", "src/page-agent+form.js", "src/page-agent+access.js", "src/page-agent+input.js", "src/page-agent+waits.js", "src/page-agent.js"];
+const readerList = "src/page-reader.json";
+async function codeBytes(path) {
+  const response = await fetch(chrome.runtime.getURL(path));
+  if (!response.ok) throw new Error(path + ": HTTP " + response.status);
+  return new Uint8Array(await response.arrayBuffer());
+}
+
+export const pageReader = codeBytes(readerList).then(bytes => {
+  const files = JSON.parse(new TextDecoder().decode(bytes));
+  if (!Array.isArray(files) || !files.length || !files.every(path => typeof path === "string" && /^src\/page-agent(?:\+[a-z-]+)?\.js$/.test(path))) {
+    throw new Error("Invalid Chrome reader file list.");
+  }
+  return { bytes, files };
+});
 const codeDigest = (async () => {
   const manifest = chrome.runtime.getManifest();
-  const queue = ["manifest.json", manifest.background?.service_worker, ...PAGE_READER].filter(Boolean);
-  const files = new Map();
+  const reader = await pageReader;
+  const queue = ["manifest.json", manifest.background?.service_worker, ...reader.files].filter(Boolean);
+  const files = new Map([[readerList, reader.bytes]]);
   while (queue.length > 0) {
     const path = queue.shift();
     if (files.has(path)) continue;
-    const response = await fetch(chrome.runtime.getURL(path));
-    if (!response.ok) throw new Error(`${path}: HTTP ${response.status}`);
-    const bytes = new Uint8Array(await response.arrayBuffer());
+    const bytes = await codeBytes(path);
     files.set(path, bytes);
     if (!path.endsWith(".js")) continue;
     const base = "http://x/" + path.slice(0, path.lastIndexOf("/") + 1);
@@ -122,8 +137,8 @@ export const activeNavigations = new Map();
 export const activePageActions = new Map();
 export const cancelledRequests = new Set();
 const activeNativeRequests = new Set();
-export const activeTabWaits = new Map();
-export const activeRequestWaits = new Map();
+const activeTabWaits = new Map();
+const activeRequestWaits = new Map();
 export const pageChangeStreams = new Map();
 export const pageChangeGenerations = new Map();
 export const pageSnapshotViews = new Map();
@@ -184,7 +199,8 @@ chrome.runtime.onMessage.addListener((message, sender) => {
     return;
   }
   if (message?.type === "nativeagent.page.mutated" && Number.isInteger(sender.frameId)) {
-    invalidateFrameSnapshots(sender.tab?.id, sender.frameId, message.snapshotIds, message.retainedNavigationNodes);
+    const capture = activeSnapshotReads.get(sender.tab?.id);
+    if (capture && message.captureIds?.includes(capture.id)) capture.moved = true;
     return;
   }
   if (message?.type !== "nativeagent.user-touch" || !Number.isInteger(sender.tab?.id)) return;
@@ -316,6 +332,7 @@ function connectNativeHost() {
     port.onDisconnect.addListener(() => {
       // lastError exists only inside this callback. Retain it before returning.
       const error = chrome.runtime.lastError?.message;
+      if (nativePort !== port) return;
       if (error) recordNativeError(error);
       retireNativePort(port);
     });
@@ -353,16 +370,25 @@ function reconcileNativeReconnectAlarm() {
   }).catch((error) => console.error("NativeAgent Chrome reconnect alarm failed:", error));
 }
 
-function retireNativePort(port) {
-  if (nativePort !== port) return;
+function releaseNativeSession() {
+  acceptedPortId = undefined;
+  awaitingAcceptance = false;
   for (const requestId of activeNativeRequests) cancelNativeRequest(requestId);
   releaseHeldForms();
-  nativePort = null;
   nativeReady = false;
   activeTabRead = undefined;
   lastActiveTab = undefined;
+}
+
+function retireNativePort(port) {
+  if (nativePort !== port) return;
+  const reconnect = acceptedPortId && !reloadingExtension;
+  if (acceptedPortId) returningFrom = acceptedPortId;
+  releaseNativeSession();
+  nativePort = null;
   port.disconnect();
-  reconcileNativeReconnectAlarm();
+  if (reconnect) connectNativeHost();
+  else reconcileNativeReconnectAlarm();
 }
 
 function postNativeMessage(port, message) {
@@ -383,6 +409,24 @@ export function requireActiveRequest(requestId) {
   }
 }
 
+export function registerWait(actionId, cancel, tabId) {
+  requireActiveRequest(actionId);
+  const waits = tabId === undefined ? null : activeTabWaits.get(tabId) ?? new Set();
+  if (waits) {
+    waits.add(cancel);
+    activeTabWaits.set(tabId, waits);
+  }
+  activeRequestWaits.set(actionId, cancel);
+  return () => {
+    if (activeRequestWaits.get(actionId) === cancel) activeRequestWaits.delete(actionId);
+    if (waits?.delete(cancel) && !waits.size && activeTabWaits.get(tabId) === waits) activeTabWaits.delete(tabId);
+  };
+}
+
+export function cancelTabWaits(tabId, error) {
+  for (const cancel of [...(activeTabWaits.get(tabId) ?? [])]) cancel(error);
+}
+
 function cancelNativeRequest(requestId) {
   if (!activeNativeRequests.has(requestId)) return;
   cancelledRequests.add(requestId);
@@ -396,10 +440,33 @@ function cancelNativeRequest(requestId) {
     { type: "nativeagent.page.action.cancel", requestId }).catch(() => {});
 }
 
+function acceptNativePort(returnId, pages) {
+  acceptedPortId = returnId;
+  returningFrom = undefined;
+  awaitingAcceptance = false;
+  if (Array.isArray(pages)) restorePageChanges(pages);
+  nativeReady = true;
+  void publishActiveTab();
+  clearTimeout(reloadRetryTimer);
+  reloadRetryTimer = null;
+  if (reloadRecovery) {
+    reloadRecovery = null;
+    void chrome.storage.local.remove(RELOAD_STORAGE_KEY).catch(error => recordNativeError(`Reload confirmation cleanup failed: ${error.message}`));
+  }
+  reconcileNativeReconnectAlarm();
+}
+
 async function handleNativeMessage(rawRequest, port) {
+  if (nativePort !== port) return;
+  if (rawRequest?.type === "event" && rawRequest.event === "attach.accepted") {
+    const { returnId, pages } = rawRequest.payload ?? {};
+    if (!awaitingAcceptance || typeof returnId !== "string" || !/^[0-9a-f-]{36}$/i.test(returnId)) return;
+    acceptNativePort(returnId, pages);
+    return;
+  }
   if (rawRequest?.type === "event" && rawRequest.event === "action.cancel") {
     const requestId = rawRequest.payload?.requestId;
-    if (nativePort !== port || typeof requestId !== "string" || !/^[A-Za-z0-9._:-]{1,128}$/.test(requestId)) return;
+    if (typeof requestId !== "string" || !/^[A-Za-z0-9._:-]{1,128}$/.test(requestId)) return;
     cancelNativeRequest(requestId);
     return;
   }
@@ -410,6 +477,7 @@ async function handleNativeMessage(rawRequest, port) {
   try {
     request = validateRequest(rawRequest);
     requestValidated = true;
+    if (request.action === "attach" && nativeReady) releaseNativeSession();
     activeNativeRequests.add(request.id);
     if (reloadingExtension) throw new ProtocolError("extension_reloading", "The extension is reloading; wait for its accepted connection.");
     await tabsReady;
@@ -428,15 +496,8 @@ async function handleNativeMessage(rawRequest, port) {
     }
     if (postNativeMessage(port, response)) {
       if (request.action === "attach") {
-        nativeReady = true;
-        void publishActiveTab();
-        clearTimeout(reloadRetryTimer);
-        reloadRetryTimer = null;
-        if (reloadRecovery) {
-          reloadRecovery = null;
-          void chrome.storage.local.remove(RELOAD_STORAGE_KEY).catch(error => recordNativeError(`Reload confirmation cleanup failed: ${error.message}`));
-        }
-        reconcileNativeReconnectAlarm();
+        awaitingAcceptance = request.payload.confirmAttach === true;
+        if (!awaitingAcceptance) acceptNativePort();
       }
     } else if (request.action === "extension.reload") {
       reloadingExtension = false;
@@ -479,11 +540,12 @@ async function dispatch(request) {
       await tellWalls();
       return {
         hostId: HOST_ID, protocolVersion: PROTOCOL_VERSION,
+        ...(returningFrom ? { returningFrom } : {}),
         extensionVersion: chrome.runtime.getManifest().version,
         codeDigest: await codeDigest,
         extensionId: chrome.runtime.id, connected: true,
         tabs: [...workspace.tabs.values()].map(tab => ({ ...tab })),
-        lastExtensionError, capabilities: [...ACTIONS, "receipts.observed", "forms.held", "presses.inside_only", "reads.document"],
+        lastExtensionError, capabilities: [...ACTIONS, "receipts.observed", "forms.held", "presses.inside_only", "reads.document", "attach.accepted"],
         ...(reloadRecovery ? { reloadEvidence: { reloadId: reloadRecovery.id, attempts: reloadRecovery.attempts,
           runningVersion: chrome.runtime.getManifest().version } } : {}),
       };
@@ -503,9 +565,7 @@ async function dispatch(request) {
       return navigateOwnedTab(request.payload, request.id);
     case "page.snapshot.read": {
       await keepOwnedTabRendering(request.payload, request.id);
-      const result = await readStructuredSnapshot(request.payload, request.id);
-      const followed = await followedAct(request.payload.tabId);
-      if (followed) result.followed = followed;
+      const result = await readStructuredSnapshot(request.payload, request.id, { afterAct: true });
       if (request.payload.navigationStartedAtMs !== undefined) {
         result.navigationReadReturnedMs = pageLoads.now() - request.payload.navigationStartedAtMs;
       }
@@ -585,7 +645,8 @@ function tabOwnershipEnded(tab, reason) {
 function recordOwnershipFailure(error) { recordNativeError(error.message ?? String(error)); }
 
 export function sendEvent(event, payload) {
-  if (nativePort) postNativeMessage(nativePort, eventEnvelope(event, payload));
+  if (!nativePort || (event === "page.changed" && !nativeReady)) return false;
+  return postNativeMessage(nativePort, eventEnvelope(event, payload));
 }
 
 async function publishActiveTab(windowId) {

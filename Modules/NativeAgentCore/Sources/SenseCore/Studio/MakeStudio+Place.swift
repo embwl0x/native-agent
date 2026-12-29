@@ -37,8 +37,8 @@ extension MakeStudio {
         if case .unknown = rendition { return nil }
         func match(_ file: URL) -> (file: URL, smaller: Bool)? {
             if case .file = rendition, rendition.matches(file) { return (file, false) }
-            guard let small = KeptCopy.smaller(of: file, within: MadeFilePart.sizeLimit),
-                  small.resolvingSymlinksInPath().path == small.path, rendition.matches(small) else { return nil }
+            guard let small = KeptCopy.smaller(of: file, within: MadeFilePart.sizeLimit, matching: rendition),
+                  small.resolvingSymlinksInPath().path == small.path else { return nil }
             return (small, true)
         }
         guard Self.fileType(original) == Reel.type else { return match(original) }

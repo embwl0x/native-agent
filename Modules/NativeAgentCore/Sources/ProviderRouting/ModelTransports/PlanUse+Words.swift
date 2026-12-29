@@ -44,14 +44,16 @@ extension PlanUse {
         return amount + " credits left"
     }
 
+    private static let nearlyOut = 90.0
+
     public static func forTurn(at root: URL, thinkingOn current: String?) -> String? {
-        let plans = standing(at: root, providers: subscriptions), now = Date()
-        let windows = plans.flatMap { $0.facts.values }.filter {
-            if case .window = $0.value { return $0.stands(at: now) }
+        let now = Date()
+        func isLow(_ fact: Fact) -> Bool {
+            if case let .window(_, _, used, _) = fact.value { return used >= nearlyOut && fact.stands(at: now) }
             return false
         }
-        guard !plans.isEmpty else { return nil }
-        var remaining = 88 + windows.count * 40
+        let plans = standing(at: root, providers: subscriptions).filter { $0.facts.values.contains(where: isLow) }
+        var remaining = 88 + plans.flatMap { $0.facts.values }.filter(isLow).count * 40
         var lines: [String] = []
         for plan in plans.sorted(by: { $0.isCurrent(current) && !$1.isCurrent(current) }) {
             let words = plan.said(thinkingOn: current, space: remaining)
@@ -109,8 +111,9 @@ extension PlanUse {
             case .checked: continue
             case let .resets(count, credits):
                 guard !compact else { continue }
-                text = resets(credits, count: count, now: now)
-                rank = 0
+                let earlier = key == "resets" && facts["private.resetCount"] != nil
+                text = (earlier ? "Earlier reading · " : "") + resets(credits, count: count, now: now)
+                rank = earlier ? 1 : 0
             case let .detail(words, until):
                 guard !compact, !words.isEmpty else { continue }
                 text = words + (until.map { " " + date($0) } ?? "")
@@ -147,7 +150,7 @@ extension PlanUse {
             if !missing.isEmpty { entries.append((5, facts.values.map(\.at).max() ?? now, "I can’t see " + missing.formatted(.list(type: .and)))) }
         }
         if !compact, privateOnly, Self.subscriptions.contains(provider), let check = facts["check"], !failed {
-            if facts["resets"] == nil { entries.append((1, check.at, "I can’t see reset grants")) }
+            if facts["resets"] == nil && facts["private.resetCount"] == nil { entries.append((1, check.at, "I can’t see reset grants")) }
             if let balance = facts["balance"] { entries.append((3, balance.at, "I can’t see the credit source or expiry")) }
         }
         if compact, let full, newer(full, than: facts["paying"]) {

@@ -246,15 +246,13 @@ it could ever want on every turn is not more connected — it is buried.
 - Litmus: does this change make something REACHABLE that wasn't, or does it
   put something IN FRONT of the agent that wasn't? Reachable is clause-6 work.
   In-front-of needs a reason this exact turn could not do without it.
-- Canonical: the resident packet — at most twelve selected atoms and lazy
-  pointers to the rest instead of every memory on every turn — is the shape. Skills as
+- Canonical: the resident packet — [a few selected places](MEMORY_SYSTEM_MAP.md#places-and-close-memories)
+  and lazy pointers to the rest instead of every memory on every turn — is the shape. Skills as
   recall pointers, `app {action:"context.expand"}`, the studio's own "my first contact
   should be with the work, not a prediction of my reaction": all reach,
   no weight. Quiet never ends what the agent holds. A conversation is held whole until
-  the request reaches the input budget; then the oldest whole turns go in
-  half-budget jumps. The input budget is min(model window minus response
-  allowance, 200,000 tokens). History fitting uses the input budget; refusal and
-  result pointers use model window minus response allowance, the physical limit.
+  the request reaches [the input budget](conversation-context-history.md#the-conversation-is-held);
+  then the oldest whole turns go.
   Older words are reached through leads and `context.expand`;
   what the agent perceived in a moment is sent with that moment, never carried.
 - Review axis: "more connected" proposals that add always-on context rank
@@ -281,7 +279,8 @@ user's end, never at ours.
   against one fewer step for a user, take the bigger file.
 - Fresh-install defaults belong to their permission stores: Mac Integration
   reads start on where supported; writes start off except notifications and
-  scheduler. OpenAI TTS and activity recording are opt-in; the agent's hour defaults on, held back only by onboarding and the Subconscious master. Settings
+  scheduler. OpenAI TTS and activity recording are opt-in; [the agent's own work](SETTINGS.md#my-inner-life)
+  defaults on, and the user sets how much or turns it off. Settings
   explain the cause and offer one recovery action.
 - Canonical: 0.4.7 split the model out of the DMG to shrink it after a slow
   download that turned out to be a router, not the artifact. It added a
@@ -337,7 +336,7 @@ is the center and the program its visitor. NativeAgent inverts that.
   were three kinds in three stores with three lifecycles; 2026-10-13/14 made
   them one file each on one lifecycle,
   and a fresh agent on a cheap model grew a Keynote tool and a skill in a
-  minute. The design and its phases: [AGENT_IS_THE_APP.md](AGENT_IS_THE_APP.md).
+  minute. The design and its owners: [AGENT_IS_THE_APP.md](AGENT_IS_THE_APP.md).
 - **Reach: the agent just is.** Being on costs only the Mac's own time. A
   change in its record that concerns it is what moves the agent, and a turn is
   how it spends a thought on that. Every choice the stem still makes is a
@@ -346,7 +345,7 @@ is the center and the program its visitor. NativeAgent inverts that.
 ## How the agents hold it
 - Every review brief includes the questions: "mind or theater?", "a feature the agent has, or a part the agent is?"
   and "which clause does this raise, and is its Reach still above us?"
-- Subsystem northstars nest under this one (ROADMAP-cognition-northstar's
-  appraisal-first is clause 1 applied to feeling).
+- Subsystem northstars nest under this one ([appraisal](ORGANISM.md#signal-state-and-posture)
+  is clause 1 applied to feeling).
 - Better than every other agent system is the OUTCOME of the test, not a
   separate goal: others accumulate features; this one grows a person.

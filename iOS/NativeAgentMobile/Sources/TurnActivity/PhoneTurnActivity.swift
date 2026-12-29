@@ -19,6 +19,7 @@ final class PhoneTurnActivity {
 
     struct Display {
         var line: String?
+        var operation: MessageViewpoint.Operation?
         var working = false
         var elsewhere: [TurnSessionsFace.Movement] = []
         var expires: Date?
@@ -80,6 +81,9 @@ final class PhoneTurnActivity {
             result.line = row.content.state == .unknown ? "Waiting to hear from your Mac" : live?.line?.trimmedNonEmpty ?? "Waiting"
         } else {
             result.line = live?.line?.trimmedNonEmpty ?? "Working on it"
+            if let live, live.line?.trimmedNonEmpty != nil, let id = live.invocation {
+                result.operation = .init(run: live.run, invocation: id)
+            }
             result.working = true
         }
         return result
@@ -198,6 +202,6 @@ final class PhoneTurnActivity {
     }
 
     private func note(_ cause: String) {
-        PhoneNoticeCauses.shared.noted("What I'm working on may show late on this iPhone.", cause: cause)
+        PhoneNoticeCauses.shared.noted("What I'm working on may show late on this \(PhoneDevice.name).", cause: cause)
     }
 }

@@ -61,7 +61,6 @@ final class AppModel: Sendable {
             else { UserDefaults.standard.set(activeChatSessionId, forKey: "activeChatSessionId") }
         }
     }
-    var chatMessages: [ChatMessage] { engine.transcripts.displayedTranscript(for: activeChatSessionId).messages }
 
     @ObservationIgnored var chatStartup: Task<Bool, Never>?
     var chatStateLoadFailed = false

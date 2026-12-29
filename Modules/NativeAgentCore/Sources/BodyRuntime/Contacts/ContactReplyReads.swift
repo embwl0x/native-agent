@@ -61,24 +61,44 @@ public enum ContactReplyReads {
                     textDigest: row["digest"], delivered: try ranges("characters"), deliveredBytes: try ranges("bytes"))
     }
 
+    struct Artifact: Sendable {
+        let digest: String
+        let size: Int
+        let bytes: Range<Int>
+        let prose: Bool
+    }
+
+    static func record(dataRoot: URL, session: String, request: String, run: String, artifact: Artifact) -> Bool {
+        record(dataRoot: dataRoot, session: session, request: request, run: run, text: "",
+               digest: "artifact:" + artifact.digest, size: artifact.size, delivered: RangeSet(artifact.bytes))
+    }
+
     public static func record(dataRoot: URL, session: String, request: String, run: String,
                               text: String, delivered: RangeSet<Int>) {
-        guard !session.isEmpty, !request.isEmpty, !run.isEmpty else { return }
-        let digest = SHA256Hex.of(Data(text.utf8))
-        let complete = 0..<text.utf8.count
+        _ = record(dataRoot: dataRoot, session: session, request: request, run: run, text: text,
+                   digest: SHA256Hex.of(Data(text.utf8)), size: text.utf8.count, delivered: delivered)
+    }
+
+    private static func record(dataRoot: URL, session: String, request: String, run: String,
+                               text: String, digest: String, size: Int, delivered: RangeSet<Int>) -> Bool {
+        guard !session.isEmpty, !request.isEmpty, !run.isEmpty else { return false }
+        let complete = 0..<size
         do {
-            try AgentConversationStore(dataRoot: dataRoot).writing { db in
-                let previous = try kept(session, request, run, in: db).flatMap { $0.textDigest == digest ? $0 : nil }
-                if previous?.final == true { return }
+            return try AgentConversationStore(dataRoot: dataRoot).writing { db in
+                let saved = try kept(session, request, run, in: db)
+                if saved?.final == true { return false }
+                let previous = saved.flatMap { $0.textDigest == digest ? $0 : nil }
                 let merged = (previous?.byteCoverage(in: text) ?? RangeSet()).union(delivered)
                 let final = complete.isEmpty || merged.ranges.first == complete
                 let coverage = final ? nil : Array(merged.ranges)
-                if previous?.deliveredBytes == coverage, previous?.final == final { return }
+                if previous?.deliveredBytes == coverage, previous?.final == final { return final }
                 try put(Read(session: session, request: request, run: run, at: Date(), final: final, textDigest: digest,
                              delivered: nil, deliveredBytes: coverage), in: db)
+                return final
             }
         } catch {
             nativeLog("ContactReplyReads: a fetched reply was not marked read; it may be told again: %@", error.localizedDescription)
+            return false
         }
     }
 }

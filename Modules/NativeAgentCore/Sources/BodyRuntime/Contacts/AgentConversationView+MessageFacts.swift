@@ -1,4 +1,5 @@
 import Foundation
+import NativeAgentShared
 import PersistenceCore
 import SenseCore
 // Blueprint: | `AgentConversationView+MessageFacts.swift` | Read exact exchange, queued and held delivery evidence independently of answer state |
@@ -11,7 +12,7 @@ extension AgentConversationView {
     }
 
     static func addMessageFacts(to fields: inout [String: JSONValue], row: AgentConversationRecord,
-                                id: String, dataRoot: URL, held: HeldSend? = nil, standing: AgentMessageStanding? = nil) {
+                                id: String, dataRoot: URL, held: HeldSend? = nil, standing: AgentMessageStanding? = nil, readWith: JSONValue? = nil) {
         let exchange = row.exchanges?.last(where: { $0.id == id })
         let queued = row.queued?.first(where: { $0.id == id })
         let tracked = held.flatMap { $0.id == id && $0.sent?.row == row.id && $0.sent?.contact == row.agent ? $0 : nil }
@@ -20,9 +21,9 @@ extension AgentConversationView {
         else if tracked != nil { accepted = MessageFacts.evidence("local_held_send", id) }
         else { accepted = queued.map { MessageFacts.evidence("local_queue", $0.id) } }
 
-        let locator = MessageFacts.locator("agent.read", ["agent": .string(row.agent),
+        let locator = readWith ?? MessageFacts.locator("agent.read", ["agent": .string(row.agent),
             "conversation": .string(row.id), "exchange": .string(id)])
-        let deliveredAt = exchange.flatMap { AgentConversationDelivery.deliveredAt($0, in: row) }
+        let deliveredAt = row.reachedAt(id).map(NativeTimestampFormat.fractionalZulu)
         let answer = tracked?.answerID(for: row.agent).map { MessageFacts.evidence("held_answer", $0) }
             ?? exchange.flatMap { replyEvidence($0, in: row, dataRoot: dataRoot, held: held) }
         let word: AgentMessageStanding?
@@ -37,11 +38,12 @@ extension AgentConversationView {
         var facts = JSONValue.objectOrEmpty(MessageFacts.project(id: id, accepted: accepted,
             reached: reached ?? refused, read: answer, readWith: locator))
         facts["standing"] = word.map { .string($0.word) }
+        facts["delivered_at"] = (deliveredAt ?? word?.arrivedAt.map(NativeTimestampFormat.fractionalZulu)).map(JSONValue.string)
         if recipient == nil { facts["departure"] = exchange?.recipientEvidence }
         fields["message_facts"] = .object(facts)
         fields["read_with"] = fields["read_with"] ?? locator
         fields["exchange"] = .string(id)
-        if let deliveredAt { fields["delivered_at"] = .string(deliveredAt) }
+        if let at = facts["delivered_at"] { fields["delivered_at"] = at }
     }
 
     private static func replyEvidence(_ exchange: AgentConversationExchange, in row: AgentConversationRecord, dataRoot: URL,
@@ -49,7 +51,8 @@ extension AgentConversationView {
         if row.agent.hasPrefix("bot:"), exchange.status == "completed", exchange.replied, let id = exchange.resultID {
             return MessageFacts.evidence("helper_shelf_answer", id.uuidString)
         }
-        if exchange.replied, !(row.operationID == exchange.id && row.peerRefused) {
+        if exchange.peerRefused == true || row.operationID == exchange.id && row.peerRefused { return nil }
+        if exchange.replied {
             return MessageFacts.evidence("attributed_contact_answer", exchange.replyEvidenceID ?? exchange.id)
         }
         guard row.agent.hasPrefix("peer:") else { return nil }

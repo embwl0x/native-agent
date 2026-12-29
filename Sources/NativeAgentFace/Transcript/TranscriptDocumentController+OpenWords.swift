@@ -50,7 +50,7 @@ extension TranscriptDocumentController {
         guard let appModel else { return }
         let session = sessionID
         Task {
-            do { try await MacFaceLinks.followOwn(place, appModel) }
+            do { try await MacFaceLinks.followOwn(place, appModel) { model.activityTarget = $0 } }
             catch { showToast(error.localizedDescription, from: session) }
         }
     }
@@ -69,7 +69,7 @@ extension TranscriptDocumentController {
                 case .acknowledged: break
                 case .result(.string(let words)): showToast(words, from: session)
                 case .failed(let failure), .refused(let failure): throw failure
-                default: throw TranscriptFaceReply.unexpected
+                default: throw FaceActReply.unexpectedTranscript
                 }
             } catch { showToast(error.localizedDescription, from: session) }
         }

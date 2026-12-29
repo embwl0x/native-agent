@@ -118,7 +118,8 @@ extension TurnEngine {
         return .object(["card": fields["approvalId"] ?? fields["approval_id"] ?? .null, "on": .string("the user's approval of this call")])
     }
 
-    func runToolDispatchRound(
+    @discardableResult func runToolDispatchRound(
+        stem: TurnStem,
         providerCalls: [ParsedToolCall], invocationIDs: [String], holds: [String?],
         iterationRawText: String,
         thoughts: RoundThoughts = .init(),
@@ -136,7 +137,7 @@ extension TurnEngine {
         markerCodec: TextMarkerCodec? = nil,
         toolBoundaryReason: LLMToolBoundaryReason? = nil,
         turn: Turn, work: ChatTurnWork
-    ) async throws {
+    ) async throws -> Set<String> {
         let prose = markerCodec?.throughLastMarker(iterationRawText)
             ?? ToolCallParser.stripToolUseMarkers(iterationRawText).trimmingCharacters(in: .whitespacesAndNewlines)
         let roundBase = dispatches.count
@@ -159,10 +160,12 @@ extension TurnEngine {
 
         if let assistant = conversation.last { work.imageRound?.include(assistant) }
         var active = turn
+        active[CrossedMessage.Settled.self] = CrossedMessage.Settled()
         let carries = HeldSends.Carries(turn: &active)
         defer { carries.finish() }
         _ = AgentJobs.ReadWhole(turn: &active)
-        let (toolResultBlocks, iterationRecords) = await dispatchIterationCalls(
+        let (toolResultBlocks, iterationRecords, expected) = try await dispatchIterationCalls(
+            stem: stem,
             providerCalls: providerCalls, invocationIDs: invocationIDs, holds: holds,
             pairedIds: pairedIds,
             providerTools: providerTools,
@@ -195,6 +198,7 @@ extension TurnEngine {
             .first(where: InlineInteractionNeed.blocksTurn) {
             turn.execution?.waitForInteraction(waiting)
         }
+        return expected
     }
 
 }

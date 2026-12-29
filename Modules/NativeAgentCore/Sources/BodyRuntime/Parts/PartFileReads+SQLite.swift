@@ -27,7 +27,7 @@ extension PartFileReads {
             let (prepared, remainder) = sql.withCString { source in
                 var tail: UnsafePointer<CChar>?
                 let result = unsafe sqlite3_prepare_v2(db, source, -1, &statement, &tail)
-                return (result, tail.map { unsafe String(cString: $0) })
+                return unsafe (result, tail.map { unsafe String(cString: $0) })
             }
             defer { unsafe sqlite3_finalize(statement) }
             guard prepared == SQLITE_OK, let statement = unsafe statement else {
@@ -103,11 +103,11 @@ extension PartFileReads {
     }
 
     private static func snapshot(_ url: URL) throws -> (db: OpaquePointer, folder: URL?, live: Bool) {
-        guard access(url.path, R_OK) == 0 else { throw reading(url, NSError(domain: NSPOSIXErrorDomain, code: Int(errno))) }
+        guard unsafe access(url.path, R_OK) == 0 else { throw reading(url, NSError(domain: NSPOSIXErrorDomain, code: Int(errno))) }
         var source: OpaquePointer?
         let opened = unsafe sqlite3_open_v2(url.path, &source, SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX, nil)
         guard opened == SQLITE_OK, let source = unsafe source else {
-            let detail = source.map { unsafe String(cString: sqlite3_errmsg($0)) } ?? "No SQLite connection."
+            let detail = unsafe source.map { unsafe String(cString: sqlite3_errmsg($0)) } ?? "No SQLite connection."
             unsafe sqlite3_close(source)
             throw SenseFailure(code: "sqlite_error", message: "The read-only source could not open: \(detail). Nothing was read.")
         }
@@ -120,7 +120,7 @@ extension PartFileReads {
         defer { unsafe sqlite3_close(source) }
         var destination: OpaquePointer?
         guard unsafe sqlite3_open_v2("", &destination, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_NOMUTEX, nil) == SQLITE_OK,
-              let destination else {
+              let destination = unsafe destination else {
             unsafe sqlite3_close(destination)
             throw SenseFailure(code: "sqlite_error", message: "The private SQLite snapshot could not open. Nothing was read.")
         }
@@ -149,7 +149,7 @@ extension PartFileReads {
             throw SenseFailure(code: "sqlite_error", message: "\(url.lastPathComponent)'s file could not be read by SQLite. Nothing was read.")
         }
         var header = [UInt8](repeating: 0, count: 20)
-        let status = unsafe header.withUnsafeMutableBytes { unsafe read(file, $0.baseAddress, 20, 0) }
+        let status = header.withUnsafeMutableBytes { unsafe read(file, $0.baseAddress, 20, 0) }
         if status == SQLITE_IOERR | (2 << 8) { return false }
         guard status == SQLITE_OK else {
             throw SenseFailure(code: "sqlite_error", message: "\(url.lastPathComponent)'s header did not read: \(unsafe String(cString: sqlite3_errstr(status))). Nothing was read.")
@@ -179,12 +179,12 @@ extension PartFileReads {
             case SQLITE_ATTACH, SQLITE_DETACH, SQLITE_TRANSACTION, SQLITE_SAVEPOINT:
                 return SQLITE_DENY
             case SQLITE_PRAGMA:
-                guard let name else { return SQLITE_DENY }
+                guard let name = unsafe name else { return SQLITE_DENY }
                 switch unsafe String(cString: name).lowercased() {
                 case "hard_heap_limit", "soft_heap_limit", "threads", "temp_store_directory", "data_store_directory", "wal_checkpoint",
                      "wal_autocheckpoint", "writable_schema", "query_only", "locking_mode", "journal_mode", "schema_version", "user_version",
                      "application_id", "shrink_memory", "optimize", "incremental_vacuum":
-                    return value == nil && !["wal_checkpoint", "shrink_memory", "optimize", "incremental_vacuum"].contains(unsafe String(cString: name).lowercased())
+                    return unsafe value == nil && !["wal_checkpoint", "shrink_memory", "optimize", "incremental_vacuum"].contains(unsafe String(cString: name).lowercased())
                         ? SQLITE_OK : SQLITE_DENY
                 default:
                     return SQLITE_OK
@@ -223,7 +223,7 @@ extension PartFileReads {
             try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
             let copy = folder.appendingPathComponent(url.lastPathComponent)
             for suffix in ["", "-journal", "-wal"] {
-                if clonefile(url.path + suffix, copy.path + suffix, 0) != 0 {
+                if unsafe clonefile(url.path + suffix, copy.path + suffix, 0) != 0 {
                     let code = errno
                     if !suffix.isEmpty, code == ENOENT { continue }
                     throw failed("its \(suffix.isEmpty ? "file" : String(suffix.dropFirst())) could not be cloned (\(unsafe String(cString: strerror(code))))")
@@ -235,7 +235,7 @@ extension PartFileReads {
             try Task.checkCancellation()
             var db: OpaquePointer?
             guard unsafe sqlite3_open_v2(copy.path, &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_NOMUTEX, nil) == SQLITE_OK, let db = unsafe db else {
-                let detail = db.map { unsafe String(cString: sqlite3_errmsg($0)) } ?? "No SQLite connection."
+                let detail = unsafe db.map { unsafe String(cString: sqlite3_errmsg($0)) } ?? "No SQLite connection."
                 unsafe sqlite3_close(db)
                 throw SenseFailure(code: "sqlite_error", message: "The clone of \(url.lastPathComponent) could not open: \(detail). Nothing was read.")
             }
@@ -295,7 +295,7 @@ extension PartFileReads {
     private static func foldedContains(_ db: OpaquePointer) {
         unsafe sqlite3_create_function_v2(db, "folded_contains", 2, SQLITE_UTF8 | SQLITE_DETERMINISTIC, nil, { context, _, values in
             func text(_ value: OpaquePointer?) -> String? {
-                guard let value, unsafe sqlite3_value_type(value) != SQLITE_NULL else { return nil }
+                guard let value = unsafe value, unsafe sqlite3_value_type(value) != SQLITE_NULL else { return nil }
                 let count = Int(unsafe sqlite3_value_bytes(value))
                 if unsafe sqlite3_value_type(value) == SQLITE_BLOB {
                     return unsafe sqlite3_value_blob(value).map { unsafe String(decoding: Data(bytes: $0, count: count), as: UTF8.self) } ?? ""
@@ -307,7 +307,7 @@ extension PartFileReads {
             }
             let cached = unsafe sqlite3_get_auxdata(context, 1)
             let needle: FoldedNeedle
-            if let cached {
+            if let cached = unsafe cached {
                 needle = unsafe Unmanaged<FoldedNeedle>.fromOpaque(cached).takeUnretainedValue()
             } else {
                 guard let value = unsafe text(values[1]), !value.isEmpty else {
@@ -318,9 +318,9 @@ extension PartFileReads {
             let ascii = needle.ascii && haystack.utf8.allSatisfy { $0 < 0x80 }
             let match = PartFileReads.fold(haystack, ascii: ascii).contains(needle.folded)
             unsafe sqlite3_result_int(context, match ? 1 : 0)
-            if cached == nil {
+            if unsafe cached == nil {
                 unsafe sqlite3_set_auxdata(context, 1, Unmanaged.passRetained(needle).toOpaque(), { pointer in
-                    if let pointer { unsafe Unmanaged<FoldedNeedle>.fromOpaque(pointer).release() }
+                    if let pointer = unsafe pointer { unsafe Unmanaged<FoldedNeedle>.fromOpaque(pointer).release() }
                 })
             }
         }, nil, nil, nil)

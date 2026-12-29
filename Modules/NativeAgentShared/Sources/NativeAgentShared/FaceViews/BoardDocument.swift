@@ -97,6 +97,12 @@ public struct BoardDocument: Sendable, Equatable {
 
     public func element(_ id: String) -> Element? { elements.first { $0.id == id } }
 
+    func positions(for count: Int) -> (String) -> Int? {
+        guard count > 1 else { return { id in elements.firstIndex { $0.id == id } } }
+        let positions = Dictionary(elements.enumerated().lazy.map { ($0.element.id, $0.offset) }) { first, _ in first }
+        return { positions[$0] }
+    }
+
     public static let flowTypes = ["row", "paragraph", "setting", "mark", "picture"]
 
     public var view: [String: PartFace.Value]? { fields["view"]?.members }
@@ -114,9 +120,12 @@ public struct BoardDocument: Sendable, Equatable {
     }
 
     @discardableResult public mutating func move(_ ids: [String], dx: Double, dy: Double) -> Bool {
-        guard dx.rounded() != 0 || dy.rounded() != 0 else { return false }
+        guard let first = ids.first, dx.rounded() != 0 || dy.rounded() != 0 else { return false }
         var moved = false
-        for index in elements.indices where ids.contains(elements[index].id) {
+        let group = ids.count > 1 ? Set(ids) : nil
+        for index in elements.indices {
+            let id = elements[index].id
+            guard group?.contains(id) ?? (id == first) else { continue }
             guard let x = elements[index].number("x"), let y = elements[index].number("y") else { continue }
             elements[index].set("x", x + dx)
             elements[index].set("y", y + dy)

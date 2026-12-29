@@ -10,13 +10,18 @@ package enum MyQueueCarried {
         package let coverage: String
         package let missed: Bool?
         package let pages: Set<String>?
+        package let reads: [String: JSONValue]?
+        package let scope: String?
 
-        package init(stamp: String, fields: JSONValue, coverage: String, pages: Set<String>? = nil, missed: Bool? = nil) {
+        package init(stamp: String, fields: JSONValue, coverage: String, pages: Set<String>? = nil, missed: Bool? = nil,
+                     reads: [String: JSONValue]? = nil, scope: String? = nil) {
             self.stamp = stamp
             self.fields = fields
             self.coverage = coverage
             self.missed = missed
             self.pages = pages
+            self.reads = reads
+            self.scope = scope
         }
 
         package static func missing(_ last: Watch?, stamp: String) -> Watch {
@@ -51,7 +56,8 @@ package enum MyQueueCarried {
         }
 
         func ending(for saved: MyQueue.Entry, current: MyQueue.Entry?) -> String? {
-            guard awaitsSpeech != true, reason != "said", case .once = MyQueue.until(saved), saved.step.aim == nil, current?.step == saved.step else { return nil }
+            guard awaitsSpeech != true, reason != "said", case .once = MyQueue.until(saved), saved.step.aim == nil,
+                  current?.step.sameFiling(as: saved.step) == true else { return nil }
             return reason
         }
     }
@@ -164,10 +170,10 @@ package enum MyQueueCarried {
             guard try await owedSettlements(dataRoot: store.dataRoot).contains(debt) else { return false }
             let saved = try debt.savedEntry()
             if debt.awaitsSpeech == true,
-               let current = try await MyQueue.entry(saved.item.handle, store: store), current.step == saved.step,
+               let current = try await MyQueue.entry(saved.item.handle, store: store), current.step.sameFiling(as: saved.step),
                try await run(once: debt.fingerprint, dataRoot: store.dataRoot) != nil { return false }
             if let current = try await MyQueue.entry(saved.item.handle, store: store), let reason = debt.ending(for: saved, current: current) {
-                try await MyQueue.finish(current, dropped: false, why: reason, store: store)
+                try await MyQueue.settleDelivered(current, why: reason, store: store)
                 return true
             }
             try await store.recordCarriedNotes(debt.notes, for: saved.item, once: debt.fingerprint)

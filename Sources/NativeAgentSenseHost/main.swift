@@ -28,8 +28,8 @@ final class ProgramAnalyzer {
 }
 let parser = ProgramAnalyzer()
 
-guard let bootstrap = JSGlobalContextCreate(nil) else { exit(1) }
-JSGlobalContextRelease(bootstrap)
+guard let bootstrap = unsafe JSGlobalContextCreate(nil) else { exit(1) }
+unsafe JSGlobalContextRelease(bootstrap)
 do { try io.send(["type": "ready"]) } catch { exit(1) }
 
 while autoreleasepool(invoking: { () -> Bool in
@@ -45,10 +45,10 @@ while autoreleasepool(invoking: { () -> Bool in
                 throw SenseFailure(code: "bad_input", message: "Program analysis requires an id and source.")
             }
             let analyzer = try parser.function()
-            guard let context = analyzer.context, let script = JSStringCreateWithCFString(source as CFString) else {
+            guard let context = analyzer.context, let script = unsafe JSStringCreateWithCFString(source as CFString) else {
                 throw SenseFailure(code: "engine_start_failed", message: "Could not prepare the JavaScript parser.")
             }
-            defer { JSStringRelease(script) }
+            defer { unsafe JSStringRelease(script) }
             var exception: JSValueRef?
             if unsafe JSCheckScriptSyntax(context.jsGlobalContextRef, script, nil, 1, &exception) {
                 let facts = analyzer.call(withArguments: [source])
@@ -63,11 +63,11 @@ while autoreleasepool(invoking: { () -> Bool in
                 }
             } else {
                 var detail = "Invalid JavaScript syntax."
-                if let exception, let reason = unsafe JSValueToStringCopy(context.jsGlobalContextRef, exception, nil) {
-                    defer { JSStringRelease(reason) }
-                    if let text = JSStringCopyCFString(nil, reason) { detail = text as String }
+                if let exception = unsafe exception, let reason = unsafe JSValueToStringCopy(context.jsGlobalContextRef, exception, nil) {
+                    defer { unsafe JSStringRelease(reason) }
+                    if let text = unsafe JSStringCopyCFString(nil, reason) { detail = text as String }
                 }
-                if let exception, let error = unsafe JSValue(jsValueRef: exception, in: context),
+                if let exception = unsafe exception, let error = unsafe JSValue(jsValueRef: exception, in: context),
                    let line = error.forProperty("line"), line.isNumber {
                     detail += " (line \(line.toInt32()))"
                 }

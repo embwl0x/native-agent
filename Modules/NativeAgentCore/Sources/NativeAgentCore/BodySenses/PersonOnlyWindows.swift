@@ -3,7 +3,7 @@ import CoreGraphics
 import Synchronization
 import NativeAgentShared
 
-// Blueprint: | `PersonOnlyWindows.swift` | `PersonOnlyWindows`: which processes are the agent's own windows, two of them while a new one takes over from the one that stood, capture exclusion and input coordination |
+// Blueprint: | `PersonOnlyWindows.swift` | `PersonOnlyWindows`: which processes are the agent's own windows, two of them while a new one takes over from the one that stood, capture exclusion and input coordination; `sight`: which of them the agent's look at itself may show, only a connected window process's own and never one a credential is entered in, with a revision that moves whenever that changes |
 
 public enum PersonOnlyWindows {
     private static let faces = Mutex<Set<Int32>>([])
@@ -28,10 +28,14 @@ public enum PersonOnlyWindows {
     public struct Window: Sendable, Equatable {
         public let number: Int
         public let frame: CGRect
+        public let name: String?
+        public let holdsEntry: Bool
 
-        public init(number: Int, frame: CGRect) {
+        public init(number: Int, frame: CGRect, name: String?, holdsEntry: Bool) {
             self.number = number
             self.frame = frame
+            self.name = name
+            self.holdsEntry = holdsEntry
         }
     }
 
@@ -60,6 +64,8 @@ public enum PersonOnlyWindows {
 
     private struct State {
         var rendererWindows: [UUID: [Window]] = [:]
+        var rendererProcesses: [UUID: Int32] = [:]
+        var entryRevision = 0
         var rendererOverlays: [UUID: Set<Int>] = [:]
         var rendererMotors: [UUID: MotorHost] = [:]
         var lastPersonInputUptime = -Double.infinity
@@ -114,8 +120,13 @@ public enum PersonOnlyWindows {
         return shown
     }
 
-    public static func updateRenderer(connection: UUID, windows: [Window]) {
-        state.withLock { $0.rendererWindows[connection] = windows }
+    public static func updateRenderer(connection: UUID, processID: Int32, windows: [Window]) {
+        state.withLock {
+            let entry = { (windows: [Window]?) in windows.map { Set($0.filter(\.holdsEntry).map(\.number)) } }
+            if entry($0.rendererWindows[connection]) != entry(windows) { $0.entryRevision += 1 }
+            $0.rendererWindows[connection] = windows
+            $0.rendererProcesses[connection] = processID
+        }
     }
 
     public static func setRendererOverlays(connection: UUID, numbers: Set<Int>) {
@@ -125,6 +136,8 @@ public enum PersonOnlyWindows {
     public static func removeRenderer(connection: UUID) {
         let motor = state.withLock {
             $0.rendererWindows.removeValue(forKey: connection)
+            $0.rendererProcesses.removeValue(forKey: connection)
+            $0.entryRevision += 1
             $0.rendererOverlays.removeValue(forKey: connection)
             let motor = $0.rendererMotors.removeValue(forKey: connection)
             return motor
@@ -134,6 +147,27 @@ public enum PersonOnlyWindows {
 
     public static var isShowing: Bool {
         state.withLock { $0.rendererWindows.values.contains { !$0.isEmpty } }
+    }
+
+    public static func name(number: Int) -> String? {
+        state.withLock { $0.rendererWindows.values.joined().first { $0.number == number }?.name }
+    }
+
+    public struct Sight: Sendable {
+        public let revision: Int
+        fileprivate let processes: Set<Int32>
+        fileprivate let entry: Set<Int>
+
+        public func shows(_ number: Int, of processID: Int32?) -> Bool {
+            processID.map(processes.contains) == true && !entry.contains(number)
+        }
+    }
+
+    public static var sight: Sight {
+        state.withLock {
+            Sight(revision: $0.entryRevision, processes: Set($0.rendererProcesses.values),
+                  entry: Set($0.rendererWindows.values.joined().filter(\.holdsEntry).map(\.number)))
+        }
     }
 
     public static func contains(number: Int) -> Bool {

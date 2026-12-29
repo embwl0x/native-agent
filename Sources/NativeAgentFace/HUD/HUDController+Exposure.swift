@@ -47,6 +47,7 @@ extension HUDController {
     }
 
     func reads(_ thing: HUDReadable, _ said: HUDWatched) -> Bool {
+        if readings[thing] != nil, sights[thing]?.said == said { return false }
         rest(thing)
         let now = ProcessInfo.processInfo.systemUptime
         let sight = sights[thing].flatMap { $0.said == said ? $0 : nil } ?? HUDSight(said: said, began: now)
@@ -61,7 +62,12 @@ extension HUDController {
         }
         sights[thing]?.since = now
         guard thing != .visit else { return false }
-        let timer = Timer(timeInterval: left, repeats: false) { _ in MainActor.assumeIsolated { HUDController.shared.judgeLines() } }
+        let timer = Timer(timeInterval: left, repeats: false) { _ in
+            MainActor.assumeIsolated {
+                HUDController.shared.rest(thing)
+                HUDController.shared.judgeLines()
+            }
+        }
         RunLoop.main.add(timer, forMode: .common)
         readings[thing] = timer
         return false

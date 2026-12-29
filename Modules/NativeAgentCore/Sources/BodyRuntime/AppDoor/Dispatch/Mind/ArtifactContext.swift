@@ -68,8 +68,7 @@ enum ArtifactContext {
         return url.path
     }
 
-    static func references(in metadata: [String: JSONValue], tool: String?, content: String,
-                           catalog: [String: AppActionBinding]) -> [[String: JSONValue]] {
+    static func references(in metadata: [String: JSONValue], result: (tool: String, content: String, catalog: [String: AppActionBinding])? = nil) -> [[String: JSONValue]] {
         var refs: [[String: JSONValue]] = []
         let fields: Set<String> = ["id", "name", "filename", "path", "file_path", "url", "mime", "type", "version",
                                    "sha256", "digest", "byteSize", "byte_size"]
@@ -84,12 +83,12 @@ enum ArtifactContext {
         for key in ["attachments", "shown", "generatedImages", "outputFiles"] {
             for ref in metadata[key]?.arrayValue ?? [] { collect(object(ref), direct: true) }
         }
-        if let tool, tool != "artifact.find" && tool != "artifact_find" {
-            let summary = metadata["resultSummary"] ?? .string(content)
+        if let result, result.tool != "artifact.find" && result.tool != "artifact_find" {
+            let summary = metadata["resultSummary"] ?? .string(result.content)
             let saved: [JSONValue?] = [summary, metadata["resultBody"], metadata["receiptEvidence"]]
             for value in saved.compactMap({ $0 }) {
                 guard let raw = value.stringValue ?? (try? value.serialize(pretty: false)), raw.utf8.count <= 128 * 1024 else { continue }
-                let safe = ChatToolJSONRedaction.redactedResultJSON(tool: tool, json: raw, turn: nil, catalog: catalog)
+                let safe = ChatToolJSONRedaction.redactedResultJSON(tool: result.tool, json: raw, turn: nil, catalog: result.catalog)
                 let receipt = object(.string(ChatSecretRedactor.redactText(safe)))
                 collect(object(ToolResult.stepAnswer(.object(receipt))))
             }

@@ -86,13 +86,16 @@ extension MakeStudio {
             default: return $0.ref < $1.ref
             }
         }
+        let items = try rows.map { row -> JSONValue in
+            guard let piece = row.meta.flatMap(shelfRow) else { return row.value }
+            return .object(try piece.fields())
+        }
+        let state = JSONValue.string(refs == nil ? "not_created" : "read")
+        let digest = try JSONValue.array([state, .array(items)]).serializedSHA256()
         let start = min(max(0, offset), rows.count), end = start + min(25, rows.count - start)
-        return .object(["status": .string("ok"), "page": .string("make"),
-            "items": .array(try rows[start..<end].map { row -> JSONValue in
-                guard let piece = row.meta.flatMap(shelfRow) else { return row.value }
-                return .object(try piece.fields())
-            }),
-            "read_state": .string(refs == nil ? "not_created" : "read"),
+        return .object(["status": .string("ok"), "page": .string("make"), "version": .string("make@" + digest.prefix(12)),
+            "items": .array(Array(items[start..<end])),
+            "read_state": state,
             "total": .int(Int64(rows.count)), "count": .int(Int64(end - start)), "offset": .int(Int64(start)),
             "unavailable_count": .int(Int64(rows.count { $0.created == nil })),
             "find": .string("make.read {find:\"words\", kind:\"\(Self.kinds.joined(separator: "|"))\", since, until} finds a piece by what it is called or was asked for."),

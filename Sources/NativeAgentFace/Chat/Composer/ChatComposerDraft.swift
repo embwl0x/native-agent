@@ -3,6 +3,10 @@ import SwiftUI
 import NativeAgentShared
 // Blueprint: | `ChatComposerDraft.swift` | `ChatComposerDraft`: A place's text, why it cannot go as it stands, what was last said about it, a question offered to an empty field (`offer`), and its one dictation shared by every composer there. The first words replace the selection once character composition ends. Discard or an empty final gives back an untouched selection and its clip ranges. |
 
+struct DraftOffer: Codable, Equatable, Sendable {
+    let pictures: [String]
+}
+
 @MainActor
 @Observable
 final class ChatComposerDraft {
@@ -14,6 +18,7 @@ final class ChatComposerDraft {
     private(set) var issue: String?
     var remark: String?
     private(set) var takeUps = 0
+    private(set) var untouchedOffer: DraftOffer?
     @ObservationIgnored private(set) var offered = false
     let notes = ChatToastQueue(displayDuration: 4)
     @ObservationIgnored var wordsChanged: ((ChatComposerDraft) -> Void)?
@@ -30,7 +35,6 @@ final class ChatComposerDraft {
 
     func edit(_ newText: String, typed: Bool = false) {
         guard text != newText else { return }
-        offered = false
         if manualEditRevision == .max { manualEditRevision = 0 }
         else { manualEditRevision += 1 }
         if followsWords {
@@ -121,24 +125,27 @@ final class ChatComposerDraft {
         }
     }
 
-    func take(_ words: String, clips: [String: DictatedSpan]) {
-        edit(words)
-        spoken = clips
+    func take(_ words: String, clips: [String: DictatedSpan], offer: DraftOffer?, restoring: Bool = false) {
+        replaceDraft(words, clips: clips, offer: offer, restoring: restoring)
         takeUps &+= 1
     }
 
-    func bringBack(_ words: String, clips: [String: DictatedSpan]) {
-        let told = wordsChanged
-        wordsChanged = nil
-        defer { wordsChanged = told }
-        take(words, clips: clips)
+    func offer(_ words: String?, pictures: [String]? = nil) {
+        guard !dictating, !hasVisibleText || untouchedOffer != nil else { return }
+        replaceDraft(words ?? "", offer: pictures.map { DraftOffer(pictures: $0) })
+        offered = words != nil
+        if offered { DispatchQueue.main.async { [weak self] in self?.editor?.takeOffer() } }
     }
 
-    func offer(_ question: String) {
-        guard !dictating, !hasVisibleText || text == question else { return }
-        edit(question)
-        offered = true
-        DispatchQueue.main.async { [weak self] in self?.editor?.takeOffer() }
+    private func replaceDraft(_ words: String, clips: [String: DictatedSpan]? = nil, offer: DraftOffer?, restoring: Bool = false) {
+        let notify = wordsChanged
+        wordsChanged = nil
+        edit(words)
+        if let clips { spoken = clips }
+        untouchedOffer = offer
+        offered = offer != nil && hasVisibleText
+        wordsChanged = notify
+        if !restoring { notify?(self) }
     }
 
     func takesOffer() -> Bool {
@@ -338,6 +345,8 @@ final class ChatComposerDraft {
 
     private func replaceText(_ newText: String, typed: Bool) {
         guard text != newText else { return }
+        untouchedOffer = nil
+        offered = false
         text = newText
         owesEditor = !typed && editor != nil
         let visible = ChatTranscriptPresentation.hasVisibleText(newText)

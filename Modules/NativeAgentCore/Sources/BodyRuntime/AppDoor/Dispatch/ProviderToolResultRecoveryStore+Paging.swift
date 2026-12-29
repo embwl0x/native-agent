@@ -23,24 +23,29 @@ extension ProviderToolResultRecoveryStore {
         switch retained(handle: handle, dataRoot: dataRoot, turn: turn) {
         case .failure(let refusal): return refusal
         case .loaded(let key, var entry):
-            if wholeIfAvailable, let value = whole(entry) {
+            if wholeIfAvailable, let value = entry.whole {
                 return .object(["status": .string("completed"), "recovery_only": .bool(true), "result_handle": .string(entry.handle), "value": value])
             }
             defer { if let index = entries.firstIndex(where: { $0.url == key }) { entries[index].entry = entry } }
-            return render(&entry, page: page, turn: turn, query: query, pages: pages, includeTextPreviews: includeTextPreviews,
-                overview: overview, providerReply: providerReply)
+            do {
+                return try render(&entry, page: page, turn: turn, query: query, pages: pages, includeTextPreviews: includeTextPreviews,
+                    overview: overview, providerReply: providerReply)
+            } catch {
+                return unavailable(handle: handle, reason: "result_spill_unreadable", cause: handle == entry.handle ? error.localizedDescription : "")
+            }
         }
     }
 
     func observation(_ held: ScriptObservations.Observation, turn: Turn, paths: [String]? = nil,
                      page: Int = 0, query: String? = nil, pages: Int = 1) -> JSONValue {
         do {
-            let content = try held.value.serialize(pretty: false)
-            var entry = try makeEntry(handle: held.name, content: content, parsed: held.value,
-                toolName: ToolNameAliases.ranTool("app", input: held.source.objectValue ?? [:]), originalResultClass: .succeeded,
-                sectionBudget: ToolResultSections.pageBudget, conversations: [], omittedBytes: 0, originalBytes: content.utf8.count)
-            if let paths { return selected(entry, paths: paths, turn: turn, value: held.value) }
-            return render(&entry, page: page, turn: turn, query: query, pages: pages)
+            let content = Data(try held.value.serialize(pretty: false).utf8)
+            let tool = ToolNameAliases.ranTool("app", input: held.source.objectValue ?? [:])
+            var entry = Entry(handle: held.name, toolName: tool, content: content, parsed: held.value, paths: nil,
+                              conversations: [], omittedBytes: 0, originalBytes: content.count, resultClass: .succeeded,
+                              sectionBudget: ToolResultSections.pageBudget, source: continuation(held.value, toolName: tool))
+            if let paths { return selected(entry, paths: paths, turn: turn) }
+            return try render(&entry, page: page, turn: turn, query: query, pages: pages)
         } catch {
             return .object(["status": .string("failed"), "reason": .string("observation_page_unavailable"), "effects": .string("none")])
         }
@@ -48,21 +53,23 @@ extension ProviderToolResultRecoveryStore {
 
     private func render(_ entry: inout Entry, page: Int, turn: Turn, query: String?, pages: Int, includeTextPreviews: Bool = false,
                         overview: (receipts: [JSONValue], actions: [JSONValue])? = nil,
-                        providerReply: (@Sendable ([String: JSONValue]) -> [String: JSONValue])? = nil) -> JSONValue {
+                        providerReply: (@Sendable ([String: JSONValue]) -> [String: JSONValue])? = nil) throws -> JSONValue {
+        let layout = try entry.layout ?? pageLayout(entry)
+        entry.layout = layout
         let handle = entry.handle
         let asked = page
         var page = page
         var batch: [String: JSONValue] = [:]
-        var result = readPage(&entry, page: page, query: query)
+        var result = readPage(&entry, layout: layout, page: page, query: query)
         if let overview, result.objectValue?["sections"] != nil {
-            batch["steps"] = Self.batchOverview(receipts: overview.receipts, actions: overview.actions, sections: entry.sectionProjection)
+            batch["steps"] = Self.batchOverview(receipts: overview.receipts, actions: overview.actions, sections: layout.sectionProjection)
             batch["step_readback"] = .string("To inspect a step, read app result.page with this result_handle and its section_page as page.")
         }
         var queryPages: JSONValue?
         if page > 0, let query, query.contains(where: { !$0.isWhitespace }), result.objectValue?["reason"] == .string("page_out_of_range") {
             queryPages = result.objectValue?["page_count"]
             page = 0
-            result = readPage(&entry, page: 0, query: query)
+            result = readPage(&entry, layout: layout, page: 0, query: query)
         }
         func restarted(_ answer: [String: JSONValue]) -> [String: JSONValue] {
             guard let queryPages else { return answer }
@@ -76,7 +83,7 @@ extension ProviderToolResultRecoveryStore {
             return object
         }
         func bytes(_ value: JSONValue?) -> Int { (try? (value ?? .null).serialize(pretty: false).utf8.count) ?? .max }
-        let textPreviews = includeTextPreviews ? entry.textPreviews : []
+        let textPreviews = includeTextPreviews ? layout.textPreviews : []
         let previewBytes = textPreviews.isEmpty ? 0 : bytes(.object(["text_previews": .array(textPreviews)]))
         func call(at page: Int) -> JSONValue {
             var args: [String: JSONValue] = ["result_handle": .string(handle), "page": .int(Int64(page))]
@@ -106,7 +113,7 @@ extension ProviderToolResultRecoveryStore {
             let read = result.objectValue ?? [:]
             return .object(restarted(["status": .string("completed"), "result_handle": .string(handle), "page": .int(Int64(page)),
                 "page_count": read["page_count"] ?? .null,
-                "raw_page_count": .int(Int64(max(1, entry.pageByteOffsets.count - 1))),
+                "raw_page_count": .int(Int64(max(1, layout.pageByteOffsets.count - 1))),
                 "original_bytes": .int(Int64(entry.originalBytes)),
                 "pages_read": .int(0), "next_page": .int(Int64(page)), "has_more": .bool(true), "reading_complete": .bool(false),
                 "recovery_only": .bool(true),
@@ -127,7 +134,7 @@ extension ProviderToolResultRecoveryStore {
             }
             var used = bytes(answer[body]), read = 1
             while read < pages, case .int(let next)? = answer["next_page"] {
-                let more = readPage(&entry, page: Int(next), query: query)
+                let more = readPage(&entry, layout: layout, page: Int(next), query: query)
                 guard case .object(var joined) = more, ToolResult(more).said("completed") else { return more }
                 let added = bytes(joined[body])
                 if providerReply == nil || room != nil {
@@ -183,18 +190,20 @@ extension ProviderToolResultRecoveryStore {
 
     func source(_ handle: String, turn: Turn) -> (body: JSONValue, paths: [ResultReading.Path], raw: Data)? {
         guard case .loaded(_, let entry) = retained(handle: handle, dataRoot: turn.dataRoot, turn: turn),
-              let body = whole(entry), let paths = entry.paths else { return nil }
+              let body = entry.whole, let paths = entry.paths else { return nil }
         return (body, paths, entry.content)
+    }
+
+    func comparison(_ handle: String, turn: Turn) -> [JSONValue]? {
+        guard !turn.untrustedSteering, validHandle(handle),
+              case .loaded(_, let entry) = retained(handle: handle, dataRoot: turn.dataRoot, turn: turn),
+              entry.toolName == "ability.save" else { return nil }
+        return entry.whole?.objectValue?["cases"]?.arrayValue
     }
 
     func whole(_ handle: String, dataRoot: URL, turn: Turn) -> JSONValue? {
         guard case .loaded(_, let entry) = retained(handle: handle, dataRoot: dataRoot, turn: turn) else { return nil }
-        return whole(entry)
-    }
-
-    private func whole(_ entry: Entry) -> JSONValue? {
-        guard entry.omittedBytes == 0 else { return nil }
-        return try? JSONValue.parse(entry.content)
+        return entry.whole
     }
 
     private func retained(handle: String, dataRoot: URL, turn: Turn) -> Retained {
@@ -259,9 +268,9 @@ extension ProviderToolResultRecoveryStore {
         return .loaded(key, entry)
     }
 
-    private func readPage(_ entry: inout Entry, page: Int, query: String?) -> JSONValue {
+    private func readPage(_ entry: inout Entry, layout: Layout, page: Int, query: String?) -> JSONValue {
         let handle = entry.handle
-        let offsets = entry.pageByteOffsets
+        let offsets = layout.pageByteOffsets
         func located(_ value: JSONValue) -> JSONValue {
             guard case .object(var row) = value,
                   case .int(let start)? = row["raw_byte_start"],
@@ -273,7 +282,7 @@ extension ProviderToolResultRecoveryStore {
         if let query, query.contains(where: { !$0.isWhitespace }) {
             var search = entry.search?.query == query ? entry.search! : ToolResultSections.Search(query: query, budget: entry.sectionBudget)
             entry.search = nil
-            search.fill(through: page, entry.sectionProjection)
+            search.fill(through: page, layout.sectionProjection)
             entry.search = search
             guard search.pages.indices.contains(page) else {
                 return .object(["status": .string("failed"), "reason": .string("page_out_of_range"),
@@ -283,7 +292,7 @@ extension ProviderToolResultRecoveryStore {
                         not rerun the original operation.
                         """)])
             }
-            let raw = max(1, entry.pageByteOffsets.count - 1)
+            let raw = max(1, offsets.count - 1)
             let matches = search.pages[page].map(located)
             var answer: [String: JSONValue] = [
                 "status": .string("completed"),
@@ -297,7 +306,7 @@ extension ProviderToolResultRecoveryStore {
                 "matches": .array(matches),
                 "displayed_matches": .int(Int64(matches.count)),
                 "searched_sections": .int(Int64(search.searched)),
-                "section_count": .int(Int64(entry.sectionProjection.count)),
+                "section_count": .int(Int64(layout.sectionProjection.count)),
                 "has_more": .bool(page + 1 < search.pages.count),
                 "next_page": page + 1 < search.pages.count ? .int(Int64(page + 1)) : .null,
                 "raw_page_count": .int(Int64(raw)),
@@ -307,7 +316,7 @@ extension ProviderToolResultRecoveryStore {
             return .object(answer)
         }
         if let query {
-            let counts = entry.sectionStarts, pageCount = counts.count - 1
+            let counts = layout.sectionStarts, pageCount = counts.count - 1
             guard page >= 0, page < pageCount else {
                 return .object(["status": .string("failed"), "reason": .string("page_out_of_range"),
                     "page_count": .int(Int64(pageCount)),
@@ -316,8 +325,8 @@ extension ProviderToolResultRecoveryStore {
                         the original operation.
                         """)])
             }
-            let matching = entry.sectionProjection.count, remaining = matching - counts[page + 1]
-            let sections = entry.sectionProjection[counts[page]..<counts[page + 1]].map { located($0.value) }
+            let matching = layout.sectionProjection.count, remaining = matching - counts[page + 1]
+            let sections = layout.sectionProjection[counts[page]..<counts[page + 1]].map { located($0.value) }
             var answer: [String: JSONValue] = [
                 "status": .string("completed"),
                 "original_result_class": .string(entry.resultClass.rawValue),
@@ -326,19 +335,19 @@ extension ProviderToolResultRecoveryStore {
                 "result_handle": .string(handle), "query": .string(query),
                 "page": .int(Int64(page)), "page_count": .int(Int64(pageCount)), "offset": .int(Int64(counts[page])),
                 "sections": .array(sections),
-                "searched_sections": .int(Int64(entry.sectionProjection.count)),
+                "searched_sections": .int(Int64(layout.sectionProjection.count)),
                 "matching_sections": .int(Int64(matching)),
                 "displayed_sections": .int(Int64(sections.count)),
                 "remaining_sections": .int(Int64(remaining)),
                 "has_more": .bool(page + 1 < pageCount),
                 "next_page": page + 1 < pageCount ? .int(Int64(page + 1)) : .null,
-                "raw_page_count": .int(Int64(max(1, entry.pageByteOffsets.count - 1))),
+                "raw_page_count": .int(Int64(max(1, offsets.count - 1))),
                 "detail": .string("Positions refer to the retained answer only. raw:true reads its bytes from page 0."),
             ]
             answer["source_continues"] = entry.source
             return .object(answer)
         }
-        let pageCount = max(1, entry.pageByteOffsets.count - 1)
+        let pageCount = max(1, offsets.count - 1)
         guard page >= 0, page < pageCount else {
             return .object([
                 "status": .string("failed"),
@@ -347,8 +356,8 @@ extension ProviderToolResultRecoveryStore {
                 "recovery_hint": .string("Read the same retained result with a page from 0 through \(pageCount - 1); do not rerun the original operation."),
             ])
         }
-        let startByte = entry.pageByteOffsets[page]
-        let endByte = entry.pageByteOffsets[page + 1]
+        let startByte = offsets[page]
+        let endByte = offsets[page + 1]
         guard let content = String(data: entry.content[startByte..<endByte], encoding: .utf8) else {
             return unavailable(handle: handle, reason: "result_spill_incomplete")
         }
@@ -365,7 +374,7 @@ extension ProviderToolResultRecoveryStore {
             "page_count": .int(Int64(pageCount)),
             "offset": .int(Int64(startByte)), "unit": .string("bytes"),
             "page_bytes": .int(Int64(endByte - startByte)),
-            "original_characters": .int(Int64(entry.characters)),
+            "original_characters": .int(Int64(layout.characters)),
             "original_bytes": .int(Int64(entry.originalBytes)),
             "content": .string(content),
             "has_more": .bool(hasMore),
@@ -378,17 +387,17 @@ extension ProviderToolResultRecoveryStore {
     package func selected(handle: String, paths: [String], dataRoot: URL, turn: Turn) -> JSONValue {
         switch retained(handle: handle, dataRoot: dataRoot, turn: turn) {
         case .failure(let refusal): return refusal
-        case .loaded(_, let entry): return selected(entry, paths: paths, turn: turn, value: nil)
+        case .loaded(_, let entry): return selected(entry, paths: paths, turn: turn)
         }
     }
 
-    private func selected(_ entry: Entry, paths: [String], turn: Turn, value: JSONValue?) -> JSONValue {
+    private func selected(_ entry: Entry, paths: [String], turn: Turn) -> JSONValue {
         let handle = entry.handle
         func failed(_ reason: String, _ hint: String) -> JSONValue {
             .object(["status": .string("failed"), "effects": .string("none"), "reason": .string(reason), "result_handle": .string(handle),
                      "recovery_hint": .string(hint)])
         }
-        guard entry.omittedBytes == 0, let whole = value ?? self.whole(entry) else {
+        guard let whole = entry.whole else {
             return failed("select_needs_whole_json", "This retained result is not one whole JSON value; read it by page or with query.")
         }
         let answer = ToolResult.stepAnswer(whole)

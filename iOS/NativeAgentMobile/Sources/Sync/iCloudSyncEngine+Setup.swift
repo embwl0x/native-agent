@@ -146,6 +146,8 @@ extension iCloudSyncEngine {
         workOverview = nil
         snapshotDir = nil
         helpersSnapshot = nil
+        mailboxOpening?.cancel()
+        mailboxOpening = nil
         responsesDir = nil
         transactionDir = nil
         refreshInFlight = false
@@ -155,31 +157,51 @@ extension iCloudSyncEngine {
         syncError = nil
     }
 
-    func enableCloudKitSnapshotCache() async {
-        lifecycleGeneration &+= 1
-        availableSettingsFields = []
-        refreshInFlight = false
-        refreshQueued = false
+    func openMailbox() async throws {
+        if responsesDir != nil, transactionDir != nil { return }
+        if let mailboxOpening { return try await mailboxOpening.value }
         let root = cloudKitCacheRoot()
-        let snapshots = cloudKitSnapshotCacheDirectory(pairing: pairingStore?.iCloudPairingSecret)
         let responses = root.appendingPathComponent("responses", isDirectory: true)
         let transactions = root.appendingPathComponent("transactions", isDirectory: true)
+        let task = Task {
+            defer { if !Task.isCancelled { mailboxOpening = nil } }
+            try await VolumeIO.run {
+                for directory in [responses, transactions] {
+                    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+                }
+            }
+            try Task.checkCancellation()
+            responsesDir = responses
+            transactionDir = transactions
+            pruneEphemeralDirectoriesIfDue()
+            await settleUnobservedActionResponses()
+        }
+        mailboxOpening = task
+        try await task.value
+    }
+
+    func resumeStorage(snapshots: Bool = true) async {
+        guard iCloudBridge.shared.usesCloudKitDeviceTransport else { return }
+        do { try await openMailbox() }
+        catch is CancellationError { return }
+        catch { syncError = error.localizedDescription }
+        if snapshots, snapshotDir == nil, !Task.isCancelled { await enableCloudKitSnapshotCache() }
+    }
+
+    private func enableCloudKitSnapshotCache() async {
+        let snapshots = cloudKitSnapshotCacheDirectory(pairing: pairingStore?.iCloudPairingSecret)
         let generation = lifecycleGeneration
         do {
             try await VolumeIO.run {
-                for directory in [snapshots, responses, transactions] {
-                    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-                }
+                try FileManager.default.createDirectory(at: snapshots, withIntermediateDirectories: true)
                 for name in NAMobileSnapshotGroup.retiredFilenames { try? FileManager.default.removeItem(at: snapshots.appendingPathComponent(name)) }
             }
         } catch { syncError = error.localizedDescription; return }
-        guard generation == lifecycleGeneration else { return }
+        guard generation == lifecycleGeneration, snapshotDir == nil else { return }
         snapshotDir = snapshots
-        responsesDir = responses
-        transactionDir = transactions
+        async let desk = refreshDeskSnapshot(loadingCache: true)
         _ = await refreshSnapshotGroup(.core)
-        pruneEphemeralDirectoriesIfDue()
-        await settleUnobservedActionResponses()
+        _ = await desk
     }
 
     @discardableResult
@@ -196,7 +218,7 @@ extension iCloudSyncEngine {
               deliveryPairing == pairingStore?.iCloudPairingSecret else { return false }
         do {
             let directory = cloudKitSnapshotCacheDirectory(pairing: deliveryPairing)
-            let deliveredOverview = try await VolumeIO.run { () throws -> WorkOverview? in
+            let (deliveredOverview, includesInboxData) = try await VolumeIO.run { () throws -> (WorkOverview?, Bool) in
                 let files = try NAMobileSnapshotStatusCodec.decode(
                     value,
                     expectedGroup: group
@@ -224,12 +246,14 @@ extension iCloudSyncEngine {
                     }
                     try data.write(to: file, options: .atomic)
                 }
-                return overview
+                let includesInboxData = (group != .core || (files["approvals.json"] != nil && files["snapshot_staleness.json"] != nil))
+                    && (group != .activity || files["inbox.json"] != nil)
+                return (overview, includesInboxData)
             }
             guard deliveryPairing == pairingStore?.iCloudPairingSecret else { return false }
             guard generation == lifecycleGeneration else { return false }
             snapshotDir = directory
-            let refreshed = await refreshSnapshotGroup(group, recovery: recovery)
+            let refreshed = await refreshSnapshotGroup(group, recovery: recovery) && includesInboxData
             guard deliveryPairing == pairingStore?.iCloudPairingSecret else { return false }
             guard generation == lifecycleGeneration else { return false }
             if refreshed {
@@ -268,15 +292,11 @@ extension iCloudSyncEngine {
     }
 
     @discardableResult
-    func refreshSnapshotGroup(_ group: NAMobileSnapshotGroup?, recovery: DeviceSyncRecovery = .init()) async -> Bool {
-        guard let group else {
-            if case .success = await iCloudBridge.shared.readConversation(toTheEnd: true) { return true }
-            return false
-        }
-        await refreshSnapshotStaleness()
+    func refreshSnapshotGroup(_ group: NAMobileSnapshotGroup, recovery: DeviceSyncRecovery = .init()) async -> Bool {
+        let readStaleness = await refreshSnapshotStaleness()
         switch group {
         case .core:
-            return await refreshLightweightSnapshots()
+            return await refreshLightweightSnapshots() && readStaleness
         case .catalog:
             return await refreshCatalogSnapshot()
         case .desk:

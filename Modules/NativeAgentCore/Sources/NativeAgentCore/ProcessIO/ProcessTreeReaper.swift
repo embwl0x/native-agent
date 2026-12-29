@@ -81,7 +81,7 @@ public enum ProcessTreeReaper {
 
     package static func name(of member: ProcessTreeIdentity) -> String? {
         var bytes = [UInt8](repeating: 0, count: 256)
-        let size = proc_name(member.pid, &bytes, UInt32(bytes.count))
+        let size = unsafe proc_name(member.pid, &bytes, UInt32(bytes.count))
         guard size > 0, (try? currentIdentity(for: member.pid)) == member else { return nil }
         return String(decoding: bytes.prefix(Int(size)), as: UTF8.self)
     }
@@ -103,7 +103,7 @@ public enum ProcessTreeReaper {
         while capacity <= 16_384 {
             var values = [pid_t](repeating: 0, count: capacity)
             errno = 0
-            let count = proc_listchildpids(parent, &values, Int32(values.count * MemoryLayout<pid_t>.stride))
+            let count = unsafe proc_listchildpids(parent, &values, Int32(values.count * MemoryLayout<pid_t>.stride))
             guard count >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
             if count == 0, errno != 0 { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
             if Int(count) < capacity { return Array(values.prefix(Int(count))) }

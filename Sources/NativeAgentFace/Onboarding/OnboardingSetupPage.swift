@@ -31,7 +31,7 @@ struct OnboardingSetupPage: View {
 
     private var names: PartFace.Section {
         .init(id: "onboarding.names",
-            footer: "When iCloud Drive is on, I back up our conversations, my memories and files there each day.",
+            footer: "With iCloud Drive on, I back up our chats, my memories and files monthly once we have a chat or a memory.",
             rows: [], block: .init(kind: "form", key: "onboarding.names", fields: [
                 .init(id: "user", label: "Your name", value: .string(state.userName), required: true),
                 .init(id: "agent", label: "Agent name", value: .string(state.agentName), required: true)

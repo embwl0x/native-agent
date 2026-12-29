@@ -6,7 +6,6 @@ import NativeAgentShared
 public enum SelfInMind {
     public static let canonical = PersonaCompiler.canonical
     public static let documents = ["SOUL", "VOICE", "GROWTH", "MEMORY", "AGENTS", "USER"]
-    public static let changed = Notification.Name("com.nativeagent.self.changed")
     public static let surfacePrefix = "surface:"
     public static let undertakenPrefix = "undertaken:"
 

@@ -48,8 +48,7 @@ extension ProviderRouter {
     }
 
     func nativeListProviders(
-        openRouterModels: [ProviderModelInfo]? = nil,
-        moonshotModels: [ProviderModelInfo]? = nil,
+        catalogs: Catalogs,
         authEnvironment: [String: String] = ProcessInfo.processInfo.environment,
         additionalProviderIDs: Set<String> = [], savedModels: Set<String> = []
     ) throws -> (providers: [Provider], cache: ProviderConfigCache) {
@@ -63,41 +62,29 @@ extension ProviderRouter {
             ids.insert(file.deletingPathExtension().lastPathComponent)
         }
         let cache = providerConfigCache(for: ids.union(additionalProviderIDs), authEnvironment: authEnvironment)
-        let account = CodexAccountModelCatalog(dataRoot: dataRoot, environment: authEnvironment)
-        let moonshotFault = catalogRows("moonshot").fault
         for id in ids {
             var row = byId[id] ?? Provider(id: id)
             row.displayName = builtInIDs.contains(id) ? Self.displayName(for: id) : (row.displayName ?? Self.displayName(for: id))
-            var live: FirstPartyModelDiscovery.RouteList?
-            if FirstPartyModelDiscovery.isLiveRoute(id) {
-                let list = FirstPartyModelDiscovery.currentList(route: id, dataRoot: dataRoot)
+            let catalog = catalogs[id]
+            if let list = catalog.list {
                 let savedDefault = (cache.reads[id]?.object?["default_model"] as? String).map { [$0] } ?? []
                 row.modelCatalog = .array(list.rows(keeping: savedModels.union(savedDefault), route: id).map { .object($0) })
-                live = list
-            } else if CodexAccountModelCatalog.isAccountBackedProvider(id), builtInIDs.contains(id) {
-                row.modelCatalog = .array(account.providerModels(providerID: id).map { .object($0.providerJSON()) })
-            } else if id == "moonshot" {
-                let models: [ProviderModelInfo] = moonshotFault == nil ? moonshotModels ?? [] : []
-                row.modelCatalog = .array(models.map { .object($0.providerJSON()) })
-            } else if id == "openrouter" {
-                row.modelCatalog = .array((openRouterModels ?? []).map { .object($0.providerJSON()) })
+            } else if id == "moonshot" || id == "openrouter" || (CodexAccountModelCatalog.isAccountBackedProvider(id) && builtInIDs.contains(id)) {
+                row.modelCatalog = .array(catalog.rows.map { .object($0.providerJSON()) })
             } else if builtInIDs.contains(id) {
                 row.modelCatalog = .array(FirstPartyModelCatalog.models(forProviderID: id).map { .object($0.providerJSON()) })
             } else if row.modelCatalog == nil { row.modelCatalog = .array([]) }
             var extras: [String: JSONValue] = [:]
             if case .object(let saved)? = row.extras { extras = saved }
-            if let live {
+            if let live = catalog.list {
                 extras["models_note"] = live.note.map(JSONValue.string)
                 extras["models_fetched"] = live.fetched.map(JSONValue.string)
             }
             if builtInIDs.contains(id) || extras["auth_modes"] == nil {
                 extras["auth_modes"] = .array(Self.authModes(for: id).map { .string($0) })
             }
-            if CodexAccountModelCatalog.isAccountBackedProvider(id) {
-                extras["models_note"] = account.note.map(JSONValue.string)
-            }
-            if Self.normalizeProviderId(id) == "moonshot" {
-                extras["models_note"] = moonshotFault.map(JSONValue.string)
+            if CodexAccountModelCatalog.isAccountBackedProvider(id) || id == "moonshot" || id == "openrouter" {
+                extras["models_note"] = (catalog.note ?? catalog.fault).map(JSONValue.string)
             }
             if !builtInIDs.contains(id), row.modelCatalog == .array([]) {
                 extras["models_note"] = .string("\(id) has no model catalog. Configure its own catalog before choosing or running a model.")
@@ -181,7 +168,7 @@ extension ProviderRouter {
                     ?? (true, "saved", "\(name) API key saved, not yet proven by a check")
             }
         }
-        func signInReadiness(_ judged: (Bool, String, String?, unavailable: Bool)) -> (ready: Bool, state: String, detail: String) {
+        func signInReadiness(_ judged: SignIn) -> (ready: Bool, state: String, detail: String) {
             if judged.unavailable { return (false, "unavailable", judged.1) }
             guard judged.0, let token = judged.2 else { return (judged.0, "needs_oauth", judged.1) }
             return receiptReadiness(token, holding: "Signed in",
@@ -263,11 +250,17 @@ extension ProviderRouter {
         model: String?,
         reasoningEffort: String?
     ) -> String? {
-        let routeID = Self.normalizeProviderId(provider ?? "")
+        let routeID = TextNormalization.trimmedLowercased(provider ?? "")
+        let catalog = catalogRows(routeID)
         if routeID == "openrouter" {
-            let catalog = catalogRows(routeID)
-            if let fault = catalog.fault { return fault }
-            guard let model, let efforts = catalog.rows.first(where: { $0.id == model })?.supported_reasoning_efforts else {
+            guard let model else { return "Choose a model on that account." }
+            let row: ProviderModelInfo
+            switch catalog.lookup(model) {
+            case .available(let found): row = found
+            case .unavailable: return "OpenRouter does not list \(model). Choose a model in Providers."
+            case .unknown(let note): return note
+            }
+            guard let efforts = row.supported_reasoning_efforts else {
                 return "OpenRouter's model capabilities are unavailable. Reload Providers and choose a model."
             }
             if efforts.isEmpty {
@@ -279,15 +272,8 @@ extension ProviderRouter {
             }
             return providerReadiness(id: routeID).ready ? nil : "OpenRouter is not connected. Connect it in Providers."
         }
-        let account = CodexAccountModelCatalog.isAccountBackedProvider(provider ?? "") ? CodexAccountModelCatalog(dataRoot: dataRoot) : nil
-        if let fault = account?.fault { return fault }
-        let moonshot = routeID == "moonshot" ? catalogRows(routeID) : nil
-        if let fault = moonshot?.fault { return fault }
-        if let shape = ProviderModelChoice.rejection(
-            provider: provider, model: model, reasoningEffort: reasoningEffort,
-            accountModels: account?.models(providerID: provider ?? ""), moonshotModels: moonshot?.rows,
-            dataRoot: dataRoot
-        ) {
+        if let fault = catalog.fault { return fault }
+        if let shape = ProviderModelChoice.rejection(catalog: catalog, model: model, reasoningEffort: reasoningEffort) {
             return shape
         }
         guard let provider else { return "Choose an account, model and effort." }

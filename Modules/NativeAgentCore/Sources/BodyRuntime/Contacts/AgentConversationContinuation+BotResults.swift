@@ -16,12 +16,17 @@ extension AgentConversationRecord {
         return (bot, run)
     }
 
-    var completedCheck: (bot: UUID, run: UUID)? {
-        guard let check = requestedCheck, phase == "ready", deliveryState == "delivered" else { return nil }
+    var receivedCheck: (bot: UUID, run: UUID)? {
+        guard let check = requestedCheck else { return nil }
         let saved = sendEvidence
-        guard saved["status"] == .string("completed"), saved["completed"] == .bool(true),
-              saved["agent"] == readInput?["agent"], saved["message_id"] == readInput?["message_id"] else { return nil }
+        guard saved["agent"] == readInput?["agent"], saved["message_id"] == readInput?["message_id"] else { return nil }
         return check
+    }
+
+    var completedCheck: (bot: UUID, run: UUID)? {
+        guard phase == "ready", deliveryState == "delivered", sendEvidence["status"] == .string("completed"),
+              sendEvidence["completed"] == .bool(true) else { return nil }
+        return receivedCheck
     }
 }
 

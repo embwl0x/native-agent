@@ -39,9 +39,9 @@ extension NativeAgentEngine {
                     case .evaluated(let evaluation):
                         fields["careJudgments"] = .object([
                             "outcome": .string("evaluated_on_copy"), "answers": .array(evaluation.answers),
-                            "stances": .array(evaluation.stances), "merges": .array(evaluation.merges),
+                            "merges": .array(evaluation.merges),
                             "mergesMalformed": .int(Int64(evaluation.mergesMalformed)), "wouldMerge": .int(Int64(evaluation.wouldMerge)),
-                            "wouldChangeStances": .int(Int64(evaluation.wouldChangeStances)), "wouldSettle": .int(Int64(evaluation.wouldSettle)),
+                            "wouldSettle": .int(Int64(evaluation.wouldSettle)),
                             "wouldLetGo": .int(Int64(evaluation.wouldLetGo)),
                         ])
                     }
@@ -103,26 +103,32 @@ extension NativeAgentEngine {
         beganAt: Date = Date(),
         surface: Bool = true
     ) async throws -> [String: Any] {
-        try await runDream(dataRoot: root, trigger: trigger, parent: parent, beganAt: beganAt, surface: surface, evidence: nil)
+        let report = try await dreamReport(dataRoot: root, trigger: trigger, parent: parent, beganAt: beganAt, evidence: nil)
+        let date = DreamREMSchedule.todayKey(now: beganAt)
+        var response = dreamResponse(report, date: date)
+        guard surface else { return response }
+        let saved = try await surfaceDream(report, date: date, dataRoot: root)
+        if case .object(let receipt) = saved {
+            for (key, value) in receipt { response[key] = value.foundationObject }
+        }
+        return response
     }
 
-    static func runDream(
-        dataRoot root: URL,
-        trigger: DreamTrigger = .schedule,
-        parent: Turn? = nil,
-        beganAt: Date = Date(),
-        surface: Bool = true,
-        evidence: SurpriseReading.Capture?,
-        night: DreamNightShare? = nil
-    ) async throws -> [String: Any] {
+    static func dreamReport(
+        dataRoot root: URL, trigger: DreamTrigger = .schedule, parent: Turn?, beganAt: Date,
+        evidence: SurpriseReading.Capture?, night: DreamNightShare? = nil
+    ) async throws -> DreamReport {
         let cause: Turn
         if let parent { cause = parent } else { cause = Turn(dataRoot: root, session: "dream") }
         let cognition = try requiredMind(for: root)
         let impl = try await dreamCycle(dataRoot: root, evidence: evidence)
-        let report = try await DreamBackgroundWork.runDream(
+        return try await DreamBackgroundWork.runDream(
             dataRoot: root, cycle: impl, cognitionRuntime: cognition,
             trigger: trigger, parent: cause, beganAt: beganAt, night: night
         )
+    }
+
+    private static func dreamResponse(_ report: DreamReport, date: String) -> [String: Any] {
         var response: [String: Any] = [
             "ok": report.errors.isEmpty || report.stopped, "backend": "swift", "force": false,
             "trigger": report.trigger.rawValue, "sessionsProcessed": report.sessionsProcessed,
@@ -130,7 +136,7 @@ extension NativeAgentEngine {
             "moreMessagesRemain": report.moreMessagesRemain,
             "dreamt": report.dreamt.map { ["title": $0.title, "summary": $0.summary, "mood": $0.mood] },
         ]
-        response["entryDate"] = DreamREMSchedule.todayKey(now: beganAt)
+        response["entryDate"] = report.sections.last(where: \.written)?.date ?? date
         if let skipReason = report.skipReason { response["skipReason"] = skipReason }
         if let nightTotal = report.nightTotal { response["nightTotal"] = nightTotal }
         if let nightCovered = report.nightCovered { response["nightCovered"] = nightCovered }
@@ -141,18 +147,11 @@ extension NativeAgentEngine {
             response["remedy"] = (report.repair ?? Repair.remedy(owner: "dream cycle",
                 nextCall: .object(["tool": .string("app"), "input": .object(["action": .string("mind.dream")])]), tap: nil)).foundationObject
         }
-        guard surface else { return response }
-        return try await surfaceDream(response, dataRoot: root)
+        return response
     }
 
-    static func surfaceDream(_ response: [String: Any], dataRoot root: URL) async throws -> [String: Any] {
-        var response = response
-        let output = JSONValue.object(try NativeActionWire.jsonValueBody(response))
-        let saved = try await settle { try await clockWork(dataRoot: root).surfaceDreamResult(output) }
-        if case .object(let receipt) = saved {
-            for (key, value) in receipt { response[key] = value.foundationObject }
-        }
-        return response
+    static func surfaceDream(_ report: DreamReport, date: String, dataRoot root: URL) async throws -> JSONValue {
+        try await settle { try await clockWork(dataRoot: root).surfaceDreamResult(report, date: date) }
     }
 
     public static func runRem(dataRoot root: URL, force: Bool = true, repair: Bool = false) async throws -> [String: Any] {
