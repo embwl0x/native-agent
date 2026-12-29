@@ -84,8 +84,8 @@ extension AppActions {
                   [.optional("since", .dateTime), .optional("limit", .integer), .optional("time")], answers: WorklogRead.self,
                   warn: """
                       The file is the one Claude Code's own recipe names as host.worklog; without one there is nothing to read. \
-                      Pass time alone exactly as listed for a whole entry, including older history. For recent leads use since (local date word \
-                      or ISO 8601 timestamp with timezone) and limit (1–50, default 10). Recent leads and refs are bounded. Reading sends nothing.
+                      Pass time alone exactly as listed for a whole entry, including older history. For recent leads use since (a local day, \
+                      a length like 3h or an ISO time with a timezone) and limit (1–50, default 10). Recent leads and refs are bounded. Reading sends nothing.
                       """,
                   brief: "time alone for a whole entry", tool: "claude_worklog", read: true).holding(.others("agent session")),
         .fold("agent_connect", "agents"),

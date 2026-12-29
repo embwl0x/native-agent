@@ -180,8 +180,10 @@ extension MacFourVerbs {
             if result.ok {
                 said = (context.sentInput?.words ?? "The selected input was sent") + "." + (mismatch ? note.map { " " + $0 } ?? "" : "")
             } else {
-                said = (output["performed"] == .bool(false) ? "The selected action did not run: " : "Whether the selected action worked is not known: ")
-                    + (note ?? Self.string(output["detail"]) ?? Self.string(output["guidance"]) ?? result.error ?? MacActClosedLoop.unreadableEffect)
+                let neverRan = output["performed"] == .bool(false) || detail["execution"] == .string("not_run")
+                said = (neverRan ? "The selected action did not run: " : "Whether the selected action worked is not known: ")
+                    + (note ?? Self.string(output["detail"]) ?? Self.string(output["guidance"]) ?? Self.string(output["message"])
+                        ?? result.error ?? MacActClosedLoop.unreadableEffect)
             }
             let reply = MacFourVerbsReply(ok: result.ok && !mismatch, text: said + (screen.map { "\n" + $0 } ?? ""), detail: detail)
             guard presses, let before, let handle = Self.string(body["handle"]) else { return reply }

@@ -196,14 +196,15 @@ agent wrote for searching beyond this Mac, naming nobody and quoting nothing of 
 open question is told to ask outside only in such words.
 
 `mind.care` moves a care in the agent's own turn. `care` (also `subject`) names it by title. The title “the user” names the user's root.
-Omit the title for the attended care or, without one, the most pressing grown care. An unmatched title starts a care for a question
+Without it, an answer or rest finds its care by the words in `which` or `question` when they are one care’s open question or a care’s own
+title. Otherwise it is the attended care or, without one, the most pressing grown care. An unmatched title starts a care for a question
 or stance. `question` asks one more, `folds: true` gathers the others into it and `outside` gives it words for asking beyond this Mac.
 `again: true` picks that question for the [next free try](#the-hour), replacing any earlier choice. Closing it or letting go clears the choice.
 `answered` closes a question and is saved whole; a line in passing shows at most 240 characters of it, `mind.inner_state` all of it. `rest: true` allows silence.
 `which` takes words or this turn’s number on the original care. It tracks the question ID through edits, merges and resume.
 An unseen number or closed ID closes nothing. Without `which`, repeating an open question beside an answer or rest
 selects that question without asking it again. Otherwise a single open question is implicit. A different `question` asks the next in
-the same save. An invalid or ambiguous choice returns the open questions. Folding and outside words need a question to keep.
+the same save. An invalid or ambiguous choice names the care it looked at and its open questions. Folding and outside words need a question to keep.
 `stance` with `because` changes where the agent stands. `unless` says what would change its mind. Omit it to keep the same view’s
 exception, or give `""` to clear it. A different view inherits none. `let_go: true` closes a non-root care’s questions and keeps its story.
 Only a later turn can bring it back.

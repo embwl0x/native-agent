@@ -44,8 +44,10 @@ extension AppToolExecutor {
             for (key, property) in schema.objectValue?["properties"]?.objectValue ?? [:] {
                 guard let text = normalized[key]?.stringValue, let field = property.objectValue else { continue }
                 let format = field["format"]?.stringValue, dated = format == "date" || format == "date-time"
-                let back = key == "since" && field["enum"] == nil && !action.authored ? Self.lookBack(text) : nil
+                let since = key == "since" && field["enum"] == nil && !action.authored
+                let back = since ? Self.lookBack(text) : nil
                 guard let start = back.map({ Date(timeIntervalSince1970: ((now.timeIntervalSince1970 - $0) / 60).rounded(.down) * 60) })
+                        ?? (since && format == "date-time" ? NativeTimestampFormat.parseCalendarDay(text) : nil)
                         ?? (dated ? NativeTimestampFormat.dateWordWindow(text, now: now)?.start : nil) else { continue }
                 normalized[key] = .string(format == "date" ? NativeTimestampFormat.calendarDay(start) : NativeTimestampFormat.plainZulu(start))
             }

@@ -1,3 +1,4 @@
+import DeskCore
 import Foundation
 import NativeAgentShared
 // Blueprint: | `StandingBotSchedule.swift` | Helper cadence, calendar durations and absolute end times |
@@ -49,22 +50,8 @@ public enum StandingBotSchedule {
             guard !overflow else { throw invalid("Schedule interval is too large") }
             return .interval(seconds: TimeInterval(seconds))
         }
-        let days: String, time: String
-        if words.count == 3, ["daily", "weekdays"].contains(words[0]), words[1] == "at" {
-            days = words[0] == "weekdays" ? "1-5" : "*"; time = words[2]
-        } else if words.count == 5, words[0] == "weekly", words[1] == "on", words[3] == "at",
-                  let day = weekdays.firstIndex(of: words[2]) {
-            days = String(day); time = words[4]
-        } else { throw unsupported }
-        let clock = Array(time.utf8)
-        guard clock.count == 5, clock[2] == 58,
-              [clock[0], clock[1], clock[3], clock[4]].allSatisfy({ (48...57).contains($0) }) else {
-            throw invalid("Use a 24-hour time with two digits each: daily at 09:00")
-        }
-        let hour = Int(clock[0] - 48) * 10 + Int(clock[1] - 48)
-        let minute = Int(clock[3] - 48) * 10 + Int(clock[4] - 48)
-        guard hour < 24, minute < 60 else { throw invalid("Schedule time must be between 00:00 and 23:59") }
-        return .cron(expression: "\(minute) \(hour) * * \(days)")
+        guard let expression = SchedulerJobNormalizer.spokenCron(input) else { throw unsupported }
+        return .cron(expression: expression)
     }
 
     public static func words(_ cadence: BotCadence) -> String {
@@ -105,11 +92,12 @@ public enum StandingBotSchedule {
                 let at = unsafe " at " + (time ?? String(format: "%02d:%02d", hour, minute))
                 if parts[4] == "*" { return "daily" + at }
                 if parts[4] == "1-5" { return "weekdays" + at }
-                if let day = Int(parts[4]), weekdays.indices.contains(day) {
-                    guard let locale, let time else { return "weekly on \(weekdays[day].capitalized)" + at }
+                let named = parts[4].split(separator: ","), days = named.compactMap { Int($0) }.filter(weekdays.indices.contains)
+                if days.count == named.count {
+                    guard let locale, let time else { return "weekly on " + days.map { weekdays[$0].capitalized }.joined(separator: ", ") + at }
                     var calendar = Calendar(identifier: .gregorian)
                     calendar.locale = locale
-                    return calendar.standaloneWeekdaySymbols[day] + " · " + time
+                    return days.map { calendar.standaloneWeekdaySymbols[$0] }.joined(separator: ", ") + " · " + time
                 }
             }
             return "cron: " + expression
@@ -119,8 +107,8 @@ public enum StandingBotSchedule {
     private static func invalid(_ message: String) -> StandingBotsError { .invalidValue(message) }
     private static var unsupported: StandingBotsError {
         invalid("""
-            Unsupported schedule. Use manual, every 30 minutes, every 2 hours, daily at 09:00, weekdays at 09:00, or weekly on \
-            monday at 09:00; use cadence for an explicit advanced cron.
+            Unsupported schedule. Use manual, every 30 minutes, every 2 hours, daily at 09:00, weekdays at 09:00, or every Sunday \
+            at 8 PM; use cadence for an explicit advanced cron.
             """)
     }
 }

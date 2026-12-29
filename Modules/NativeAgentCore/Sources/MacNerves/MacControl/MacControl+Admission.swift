@@ -31,7 +31,7 @@ extension MacControl {
         let fullMacAdmitted = checkedPolicy?.fullMacAdmitted == true || turn.fullMacAdmitted
         if let refusal = try await turn.holding(\.fullMacAdmitted, fullMacAdmitted, { turn in
             try await MacAppActGate.requestRefusal(tool: action, input: body, dataRoot: permissionDataRoot, turn: turn, context: context)
-        }) { return .refuse(refusal.result(action: action)) }
+        }) { return .refuse(refusal.result(action: action).recording(["effects": .string("none")])) }
         guard let provider = policyProvider, let policy = checkedPolicy,
               let category = macControlGateCategory(forAction: action) else {
             return .proceed(fullMacAdmitted: fullMacAdmitted)
@@ -88,6 +88,7 @@ extension MacControl {
                 "error": .string(reason),
                 "block_reason": .string(reason),
                 "blocked_by": .string("swift_gate_preflight"),
+                "effects": .string("none"),
                 "remedy": remedy ?? .null,
             ]),
             error: reason,

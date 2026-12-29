@@ -82,7 +82,7 @@ extension AgentConversationView {
         if case .string(let text)? = input["since"], !text.isEmpty {
             since = NativeTimestampFormat.parseISO8601(text)
             guard since != nil else {
-                return .object(["status": .string("failed"), "detail": .string("since must be a local date word or an ISO 8601 timestamp with timezone.")])
+                return .object(["status": .string("failed"), "detail": .string("since takes a local day, a length like 3h or an ISO time with a timezone.")])
             }
         }
         var asked: Int?

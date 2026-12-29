@@ -53,7 +53,7 @@ public struct CognitiveCareMove: Sendable, Equatable {
 public enum CognitiveCareMoveRefusal: Error, Sendable, Equatable, CustomStringConvertible {
     case noCare(String)
     case root(String)
-    case whichQuestion(UUID, [CognitiveCare.Question])
+    case whichQuestion(CognitiveCare)
     case sameQuestion(String)
     case needsQuestion
 
@@ -73,9 +73,10 @@ public enum CognitiveCareMoveRefusal: Error, Sendable, Equatable, CustomStringCo
         switch self {
         case .noCare(let words): "I found no care called \"\(words)\". Use its full title"
         case .root(let about): "I can’t let go of a root like \(about) this way"
-        case .whichQuestion(_, let open) where open.isEmpty: "I have no open question on that care"
-        case .whichQuestion(let id, let open):
-            "Use the number shown in this turn or the question’s words. Open: " + CognitiveCare.told(open, on: id, numberedBy: numbers).joined(separator: " | ")
+        case .whichQuestion(let care) where care.questions.isEmpty: "I have no open question on \"\(care.about)\". Give care the title of the one you mean"
+        case .whichQuestion(let care):
+            "Use the number shown in this turn or the question’s words. Open on \"\(care.about)\": "
+                + CognitiveCare.told(care.questions, on: care.id, numberedBy: numbers).joined(separator: " | ")
         case .needsQuestion: "For another try I need a question to keep on a care of my own"
         case .sameQuestion(let told): "That closes the question it asks next: \(told). Leave out \"outside\" and \"folds\", or ask a different next question"
         }

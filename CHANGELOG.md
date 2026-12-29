@@ -13,6 +13,7 @@ Select a version for its release notes and upgrade steps. Newest first.
 
 | Version | Date | Highlights |
 | --- | --- | --- |
+| [0.6.36](docs/release-notes/0.6.36.md) | 2026-12-29 | Mac only: the HUD's small chat stays in sight beside the page you open, and its list takes every click. |
 | [0.6.35](docs/release-notes/0.6.35.md) | 2026-12-28 | Mac only: your agent brings up a few memories that fit what you said, and picks waiting work up when its moment comes. |
 | [0.6.33](docs/release-notes/0.6.33.md) | 2026-12-27 | iPhone and iPad only: Answer again brings the photos and files, and attachments keep their order. |
 | [0.6.32](docs/release-notes/0.6.32.md) | 2026-12-26 | iPhone and iPad only: every page keeps the color scheme you choose in the app. |

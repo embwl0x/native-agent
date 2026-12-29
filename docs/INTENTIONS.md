@@ -625,7 +625,8 @@ The [working set](ANATOMY_OF_A_TURN.md#recall-unavailability) says what a turn i
 ## What stays a rhythm
 
 Part schedules, timed connector watches, proactive scans and helpers' cadences are time declarations
-served by their respective owners. Cron steps must be positive integers. Invalid saved rhythms stay visible for repair. The [Calendar and Reminders watches](AUTOMATED_SYSTEMS.md#watches)
+served by their respective owners. A rhythm is said (`every 2 hours`, `every Sunday at 8 PM`, `weekdays at 9:00`)
+or given as five cron fields; helper schedules read the same days and times. Cron steps must be positive integers. Invalid saved rhythms stay visible for repair. The [Calendar and Reminders watches](AUTOMATED_SYSTEMS.md#watches)
 follow EventKit changes. Calendar also declares its next window entry.
 [The agent's hour](SUBCONSCIOUS.md#the-hour) follows presence and rhythm.
 

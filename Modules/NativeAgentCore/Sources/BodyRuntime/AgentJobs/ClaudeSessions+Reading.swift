@@ -615,7 +615,7 @@ extension ClaudeSessions {
                     guard let input, let words = Self.words(content), let payload = try? JSONValue.parse(Data(words.utf8)).objectValue,
                           payload["session_id"] == .string(session), let address = payload["address"]?.stringValue, address.hasPrefix("uds:"),
                           payload["message"]?.stringValue?.utf8.elementsEqual(body.utf8) == true else { return true }
-                    matching = Relay(session: session, address: address, body: body).matches(input)
+                    matching = Relay(session: session, address: address, body: body).isSend(input)
                     return !matching
                 default: break
                 }

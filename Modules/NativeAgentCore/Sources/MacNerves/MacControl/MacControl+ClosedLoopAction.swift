@@ -129,77 +129,74 @@ extension MacControl {
         }
     }
 
-    func handleAct(_ body: [String: JSONValue], turn: Turn, context: MacOperationContext) async -> MacControlResult {
-        let started = now()
-
+    private func admitAct(_ body: [String: JSONValue], started: Date, turn: Turn,
+                          context: MacOperationContext) async -> MacActGate<MacClosedLoopAct> {
         let request: MacActRequest
         switch parseActRequest(body, restoringText: context.textRestore != nil) {
-        case .refused(let refusal): return refusal
+        case .refused(let refusal): return .refused(refusal)
         case .admitted(let admitted): request = admitted
         }
-        let stop = request.after == nil ? nil : context.textDeedStop ?? ChatCancelFlag.stop(on: turn)
-
         let anchor: (entry: MacLookFrameEntry, frame: MacLookFrame, framePid: Int32)
         switch await anchorActFrame(body, handle: request.handle, frameId: request.frameId, started: started, turn: turn, context: context) {
-        case .refused(let refusal): return refusal
+        case .refused(let refusal): return .refused(refusal)
         case .admitted(let admitted): anchor = admitted
         }
         let windows: (actWindows: [MacAXWindowRef], actWindow: MacAXWindowRef)
         switch await matchActWindow(handle: request.handle, frame: anchor.frame, framePid: anchor.framePid, context: context) {
-        case .refused(let refusal): return refusal
+        case .refused(let refusal): return .refused(refusal)
         case .admitted(let admitted): windows = admitted
         }
         let identity: (identityLimits: MacAXLimits, identityRead: MacAXRead, identityScoped: MacAXRead, identityPercept: MacLookPercept)
         switch await readActIdentity(body, handle: request.handle, frame: anchor.frame, framePid: anchor.framePid, context: context) {
-        case .refused(let refusal): return refusal
+        case .refused(let refusal): return .refused(refusal)
         case .admitted(let admitted): identity = admitted
         }
         let resolved: (live: MacLookAffordance, target: MacAXActTarget)
         switch await resolveActTarget(entry: anchor.entry, handle: request.handle, frame: anchor.frame, framePid: anchor.framePid,
                                 actWindow: windows.actWindow, identityScoped: identity.identityScoped, identityPercept: identity.identityPercept,
                                 verb: request.verb, context: context) {
-        case .refused(let refusal): return refusal
+        case .refused(let refusal): return .refused(refusal)
         case .admitted(let admitted): resolved = admitted
         }
         let entries = MacLookFrame.entries(from: identity.identityPercept)
         let fresh: (entrySecret: Bool, entry: MacLookFrameEntry)
         switch refreshActEntry(anchor.entry, handle: request.handle, target: resolved.target, entries: entries) {
-        case .refused(let refusal): return refusal
+        case .refused(let refusal): return .refused(refusal)
         case .admitted(let admitted): fresh = admitted
         }
         let panel = [.goToFolder, .type].contains(request.verb) || request.verb == .click && resolved.target.role == kAXButtonRole
             ? filePanel(holding: resolved.target, context: context) : nil
         let folder: URL?
         switch folderAsked(request, panel: panel) {
-        case .refused(let refusal): return refusal
+        case .refused(let refusal): return .refused(refusal)
         case .admitted(let asked): folder = asked
         }
         if let restore = context.textRestore, resolved.target.handle != restore.targetHandle {
-            return injectionRefusal(action: "act", error: "restore_target_changed", status: 409, extra: ["effects": .string("none")])
+            return .refused(injectionRefusal(action: "act", error: "restore_target_changed", status: 409, extra: ["effects": .string("none")]))
         }
         if request.after != nil {
             guard !fresh.entrySecret, !fresh.entry.ambiguous,
                   resolved.target.role == "AXTextField", turn.macContinuation?.isPending != true else {
-                return injectionRefusal(action: "act", error: "reversible_text_target_required", status: 409,
-                    extra: ["effects": .string("none"), "guidance": .string("Use an unambiguous, non-secret AXTextField. Continuations are unavailable for deeds.")])
+                return .refused(injectionRefusal(action: "act", error: "reversible_text_target_required", status: 409,
+                    extra: ["effects": .string("none"), "guidance": .string("Use an unambiguous, non-secret AXTextField. Continuations are unavailable for deeds.")]))
             }
             let nodes = identity.identityScoped.snapshot.nodes
             guard let node = nodes.first(where: { $0.path == resolved.live.path }),
                   let prior = resolved.target.value, prior.utf8.elementsEqual((node.attributes.value ?? "").utf8),
                   Self.deedTextIsReadable(prior, at: node, in: nodes) else {
-                return injectionRefusal(action: "act", error: "reversible_text_baseline_unavailable", status: 409,
-                    extra: ["effects": .string("none")])
+                return .refused(injectionRefusal(action: "act", error: "reversible_text_baseline_unavailable", status: 409,
+                    extra: ["effects": .string("none")]))
             }
             guard let text = request.text, Self.deedTextIsReadable(text, at: node, in: nodes) else {
-                return injectionRefusal(action: "act", error: "reversible_text_replacement_unreadable", status: 409,
-                    extra: ["effects": .string("none")])
+                return .refused(injectionRefusal(action: "act", error: "reversible_text_replacement_unreadable", status: 409,
+                    extra: ["effects": .string("none")]))
             }
         }
 
         let answer: MacActAnswer?
         switch resolveActAnswer(request, frame: anchor.frame, identityScoped: identity.identityScoped,
                                 identityPercept: identity.identityPercept, context: context) {
-        case .refused(let refusal): return refusal
+        case .refused(let refusal): return .refused(refusal)
         case .admitted(let admitted): answer = admitted
         }
 
@@ -211,11 +208,22 @@ extension MacControl {
             identityScoped: identity.identityScoped, live: resolved.live, target: resolved.target, panel: panel, folder: folder,
             entrySecret: fresh.entrySecret, effectAffordanceCap: baseline.effectAffordanceCap, effectBefore: baseline.effectBefore)
         loop.answer = answer
+        return .admitted(loop)
+    }
+
+    func handleAct(_ body: [String: JSONValue], turn: Turn, context: MacOperationContext) async -> MacControlResult {
+        let started = now()
+        let loop: MacClosedLoopAct
+        switch await admitAct(body, started: started, turn: turn, context: context) {
+        case .refused(let refusal): return refusal.recording(["effects": .string("none")])
+        case .admitted(let admitted): loop = admitted
+        }
+        let stop = loop.after == nil ? nil : context.textDeedStop ?? ChatCancelFlag.stop(on: turn)
         if loop.verb == .scroll, let source = accessibilitySource(context: context) as? SystemMacAXElementSource,
            let element = (accessibilityActSource(context: context) as? SystemMacAXActSource)?.element(loop.target.handle) {
             loop.scroller = MacScroller.capture(source: source, element: element, horizontal: loop.direction.isHorizontal, context: context)
         }
-        if loop.verb == .click, let panel, panel.saves, panel.commits {
+        if loop.verb == .click, let panel = loop.panel, panel.saves, panel.commits {
             loop.saving = await MacSavedFile.aim(window: nil, panel: panel, pid: loop.framePid, turn: turn, context: context)
         }
         defer { loop.observation?.stop() }

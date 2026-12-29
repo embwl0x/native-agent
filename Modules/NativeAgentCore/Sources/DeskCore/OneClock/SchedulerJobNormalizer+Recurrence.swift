@@ -391,16 +391,35 @@ extension SchedulerJobNormalizer {
         ])])
     }()
 
+    public static func spokenCron(_ raw: String) -> String? {
+        let text = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard let said = text.wholeMatch(of: /(?:(?:every|each|weekly\s+on)\s+([a-z,\s]+?)|(daily|weekdays|weekends))\s+(?:at\s+)?(?:(\d{1,2})(?::(\d{2}))?\s*(?:([ap])\.?m\.?)?|(noon|midnight))/),
+              var hour = said.6.map({ $0 == "noon" ? 12 : 0 }) ?? said.3.flatMap({ Int($0) }),
+              let minute = Int(said.4 ?? "0"), minute < 60 else { return nil }
+        if let half = said.5 {
+            guard (1...12).contains(hour) else { return nil }
+            hour = hour % 12 + (half == "p" ? 12 : 0)
+        }
+        guard hour < 24 else { return nil }
+        let names = (said.1 ?? said.2 ?? "").split { $0.isWhitespace || $0 == "," }.filter { $0 != "and" }.map(String.init)
+        if ["day", "daily"].contains(names.joined()) { return "\(minute) \(hour) * * *" }
+        guard !names.isEmpty, let days = try? weekdaySet(.string(names.map { $0.hasSuffix("days") ? String($0.dropLast()) : $0 }.joined(separator: " ")))
+        else { return nil }
+        return "\(minute) \(hour) * * " + (days == Set(0...4) ? "1-5" : days.map { ($0 + 1) % 7 }.sorted().map(String.init).joined(separator: ","))
+    }
+
     public static func rhythm(_ value: JSONValue, zone: TimeZone = .current) throws -> JSONValue? {
         var fields: [String: JSONValue]
         switch value {
         case .object(let object): fields = object
         case .string(let raw):
-            let words = raw.trimmingCharacters(in: .whitespacesAndNewlines).split(separator: " ").map(String.init)
-            guard let head = words.first?.lowercased(), ["every", "cron"].contains(head), words.count > 1 else { return nil }
-            let rest = Array(words.dropFirst())
-            if rest.count == 5 { fields = ["type": .string("cron"), "expression": .string(rest.joined(separator: " "))] }
-            else if rest.count == 2, let count = Int(rest[0]),
+            let words = raw.split(whereSeparator: \.isWhitespace).map(String.init)
+            let headed = words.first.map { ["every", "cron"].contains($0.lowercased()) } == true
+            let rest = headed ? Array(words.dropFirst()) : words
+            let bare = rest.count == 5 && rest.prefix(4).allSatisfy { $0.allSatisfy("0123456789*/,-?".contains) }
+            if let expression = spokenCron(raw) { fields = ["type": .string("cron"), "expression": .string(expression)] }
+            else if bare || headed && rest.count == 5 { fields = ["type": .string("cron"), "expression": .string(rest.joined(separator: " "))] }
+            else if headed, rest.count == 2, let count = Int(rest[0]),
                     let unit = ["minute": "minutes", "minutes": "minutes", "hour": "hours", "hours": "hours", "day": "days",
                         "days": "days"][rest[1].lowercased()] {
                 fields = ["type": .string("every"), unit: .int(Int64(count))]

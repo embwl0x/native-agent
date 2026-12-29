@@ -23,6 +23,7 @@ extension CognitiveSubstrate {
             return CognitiveCare.survivorID(for: made.id, among: cares).flatMap { cares[$0] }.map { ($0, false, nil) }
         }
         let generation = caringAppraisalGeneration
+        let move = naming(move)
         let words = move.care.trimmedNonEmpty
         let original = ownCareID(named: words, attended: move.attended, forPerson: move.stance == nil)
         let shown = original.flatMap { move.shown[$0] } ?? []
@@ -39,7 +40,7 @@ extension CognitiveSubstrate {
             if closes, move.which != nil || next != nil || !open.isEmpty {
                 let named = if let closing { open.first { $0.id == closing } }
                     else { Self.careQuestion(for: move, shown: shown, repeated: repeated, on: holder) }
-                guard let named else { throw CognitiveCareMoveRefusal.whichQuestion(holder.id, open) }
+                guard let named else { throw CognitiveCareMoveRefusal.whichQuestion(holder) }
                 if named == repeated {
                     guard !move.folds, move.outside == nil else { throw CognitiveCareMoveRefusal.sameQuestion(named.told) }
                     next = nil
@@ -82,6 +83,19 @@ extension CognitiveSubstrate {
             guard let care = cares[failure.id] else { throw failure }
             return (care, true, failure.detail)
         }
+    }
+
+    private func naming(_ move: CognitiveCareMove) -> CognitiveCareMove {
+        guard move.care.trimmedNonEmpty == nil, move.answered != nil || move.rests, let words = move.which ?? move.question else { return move }
+        let living = cares.values.filter { $0.fadedAt == nil && $0.mergedInto == nil }
+        let asking = living.filter { $0.openQuestion(saying: words) != nil }
+        var move = move
+        if let only = asking.first, asking.count == 1 { move.attended = only.id }
+        else if asking.isEmpty, !move.folds, !move.again, move.outside == nil, let titled = living.first(where: { Self.normalizedCareText($0.about) == Self.normalizedCareText(words) }) {
+            move.attended = titled.id
+            if move.which == nil { move.question = nil } else { move.which = nil }
+        }
+        return move
     }
 
     private func ownCareID(named words: String?, attended: UUID?, forPerson: Bool) -> UUID? {

@@ -106,9 +106,7 @@ extension HUDController {
         hugChatSoon()
     }
 
-    enum ChatFold { case deliberate, resting }
-
-    func fold(_ reason: ChatFold = .deliberate) {
+    func fold() {
         guard isOn, chat != .away else { return }
         let panel = panels[.chat]
         let held = panel?.isKeyWindow == true
@@ -123,7 +121,7 @@ extension HUDController {
             standings[Self.smallChat]?.fold(from: size)
         }
         smallPath = nil
-        chatPutAway = reason == .deliberate
+        chatPutAway = true
         chat = .away
         chatTyping = false
         handedOver = nil
@@ -175,8 +173,12 @@ extension HUDController {
         handOn(from: panel)
     }
 
-    func restChat() {
-        if cardBound, !typed, !chatTranscript.find.isOpen { fold(.resting) }
+    func smallMakesWay() {
+        chatOwesWay = false
+        guard cardBound, let panel = panels[.chat], panel.isVisible, !HUDMotion.leaving(panel), !panel.inHand else { return }
+        guard NSEvent.pressedMouseButtons == 0 else { return chatOwesWay = true }
+        smallPath = nil
+        settle(panel)
     }
 
     private func takeKeys() {
@@ -267,7 +269,25 @@ extension HUDController {
     func besideCard(_ size: NSSize) -> NSRect? {
         guard let beside = beside(size, keeping: smallRight, past: [.presence, .chat]) else { return nil }
         smallRight = beside.right
-        return beside.frame
+        return pastPage(beside.frame, right: beside.right)
+    }
+
+    private func pastPage(_ frame: NSRect, right: Bool) -> NSRect {
+        guard let card, let panel = panels[.page], panel.isVisible, !HUDMotion.leaving(panel), !folded(panel) else { return frame }
+        let margin = HUDPanel.margin, visible = card.visible, page = glass(panel)
+        let up = card.glass.midY < visible.midY, height = max(frame.height, highest(in: visible))
+        let over = { (at: NSRect) in
+            let whole = NSRect(x: at.minX, y: up ? at.minY : at.maxY - height, width: at.width, height: height)
+            return whole.insetBy(dx: margin, dy: margin).intersects(page)
+        }
+        guard over(frame) else { return frame }
+        let beyond = { (glass: NSRect, right: Bool) in
+            NSRect(x: right ? glass.maxX + Self.gap - margin : glass.minX - Self.gap + margin - frame.width,
+                   y: frame.minY, width: frame.width, height: frame.height)
+        }
+        let spots = [beyond(page, right), beyond(card.glass, !right), beyond(page, !right)]
+        return spots.first { !over($0) && $0.minX + margin >= visible.minX && $0.maxX - margin <= visible.maxX }
+            .map { WindowFrame.fit($0, in: visible) } ?? WindowFrame.fit(spots[0], in: visible)
     }
 
     func beside(_ size: NSSize, keeping side: Bool?, past: Set<HUDPane>, avoiding target: NSRect? = nil) -> (frame: NSRect, right: Bool)? {

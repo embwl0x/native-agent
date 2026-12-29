@@ -25,8 +25,8 @@ struct BotSettingsFields: DoorObjectSchema {
     static let reasoningEffortField = DoorFieldDescriptor.string("reasoning_effort", "Supported Think level for a pinned model. Followers use Providers for Chat's Think level.")
     static let fastField = DoorFieldDescriptor("fast", ToolSchema.boolSchema("Fast service tier; only for a pinned model — a helper that follows Providers uses Chat's"), required: false)
     static let scheduleField = DoorFieldDescriptor.string("schedule", """
-        Timing: manual, every 30 minutes, every 4 hours for a week, daily at 09:00, weekdays at 09:00, or weekly on monday at 09:00. Use \
-        24-hour HH:mm on this Mac's local clock; times follow the Mac when it changes zone. Intervals must meet Minimum cadence on the Bots \
+        Timing: manual, every 30 minutes, every 4 hours for a week, daily at 09:00, weekdays at 09:00, or every Sunday at 8 PM, \
+        on this Mac's local clock; times follow the Mac when it changes zone. Intervals must meet Minimum cadence on the Bots \
         page (1–15 minutes; default 15). Supply schedule OR cadence, never both. Other prose is refused rather than guessed. Example: \
         \"every 30 minutes\".
         """)

@@ -118,6 +118,7 @@ extension HUDController {
         panel.orderFrontRegardless()
         HUDMotion.fold(panel, away: false, to: target)
         settleOrbs()
+        if pane == .page { smallMakesWay() }
         if keys, panel.heldKeys {
             NSApp.activate()
             panel.makeKey()

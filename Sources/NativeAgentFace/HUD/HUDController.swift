@@ -65,6 +65,7 @@ final class HUDController {
     @ObservationIgnored var chatComposer: CGFloat = 100 { didSet { if chatComposer != oldValue { hugChatSoon() } } }
     @ObservationIgnored var chatHugs = false
     @ObservationIgnored var chatPutAway = false
+    @ObservationIgnored var chatOwesWay = false
     @ObservationIgnored var smallPath: (frame: NSRect, up: Bool)?
     @ObservationIgnored var smallRight: Bool?
     @ObservationIgnored var smallSize: NSSize?
@@ -261,7 +262,7 @@ final class HUDController {
         if !panel.isVisible { place(panel) }
         if pane != .chat, folded(panel) { return unfold(pane, keys: false) }
         present(panel, yielding: yielding)
-        if pane == .page, let chat = panels[.chat], chat.isVisible, !HUDMotion.leaving(chat), glass(chat).intersects(glass(panel)) { restChat() }
+        if pane == .page { smallMakesWay() }
     }
 
     func stand(_ pane: HUDPane, at frame: NSRect? = nil) {
@@ -333,6 +334,7 @@ final class HUDController {
             RendererProtection.shared.publish()
         }
         if isOn, panel.lift.away { settleOrbs() }
+        if isOn, panel.pane == .page { smallMakesWay() }
         HUDTouch.shared.follow()
         regrow()
     }

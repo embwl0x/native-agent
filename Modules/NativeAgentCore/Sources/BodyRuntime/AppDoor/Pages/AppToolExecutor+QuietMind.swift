@@ -217,7 +217,7 @@ extension AppToolExecutor {
         catch let refusal as CognitiveCareMoveRefusal {
             var answer = refused(refusal.reason, refusal.description(numberedBy: turn[CareNumbers.self]))
             switch refusal {
-            case .whichQuestion(_, let open) where !open.isEmpty: answer.fields["argument_path"] = .string("args.which")
+            case .whichQuestion(let care) where !care.questions.isEmpty: answer.fields["argument_path"] = .string("args.which")
             default: break
             }
             return answer

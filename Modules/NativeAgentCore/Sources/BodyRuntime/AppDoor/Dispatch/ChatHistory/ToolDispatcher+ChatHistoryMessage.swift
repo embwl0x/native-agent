@@ -82,7 +82,7 @@ extension ToolDispatcher {
                     : restricted ? "No message with that id in this conversation. Use chat.search or the heard turn id."
                     : input.place?.session != nil ? "The conversation this pointer names no longer holds that message."
                     : search.noSuchSession
-                    ? "There is no conversation \(requestedSession ?? ""). Drop session_id to search every transcript, or find it with chat.list."
+                    ? "There is no conversation \(requestedSession ?? ""), and no message with that id in any transcript. Use chat.search or the heard turn id."
                     : requestedSession?.isEmpty == false
                     ? "No message with that id in that session. Drop session_id to search every transcript."
                     : "No message with that id in any transcript. Use chat.search or the heard turn id."),
@@ -96,14 +96,16 @@ extension ToolDispatcher {
         var files: [(String, URL)]
         var listingFailed = false
         let archive = try ChatSessionRetention.archiveTranscriptCatalog(dataRoot: dataRoot)
-        let scopedSession: String?
-        if let requestedSession, !requestedSession.isEmpty {
-            let session = try validatedChatSessionId(requestedSession)
-            scopedSession = session
+        let named = try requestedSession.flatMap { $0.isEmpty ? nil : $0 }.map(validatedChatSessionId)
+        let noSuchSession = named.map {
+            !fromPlace && !turn.untrustedSteering && !archive.sessionIDs.contains($0)
+                && !FileManager.default.fileExists(atPath: DataRootPaths.liveTranscript($0, in: dataRoot).path)
+        } ?? false
+        let scopedSession = noSuchSession ? nil : named
+        if let scopedSession {
             files = try ChatSessionRetention.transcriptFiles(
-                dataRoot: dataRoot, sessionId: session, archived: archive.files)
+                dataRoot: dataRoot, sessionId: scopedSession, archived: archive.files)
         } else {
-            scopedSession = nil
             do {
                 files = try ChatSessionRetention.transcriptFiles(dataRoot: dataRoot, archived: archive.files)
             } catch {
@@ -120,7 +122,8 @@ extension ToolDispatcher {
         }
 
         return MessageSearch(scopedSession: scopedSession, listingFailed: listingFailed, archive: archive, files: files, messageId: id,
-                             missingSessions: archive.unavailableSessionIDs.filter { scopedSession == nil || $0 == scopedSession })
+                             missingSessions: archive.unavailableSessionIDs.filter { scopedSession == nil || $0 == scopedSession },
+                             noSuchSession: noSuchSession)
     }
 
     private func locateMessage(in search: inout MessageSearch) async throws -> [URL: HistorySnapshot.Look] {
@@ -152,7 +155,7 @@ extension ToolDispatcher {
         var alsoIn: [String] = []
         var unreadableSessionCount = 0
         var missingSessions: Set<String>
-        var noSuchSession = false
+        let noSuchSession: Bool
         var malformedRowCount = 0
         var invalidShapeRowCount = 0
 
@@ -187,7 +190,6 @@ extension ToolDispatcher {
                 guard let look = looks[file] else {
                     if FileManager.default.fileExists(atPath: file.path) { unreadableSessionCount += 1 }
                     else if scopedSession == nil || archive.files[sessionId]?.contains(file) == true { missingSessions.insert(sessionId) }
-                    else if !archive.sessionIDs.contains(sessionId) { noSuchSession = true }
                     continue
                 }
                 guard look.holdsMessage else {

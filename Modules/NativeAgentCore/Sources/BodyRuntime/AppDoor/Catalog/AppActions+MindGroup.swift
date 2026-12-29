@@ -72,7 +72,7 @@ extension AppActions {
                   [.optional("turn")], answers: WhyAnswer.self, tool: "mind_run", input: verb("why"), read: true),
         AppAction("mind.night", "personality", """
             Read the night's look at my parts, with trial verdicts, changes in tool rounds for the same work and candidates for revision \
-            (since: a local date word or ISO time, default 24 hours ago)
+            (since: a local day, a length like 3h or an ISO time, default 24 hours ago)
             """, [.optional("since", .dateTime)], answers: NightReading.self, tool: "mind_run", input: verb("night"), read: true),
         AppAction("mind.reject", "personality",
                   "Stop a memory, care or dream phrase surfacing for this kind of thing (source from mind.why)",

@@ -121,6 +121,7 @@ extension HUDController {
             visitFollowsCard()
         }
         if panel.pane == .chat { hugChatSoon() }
+        if panel.pane == .page { smallMakesWay() }
         if case .own = panel.pane { hug(panel) }
         regrow()
         judgeSeen()

@@ -292,15 +292,13 @@ enum ClaudeSessions {
             ["session_id": .string(session), "address": .string(address), "message": .string(body)]
         }
 
-        func matches(_ input: Fields?) -> Bool {
+        func isSend(_ input: Fields?) -> Bool {
             guard let input, Set(input.keys).isSubset(of: ["type", "to", "recipient", "recipient_kind", "message", "content", "summary", "notify_when_idle"]),
                   input["type"] == nil || input["type"] == .string("message"),
                   input["recipient_kind"] == nil || input["recipient_kind"] == .string("session"),
                   input["notify_when_idle"] == nil || input["notify_when_idle"] == .bool(false),
                   input["to"] != nil || input["recipient"] != nil,
-                  [input["to"], input["recipient"]].compactMap({ $0 }).allSatisfy({ $0 == .string(address) }),
-                  let message = (input["message"] ?? input["content"])?.stringValue,
-                  message.utf8.elementsEqual(body.utf8) else { return false }
+                  [input["to"], input["recipient"]].compactMap({ $0 }).allSatisfy({ $0 == .string(address) }) else { return false }
             return true
         }
 
@@ -389,7 +387,7 @@ enum ClaudeSessions {
                             var decision: Fields = ["behavior": .string("deny"), "message": .string("This call is outside the requested Claude send.")]
                             if toolID == nil, request["subtype"] == .string("can_use_tool"), request["tool_name"] == .string("SendMessage"),
                                request["requires_user_interaction"] != .bool(true), let id = request["tool_use_id"]?.nonblankString,
-                               message.matches(request["input"]?.objectValue) {
+                               message.isSend(request["input"]?.objectValue) {
                                 do {
                                     try Task.checkCancellation()
                                     try await check()
@@ -417,7 +415,7 @@ enum ClaudeSessions {
                 if toolID == nil {
                     receipt.effects = "none"
                     receipt.delivery = "refused"
-                    if receipt.detail == nil { receipt.detail = "The relay never requested the exact send. Nothing was sent." }
+                    if receipt.detail == nil { receipt.detail = "The relay never asked to send it to that session. Nothing was sent." }
                 }
                 if let checkedResult {
                     receipt.delivery = checkedResult.state

@@ -33,7 +33,7 @@ to a Chat model. Provider charges can apply, including for work while you’re a
 With iCloud Drive on, your Mac saves [a backup each month](PRIVACY.md#monthly-copies-in-icloud-drive) there.
 [Chat sync can start before you choose Pair](docs/ios-device-pairing.md#connect).
 
-[What’s new and how to update](docs/release-notes/0.6.35.md) ·
+[What’s new and how to update](docs/release-notes/0.6.36.md) ·
 [Getting started](docs/GETTING_STARTED.md) · [Pair with the Mac](docs/ios-device-pairing.md) ·
 [Privacy](PRIVACY.md) · [Support](SUPPORT.md)
 

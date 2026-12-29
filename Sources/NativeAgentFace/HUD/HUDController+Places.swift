@@ -6,7 +6,6 @@ import NativeAgentShared
 extension HUDController {
     func togglePlaces() {
         if placesOpen { return closePlaces() }
-        restChat()
         placesKept = over(NSEvent.mouseLocation) == nil
         placesOpen = true
         placesShown = true

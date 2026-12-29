@@ -140,7 +140,7 @@ extension DeskWaitReading {
                 return try await words(subject, field: field, store: store, reading: reading)
             }
             if case .signal(let name) = when { return try await signal(name, field: field, store: store, reading: reading, watch: watch) }
-            if case .every = when { throw invalid(field, "I need an interval or a five-field cron rhythm.") }
+            if case .every = when { throw invalid(field, "I need a rhythm like every 2 hours, every Sunday at 8:00 PM or 0 20 * * 0.") }
             return Moment(when: when)
         }
         return try await words(text, field: field, store: store, reading: reading)

@@ -342,7 +342,7 @@ value is still the one NativeAgent wrote. An Anthropic-signed update replaces th
   `began_earlier`. `after` browses what followed a row. Only a matched send ties `answered` to a question.
   A send’s `read_with` opens its own job in `agent.read`, including an answer to a relay question.
 - `claude.send` goes through a restricted headless relay to the inbox of that exact live session, under the session's own
-  permissions, with Full Mac and elevation. A verified delivery result or matching transcript row confirms arrival.
+  permissions, with Full Mac and elevation. The relay's call is admitted by that session's address; the words sent are always the agent's own copy. A verified delivery result or matching transcript row confirms arrival.
   A `held` message needs acceptance there. Open an unloaded session in Claude Code first.
 
 ### Live session jobs
