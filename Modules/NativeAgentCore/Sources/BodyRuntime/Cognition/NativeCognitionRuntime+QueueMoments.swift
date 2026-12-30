@@ -214,7 +214,10 @@ extension NativeCognitionRuntime {
         var shows = line.rest
         do {
             if let (attempt, unknownEffects) = receipt {
-                let header = "already_looked at \(MyQueue.shown(at)). Review this habit attempt. Never repeat it to recover output."
+                let asks = try PersistedToolReceipt.judgmentRequest(attempt.payload).map {
+                    " It wants me for this: " + String(try ($0.stringValue ?? $0.serialize(pretty: false)).prefix(600))
+                } ?? ""
+                let header = "already_looked at \(MyQueue.shown(at)).\(asks) Review this habit attempt. Never repeat it to recover output."
                 let text = try attempt.payload.serialize(pretty: false)
                 if shows.count + header.count + text.count + 2 <= Happening.showsLimit {
                     shows += "\n" + header + "\n" + text

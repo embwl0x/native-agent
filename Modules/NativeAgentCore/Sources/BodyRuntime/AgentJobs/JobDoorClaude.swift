@@ -101,14 +101,13 @@ struct ClaudeCodeJobDoor: JobRunner {
                     if fields["subtype"] == .string("success") { out.send(.accepted) }
                     let complete = tasks.endedTurn()
                     try tasks.work.record(job.job, attempt: job.attempt.id, store: job.attempt.store)
-                    guard complete else {
-                        if fields["subtype"] == .string("success") {
-                            try await AgentJobs.turnSaid(fields["result"]?.stringValue, model: model, job: job.job, attempt: job.attempt.id, root: dataRoot)
-                        }
+                    let failed = fields["is_error"]?.boolValue == true || fields["subtype"]?.stringValue != "success"
+                    guard complete || failed else {
+                        try await AgentJobs.turnSaid(fields["result"]?.stringValue, model: model, job: job.job, attempt: job.attempt.id, root: dataRoot)
                         continue
                     }
                     let text = fields["result"]?.stringValue
-                    if fields["is_error"]?.boolValue == true || fields["subtype"]?.stringValue != "success" {
+                    if failed {
                         let errors = (fields["errors"]?.arrayValue ?? []).compactMap(\.stringValue).joined(separator: "; ")
                         if cut || fields["terminal_reason"]?.stringValue?.hasPrefix("aborted_") == true {
                             outcome = run.halted ? .interrupted("\(name) confirmed its turn was interrupted.") : .stopped("\(name)'s turn was interrupted")

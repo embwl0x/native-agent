@@ -186,7 +186,7 @@ extension TurnEngine {
                     try SessionHistoryTail.requireQuestion(id, in: messages)
                 }
                 if history.question == nil, let replacementAnswerID {
-                    history.question = selected.question(before: replacementAnswerID)?.savedMessageID
+                    history.question = selected.question(before: replacementAnswerID, heardBy: excludeHistoryRunId)?.savedMessageID
                 }
                 let question = history.question
                 saved += SessionHistoryTail.select(messages, beforeQuestionID: question, excludingRunID: excludeHistoryRunId)

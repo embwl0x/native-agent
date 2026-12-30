@@ -75,7 +75,7 @@ enum TurnObservation {
             happened = "The report needs a correction. Use the evidence above. No tools. " + fields
         case .unanswered:
             happened = """
-                That round came back empty, and whoever asked is still waiting. Words said before the last step only opened the answer: say what came of it.
+                That round came back empty, and what opened this turn is still waiting. Do what it asks, or say what came of it: words said before the last step only opened the answer.
                 """
         case .malformedCall(let why):
             happened = "The call was malformed: \(line(why)); no calls from that reply ran. Correct the call using this conversation's format."

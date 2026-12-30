@@ -181,8 +181,10 @@ globalThis.__nativeAgentTargets = (page, fields) => {
       requireAvailable(original, action, modals);
     }
     const named = request.byName === true, near = request.near && plain(request.near);
+    // A page can keep one button and change whose it is, and an order number is whose. Beside a control that stayed only a clock, a count of a whole and a percent may move.
+    const still = words => (words ?? "").replace(/\d+(?::\d\d)+|\d[\d,.]*\s*(?:\/|of)\s*\d[\d,.]*|\d[\d,.]*\s*%/g, "#");
     const matchesRead = ({ element, fact, place }) =>
-      (element === original || place === target.near) && target.matches(element, original, fact, snapshot.seen, action);
+      (place === target.near || (element === original && still(place) === still(target.near))) && target.matches(element, original, fact, snapshot.seen, action);
     const choices = [], close = [];
     const candidates = !original?.isConnected ? elements : named ? new Set([original, ...elements]) : [original];
     for (const element of candidates) {

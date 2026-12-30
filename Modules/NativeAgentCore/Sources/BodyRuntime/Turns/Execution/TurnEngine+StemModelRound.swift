@@ -290,7 +290,7 @@ extension TurnEngine {
         var requestCall = Self.roundCall(stem)
         requestCall[ConversationWire.self] = stem.wire.attempts
         let requestTurn = stem.turn
-        requestCall.allowsSilentCompletion = round.allowsSilence(requestCall) || stem.tally.hasToolWork
+        requestCall.allowsSilentCompletion = true
         let seed = try stem.wire.prefixSeed
         requestCall.currentUserIndex = seed.currentUserIndex
         requestCall.developerAfterUser = seed.delivery == .developerAfterUser
@@ -506,7 +506,7 @@ extension TurnEngine {
             }
             return
         }
-        if stem.tally.hasToolWork, !stem.voice.answerAsked {
+        if !stem.voice.answerAsked {
             stem.voice.awaitAnswer(asked: true)
             try await observe(stem, .unanswered)
             return

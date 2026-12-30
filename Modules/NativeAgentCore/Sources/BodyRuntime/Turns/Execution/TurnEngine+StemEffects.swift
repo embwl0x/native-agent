@@ -167,7 +167,6 @@ extension TurnEngine {
         }
         let providerCalls = ran.calls
         let invocationIDs = batch.map(\.invocationID)
-        stem.tally.hasToolWork = true
         stem.tally.counters.toolRoundCount += 1
         let roundStart = stem.tally.dispatches.count
         let holds = batch.map(\.held)

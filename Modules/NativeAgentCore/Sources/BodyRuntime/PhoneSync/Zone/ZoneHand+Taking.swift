@@ -94,6 +94,7 @@ extension ZoneHand {
                     try await retire(thing, message, given, road)
                     continue
                 }
+                sorts(arrival, waits: message.during == .waits)
                 let prepared: Result<BridgeMessage, Refusal>
                 do {
                     let sent = try await withFiles(given, message, name, road)
@@ -104,7 +105,7 @@ extension ZoneHand {
                     if isFirst(arrival) {
                         if arrival.control || message.during != .waits { break }
                         if await !isAnswering(session) { break }
-                    }
+                    } else if message.during != .waits, await isAnswering(session), passes(arrival) { break }
                     guard self.road === road else { return }
                     await rest(arrival.key)
                 }

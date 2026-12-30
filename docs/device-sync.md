@@ -93,7 +93,8 @@ marks the reader’s place.
   files in one save, whole or not at all. Until the Mac takes it the user can change it or take it
   back; that save goes through only if the record is unchanged, so the phone and the Mac cannot both
   win. Taking it hands the pen to the Mac, whose saved row keeps the same identity. Taking is not
-  answering: a message that waits its turn stays the user's. What the user typed (`text`) and what
+  answering: a message that waits its turn stays the user's, and one sent into the running answer
+  goes past it. What the user typed (`text`) and what
   they shared from another app (`handed`) are two signed fields: the agent gets the second as it
   gets anything pointed at outside the conversation, and only the first can take control. See
   [Share limits](ios-sharing.md#limits) for text conversion and attachment checks. While the message waits,

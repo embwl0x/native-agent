@@ -266,7 +266,7 @@ extension CodexSessions {
                     continue
                 }
                 let newest = page.rows.isEmpty && input["cursor"] == nil
-                if page.rows.isEmpty || turn.id == since?.anchor { turn.turn = try await told(turn.turn, thread: id, rpc: rpc) }
+                if page.rows.isEmpty || !(page.seeking || page.full) || turn.id == since?.anchor { turn.turn = try await told(turn.turn, thread: id, rpc: rpc) }
                 var unchanged = false
                 if newest || turn.id == since?.anchor {
                     let digest = String(try JSONValue.object(turn.turn).serializedSHA256().prefix(24))

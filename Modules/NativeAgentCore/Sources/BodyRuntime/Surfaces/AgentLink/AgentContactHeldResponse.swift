@@ -10,8 +10,10 @@ struct AgentContactHeldResponse: Sendable {
         let conversation: String
         let name: String?
         let read: AgentReplyRead
-        var claim: UUID?
+        var claim: String?
     }
+
+    private static let run = UUID().uuidString
 
     private struct Pickup: Sendable {
         let key: String
@@ -44,14 +46,14 @@ struct AgentContactHeldResponse: Sendable {
         let asked = Asked.at(dataRoot)
         var picked: [Pickup] = []
         do {
-            let available = try asked.heldAnswers(owner: principal.id)
+            let available = try asked.heldAnswers(owner: principal.id, unclaimedIn: Self.run)
             let rows = available.isEmpty ? [] : try store.recordsUnlocked()
             let agent = "peer:" + peer
             for item in available {
                 do {
                     var address: Address = try Asked.value(item.address)
                     let read = address.read
-                    address.claim = UUID()
+                    address.claim = Self.run + ":" + UUID().uuidString
                     let claim = try Asked.text(address)
                     if read.request == request {
                         if try asked.changePickup(key: item.key, from: item.address, to: claim) {

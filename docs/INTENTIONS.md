@@ -165,11 +165,15 @@ reminder can return for judgment with its verdict without speaking again.
 
 ### Watching a read
 
-A Desk watch compares one answer. For selected fields use
+A step filed for a time wakes the agent whether or not anything changed, and its receipt says so.
+A watch looks without a thought and wakes the agent on a change. A Desk watch compares one answer. For selected fields use
 `action:{action:"web.read",args:{url},watch:["text.editions"]}`. Dots enter objects or JSON text.
 Whole JSON text compares as data, multiline text by line. The first read sets a baseline.
 `WorkRows` compares rows within each list’s coverage. Leaving a page proves no removal.
-A `github.read` pull binds to its repository and number at filing.
+A `github.read` pull binds to its repository and number at filing. Watch its `checks_state` to wake
+when the checks on its head pass or fail, once for the whole set.
+
+A step that comes back shows its two latest notes. A habit that returned `needs_me` leads with that reason.
 
 For one question use [pane reads and code](ONE_DOOR.md#views), up to eight named reads.
 
@@ -559,7 +563,8 @@ identify a door, conversation or exchange. A Desk id waits for closure, `{desk:i
 A record or return id waits for settlement. An exchange waits for its answer and a
 [job](agent-communication.md#live-session-jobs) for its terminal result, even if stopped.
 
-Give a list or both fields for whichever comes first; a list of one is that one. A queue rhythm alone repeats.
+Give a list or both fields for whichever comes first; a list of one is that one. First is when each thing happened: a Desk
+item's first change since the wait, not its latest edit. A queue rhythm alone repeats.
 In a list its next occurrence competes once. Two rhythms and past times are refused.
 For example `on:[{contact:name},{minutes:5}]` brings the work back once and says which came.
 The window starts before validation. Each Desk target has its own baseline and each event

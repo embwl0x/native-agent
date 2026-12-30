@@ -333,7 +333,8 @@ extension FileSystemActions {
                 advances = complete && !full && (follow ? taken : scan.total < windowEnd)
                 if follow && !taken && complete { scan.stopped = true }
             } else if scan.total >= startLine - 1 {
-                try scan.search?.read(.init(line: scan.total + 1, text: current), byte: scan.positionByte)
+                let record = FileReading.Line(line: scan.total + 1, text: current), at = scan.positionByte
+                try scan.search?.read(record, byte: at)
                 if follow, scan.search?.resume != nil { scan.stopped = true }
             }
             if advances {

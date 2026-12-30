@@ -110,7 +110,7 @@ Mac is asleep or needs an update.
 1. Check the message holding up delivery. Leave it in place. Resolve any iCloud
    sign-in or storage warning and use **Retry send** if offered.
 2. If iCloud can’t find the chat, open NativeAgent on the awake, online Mac.
-   **Get the Mac update** opens the Mac release page. [Upgrade notes](release-notes/0.6.36.md#updating-from-0635)
+   **Get the Mac update** opens the Mac release page. [Upgrade notes](release-notes/0.6.37.md#updating-from-0636)
 3. If the chat is still missing, check [pairing and repair](ios-device-pairing.md#repair-connection).
    **Diagnostics** lists the last eight messages. [How the connection works](device-sync.md#transport-architecture)
 

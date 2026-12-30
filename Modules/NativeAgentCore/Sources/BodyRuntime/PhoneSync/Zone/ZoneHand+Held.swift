@@ -12,6 +12,8 @@ extension ZoneHand {
         let key = UUID().uuidString
         var registered = false
         var device: String?
+        var waits: Bool?
+        var passed = false
 
         init(_ message: BridgeMessage, at: Date) {
             id = message.id
@@ -65,7 +67,20 @@ extension ZoneHand {
     }
 
     func isFirst(_ arrival: Arrival) -> Bool {
-        arrival.control || arrivals.first { !$0.control && !$0.registered && $0.session == arrival.session }?.key == arrival.key
+        arrival.control || arrivals.contains { $0.key == arrival.key && $0.passed } || arrivals.first { !$0.control && !$0.registered && $0.session == arrival.session }?.key == arrival.key
+    }
+
+    func sorts(_ arrival: Arrival, waits: Bool) {
+        guard let index = arrivals.firstIndex(where: { $0.key == arrival.key }), arrivals[index].waits != waits else { return }
+        arrivals[index].waits = waits
+        if waits { for other in arrivals where other.session == arrival.session && other.waits == false && !other.registered { wake(other.key) } }
+    }
+
+    func passes(_ arrival: Arrival) -> Bool {
+        guard let index = arrivals.firstIndex(where: { $0.key == arrival.key }),
+              arrivals[..<index].allSatisfy({ $0.control || $0.registered || $0.session != arrival.session || $0.waits == true }) else { return false }
+        arrivals[index].passed = true
+        return true
     }
 
     func registered(_ id: String) {

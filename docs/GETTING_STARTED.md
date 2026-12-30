@@ -12,7 +12,7 @@ If the shared folder isn’t writable, NativeAgent uses your own Applications fo
 An older copy goes to the Trash. If the same build or a newer one is there,
 choose **Open installed copy**. For a source install, see [Contributing](../CONTRIBUTING.md).
 
-Already installed? [Check the upgrade notes](release-notes/0.6.36.md#updating-from-0635).
+Already installed? [Check the upgrade notes](release-notes/0.6.37.md#updating-from-0636).
 
 ## Set up Chat
 

@@ -41,7 +41,7 @@ extension AppActions {
                   capabilities: [.toolCall, .safeRead, .networkRead, .appDataRead, .processSpawn],
                   warn: """
                       Project, owner/repo or GitHub URL. Alone: recent open threads and this week's highlights. since reads all from then and all open. \
-                      Read or watch a pull by number or URL for reviews and full comments. Commit SHA for one commit. patch:true for hunks. Full Mac uses gh when signed in. Check gaps.
+                      Read or watch a pull by number or URL for reviews and full comments. Watching checks_state wakes me when its checks pass or fail. Commit SHA for one commit. patch:true for hunks. Full Mac uses gh when signed in. Check gaps.
                       """, brief: "Project or owner/repo, number for changes, reviews and checks", tool: "github_read", read: true).holding(.others("GitHub")),
         AppAction("github.comment", "shell", "Post a comment on a GitHub issue or pull request",
                   [.required("thread", .thing(GitHub.Thread.self)), .required("body")], answers: GitHub.Comment.self,

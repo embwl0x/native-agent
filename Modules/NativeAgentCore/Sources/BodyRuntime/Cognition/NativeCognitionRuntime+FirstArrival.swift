@@ -72,7 +72,9 @@ extension NativeCognitionRuntime {
                 edge = .happening(row)
             case .desk(let id):
                 if let item = targets[id] {
-                    guard try MyQueue.deskResult(item) != wait.baselines[id], let date = DeskClock.parseISO(item.updatedAt) else { continue }
+                    guard try MyQueue.deskResult(item) != wait.baselines[id],
+                          let date = (try? await DeskStore(dataRoot: dataRoot).firstChange(of: id, from: wait.baselines[id], since: since))
+                            ?? DeskClock.parseISO(item.updatedAt) else { continue }
                     at = date
                 } else if let old = archive[id], let date = DeskClock.parseISO(old.closedAt) {
                     at = date

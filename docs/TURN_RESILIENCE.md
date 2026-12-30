@@ -119,15 +119,15 @@ caller's stop or task cancellation ends as cancelled. Recovery that cannot conti
 response; try again."); the diagnostic, its code and its remedy ride the event as `detail`, `code` and `remedy`.
 
 **An empty reply.** `TurnEngine` accepts a clean terminal without text or calls only when the call admits silence: an
-attended thought or an eligible closing round. After tool rounds, the first empty terminal is asked once what came of
-the work (`.unanswered`). Any other is an empty completion (`emptyCompletion`, code `provider_empty_completion`), from
+attended thought or an eligible closing round. The first other empty terminal is asked once, with or
+without work behind it (`.unanswered`). The next is an empty completion (`emptyCompletion`, code `provider_empty_completion`), from
 every adapter, counted in `emptyReplyRoundCount` from the turn's recorded events, so a resumed turn and a recovered
 terminal read the same count. Emptiness is judged on the provider's raw text: only whitespace is empty.
 
 **A malformed reply.** Non-empty text with no answer or call in it, a placeholder or tool-call markup alone, is
 malformed whatever silence the call admits: the first such round is a format correction, a repeat fails as a malformed
 response, and it teaches no closing outcome. Across restart or provider change the journal preserves
-the answer request and correction streak. Saved starts or receipts establish earlier tool work.
+the answer request and correction streak.
 
 **A draft too large.** An unfinished structured tool input or open text call past the
 [draft budget](ANATOMY_OF_A_TURN.md#5-the-model-answers-or-requests-a-tool) ends that round before dispatch. The first

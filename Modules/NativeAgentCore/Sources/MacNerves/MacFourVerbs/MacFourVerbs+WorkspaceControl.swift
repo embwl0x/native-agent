@@ -89,7 +89,7 @@ extension MacFourVerbs {
         var forward: [String: JSONValue] = [:]
         if front {
             let name = frame.appName ?? frame.bundleId ?? "that app"
-            switch await broughtForward(name, body: ["pid": .int(Int64(pid)), "frame_id": .string(frameID)], turn: turn, context: context) {
+            switch await broughtForward(name, window: frame.windowIdentity, body: ["pid": .int(Int64(pid)), "frame_id": .string(frameID)], turn: turn, context: context) {
             case .failure(let refusal): return refusal.reply
             case .success(let raised): forward = raised.receipt
             }

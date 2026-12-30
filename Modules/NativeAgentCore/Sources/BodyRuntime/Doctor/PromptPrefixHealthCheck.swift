@@ -33,6 +33,7 @@ public struct PromptPrefixHealthCheck: TurnEvidenceDoctorCheck {
     private struct Tally {
         var calls = 0
         var judged = 0
+        var unread = 0
         var sent = 0
         var fresh = 0
         var again = 0
@@ -41,6 +42,7 @@ public struct PromptPrefixHealthCheck: TurnEvidenceDoctorCheck {
         mutating func add(_ other: Tally) {
             calls += other.calls
             judged += other.judged
+            unread += other.unread
             sent += other.sent
             fresh += other.fresh
             again += other.again
@@ -78,7 +80,8 @@ public struct PromptPrefixHealthCheck: TurnEvidenceDoctorCheck {
         let costly = tallies.sorted { ($0.value.fresh, $0.key) > ($1.value.fresh, $1.key) }.prefix(Self.named)
         var parts = [
             "\(window.describedAs): \(whole.calls) call(s) in \(tallies.count) conversation(s) sent \(whole.sent) input tokens,"
-                + " \(whole.sent - whole.fresh) of them read from cache",
+                + " \(whole.sent - whole.fresh) of them read from cache"
+                + (whole.unread > 0 ? " (\(whole.unread) call(s) told no cache reading and are not in those tokens)" : ""),
             "\(whole.again) tokens were paid again in \(whole.parted.values.reduce(0, +)) of \(whole.judged) call(s) that followed another"
                 + " in time and read under half of what both sent" + Self.causes(whole.parted),
             "most tokens not read from cache: " + costly.map { "\($0.key) \($0.value.fresh) in \($0.value.calls) call(s)" }.joined(separator: ", "),
@@ -115,8 +118,10 @@ public struct PromptPrefixHealthCheck: TurnEvidenceDoctorCheck {
         var tally = Tally(), before: [String: Call] = [:]
         for call in calls.sorted(by: { $0.at < $1.at }) {
             tally.calls += 1
-            tally.sent += call.sent
-            tally.fresh += max(0, call.sent - (call.read ?? 0))
+            if let read = call.read {
+                tally.sent += call.sent
+                tally.fresh += max(0, call.sent - read)
+            } else { tally.unread += 1 }
             if let last = before.updateValue(call, forKey: call.route), let read = call.read, call.at.timeIntervalSince(last.at) <= kept {
                 let shared = min(last.sent, call.sent)
                 if shared >= judgedTokens {

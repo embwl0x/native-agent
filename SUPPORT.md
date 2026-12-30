@@ -7,7 +7,7 @@ needs an Apple silicon Mac running macOS 26 or later. For replies, connect ChatG
 Claude, xAI Grok or a supported API key with access to a Chat model.
 [First conversation](docs/GETTING_STARTED.md)
 
-[Check the release notes for upgrade steps](docs/release-notes/0.6.36.md#updating-from-0635).
+[Check the release notes for upgrade steps](docs/release-notes/0.6.37.md#updating-from-0636).
 
 The companion needs iOS 26 or iPadOS 26 or later and the same Apple Account in
 iCloud as the Mac. Keep both devices online and the Mac awake with NativeAgent

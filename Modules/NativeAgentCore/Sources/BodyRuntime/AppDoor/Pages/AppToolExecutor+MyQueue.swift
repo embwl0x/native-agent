@@ -677,6 +677,12 @@ extension AppToolExecutor {
             else { receipt.atItsMoment = "I " + destination + " when the answer first stands or changes." }
         } else if entry.step.say != nil, entry.step.action == nil, !closed {
             receipt.atItsMoment = MyQueue.spoken(entry) == nil ? "comes back to you with these words to say" : "said to the user, then it comes back to you"
+        } else if entry.step.action == nil, !closed, rest == nil, !entry.item.takesRounds {
+            switch move.when {
+            case .at?, .every?:
+                receipt.atItsMoment = "I wake then whether or not anything changed. For a look that wakes me only on a change, give action a read with watch and a rhythm."
+            default: break
+            }
         }
         receipt.aim = entry.item.aim
         receipt.best = entry.step.best?.json

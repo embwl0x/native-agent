@@ -131,14 +131,14 @@ struct Asked: Sendable {
         }
     }
 
-    func heldAnswers(owner: String) throws -> [(key: String, address: String)] {
+    func heldAnswers(owner: String, unclaimedIn run: String) throws -> [(key: String, address: String)] {
         try kept.read { db -> [(key: String, address: String)] in
             guard try Self.hasPickup(db) else { return [] }
             return try Row.fetchAll(db, sql: """
                 SELECT key, pickup FROM asked WHERE pickup IS NOT NULL AND door = ? AND state = 'completed'
-                    AND CASE WHEN json_valid(pickup) THEN json_extract(pickup, '$.owner') = ? AND json_extract(pickup, '$.claim') IS NULL END
+                    AND CASE WHEN json_valid(pickup) THEN json_extract(pickup, '$.owner') = ? AND instr(coalesce(json_extract(pickup, '$.claim'), ''), ?) = 0 END
                 ORDER BY at, key
-                """, arguments: [Door.task.rawValue, owner]).map { (key: $0["key"], address: $0["pickup"]) }
+                """, arguments: [Door.task.rawValue, owner, run]).map { (key: $0["key"], address: $0["pickup"]) }
         } ?? []
     }
 

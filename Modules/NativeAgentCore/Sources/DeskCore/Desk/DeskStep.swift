@@ -169,7 +169,7 @@ public struct DeskStep: Sendable, Equatable {
         if let value = obj["replyRoute"] {
             guard case .object(let route) = value,
                   let surface = route["surface"]?.stringValue, !surface.isEmpty,
-                  route.allSatisfy({ ["declaredRemote", "senderIsNotOwner"].contains($0.key) ? $0.value.boolValue != nil : $0.value.stringValue != nil }) else { return nil }
+                  route.values.allSatisfy({ $0.stringValue != nil || $0.boolValue != nil }) else { return nil }
         }
         if let filed = obj["filedAt"]?.stringValue, DeskClock.parseISO(filed) == nil { return nil }
         if let value = obj["rhythm"], value.objectValue == nil { return nil }

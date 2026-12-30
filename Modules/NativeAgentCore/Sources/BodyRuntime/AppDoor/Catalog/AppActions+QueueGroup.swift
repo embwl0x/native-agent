@@ -25,7 +25,9 @@ extension AppActions {
                       ("when", """
                           Give \(DeskStep.CausalWait.Trigger.forms), or a rhythm like "every 2 hours", "every Sunday at 8 PM" or "0 9 * * *". \
                           Examples include "in 20 minutes", {start:eventID,minutes:-30}, when_user_messages about:words, on_news <words>, on <signal>. \
-                          until takes once, standing (default for rhythms), a time or the aim in words.
+                          until takes once, standing (default for rhythms), a time or the aim in words. A time wakes me whether or not anything changed. \
+                          To look again and wake only on a change, use action with watch, as in when:"every 10 minutes", \
+                          action:{action:"github.read",args:{repo,number},watch:["checks_state"]}.
                           """),
                       ("action", """
                           action takes an id or {action,args?}. Reads and unfinished habits wake me. On a rhythm or signal, watch:[fields] adds a baseline then differences (dots enter JSON). \

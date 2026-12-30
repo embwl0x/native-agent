@@ -1612,7 +1612,7 @@ Directory: `Modules/NativeAgentCore/Sources/DeskCore/Desk/`
 | `DeskItem+OwnThing.swift` | An own thing: the cares it grew from, whether the agent let it go in a round of its own, its time ran out or the user refused it, when a second empty round lets it go and the results to open |
 | `DeskItem.swift` | Derived work and explicit progress; statusDescription shares persisted wait truth |
 | `DeskJournal+Compaction.swift` | Publish and replay one checked previous Desk compaction generation |
-| `DeskJournal+Returns.swift` | Read the step at each older delivery in one ordered pass over the covered journal generations |
+| `DeskJournal+Returns.swift` | What the journal's covered generations say in one ordered pass: the step at each older delivery, and when an item first changed from what a wait saw |
 | `DeskJournal.swift` | Locked multi-op `commitUnlocked`, ordered stamps, feed integrity and compaction |
 | `DeskLeft.swift` | What a round of an own thing left, read from its acts: something made, something found out or something the agent can now do, its words, the answer that left it, the place that opens it and when |
 | `DeskModels.swift` | Shared Desk enum vocabulary and JSON scalar interpretation |

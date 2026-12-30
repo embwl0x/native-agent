@@ -68,7 +68,7 @@ says **Preview only**. The browsing preview checks a sample address without open
   Long bot comments come short in the overview. Open `number` for full text, changes and commit messages.
   A pull names requested reviewers and teams. Reviews keep their ID, link and commit. A later approval or change request by the same reviewer
   supersedes the earlier verdict. Dismissal is explicit. A push alone leaves a change request standing, even when the review is historical.
-  Checks name the `checked_sha` of the pull head or exact commit. `patch:true` includes the hunks GitHub supplies. Incomplete reads name their `gaps`.
+  Checks name the `checked_sha` of the pull head or exact commit, and `checks_state` answers for all of them: `waiting` until every check has ended (or when there are none), then `passed`; `failed` as soon as one fails. `patch:true` includes the hunks GitHub supplies. Incomplete reads name their `gaps`.
 - The agent uses the active `gh` sign-in only with trusted Full Mac file access. Without that access or a sign-in, an explicit repository
   can be read publicly. `github.comment` sends one thread comment through `gh` under [send authority](ONE_DOOR.md#authority-and-receipts).
   The returned link, account and time identify a post. An uncertain send needs a thread read before repeating.

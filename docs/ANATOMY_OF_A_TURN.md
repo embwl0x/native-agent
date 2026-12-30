@@ -501,9 +501,9 @@ When someone is waiting, the first reply carries words beside its first calls: w
 thinks and what it is about to check. Those words open the answer and are never it. Words count as the answer
 only after the last look and the last arrival (`TurnStem.answered`). A call that read on after its change is
 a look too (`TurnEngine.leavesReading`), and so is any act beyond the agent's own keeping
-(`TurnEngine.leavesTelling`), since what was said before a write is not what came of it. A turn that opened and
-then came back empty is asked once what came of it (`TurnObservation.unanswered`) before the empty round is a
-failure.
+(`TurnEngine.leavesTelling`), since what was said before a write is not what came of it. A turn that
+comes back empty, before its first step or after its last, is asked once (`TurnObservation.unanswered`) before the
+empty round is a failure.
 
 The shipped program says a round's closing words when its last result carries [`say`](ONE_DOOR.md#say), the
 reply came whole and no message arrived. A single script’s exact limits stay beside that result in the journal.

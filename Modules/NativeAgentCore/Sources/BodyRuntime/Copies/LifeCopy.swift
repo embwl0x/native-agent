@@ -108,7 +108,7 @@ public struct CopySummary: Codable, Equatable, Sendable {
         mac = manifest.mac
         version = manifest.version
         self.memories = memories
-        conversations = Set(manifest.files.compactMap { CopySummary.conversation(in: $0.path) }).count
+        conversations = Set(manifest.files.compactMap { $0.sizeBytes > 0 ? CopySummary.conversation(in: $0.path) : nil }).count
         made = Set(manifest.files.lazy.filter { $0.path.hasPrefix("make/") }
             .compactMap { $0.path.split(separator: "/").dropFirst().first }).count
         files = manifest.files.count

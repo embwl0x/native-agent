@@ -39,15 +39,17 @@ extension AgentConversationSession {
         let held = store.held
         let label = input["conversation"]?.nonblankString
         let named = held.read(id)
+        let earlier = agent == nil ? [:] : try AgentContactIdentity(dataRoot: root).earlierTranscripts
+        func asks(_ contact: String) -> Bool { agent == nil || agent == contact || agent == earlier[contact] }
         if let contact = named.sent?.contact, key == "exchange" {
-            guard agent == nil || agent == contact else {
+            guard asks(contact) else {
                 throw ToolFailureError("That contact does not hold this send. Read it by id alone.", argumentPath: "agent", effects: .none)
             }
             args["agent"] = .string(contact)
             args["exchange"] = .string(id)
             return args
         }
-        let rows = try store.records(reconcilingApprovals: false).filter { agent == nil || agent == $0.agent }
+        let rows = try store.records(reconcilingApprovals: false).filter { asks($0.agent) }
         let records = rows.filter { $0.id == id || $0.conversationID == original || threadID($0) == id }
         if records.count == 1, let row = records.first, !row.containsExchange(id) || key == "conversation_id" || key == "conversation" {
             args[key] = nil
@@ -63,7 +65,7 @@ extension AgentConversationSession {
         }
         var exact = Set<Address>(), prefixesFound = Set<Address>()
         func add(_ contact: String, _ send: String, _ aliases: [String?] = []) {
-            guard agent == nil || agent == contact else { return }
+            guard asks(contact) else { return }
             let address = Address(agent: contact, send: send)
             if send == id || send == original || aliases.contains(id) || aliases.contains(original) { exact.insert(address) }
             else if id.count >= 8, send.hasPrefix(id) || aliases.contains(where: { $0?.hasPrefix(id) == true }) {

@@ -18,6 +18,7 @@ extension GitHub {
         var releases: [Release]?
         var runs: [Run]?
         var checks: [Check]?
+        var checksState: String?
         var checkedSha: String?
         var more: [String]?
         var gaps: [String] = []
@@ -57,6 +58,14 @@ extension GitHub {
             status = try row.text(run ? "status" : "state")
             conclusion = row["conclusion"]?.stringValue
             url = row[run ? "html_url" : "target_url"]?.stringValue
+        }
+
+        fileprivate static func state(_ batch: Batch<Check>) -> String? {
+            let ends = batch.rows.map { $0.status == "completed" ? $0.conclusion ?? "failure" : $0.status }
+            let running = ["queued", "in_progress", "waiting", "requested", "pending"]
+            if ends.contains(where: { !["success", "neutral", "skipped"].contains($0) && !running.contains($0) }) { return "failed" }
+            guard batch.received, batch.gaps.isEmpty else { return nil }
+            return ends.isEmpty || ends.contains(where: running.contains) ? "waiting" : "passed"
         }
     }
 
@@ -282,7 +291,7 @@ extension GitHub {
         return item
     }
 
-    private struct Batch<Element: Sendable>: Sendable {
+    fileprivate struct Batch<Element: Sendable>: Sendable {
         var rows: [Element] = []
         var gaps: [String] = []
         var received = false
@@ -361,7 +370,7 @@ extension GitHub {
                 } catch { result.gaps.append("\(path). \(error.localizedDescription)") }
                 if let head = result.pull?.sha {
                     let latest = await checks(head)
-                    if latest.received { result.checks = latest.rows; result.checkedSha = head }
+                    if latest.received { result.checks = latest.rows; result.checksState = Check.state(latest); result.checkedSha = head }
                     result.gaps += latest.gaps
                 }
                 let (review, inline, files, commits) = await (reviews, notes, changes, history)
@@ -419,7 +428,7 @@ extension GitHub {
                 result.check("deleted lines", result.files?.reduce(0) { $0 + $1.deletions } ?? 0, try stats.countOf("deletions"))
             } catch { result.gaps.append("\(path) files page \(page). \(error.localizedDescription)") }
             let checked = await latest
-            if checked.received { result.checks = checked.rows; result.checkedSha = commit.sha }
+            if checked.received { result.checks = checked.rows; result.checksState = Check.state(checked); result.checkedSha = commit.sha }
             result.gaps += checked.gaps
         } else {
             let since: Date

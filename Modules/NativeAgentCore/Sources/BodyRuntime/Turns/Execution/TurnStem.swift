@@ -199,7 +199,6 @@ final class TurnStem {
         var dispatches: [TurnEngineResult.ToolDispatchRecord] = []
         var counters = TurnEngineResult.LoopCounters()
         var previousRoundFailed = false
-        var hasToolWork = false
         let spent = LLMCallTraceRecorder.Tally(LLMCallTraceRecorder.Spend())
         var repeated = (calls: [JSONValue](), call: "", count: 0), longest = (call: "", count: 0)
         var providerCallCount = 0

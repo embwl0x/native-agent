@@ -68,7 +68,7 @@ extension AgentJobStore {
                 }
             }
             guard !$0.state.isTerminal, let held = $0.attempt, held.ending == nil || held.interrupted else { return }
-            if held.stop != nil, held.ending == nil, held.background?.told != nil {
+            if held.stop != nil, held.ending == nil, held.sight == nil, held.background?.told != nil {
                 $0.attempt?.ending = .init(outcome: .finished, theirs: false, at: Date())
                 $0.attempt?.sight = nil
                 $0.attempt?.background?.over()

@@ -383,6 +383,11 @@ export async function readStructuredSnapshotForCapture(payload, ownedTab, captur
 
   let cursorLayer = payload.readCursor?.readLayer ?? "content";
   const held = new Map(), unreadable = new Set();
+  const enclosing = new Set();
+  for (let frame = payload.readCursor && capture.frames.get(cursorFrame); frame?.frameId && !enclosing.has(frame.parentFrameId);) {
+    enclosing.add(frame.parentFrameId);
+    frame = capture.frames.get(frame.parentFrameId);
+  }
   // What a frame already answered stands unless the search has ended since or its rows no longer fit what the other frames left.
   function heldLayer(frame, readLayer) {
     const layer = held.get(frame.frameId)?.layers[readLayer];
@@ -424,8 +429,8 @@ export async function readStructuredSnapshotForCapture(payload, ownedTab, captur
     else recorded.set(value.frameId, value);
   }
   layers: for (const readLayer of ["content", "overlay"]) for (const frame of ordered) {
-    const identityOnly = frame.frameId === 0 && readLayer === "content" && payload.readCursor
-      && (cursorFrame !== 0 || cursorLayer !== "content");
+    const identityOnly = readLayer === "content" && payload.readCursor && (frame.frameId === 0
+      ? cursorFrame !== 0 || cursorLayer !== "content" : frame.frameId < cursorFrame && enclosing.has(frame.frameId));
     if (payload.readCursor && !identityOnly && ((cursorLayer === "overlay" && readLayer === "content")
       || (readLayer === cursorLayer && frame.frameId < cursorFrame))) continue;
     if (unreadable.has(frame.frameId)) continue;

@@ -124,7 +124,7 @@ extension TurnRunner {
             let rows = read?.messages ?? []
             let question: HistoryChatMessage?
             if let answer = turn.rows.replacementAssistantMessageID {
-                guard let original = read?.question(before: answer),
+                guard let original = read?.question(before: answer, heardBy: structured.runId),
                       turn.rows.replacementUserMessageID == nil || original.savedMessageID == turn.rows.replacementUserMessageID else {
                     throw ChatOrchestrationError.underlying("The conversation changed before I could answer again.")
                 }

@@ -57,7 +57,7 @@ extension ToolDispatcher {
                            surface: String?) async throws -> JSONValue {
         let reader = DoorSchemaBuilder<ReadFileArgs>()
         var rows: [JSONValue] = [], pending: [JSONValue] = []
-        var read: [String] = []
+        var read: [String] = [], opened: [String] = []
         for path in paths.prefix(Sight.onSheet) {
             try Task.checkCancellation()
             let result: JSONValue
@@ -71,15 +71,17 @@ extension ToolDispatcher {
             }
             if ChatToolOutcome.wasCancelled(result) { throw CancellationError() }
             var member = LocalToolImage.collecting(result, into: &pending)
-            if ChatToolOutcome.outputLooksSuccessful(result) { read.append(path) }
-            else if var fields = member.objectValue, fields["next_call"] != nil {
+            if ChatToolOutcome.outputLooksSuccessful(result) {
+                read.append(path)
+                if LocalToolImage.pending(result) == nil { opened.append(path) }
+            } else if var fields = member.objectValue, fields["next_call"] != nil {
                 for key in ["remedy", "path", "path_kind", "parent_exists", "nearest_existing_ancestor", "sense_provenance"] { fields[key] = nil }
                 member = .object(fields)
             }
             rows.append(.object(["name": .string(path), "result": member]))
         }
         var fields: [String: JSONValue] = ["files": .array(rows), "matched": .int(Int64(paths.count)), "ok": .bool(!read.isEmpty)]
-        if !invocation.metadataOnly { invocation[FileActions.Touch.self]?(turn.act, "read_file", .read, read) }
+        if !invocation.metadataOnly { invocation[FileActions.Touch.self]?(turn.act, "read_file", .read, opened) }
         if read.isEmpty { fields["error"] = .string("I couldn't read any of these files. See each file's result.") }
         if rows.count < paths.count {
             fields["has_more"] = .bool(true)
@@ -137,7 +139,7 @@ extension ToolDispatcher {
             }
             guard !invocation.metadataOnly else { return result }
             let known = sheet?.page.map { $0.original.path } ?? result.objectValue?["file"]?.stringValue.map { [$0] }
-            invocation[FileActions.Touch.self]?(turn.act, "read_file", .read, known)
+            if LocalToolImage.pending(result) == nil { invocation[FileActions.Touch.self]?(turn.act, "read_file", .read, known) }
             mark(try peers(in: result, turn: turn), read: result, turn: turn)
             if let original, let image = result.objectValue?["name"]?.stringValue {
                 turn.execution?.keepDetail(original, image: image)
@@ -185,7 +187,7 @@ extension ToolDispatcher {
         let readFile: @Sendable (SenseReadOperation) async throws -> JSONValue = { operation in
             let read = try await raw(operation)
             let paths = input.match == nil ? [path] : Self.memberPaths(read)
-            invocation[FileActions.Touch.self]?(turn.act, "read_file", .read, paths)
+            if input.match != nil || LocalToolImage.pending(read) == nil { invocation[FileActions.Touch.self]?(turn.act, "read_file", .read, paths) }
             return read
         }
         if input.at != nil || input.crop != nil || input.interval != nil {

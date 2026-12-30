@@ -95,7 +95,7 @@ extension MacFourVerbs {
         if front {
             var body: [String: JSONValue] = ["pid": .int(Int64(pid))]
             body["frame_id"] = anchored.map { .string($0.frameId) }
-            switch await broughtForward(name, body: body, turn: turn, context: context) {
+            switch await broughtForward(name, window: anchored?.window, body: body, turn: turn, context: context) {
             case .failure(let refusal): return refusal.reply
             case .success(let raised):
                 expect.frame = raised.frame ?? expect.frame
@@ -120,7 +120,11 @@ extension MacFourVerbs {
 
     struct NotForward: Error { let reply: MacFourVerbsReply }
 
-    func broughtForward(_ name: String, body: [String: JSONValue], turn: Turn, context: MacOperationContext) async -> Result<(frame: MacAXFrame?, receipt: [String: JSONValue]), NotForward> {
+    func broughtForward(_ name: String, window: MacAXWindowIdentity?, body: [String: JSONValue], turn: Turn, context: MacOperationContext) async -> Result<(frame: MacAXFrame?, receipt: [String: JSONValue]), NotForward> {
+        do { if let number = window?.nativeWindow.flatMap(MacSeat.number) { try turn.macWindows?.check(number) } }
+        catch {
+            return .failure(.init(reply: .init(ok: false, text: error.localizedDescription, detail: ["error": .string("window_in_use"), "effects": .string("none")])))
+        }
         let front = NSWorkspace.shared.frontmostApplication?.pid
         let raised: MacControlResult
         do { raised = try await host.dispatch(action: "focus_app", body: body, turn: turn, context: context) }

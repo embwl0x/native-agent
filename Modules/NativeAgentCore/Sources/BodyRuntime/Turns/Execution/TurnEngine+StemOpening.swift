@@ -283,9 +283,6 @@ extension TurnEngine {
         let receipts = try stem.work.resumed.dispatches.map { try $0.get() }
         let invocationIDs = receipts.map(\.invocationID)
         stem.tally.dispatches = receipts.map(\.record)
-        stem.tally.hasToolWork = !receipts.isEmpty || stem.part.log.contains {
-            $0.objectValue?["start"]?.objectValue?["id"]?.stringValue?.hasPrefix("app:") == true
-        }
         for choice in restarted.replyChoices ?? [] {
             let root = remPinsDataRoot ?? defaultDataRoot()
             if await ChatGeneratedImageArtifacts.replyCopyStands(choice, dataRoot: root) {

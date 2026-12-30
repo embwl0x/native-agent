@@ -69,9 +69,13 @@ public struct SessionHistoryReadResult: Sendable {
         return retry
     }
 
-    func question(before answer: String) -> HistoryChatMessage? {
-        guard let session = messages.last?.session, let retry = retry(in: session),
-              messages[retry.answer].savedMessageID == answer else { return nil }
+    func question(before answer: String, heardBy run: String? = nil) -> HistoryChatMessage? {
+        guard let session = messages.last?.session, let index = messages.lastIndex(where: { $0.savedMessageID == answer }),
+              messages[(index + 1)...].allSatisfy({ row in
+                  if row.role == "assistant" { return false }
+                  guard row.role == "user" else { return true }
+                  return run != nil && (row.facts["awaitingConsumption"] == .bool(true) || ExchangeLineage.Receipt(row.facts)?.run == run)
+              }), let retry = retry(in: session, through: index + 1), retry.answer == index else { return nil }
         return retry.questions.first.map { messages[$0] }
     }
 }

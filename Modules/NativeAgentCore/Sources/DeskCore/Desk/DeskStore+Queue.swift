@@ -108,7 +108,7 @@ extension DeskStore {
     private static func sameCommitment(_ open: DeskStep, _ incoming: DeskStep) -> Bool {
         func destination(_ route: JSONValue?) -> JSONValue? {
             guard var fields = route?.objectValue else { return route }
-            for key in ["replyTo", "correlationId", "workIdentity", "answerExperienceID", "declaredRemote", "senderIsNotOwner"] { fields[key] = nil }
+            for key in ["replyTo", "correlationId", "workIdentity", "answerExperienceID", "declaredRemote", "senderIsNotOwner", "senderSigned"] { fields[key] = nil }
             return .object(fields)
         }
         if let wait = incoming.declaredWait {

@@ -339,6 +339,10 @@ public enum MyQueueReady {
                 ? " This speech occurrence is already settled. Do not repeat its words."
                 : " Say this as it is, nothing added: \"\(say)\""
         }
+        let notes = item.notes.filter { $0.author != "system" && $0.carriedOccurrence == nil && $0.releaseCondition == nil }.suffix(2).map { note in
+            (DeskClock.parseISO(note.ts).map { MyQueue.shown($0) + ", " } ?? "") + String(note.text.prefix(300)) + (note.text.count > 300 ? "…" : "")
+        }
+        if !notes.isEmpty { rest += " Latest notes on it: " + notes.joined(separator: " | ") }
         let start = lead.count
         return (lead + task + ending, (released + rest + provenance).trimmingCharacters(in: .whitespaces), start..<(start + task.count))
     }

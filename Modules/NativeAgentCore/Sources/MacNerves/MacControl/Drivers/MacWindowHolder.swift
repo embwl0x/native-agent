@@ -38,6 +38,11 @@ final class MacWindowHolder: Sendable {
         return fresh
     }
 
+    func check(_ window: Int) throws(Taken) {
+        let other = Self.holders.withLock { $0[window] }
+        if let other, other !== self, other.answersUser || !answersUser { throw Taken(holder: other.name) }
+    }
+
     func leave(_ window: Int) {
         Self.holders.withLock { if $0[window] === self { $0[window] = nil } }
     }

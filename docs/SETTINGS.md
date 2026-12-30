@@ -353,7 +353,7 @@ checks pairing and Mac readings in iCloud. **Repair connection** reopens pairing
 shows the Mac’s Doctor verdict and its reason when reported. **On your Mac** links to **Trust**,
 **Connectors** and **Providers**, and **How I work** to **Knowledge Graph**, **Turn Inspector**,
 **Mac Tools** and **Diagnostics**. Open it from the foot of the drawer. Use the Mac updater for the Mac app.
-Get companion updates in the App Store. [Upgrade notes](release-notes/0.6.36.md#updating-from-0635) · [Pairing and repair](ios-device-pairing.md#repair-connection) · [Phone
+Get companion updates in the App Store. [Upgrade notes](release-notes/0.6.37.md#updating-from-0636) · [Pairing and repair](ios-device-pairing.md#repair-connection) · [Phone
 senses](mobile_companion.md#where-the-user-is)
 
 `NativeAgentAppearance` defaults **iPhone color scheme** to **System**, with **Light** and **Dark**

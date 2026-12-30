@@ -98,7 +98,7 @@ extension ExperienceStore {
         let marks = Array(repeating: "?", count: kinds.count).joined(separator: ", ")
         var arguments = StatementArguments(kinds.map(\.rawValue).sorted())
         arguments += [since, afterRow ?? Int64.max]
-        let stamp = kinds == [.heard] ? "experience.at" : "experience.updated_at"
+        let stamp = kinds == [.decision] ? "experience.updated_at" : "experience.at"
         var matching = "experience.kind IN (\(marks)) AND (\(stamp), experience.rowid) > (?, ?)"
         if let about {
             matching += " AND (instr(experience.born, ?) > 0 OR EXISTS (SELECT 1 FROM event WHERE event.experience_id = experience.id AND instr(event.event, ?) > 0))"
